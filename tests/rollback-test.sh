@@ -14892,16 +14892,17 @@ EOF
         "PAM-94: all three included handlers are present"
 }
 
-# PAM-95: substack has different jump semantics (inner done/die/reset stay in
-# the frame). With a numeric jump in the parent stack the model cannot prove
-# the landing, so it must fail closed BEFORE any write. Without any jump the
-# conservative opaque-boundary model is still installable.
-test_pam_95_substack_fails_closed() {
-    local s control before sed_before log
+# PAM-95: an auth substack is ONE opaque frame in the parent's group stack,
+# so a numeric jump that merely skips it has a stable landing and must NOT be
+# refused (the old blanket "jump + substack" rejection was a false positive on
+# normal GDM profiles). A jump whose LANDING actually changes, or one that
+# crosses an UNRESOLVED include boundary, still fails closed before any write.
+test_pam_95_substack_landing_scope() {
+    local s change unresolved control before log
     s="$(setup_pam_sandbox substack-jump)"
     pam_write_full_stack "$s"
-    # fp is BEFORE the jump source so the landing is END both before and
-    # after removal: the ONLY reason to refuse is the unmodelled substack.
+    # fp is BEFORE the jump source; the landing (pam_permit.so) is identical
+    # with and without fp, and the substack stays one handler in between.
     cat > "$s/pam/common-auth" << 'EOF'
 auth substack sub-auth
 auth sufficient pam_fprintd.so
@@ -14911,19 +14912,59 @@ EOF
     cat > "$s/pam/sub-auth" << 'EOF'
 auth required pam_deny.so
 EOF
-    before="$(file_hex "$s/pam/common-auth")"
-    sed_before="$(wc -l < "$s/sed.log")"
     CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
         run_pam_install "$s" debian
-    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
-        "PAM-95: numeric jump + substack fails closed"
-    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-95: zero mutations"
-    assert_eq "$sed_before" "$(wc -l < "$s/sed.log")" \
-        "PAM-95: no sed mutation"
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-95: a jump over an opaque substack with a stable landing installs"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$s/pam/common-auth")" \
+        "PAM-95: the fp rule was still stripped"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
-    assert_contains "substack" "$log" \
-        "PAM-95: unsupported substack topology is named"
+    assert_not_contains "unmodelled substack" "$log" \
+        "PAM-95: no blanket substack refusal"
+
+    # A REAL landing change with the same substack present still fails closed.
+    change="$(setup_pam_sandbox substack-landing-change)"
+    pam_write_full_stack "$change"
+    cp "$s/pam/sub-auth" "$change/pam/sub-auth"
+    cat > "$change/pam/common-auth" << 'EOF'
+auth substack sub-auth
+auth [success=1 default=ignore] pam_unix.so nullok
+auth sufficient pam_fprintd.so fp
+auth required pam_permit.so
+auth required pam_deny.so
+EOF
+    before="$(file_hex "$change/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$change/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$change/pam" \
+        run_pam_install "$change" debian
+    assert_neq "0" "$(cat "$change/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-95/landing: a real jump landing change fails closed"
+    assert_eq "$before" "$(file_hex "$change/pam/common-auth")" \
+        "PAM-95/landing: child bytes unchanged (zero mutation)"
+    assert_eq "0" "$(pam_record_count "$change")" \
+        "PAM-95/landing: no snapshot published"
+
+    # An UNRESOLVED include boundary is a frame whose handler count is unknown:
+    # a jump crossing it stays unsupported even when the landing identity is
+    # otherwise stable.
+    unresolved="$(setup_pam_sandbox substack-unresolved-include)"
+    pam_write_full_stack "$unresolved"
+    cat > "$unresolved/pam/common-auth" << 'EOF'
+auth sufficient pam_fprintd.so
+auth [success=2 default=ignore] pam_unix.so nullok
+@include absent-service
+auth required pam_deny.so
+auth required pam_permit.so
+EOF
+    before="$(file_hex "$unresolved/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$unresolved/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$unresolved/pam" \
+        run_pam_install "$unresolved" debian
+    assert_neq "0" "$(cat "$unresolved/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-95/unresolved: a jump across an unresolved include fails closed"
+    assert_eq "$before" "$(file_hex "$unresolved/pam/common-auth")" \
+        "PAM-95/unresolved: child bytes unchanged (zero mutation)"
+    log="$(cat "$unresolved/log.txt" 2> /dev/null || echo '')"
+    assert_contains "unresolved include boundary" "$log" \
+        "PAM-95/unresolved: the unmodelled boundary is named"
 
     control="$(setup_pam_sandbox substack-no-jump)"
     pam_write_full_stack "$control"
@@ -15144,7 +15185,8 @@ EOF
 # rule into the auth stack; otherwise a numeric jump whose landing moves from
 # the fp rule to a different module is silently called SAFE. A `session
 # substack` must likewise NOT be rejected merely because the auth group has a
-# numeric jump; only an auth substack is opaque to an auth jump.
+# numeric jump; an auth substack is one opaque frame, so a jump over it with
+# a stable landing is installable too (only landing changes fail closed).
 test_pam_102_typed_include_group_scope() {
     local s sub authsub before_hex sed_before log product_rc oracle_rc libpam_rc
 
@@ -15259,7 +15301,8 @@ EOF
     assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$sub/pam/common-auth")" \
         "PAM-102/session-substack: the fp rule was still stripped"
 
-    # (6) Negative control: only an AUTH substack is opaque to an auth jump.
+    # (6) An AUTH substack is opaque but still ONE handler: a jump that skips
+    # it has a stable landing and must install (no blanket rejection).
     authsub="$(setup_pam_sandbox typed-substack-auth)"
     pam_write_full_stack "$authsub"
     cat > "$authsub/pam/common-auth" << 'EOF'
@@ -15273,11 +15316,13 @@ auth required pam_deny.so
 EOF
     CROS_ENABLEMENT_PAM_SUDO_PATH="$authsub/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$authsub/pam" \
         run_pam_install "$authsub" debian
-    assert_neq "0" "$(cat "$authsub/install.rc" 2> /dev/null || echo MISSING)" \
-        "PAM-102/auth-substack: an auth substack still fails closed"
+    assert_eq "0" "$(cat "$authsub/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-102/auth-substack: a stable jump over an auth substack installs"
     log="$(cat "$authsub/log.txt" 2> /dev/null || echo '')"
-    assert_contains "substack" "$log" \
-        "PAM-102/auth-substack: the unsupported substack topology is named"
+    assert_not_contains "unmodelled substack" "$log" \
+        "PAM-102/auth-substack: no blanket substack refusal"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$authsub/pam/common-auth")" \
+        "PAM-102/auth-substack: the fp rule was still stripped"
 }
 
 # PAM-103 (P2/P3): parity must expand both `@`-form and type-prefixed includes
@@ -16059,12 +16104,17 @@ if len(sys.argv) >= 3 and sys.argv[1] == "plan":
 os.execv("/usr/bin/python3", ["/usr/bin/python3", os.environ["PAM_REAL_HELPER"]] + sys.argv[1:])
 PY
     rc=0
+    mkdir -p "$s/pam"
+    cp "$s/common-auth" "$s/pam/common-auth"
     PAM_PLAN_CAPTURE="$s/plan.input" PAM_REAL_HELPER="$REPO_ROOT/lib/pam_stack_model.py" \
         bash -c '
             source "$1/lib/pam.sh"
+            _PAM_DIR="$2/pam"
+            _PAM_SUDO_PATH="$2/pam/no-sudo"
             _PAM_MODEL_HELPER="$2/plan-wrapper.py"
             cp "$2/rec" "$2/rec.before"
-            _pam_common_planned_proof "$2/rec" common-auth v2-planned || exit $?
+            work="$(_pam_model_workdir)" || exit $?
+            _pam_graph_prepare "$work" "^@include common-auth$" "$_PAM_FP_SUDO_LINE" || exit $?
             cmp -s "$2/rec" "$2/rec.before" || exit 9
         ' _ "$REPO_ROOT" "$s" > /dev/null 2>&1 || rc=$?
     assert_eq "0" "$rc" \
@@ -16276,7 +16326,7 @@ test_pam_113_ce9e832_descriptor_continuity() {
 test_pam_92_mixed_management_groups_fails_closed
 test_pam_93_same_module_multi_instance_fails_closed
 test_pam_94_include_expansion_parity
-test_pam_95_substack_fails_closed
+test_pam_95_substack_landing_scope
 test_pam_96_sudo_single_preflight
 test_pam_97_canonical_stale_fp_jump_fails_closed
 test_pam_98_normal_debian_profile_accepted
@@ -16298,6 +16348,594 @@ test_pam_110_planned_filter_uses_v2_parser
 test_pam_111_malformed_v_record_fails_closed
 test_pam_112_external_tab_argv_rewrite_fails_t3
 test_pam_113_ce9e832_descriptor_continuity
+
+# --- re-review #20 finding #2: affected-service dependency closure -----------
+# Shared helper: a wrapper around the model helper that records WHICH manifests
+# the batched proof consumed and whether any sidecar/sed mutation existed at
+# that instant. Production never sees this wrapper (it is injected by the seam
+# CROS_ENABLEMENT_PAM_MODEL_HELPER only in the sandbox).
+pam_write_proof_capture_wrapper() { # $1=sandbox
+    cat > "$1/proof-wrapper.py" << 'PY'
+import os, shutil, sys
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+cap = os.environ.get("PAM_PROOF_CAPTURE", "")
+if cap and mode == "prove":
+    args = sys.argv[2:]
+    is_batch = False
+    if len(args) >= 2 and os.path.isfile(args[-2]) and os.path.isfile(args[-1]):
+        # The batched proof is the only one whose manifests carry the affected
+        # header; the local sudo proofs use single-service manifests.
+        with open(args[-2], "r", encoding="utf-8", errors="surrogateescape") as mf:
+            header = mf.readline().rstrip("\n")
+            affected = mf.readline().rstrip("\n")
+        is_batch = (
+            header == "# pam-model-schema v2"
+            and affected.startswith("# pam-model-affected\t")
+        )
+    sed_path = os.environ.get("PAM_SED_CHECK", "/nonexistent")
+    sed_lines = sum(1 for _ in open(sed_path, "r")) if os.path.isfile(sed_path) else 0
+    with open(cap, "a", encoding="utf-8") as out:
+        out.write("\t".join(args) + "\n")
+        out.write("sidecar={} sed_lines={} batch={}\n".format(
+            os.path.exists(os.environ.get("PAM_SIDECAR_CHECK", "/nonexistent")),
+            sed_lines,
+            is_batch,
+        ))
+    if is_batch:
+        shutil.copyfile(args[-2], os.environ["PAM_BATCH_PRE"])
+        shutil.copyfile(args[-1], os.environ["PAM_BATCH_POST"])
+os.execv("/usr/bin/python3", ["/usr/bin/python3", os.environ["PAM_REAL_HELPER"]] + sys.argv[1:])
+PY
+}
+
+# PAM-114 (P1): a numeric jump in an UPSTREAM service that includes a modified
+# common-* file must be part of the transformation proof. The parent's own
+# file is untouched and has no jump to itself, so a forward-only closure (the
+# old behaviour) accepts the change while libpam's landing moves from the
+# child's pam_unix to pam_deny. Mutation: drop reverse callers from the
+# affected set -> install rc 0 and this case fails.
+test_pam_114_parent_jump_into_modified_child() {
+    local s control before log
+    s="$(setup_pam_sandbox parent-jump-child)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/gdm-password" << 'EOF'
+auth required pam_env.so
+auth [success=1 default=ignore] pam_unix.so source
+@include common-auth
+auth required pam_permit.so
+EOF
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-114: parent jump crossing into the changed child fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-114: child bytes unchanged (zero mutation)"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-114: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-114: no sed mutation"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "PAM-114: no external tool call"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "per-management-group stack" "$log" \
+        "PAM-114: the batched per-group proof is named"
+
+    # Falsifiability control: the IDENTICAL child without the upstream caller
+    # is still installable, so the refusal is caused by the missing closure.
+    control="$(setup_pam_sandbox parent-jump-control)"
+    pam_write_full_stack "$control"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$control/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$control/pam" \
+        run_pam_install "$control" debian
+    assert_eq "0" "$(cat "$control/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-114/control: the same child without the parent still installs"
+}
+
+# PAM-115: a parent whose ONLY account rules arrive through `account include X`
+# must still emit expanded account-group descriptors. Mutation: compute groups
+# solely from the parent's own modules (the pre-fix behaviour) and the
+# common-auth/account descriptors plus the fp invariant disappear.
+test_pam_115_include_only_nonauth_group() {
+    local s product oracle product_account oracle_account product_fp
+    s="$(setup_pam_sandbox include-only-group)"
+    mkdir -p "$s/pam"
+    cat > "$s/pam/common-auth" << 'EOF'
+auth required pam_unix.so
+account include only-account
+EOF
+    cat > "$s/pam/only-account" << 'EOF'
+account [success=1 default=ignore] pam_unix.so
+account sufficient pam_fprintd.so nested
+account required pam_deny.so
+account required pam_permit.so
+EOF
+    bash -c '
+        source "$1/lib/pam.sh"
+        _PAM_DIR="$3"
+        work="$(mktemp -d)"
+        _pam_parse_file "$3/common-auth" "$work/rec" common common-auth || exit $?
+        _pam_model_manifest "$work" "$2" "$work/rec|common-auth" || exit $?
+        python3 "$1/lib/pam_stack_model.py" descriptors --nonfp "$2" || exit $?
+        python3 "$1/lib/pam_stack_model.py" fp-presence "$2" > "$3/fp" || exit $?
+        rm -rf "$work"
+    ' _ "$REPO_ROOT" "$s/manifest.model" "$s/pam" > "$s/product" \
+        || fail "PAM-115: product descriptors failed"
+    python3 "$_PAM_ORACLE" stack "$s/pam/common-auth" > "$s/oracle" 2> /dev/null \
+        || fail "PAM-115: independent oracle failed"
+    product_account="$(awk -F '\t' '$2 == "common-auth" && $3 == "account"' "$s/product")"
+    oracle_account="$(awk -F '\t' '$2 == "common-auth" && $3 == "account"' "$s/oracle")"
+    assert_neq "" "$product_account" \
+        "PAM-115: the include-only account group gets expanded descriptors"
+    assert_eq "$oracle_account" "$product_account" \
+        "PAM-115: product and independent oracle agree on that group"
+    product_fp="$(awk -F '\t' '$1 == "P" && $2 == "common-auth" && $3 == "account" && $10 == "1"' "$s/pam/fp")"
+    assert_neq "" "$product_fp" \
+        "PAM-115: fp-presence sees the fp rule through the account include scope"
+}
+
+# PAM-116: an fp rule reachable only through a CUSTOM included service cannot
+# be stripped by us, so the installer must fail closed instead of claiming
+# sudo-only. Mutation: decide FP_FOUND from the direct common --nonfp scan and
+# the custom fp is invisible -> install rc 0.
+test_pam_116_custom_nested_fp_fails_closed() {
+    local s before log oracle_rc
+    s="$(setup_pam_sandbox custom-nested-fp)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/common-auth" << 'EOF'
+auth sufficient pam_fprintd.so
+auth [success=1 default=ignore] pam_unix.so nullok
+@include custom-nested
+auth requisite pam_deny.so
+auth required pam_permit.so
+EOF
+    cat > "$s/pam/custom-nested" << 'EOF'
+auth required pam_env.so
+auth sufficient pam_fprintd.so nested
+EOF
+    oracle_rc=0
+    python3 "$_PAM_ORACLE" active-fp "$s/pam/custom-nested" || oracle_rc=$?
+    assert_eq "0" "$oracle_rc" \
+        "PAM-116: independent oracle confirms the nested custom fp rule"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_DIR="$s/pam" CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-116: custom nested fp fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-116: no common file was mutated"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-116: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-116: no sed mutation"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "unauthorised custom included service" "$log" \
+        "PAM-116: the custom fp source is named explicitly"
+}
+
+# PAM-117: the single planned proof must cover a JOINT change in two common-*
+# files plus an upstream caller. The captured pre/post manifests must hold both
+# common files and no surviving fp V2 record; a per-file proof (pre-fix) never
+# sees the parent and this case fails.
+test_pam_117_multi_file_joint_mutation() {
+    local s before log raw
+    s="$(setup_pam_sandbox multi-file-joint)"
+    pam_write_full_stack "$s"
+    printf 'auth sufficient pam_fprintd.so acct\nauth required pam_unix.so\n' \
+        > "$s/pam/common-account"
+    cat > "$s/pam/multi-parent" << 'EOF'
+auth required pam_env.so
+auth [success=2 default=ignore] pam_unix.so source
+@include common-auth
+@include common-account
+auth required pam_permit.so
+auth required pam_deny.so
+EOF
+    pam_write_proof_capture_wrapper "$s"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_MODEL_HELPER="$s/proof-wrapper.py" \
+        PAM_PROOF_CAPTURE="$s/proof.calls" PAM_REAL_HELPER="$REPO_ROOT/lib/pam_stack_model.py" \
+        PAM_SIDECAR_CHECK="$s/manifest/pam-selection" PAM_SED_CHECK="$s/sed.log" \
+        PAM_BATCH_PRE="$s/batch.pre" PAM_BATCH_POST="$s/batch.post" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-117: joint multi-file mutation fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-117: no common file was mutated"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-117: no snapshot published"
+    assert_contains "batch=True" "$(cat "$s/proof.calls" 2> /dev/null || echo MISSING)" \
+        "PAM-117: the single batched proof consumed the affected manifests"
+    raw="$(cat "$s/batch.pre" 2> /dev/null || echo MISSING)"
+    assert_contains $'common-auth\t' "$raw" \
+        "PAM-117: batched pre-proof covers common-auth"
+    assert_contains $'common-account\t' "$raw" \
+        "PAM-117: batched pre-proof covers common-account"
+    assert_contains $'sudo\t' "$raw" \
+        "PAM-117: batched pre-proof covers the sudo target"
+    assert_contains $'multi-parent\t' "$raw" \
+        "PAM-117: batched pre-proof covers the upstream caller"
+    assert_eq "0" "$(awk -F '\t' '$1 == "V2" && $8 == "1"' "$s/batch.post" 2> /dev/null | wc -l)" \
+        "PAM-117: batched post-proof plans every fp rule away"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "per-management-group stack" "$log" \
+        "PAM-117: the joint per-group proof refused the change"
+}
+
+# PAM-118: every enumerated service must have a resolvable topology. A custom
+# service with an escaping include or an escaping symlink is rejected BEFORE
+# mutation even though no root points at it. Mutation: stop validating include
+# targets during enumeration -> install rc 0.
+test_pam_118_unresolvable_topology_fails_closed() {
+    local s before log
+    for mode in parent-escape symlink-escape; do
+        s="$(setup_pam_sandbox "unresolved-$mode")"
+        pam_write_full_stack "$s"
+        case "$mode" in
+            parent-escape)
+                printf '@include ../outside\n' > "$s/pam/unresolved"
+                ;;
+            symlink-escape)
+                ln -s /etc/passwd "$s/pam/escape-target"
+                printf '@include escape-target\n' > "$s/pam/unresolved"
+                ;;
+        esac
+        before="$(file_hex "$s/pam/common-auth")"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" debian
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "PAM-118/$mode: unresolved topology fails closed"
+        assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+            "PAM-118/$mode: no common file was mutated"
+        assert_eq "0" "$(pam_record_count "$s")" \
+            "PAM-118/$mode: no snapshot published"
+        assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+            "PAM-118/$mode: no sed mutation"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+        case "$mode" in
+            parent-escape)
+                assert_contains "Unsupported PAM include target" "$log" \
+                    "PAM-118/$mode: the escaping include target is named"
+                ;;
+            symlink-escape)
+                assert_contains "symlink escaping the PAM directory" "$log" \
+                    "PAM-118/$mode: the escaping symlink is named"
+                ;;
+        esac
+    done
+}
+
+# PAM-119: the real libpam decision/trace for the parent stack and the product
+# fail-closed decision must agree when the included child changes. --include-
+# after is an independent black-box input; no product parser is involved.
+test_pam_119_real_libpam_parent_stack_parity() {
+    local s oracle_rc product_before log
+    s="$(setup_pam_sandbox libpam-parent-parity)"
+    cat > "$s/parent.conf" << 'EOF'
+auth [success=1 default=ignore] @PERMIT@ src
+auth required @PERMIT@ spacer
+auth include child
+auth required @DENY@ skipme
+auth required @PERMIT@ final
+EOF
+    printf 'auth required @FAKEMOD@ nested\n' > "$s/child-before.conf"
+    : > "$s/child-after.conf"
+    oracle_rc=0
+    python3 "$_PAM_LIBPAM_ORACLE" compare \
+        --include child="$s/child-before.conf" \
+        --include-after child="$s/child-after.conf" \
+        "$s/parent.conf" "$s/parent.conf" > "$s/libpam.out" 2>&1 || oracle_rc=$?
+    assert_neq "0" "$oracle_rc" \
+        "PAM-119: real libpam rejects the parent stack change"
+    assert_contains "UNSAFE" "$(cat "$s/libpam.out" 2> /dev/null || echo MISSING)" \
+        "PAM-119: libpam decision/trace changed"
+    assert_contains "raw_trace='nested" "$(cat "$s/libpam.out" 2> /dev/null || echo MISSING)" \
+        "PAM-119: the child's fake module really ran before the change"
+
+    pam_write_full_stack "$s"
+    cat > "$s/pam/gdm-password" << 'EOF'
+auth required pam_env.so
+auth [success=1 default=ignore] pam_unix.so source
+@include common-auth
+auth required pam_permit.so
+EOF
+    product_before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-119: product agrees with libpam and refuses the parent change"
+    assert_eq "$product_before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-119: product left the child untouched"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "per-management-group stack" "$log" \
+        "PAM-119: the product refusal is the batched per-group proof"
+}
+
+# PAM-120: the batched global proof must run BEFORE ANY mutation (snapshot,
+# backup, sed, tool call or sudo change). The wrapper records the filesystem
+# state at the instant `prove` is called and copies the manifests it consumed.
+test_pam_120_global_proof_precedes_mutation() {
+    local s raw
+    s="$(setup_pam_sandbox proof-before-mutation)"
+    pam_write_full_stack "$s"
+    pam_write_proof_capture_wrapper "$s"
+    CROS_ENABLEMENT_PAM_MODEL_HELPER="$s/proof-wrapper.py" \
+        PAM_PROOF_CAPTURE="$s/proof.calls" PAM_REAL_HELPER="$REPO_ROOT/lib/pam_stack_model.py" \
+        PAM_SIDECAR_CHECK="$s/manifest/pam-selection" PAM_SED_CHECK="$s/sed.log" \
+        PAM_BATCH_PRE="$s/batch.pre" PAM_BATCH_POST="$s/batch.post" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-120: a normal install still succeeds with the capture wrapper"
+    raw="$(cat "$s/proof.calls" 2> /dev/null || echo MISSING)"
+    assert_neq "" "$raw" "PAM-120: the batched proof really ran"
+    assert_neq "0" "$(grep -c 'batch=True' "$s/proof.calls" 2> /dev/null || true)" \
+        "PAM-120: one global proof covers the whole affected set"
+    assert_eq "1" "$(grep -c 'batch=True' "$s/proof.calls" 2> /dev/null || true)" \
+        "PAM-120: the global affected manifest is proved exactly once"
+    assert_eq "0" "$(grep -c '^sidecar=True .*batch=True' "$s/proof.calls" 2> /dev/null || true)" \
+        "PAM-120: no batched proof ran after the first-wins snapshot"
+    assert_eq "0" "$(grep -c '^sidecar=False sed_lines=[1-9][0-9]*.*batch=True' "$s/proof.calls" 2> /dev/null || true)" \
+        "PAM-120: no batched proof ran after any sed mutation"
+    assert_contains "sidecar=False" "$raw" \
+        "PAM-120: no first-wins sidecar existed at proof time"
+    assert_contains "sed_lines=0" "$raw" \
+        "PAM-120: no sed mutation existed at proof time"
+    raw="$(cat "$s/batch.pre" 2> /dev/null || echo MISSING)"
+    assert_contains $'# pam-model-affected\t' "$raw" \
+        "PAM-120: the manifest header declares the affected set"
+    assert_contains $'# pam-model-opaque-includes\tsudo' "$raw" \
+        "PAM-120: sudo's include boundary policy is shared with Python"
+}
+
+# PAM-121 (re-review #20 finding #2/P0): a symlink service entry used as an
+# @include target must be parsed under its own tag. The old -type f enumeration
+# skipped it, so the nested fp rule was an opaque boundary and install succeeded
+# with fp still active. Mutation: restore -type f enumeration (or the opaque
+# drop in _pam_graph_affected) -> install rc 0 and this case fails.
+test_pam_121_symlink_alias_nested_fp_fails_closed() {
+    local s before log oracle_rc
+    s="$(setup_pam_sandbox symlink-alias-nested-fp)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/real-service" << 'EOF'
+auth required pam_env.so
+auth sufficient pam_fprintd.so nested
+auth required pam_permit.so
+EOF
+    ln -sfn real-service "$s/pam/alias"
+    printf '@include alias\n' >> "$s/pam/common-auth"
+    oracle_rc=0
+    python3 "$_PAM_ORACLE" active-fp "$s/pam/real-service" || oracle_rc=$?
+    assert_eq "0" "$oracle_rc" \
+        "PAM-121: the symlink target really carries a nested fp rule"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-121: symlink alias include carrying nested fp fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-121: no common file was mutated"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-121: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-121: no sed mutation"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "PAM-121: no external tool call"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "unauthorised custom included service 'alias'" "$log" \
+        "PAM-121: the symlink alias is named as the unauthorised fp source"
+}
+
+# PAM-122 (re-review #20 finding #2/P0): a hidden service file referenced by an
+# @include must be enumerated and parsed. The old ! -name '.*' enumeration and
+# the affected-set opaque drop both hid its fp rule. Mutation: either restores
+# the old behaviour -> install rc 0 and this case fails.
+test_pam_122_hidden_include_nested_fp_fails_closed() {
+    local s before log oracle_rc
+    s="$(setup_pam_sandbox hidden-include-nested-fp)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/.hidden" << 'EOF'
+auth sufficient pam_fprintd.so nested
+EOF
+    printf '@include .hidden\n' >> "$s/pam/common-auth"
+    oracle_rc=0
+    python3 "$_PAM_ORACLE" active-fp "$s/pam/.hidden" || oracle_rc=$?
+    assert_eq "0" "$oracle_rc" \
+        "PAM-122: the hidden service really carries a nested fp rule"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-122: hidden-file include carrying nested fp fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-122: no common file was mutated"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-122: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-122: no sed mutation"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "PAM-122: no external tool call"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "unauthorised custom included service '.hidden'" "$log" \
+        "PAM-122: the hidden service is named as the unauthorised fp source"
+}
+
+# PAM-123 (re-review #20 finding #2/P1): a symlink service entry pointing
+# OUTSIDE the PAM dir is a reverse caller whose jump cannot be modelled; it
+# must fail closed before mutation instead of being skipped by -type f.
+# Mutation: restore the -type f enumeration -> install rc 0 and this fails.
+test_pam_123_symlink_service_outside_pam_dir_fails_closed() {
+    local s before log
+    s="$(setup_pam_sandbox symlink-service-outside)"
+    pam_write_full_stack "$s"
+    cat > "$s/outside-service" << 'EOF'
+auth required pam_env.so
+auth [success=1 default=ignore] pam_unix.so source
+@include common-auth
+auth required pam_permit.so
+EOF
+    ln -sfn "$s/outside-service" "$s/pam/weird"
+    [ -L "$s/pam/weird" ] && ok || fail "PAM-123: fixture must be a symlink"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-123: symlink service escaping the PAM dir fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-123: no common file was mutated"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-123: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-123: no sed mutation"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "PAM-123: no external tool call"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "symlink escaping the PAM directory" "$log" \
+        "PAM-123: the escaping symlink is named in the fail-closed reason"
+}
+
+# Re-review #21 falsifiability note (P3 clarification): in
+# _pam_graph_affected(), the branch that refuses an include target which
+# EXISTS in the PAM dir but has no parsed records is belt-and-braces. After
+# _pam_graph_collect() parses EVERY directory entry (including hidden ones),
+# that branch is unreachable end-to-end, so a mutation deleting it is NOT
+# killed by this suite and must not be claimed as falsifiable. The falsifiable
+# mutations are: restoring the hidden-entry skip (PAM-125), restoring the
+# broad reverse-closure fp scope (PAM-124), restoring the blanket substack
+# rejection (PAM-124/PAM-95), and dropping sudo from the affected set
+# (PAM-120/PAM-117).
+
+# PAM-124 (re-review #21 P1): a normal Ubuntu desktop profile must remain
+# installable. gdm-smartcard legitimately combines a numeric jump with an
+# auth substack of common-auth, and gdm-fingerprint has its OWN pam_fprintd.so
+# rule. Neither is a custom include OF a managed root: the first is a reverse
+# caller with a stable jump landing, the second is outside the forward
+# fp-presence scope. Mutation: use the full reverse closure for fp-presence
+# (or restore the blanket substack rejection) -> rc 1 and this case fails.
+test_pam_124_ubuntu_desktop_profile_installable() {
+    local s before smart before_fp log
+    s="$(setup_pam_sandbox ubuntu-desktop-profile)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/gdm-smartcard" << 'EOF'
+auth [success=ok user_unknown=ignore default=bad] pam_succeed_if.so user != root quiet_success
+auth [success=2 default=ignore] pam_sss.so allow_missing_name try_cert_auth
+auth substack common-auth
+auth requisite pam_nologin.so
+auth optional pam_gnome_keyring.so
+@include common-account
+session required pam_loginuid.so
+@include common-session
+@include common-password
+EOF
+    cat > "$s/pam/gdm-fingerprint" << 'EOF'
+auth requisite pam_nologin.so
+auth required pam_succeed_if.so user != root quiet_success
+auth required pam_fprintd.so
+auth optional pam_gnome_keyring.so
+@include common-account
+session required pam_loginuid.so
+@include common-session
+password required pam_fprintd.so
+EOF
+    python3 "$_PAM_ORACLE" active-fp "$s/pam/gdm-fingerprint" \
+        || fail "PAM-124: the GDM fingerprint profile really carries its own fp rule"
+    grep -qF 'auth substack common-auth' "$s/pam/gdm-smartcard" \
+        && grep -qF '[success=2 default=ignore]' "$s/pam/gdm-smartcard" \
+        || fail "PAM-124: the smartcard fixture really has a jump over a substack"
+    before="$(file_hex "$s/pam/gdm-fingerprint")"
+    smart="$(file_hex "$s/pam/gdm-smartcard")"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-124: the Ubuntu-like desktop profile installs"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$s/pam/common-auth")" \
+        "PAM-124: fp was still stripped from the managed common-auth"
+    assert_eq "$before" "$(file_hex "$s/pam/gdm-fingerprint")" \
+        "PAM-124: the reverse caller's OWN fp profile was not edited"
+    assert_eq "$smart" "$(file_hex "$s/pam/gdm-smartcard")" \
+        "PAM-124: the GDM smartcard profile was not edited"
+    before_fp="$(grep -cF 'pam_fprintd.so' "$s/pam/gdm-fingerprint")"
+    assert_eq "2" "$before_fp" \
+        "PAM-124: the GDM fingerprint profile keeps its two legitimate fp rules"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_not_contains "unmodelled substack" "$log" \
+        "PAM-124: no blanket substack rejection on the desktop profile"
+    assert_not_contains "unauthorised custom included service 'gdm-fingerprint'" "$log" \
+        "PAM-124: the reverse caller is not called an unauthorised custom include"
+}
+
+# PAM-125 (re-review #21 P2): a HIDDEN ordinary service that includes a
+# managed common file but is not itself included by anyone is still a reverse
+# caller. Its numeric jump lands in the child being modified, so it must be
+# enumerated, put in the affected set and fail closed before any write.
+# Mutation: restore `case "$name" in .*) continue ;; esac` in
+# _pam_graph_collect -> rc 0 with mutation and this case fails.
+test_pam_125_hidden_reverse_caller_jump_fails_closed() {
+    local s before log raw
+    s="$(setup_pam_sandbox hidden-reverse-jump)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/.hidden-caller" << 'EOF'
+auth [success=1 default=ignore] pam_unix.so source
+@include common-auth
+EOF
+    pam_write_proof_capture_wrapper "$s"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_MODEL_HELPER="$s/proof-wrapper.py" \
+        PAM_PROOF_CAPTURE="$s/proof.calls" PAM_REAL_HELPER="$REPO_ROOT/lib/pam_stack_model.py" \
+        PAM_SIDECAR_CHECK="$s/manifest/pam-selection" PAM_SED_CHECK="$s/sed.log" \
+        PAM_BATCH_PRE="$s/batch.pre" PAM_BATCH_POST="$s/batch.post" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-125: hidden reverse caller's changed jump fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-125: common-auth bytes unchanged (zero mutation)"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-125: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-125: no sed mutation"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "PAM-125: no external tool call"
+    raw="$(cat "$s/batch.pre" 2> /dev/null || echo MISSING)"
+    assert_contains $'.hidden-caller\t' "$raw" \
+        "PAM-125: the hidden service WAS part of the batched affected set"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "per-management-group stack" "$log" \
+        "PAM-125: the batched per-group proof named the refusal"
+}
+
+# PAM-126: the same hidden reverse caller WITHOUT a numeric jump must not
+# cause a false fail-closed. It belongs to the affected set, but removing fp
+# from the child does not move any landing in the caller's own profile.
+test_pam_126_hidden_reverse_caller_no_jump_installs() {
+    local s before log
+    s="$(setup_pam_sandbox hidden-reverse-no-jump)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/.hidden-caller" << 'EOF'
+auth required pam_env.so
+@include common-auth
+EOF
+    before="$(file_hex "$s/pam/.hidden-caller")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-126: a hidden caller without a jump installs"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$s/pam/common-auth")" \
+        "PAM-126: the managed fp rule was still stripped"
+    assert_eq "$before" "$(file_hex "$s/pam/.hidden-caller")" \
+        "PAM-126: the hidden reverse caller was left byte-identical"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo MISSING)"
+    assert_not_contains "per-management-group stack" "$log" \
+        "PAM-126: no false per-group refusal for a jump-free hidden caller"
+}
+
+test_pam_114_parent_jump_into_modified_child
+test_pam_115_include_only_nonauth_group
+test_pam_116_custom_nested_fp_fails_closed
+test_pam_117_multi_file_joint_mutation
+test_pam_118_unresolvable_topology_fails_closed
+test_pam_119_real_libpam_parent_stack_parity
+test_pam_120_global_proof_precedes_mutation
+test_pam_121_symlink_alias_nested_fp_fails_closed
+test_pam_122_hidden_include_nested_fp_fails_closed
+test_pam_123_symlink_service_outside_pam_dir_fails_closed
+test_pam_124_ubuntu_desktop_profile_installable
+test_pam_125_hidden_reverse_caller_jump_fails_closed
+test_pam_126_hidden_reverse_caller_no_jump_installs
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

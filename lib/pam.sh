@@ -110,7 +110,9 @@ _PAM_NONFP_CONVERGENCE_NEW=()
 _PAM_NONFP_CONVERGENCE_SHAPES+=("$(printf '%b' 'P\tcommon-auth\tauth\tcommon-auth|auth||pam_unix.so|[success=1 default=ignore]|<argsfp>|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t<argsfp>\t0\tcommon-auth|auth||pam_permit.so|required||0\tsuccess=1')")
 _PAM_NONFP_CONVERGENCE_OLD+=('6e756c6c6f6b.7472795f66697273745f70617373')
 _PAM_NONFP_CONVERGENCE_NEW+=('6e756c6c6f6b')
-_PAM_MODEL_HELPER="$SCRIPT_DIR_PAM/pam_stack_model.py"
+# Test seam only: a sandbox may wrap the helper to capture/manipulate mode
+# calls; production always uses the bundled strict parser.
+_PAM_MODEL_HELPER="${CROS_ENABLEMENT_PAM_MODEL_HELPER:-$SCRIPT_DIR_PAM/pam_stack_model.py}"
 # Re-review #20 finding #1: EVERY model manifest carries this header as its
 # first line. The Python consumer refuses any manifest without it, so a stale
 # v1 records file (raw args, possible TAB) can never be silently reinterpreted
@@ -772,6 +774,494 @@ _pam_model_prove() {
     return 0
 }
 
+# --- re-review #20 finding #2: affected-service dependency graph ------------
+# The old preflight followed ONLY forward include edges from the five common-*
+# files.  An upstream service that includes a modified common-* file was never
+# modelled, so a numeric jump crossing into the changed child and an fp rule
+# reachable only through a custom include were invisible.  We now enumerate all
+# service files AND symlink service entries (including hidden ones referenced
+# by an include), derive reverse caller edges from the same I records, close
+# over roots (common-* + sudo) in BOTH directions, and prove the WHOLE affected
+# set in one batched transformation proof BEFORE any mutation.
+_PAM_MODEL_AFFECTED_HEADER='# pam-model-affected'
+_PAM_MODEL_OPAQUE_HEADER='# pam-model-opaque-includes'
+_PAM_GRAPH_WORK=""
+
+# Managed roots (common-* and sudo) keep their historical symlink policy: a
+# symlinked common-* without an active module is backed up/restored as a link,
+# and one WITH an active module is refused explicitly by _pam_graph_add_root.
+_pam_graph_is_managed_tag() { # $1=tag
+    local tag="$1" base
+    for base in "${_PAM_COMMON_BASES[@]}"; do
+        [ "$tag" = "$base" ] && return 0
+    done
+    [ "$tag" = sudo ] && return 0
+    return 1
+}
+
+# rc 0 = safe service entry, 1 = unsafe (logged).  A symlink service entry that
+# resolves outside the PAM dir must be rejected here: -type f enumeration used
+# to skip it, so its reverse-caller include edge and numeric jump were absent
+# from the graph and the install silently changed its landing (P1).
+_pam_graph_entry_ok() { # $1=tag $2=find type (f|l)
+    local tag="$1" kind="$2" path resolved root
+    _pam_graph_is_managed_tag "$tag" && return 0
+    [ "$kind" = l ] || return 0
+    path="$_PAM_DIR/$tag"
+    resolved="$(readlink -m -- "$path" 2> /dev/null)" || resolved=""
+    [ -n "$resolved" ] || {
+        log_error "Could not resolve the PAM service symlink '$tag'; failing closed."
+        return 1
+    }
+    root="$(cd -- "$_PAM_DIR" && pwd -P)" || {
+        log_error "Could not resolve the PAM directory; failing closed."
+        return 1
+    }
+    case "$resolved" in
+        "$root"/*) return 0 ;;
+        *)
+            log_error "PAM service symlink '$tag' is a symlink escaping the PAM directory; refusing to modify PAM configuration."
+            return 1
+            ;;
+    esac
+}
+
+# rc 0 = safe include target, 1 = unsafe (logged).  Absolute paths, parent
+# components and symlinks resolving outside the PAM dir are refused instead of
+# being treated as opaque boundaries.
+_pam_graph_include_target_ok() {
+    local target="$1" src="$2" path resolved root
+    case "$target" in
+        '' | */* | *..*)
+            log_error "Unsupported PAM include target '$target' in $src; refusing to modify PAM configuration."
+            return 1
+            ;;
+    esac
+    # Unmanaged include targets that are symlinks escaping the PAM dir are
+    # never accepted; managed roots keep _pam_graph_add_root's legacy policy.
+    _pam_graph_is_managed_tag "$target" && return 0
+    path="$_PAM_DIR/$target"
+    if [ -L "$path" ]; then
+        resolved="$(readlink -m -- "$path" 2> /dev/null)" || resolved=""
+        [ -n "$resolved" ] || {
+            log_error "Could not resolve the PAM include symlink '$target' in $src; failing closed."
+            return 1
+        }
+        root="$(cd -- "$_PAM_DIR" && pwd -P)" || return 1
+        case "$resolved" in
+            "$root"/*) ;;
+            *)
+                log_error "PAM include '$target' in $src is a symlink escaping the PAM directory; refusing to modify PAM configuration."
+                return 1
+                ;;
+        esac
+    fi
+    return 0
+}
+
+# Append forward include edges from one parsed records file.  I records carry
+# the scope in their final field; both @include and type-prefixed directives
+# are dependencies, so a caller is affected even when its own group does not
+# expand the changed lines.
+_pam_graph_add_edges() { # $1=records $2=source tag $3=edges output
+    local records="$1" src="$2" edges="$3" kind start _etype target tag scope
+    while IFS=$'\t' read -r kind start _etype target tag scope; do
+        [ "$kind" = "I" ] || continue
+        _pam_graph_include_target_ok "$target" "$src" || return 1
+        printf '%s\t%s\n' "$src" "$target" >> "$edges" || return 1
+    done < "$records"
+    return 0
+}
+
+_pam_graph_add_root() { # $1=work $2=file $3=tag
+    local work="$1" file="$2" tag="$3" rec="$1/parsed.$3" rc=0 is_link=0
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+        return 0
+    fi
+    # A regular root inside the PAM dir was already parsed by the enumeration.
+    grep -qxF -- "$tag" "$work/services" && return 0
+    _pam_common_path_is_link "$file" || is_link=$?
+    case "$is_link" in
+        0 | 1) ;;
+        *)
+            log_error "Could not probe whether $file is a symlink; failing closed."
+            return 1
+            ;;
+    esac
+    # A dangling root symlink carries no active module and is tracked/restored
+    # as a link by the snapshot layer (PAM-52); it has no records to model.
+    if [ "$is_link" -eq 0 ] && [ ! -e "$file" ]; then
+        return 0
+    fi
+    _pam_parse_file "$file" "$rec" common "$tag" || rc=$?
+    case "$rc" in
+        0) ;;
+        3)
+            log_error "Uncertain PAM rule syntax in $file ($(_pam_records_uncertain_reasons "$rec")); refusing to modify PAM configuration."
+            return 1
+            ;;
+        *)
+            log_error "Could not read $file through sudo while building the PAM dependency graph; failing closed."
+            return 1
+            ;;
+    esac
+    # Keep the historical, explicit symlink+active-fp refusal (PAM-58): it is
+    # not a topology gap but a file we cannot strip without replacing the link.
+    if [ "$is_link" -eq 0 ] && _pam_records_have_fp "$rec"; then
+        log_error "Symlinked $file contains an active pam_fprintd.so module line; refusing to install because it cannot be stripped without replacing the link (the GDM claim race would remain)."
+        return 1
+    fi
+    _pam_graph_add_edges "$rec" "$tag" "$work/edges" || return 1
+    return 0
+}
+
+_pam_graph_file_for_tag() {
+    case "$1" in
+        sudo) printf '%s\n' "$_PAM_SUDO_PATH" ;;
+        *) printf '%s\n' "$_PAM_DIR/$1" ;;
+    esac
+}
+
+# Parse ONE service entry into the graph. The tag is the directory entry name,
+# so a symlink alias gets its OWN records (and therefore its own affected-set
+# membership and fp verdict) instead of being treated as an opaque boundary.
+_pam_graph_parse_service() { # $1=work $2=tag
+    local work="$1" tag="$2" rc=0
+    local rec="$work/parsed.$2"
+    _pam_parse_file "$_PAM_DIR/$tag" "$rec" common "$tag" || rc=$?
+    case "$rc" in
+        0) ;;
+        3)
+            log_error "Uncertain PAM rule syntax in service $tag ($(_pam_records_uncertain_reasons "$rec")); refusing to modify PAM configuration."
+            return 1
+            ;;
+        *)
+            log_error "Could not read PAM service file $_PAM_DIR/$tag; failing closed."
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$tag" >> "$work/services" || return 1
+    _pam_graph_add_edges "$rec" "$tag" "$work/edges" || return 1
+    return 0
+}
+
+# Enumerate and parse EVERY service entry in the PAM dir: regular files,
+# symlinks (including ones pointing outside, which fail closed) and ALL hidden
+# files/symlinks. A hidden service that merely INCLUDES common-auth is still a
+# reverse caller: its numeric jump can change when the child is modified, even
+# when nobody includes it. Discovering hidden files only via I records leaves
+# that jump unmodelled (fail-open). Unreadable files and U records are
+# fail-closed; enumeration errors are never downgraded to "no services".
+_pam_graph_collect() { # $1=work
+    local work="$1" name kind target added=0 base
+    : > "$work/services" || return 1
+    : > "$work/entries" || return 1
+    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+    if ! sudo find "$_PAM_DIR" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) \
+        -printf '%f\t%y\n' > "$work/entries" 2> "$work/enum.err"; then
+        log_error "Could not enumerate PAM service files in $_PAM_DIR ($(tr '\n' ' ' < "$work/enum.err")); failing closed."
+        return 1
+    fi
+    cut -f1 -- "$work/entries" | sort -u > "$work/entry.tags" || return 1
+    : > "$work/edges" || return 1
+    while IFS=$'\t' read -r name kind; do
+        [ -n "$name" ] || continue
+        _pam_graph_entry_ok "$name" "$kind" || return 1
+        # Hidden entries are parsed like any other service: they can be
+        # reverse callers with numeric jumps even when NO I record names them.
+        # Managed roots keep their symlink policy in _pam_graph_add_root.
+        _pam_graph_is_managed_tag "$name" && continue
+        _pam_graph_parse_service "$work" "$name" || return 1
+    done < "$work/entries"
+    for base in "${_PAM_COMMON_BASES[@]}"; do
+        _pam_graph_add_root "$work" "$_PAM_DIR/$base" "$base" || return 1
+    done
+    _pam_graph_add_root "$work" "$_PAM_SUDO_PATH" sudo || return 1
+    # Fixed point: any include target that EXISTS in the PAM dir but was not
+    # seeded (a hidden service file or a hidden symlink) must be parsed and
+    # added, never silently dropped as an opaque boundary.
+    while :; do
+        added=0
+        cp -- "$work/edges" "$work/edges.scan" || return 1
+        while IFS=$'\t' read -r _src target; do
+            [ -n "$target" ] || continue
+            [ -f "$work/parsed.$target" ] && continue
+            _pam_graph_is_managed_tag "$target" && continue
+            grep -qxF -- "$target" "$work/entry.tags" || continue
+            kind="$(awk -F '\t' -v t="$target" '$1 == t {print $2; exit}' "$work/entries")"
+            _pam_graph_entry_ok "$target" "$kind" || return 1
+            _pam_graph_parse_service "$work" "$target" || return 1
+            added=1
+        done < "$work/edges.scan"
+        [ "$added" -eq 0 ] && break
+    done
+    sort -u -o "$work/edges" -- "$work/edges" || return 1
+    return 0
+}
+
+_pam_graph_roots() { # $1=work; roots = common-* plus the sudo target
+    local work="$1" base
+    : > "$work/roots" || return 1
+    for base in "${_PAM_COMMON_BASES[@]}"; do
+        [ -e "$_PAM_DIR/$base" ] || [ -L "$_PAM_DIR/$base" ] || continue
+        printf '%s\n' "$base" >> "$work/roots" || return 1
+    done
+    [ -e "$_PAM_SUDO_PATH" ] || [ -L "$_PAM_SUDO_PATH" ] || return 0
+    printf 'sudo\n' >> "$work/roots" || return 1
+    return 0
+}
+
+_pam_graph_affected() { # $1=work; reverse callers + forward closure
+    local work="$1" tag file
+    [ -s "$work/roots" ] || {
+        : > "$work/affected"
+        return 0
+    }
+    if ! python3 "$_PAM_MODEL_HELPER" closure "$work/roots" "$work/edges" \
+        "$_PAM_MODEL_MAX_INCLUDE_DEPTH" > "$work/affected.raw" 2> "$work/closure.err"; then
+        log_error "Could not prove the PAM include dependency closure: $(tr '\n' ' ' < "$work/closure.err")"
+        return 1
+    fi
+    : > "$work/affected" || return 1
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        [ -f "$work/parsed.$tag" ] && {
+            printf '%s\n' "$tag" >> "$work/affected" || return 1
+            continue
+        }
+        # An include target with NO service file is an absent opaque boundary,
+        # not a manifest entry; a jump into it is still refused by the model.
+        # A managed root that is a dangling symlink carries no active module
+        # and keeps its historical backup/restore policy (PAM-52/44).
+        file="$(_pam_graph_file_for_tag "$tag")"
+        if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+            continue
+        fi
+        if _pam_graph_is_managed_tag "$tag" && [ -L "$file" ] && [ ! -e "$file" ]; then
+            continue
+        fi
+        # The service EXISTS in the PAM dir but has no parsed records: never
+        # drop it as opaque, because that would hide nested fp rules and the
+        # reverse-caller numeric jumps that are about to move.
+        log_error "PAM include target '$tag' exists in the PAM directory but could not be added to the affected service set; refusing to modify PAM configuration."
+        return 1
+    done < "$work/affected.raw"
+    return 0
+}
+
+# Scope of finding #2's fp-presence invariant: managed roots (common-* + sudo)
+# and the files they include, FORWARD only. A reverse caller's own profile is
+# not ours to edit and is NOT an "unauthorised custom include" merely because
+# it appears in the reverse closure. Every forward target must nevertheless be
+# part of the modelled affected set, otherwise it could hide an fp rule in an
+# unproven service and we refuse before any write.
+_pam_graph_fp_scope() { # $1=work $2=out $3=affected tags
+    local work="$1" out="$2" affected="$3" tag file
+    if ! python3 "$_PAM_MODEL_HELPER" forward "$work/roots" "$work/edges" \
+        "$_PAM_MODEL_MAX_INCLUDE_DEPTH" > "$work/fp.scope.raw" 2> "$work/fp.scope.err"; then
+        log_error "Could not prove the forward fingerprint-presence closure: $(tr '\n' ' ' < "$work/fp.scope.err")"
+        return 1
+    fi
+    sort -u -o "$work/fp.scope.raw" -- "$work/fp.scope.raw" || return 1
+    sort -u -- "$affected" > "$work/affected.sorted" || return 1
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        grep -qxF -- "$tag" "$work/affected.sorted" && continue
+        # An absent include target is an opaque boundary, not a manifest
+        # entry; it cannot carry an fp rule. A managed dangling symlink keeps
+        # its historical backup/restore policy (PAM-52/44). Anything that
+        # EXISTS but is unmodelled would hide fp rules, so fail closed.
+        file="$(_pam_graph_file_for_tag "$tag")"
+        if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+            continue
+        fi
+        if _pam_graph_is_managed_tag "$tag" && [ -L "$file" ] && [ ! -e "$file" ]; then
+            continue
+        fi
+        log_error "PAM service '$tag' is reachable from a managed root but is missing from the affected service set; refusing to modify PAM configuration."
+        return 1
+    done < "$work/fp.scope.raw"
+    awk 'NR == FNR { keep[$0] = 1; next } $0 in keep' \
+        "$work/fp.scope.raw" "$affected" > "$out" || return 1
+    return 0
+}
+
+# Both layers use the SAME tag list and the SAME header.  Python refuses a
+# manifest whose affected header disagrees with its filetags.
+_pam_graph_write_manifest() { # $1=work $2=out $3=tags $4=records prefix $5=opaque tag
+    local work="$1" out="$2" tags="$3" prefix="$4" opaque="${5:-}" tag
+    {
+        printf '%s\n' "$_PAM_MODEL_SCHEMA"
+        if [ -s "$tags" ]; then
+            printf '%s' "$_PAM_MODEL_AFFECTED_HEADER"
+            while IFS= read -r tag; do
+                [ -n "$tag" ] || continue
+                printf '\t%s' "$tag"
+            done < "$tags"
+            printf '\n'
+        fi
+        if [ -n "$opaque" ]; then
+            printf '%s\t%s\n' "$_PAM_MODEL_OPAQUE_HEADER" "$opaque"
+        fi
+        while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            printf '%s\t%s\n' "$tag" "$prefix.$tag"
+        done < "$tags"
+    } > "$out" || return 1
+    return 0
+}
+
+# The complete sudo strip+insert plan, derived from the PRE-MUTATION bytes.
+# This is the same transformation _pam_sudo_plan_and_verify later publishes;
+# staging it here is what lets one global proof cover common removals AND the
+# sudo insertion before any file changes.
+_pam_graph_plan_sudo() { # $1=work $2=anchor $3=canonical $4=file
+    local work="$1" anchor="$2" canonical="$3" file="$4"
+    local original="$work/sudo.original" stripped="$work/sudo.stripped"
+    local planned="$work/sudo.planned" records="$work/pre.rec.sudo"
+    local planned_records="$work/post.rec.sudo" rc=0 count=0 has_fp=0
+    local kind start count_sed needs_mutation=1
+    local -a sed_expr=()
+
+    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+    sudo cat -- "$file" > "$original" 2> /dev/null || {
+        log_error "Could not snapshot $file for the global PAM proof; failing closed."
+        return 1
+    }
+    rc=0
+    _pam_parse_file "$original" "$records" sudo sudo "$canonical" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "Uncertain PAM rule syntax in $file (unreadable or uncertain); refusing to modify it."
+        return 1
+    fi
+    count="$(grep -cFx -- "$canonical" "$original" 2> /dev/null || true)"
+    [ -n "$count" ] || count=0
+    while IFS=$'\t' read -r kind start count_sed _ _; do
+        [ "$kind" = "R" ] || continue
+        has_fp=1
+        if [ "$count_sed" = "1" ]; then
+            sed_expr+=(-e "${start}d")
+        else
+            sed_expr+=(-e "${start},$((start + count_sed - 1))d")
+        fi
+    done < "$records"
+    if [ "$count" -gt 1 ]; then
+        log_error "Refusing to modify $file: the canonical sudo rule appears $count times (expected at most one)."
+        return 1
+    fi
+    if [ "$count" -eq 1 ]; then
+        log_info "pam_fprintd already configured in $file."
+    fi
+    if [ "$count" -eq 1 ] && [ "$has_fp" -eq 1 ]; then
+        log_error "Post-install verification failed: an active fingerprint module remains in $file (canonical line cannot mask a stale rule); refusing to claim fingerprint authentication."
+        return 1
+    fi
+    if [ "$count" -eq 1 ] && [ "$has_fp" -eq 0 ]; then
+        needs_mutation=0
+        cp -- "$original" "$planned" || return 1
+    else
+        if ! grep -qE "$anchor" "$original"; then
+            log_error "Refusing to modify $file: the sudo '$anchor' anchor is missing (fail closed)."
+            return 1
+        fi
+        if [ "${#sed_expr[@]}" -gt 0 ]; then
+            sed "${sed_expr[@]}" "$original" > "$stripped" || return 1
+        else
+            cp -- "$original" "$stripped" || return 1
+        fi
+        sed "0,/$anchor/s//$canonical\n&/" "$stripped" > "$planned" || return 1
+    fi
+    rc=0
+    _pam_parse_file "$planned" "$planned_records" sudo sudo "$canonical" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "Uncertain syntax in the planned sudo stack for $file; refusing to modify PAM configuration."
+        return 1
+    fi
+    printf '%s\n' "$needs_mutation" > "$work/sudo.needs-mutation" || return 1
+    return 0
+}
+
+# One batched, mutation-free proof of the WHOLE proposed change.  It replaces
+# the old per-common-file planned proofs: a parent jump crossing into a changed
+# child or a joint change in two common files is now covered in one pass.
+_pam_graph_prepare() { # $1=work $2=anchor $3=canonical
+    local work="$1" anchor="$2" canonical="$3" tag
+    _pam_graph_collect "$work" || return 1
+    _pam_graph_roots "$work" || return 1
+    _pam_graph_affected "$work" || return 1
+
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        cp -- "$work/parsed.$tag" "$work/pre.rec.$tag" || return 1
+    done < "$work/affected"
+    for tag in "${_PAM_COMMON_BASES[@]}"; do
+        [ -f "$work/pre.rec.$tag" ] || continue
+        _pam_model_plan "$work/pre.rec.$tag" > "$work/post.rec.$tag" 2> "$work/plan.err" || {
+            log_error "Could not plan the removal of fingerprint rules from $tag: $(tr '\n' ' ' < "$work/plan.err")"
+            return 1
+        }
+    done
+    if [ -f "$work/pre.rec.sudo" ]; then
+        _pam_graph_plan_sudo "$work" "$anchor" "$canonical" "$_PAM_SUDO_PATH" || return 1
+    fi
+    while IFS= read -r tag; do
+        [ -f "$work/post.rec.$tag" ] || cp -- "$work/pre.rec.$tag" "$work/post.rec.$tag" || return 1
+    done < "$work/affected"
+
+    local opaque="" proof_canonical=""
+    grep -qxF sudo "$work/affected" && opaque="sudo"
+    # A host with no sudo service has no insertion to prove: requiring the
+    # canonical rule there would be a false rejection (PAM-44).
+    [ -f "$work/sudo.planned" ] && proof_canonical="$canonical"
+    _pam_graph_write_manifest "$work" "$work/pre.manifest" "$work/affected" \
+        "$work/pre.rec" "$opaque" || return 1
+    _pam_graph_write_manifest "$work" "$work/post.manifest" "$work/affected" \
+        "$work/post.rec" "$opaque" || return 1
+    if ! _pam_model_prove "$work/pre.manifest" "$work/post.manifest" \
+        "all affected PAM services (planned common removals + sudo insertion)" \
+        "$proof_canonical"; then
+        log_error "Removing fingerprint rules from common-* and inserting the sudo rule would change a per-management-group stack or its numeric jump target across the affected service closure; refusing to modify PAM configuration."
+        return 1
+    fi
+
+    # Independent fp-presence invariant: never prove absence with --nonfp.
+    # Scope it to managed roots and THEIR forward include closure; the full
+    # affected set (with reverse callers) is still covered by the batched
+    # proof above, but a reverse caller's own pam_fprintd.so rule is not a
+    # custom include of the managed roots and is not ours to edit.
+    _pam_graph_fp_scope "$work" "$work/fp.affected" "$work/affected" || return 1
+    local fp_opaque=""
+    grep -qxF sudo "$work/fp.affected" && fp_opaque="sudo"
+    _pam_graph_write_manifest "$work" "$work/fp.pre.manifest" "$work/fp.affected" \
+        "$work/pre.rec" "$fp_opaque" || return 1
+    if ! python3 "$_PAM_MODEL_HELPER" fp-presence "$work/fp.pre.manifest" \
+        > "$work/fp.descriptors" 2> "$work/fp.err"; then
+        log_error "Could not prove fingerprint-module presence across the managed PAM closure: $(tr '\n' ' ' < "$work/fp.err")"
+        return 1
+    fi
+    _pam_fp_presence_decision "$work/fp.descriptors" || return 1
+
+    if ! _pam_model_descriptors "$work/pre.manifest" "$work/descriptors.raw" --nonfp; then
+        log_error "Unsupported PAM stack topology in the affected service closure; refusing to modify PAM configuration."
+        return 1
+    fi
+    # T3 governs the Debian common-* convergence only.  The sudo canonical
+    # insertion IS expected to add one descriptor, so it must not be part of
+    # the "no additions" baseline (it is still covered by the global proof).
+    awk -F '\t' '$2 != "sudo"' "$work/descriptors.raw" > "$work/descriptors" || return 1
+    _PAM_NONFP_BASELINE="$(cat -- "$work/descriptors")"
+    _PAM_GRAPH_WORK="$work"
+    return 0
+}
+
+_pam_graph_work_release() {
+    if [ -n "$_PAM_GRAPH_WORK" ]; then
+        rm -rf -- "$_PAM_GRAPH_WORK"
+    fi
+    _PAM_GRAPH_WORK=""
+    return 0
+}
+
 # Parse the live common-* set and emit per-group descriptors. Used both by the
 # pre-mutation preflight and by the post-convergence verifier, so they can
 # never disagree about what a stack handler is.
@@ -804,115 +1294,156 @@ _pam_model_scan_common() { # $1=work dir, $2=manifest, $3=descriptors output
     return 0
 }
 
-# Prove that removing every fp rule from one parsed common-* file is a safe
-# per-group transformation. This runs INSIDE the zero-write preflight, before
-# any snapshot publication, backup or sed. The planned record set is simply the
-# original facts minus the removable fp rules; the Python model recomputes all
-# jump targets for the planned stack.
-_pam_common_planned_proof() { # $1=records, $2=filetag, $3=label
-    local records="$1" tag="$2" label="$3"
-    local work="" pre="" post="" planned="" plan_err=""
-    work="$(_pam_model_workdir)" || return 1
-    pre="$work/pre.manifest"
-    post="$work/post.manifest"
-    planned="$work/planned.records"
-    plan_err="$work/plan.err"
-    if ! _pam_model_plan "$records" > "$planned" 2> "$plan_err" \
-        || ! _pam_model_manifest "$work" "$pre" "$records|$tag" \
-        || ! _pam_model_manifest "$work" "$post" "$planned|$tag" \
-        || ! _pam_model_prove "$pre" "$post" "$label (planned common stack)"; then
-        log_error "Could not build/validate the planned $tag record set: $(tr '\n' ' ' < "$plan_err" 2> /dev/null)"
-        rm -rf -- "$work"
-        return 1
-    fi
-    rm -rf -- "$work"
+# Interpret the INDEPENDENT fp-presence invariant over the FORWARD closure of
+# managed roots.  _PAM_COMMON_FP_FOUND is set only by descriptors that really
+# carry fp=1; a descriptor filtered out by --nonfp can never be used to claim
+# absence.  An fp rule in a custom file that a managed root INCLUDES is not
+# ours to edit: refuse the whole claim instead of silently leaving it in place.
+# A reverse caller's own profile is deliberately outside this manifest.
+_pam_fp_presence_decision() { # $1=fp descriptors file
+    local descriptors="$1" p service rest base is_common
+    _PAM_COMMON_FP_FOUND=0
+    while IFS=$'\t' read -r p service rest; do
+        [ "$p" = "P" ] || continue
+        [ "$service" = "sudo" ] && continue
+        is_common=0
+        for base in "${_PAM_COMMON_BASES[@]}"; do
+            [ "$service" = "$base" ] && is_common=1
+        done
+        if [ "$is_common" -eq 1 ]; then
+            _PAM_COMMON_FP_FOUND=1
+        else
+            log_error "A fingerprint rule exists only in the unauthorised custom included service '$service'; refusing to silently edit it or claim sudo-only fingerprint authentication."
+            return 1
+        fi
+    done < "$descriptors"
     return 0
 }
 
-# Preflight for the GDM claim race. MUST run at the very top of the Debian
-# branch, before any snapshot publication, backup, sed, tool call or sudo
-# change: a symlinked common-* with an active fp module cannot be repaired by
-# our sed (sed -i would replace the link), so installing would leave the race
-# in place while claiming sudo-only fingerprint. On rc 1 the caller aborts
-# WITHOUT publishing a first-wins snapshot. rc 0 only means "scanned";
-# _PAM_COMMON_FP_FOUND then tells whether a REGULAR file needs stripping.
-# Absent/dangling targets carry no active module (PAM-52); unreadable targets,
-# parse errors and any U record fail closed. The SAME function is reused by the
-# installed-state postcondition, so scan and verify can never disagree about
-# what counts as a module.
-_pam_common_fp_scan() {
-    local base file is_link=0 exists=0 parse_rc=0 records=""
-    local model_work="" model_manifest="" model_desc=""
+# Preflight for the GDM claim race AND the affected-service dependency closure.
+# MUST run at the very top of the Debian branch, before any snapshot publication,
+# backup, sed, tool call or sudo change.  `preflight` builds the whole affected
+# graph from pre-mutation bytes, runs ONE batched planned proof (common removals
+# + sudo insertion) and freezes the non-fp baseline.  `verify` (the default)
+# re-derives the same closure from the LIVE files for the installed-state
+# postcondition and recovery, using the affected set declared by the preflight
+# manifest header so both layers agree.
+_pam_common_fp_scan() { # $1=preflight|verify (default verify), $2=work for preflight
+    local mode="${1:-verify}" work="${2:-}" fresh="" tag file rc=0
     _PAM_COMMON_FP_FOUND=0
     _PAM_NONFP_BASELINE=""
-    for base in "${_PAM_COMMON_BASES[@]}"; do
-        file="$_PAM_DIR/$base"
-        is_link=0
-        exists=0
-        parse_rc=0
-        _pam_common_path_is_link "$file" || is_link=$?
-        if [ "$is_link" -eq 2 ]; then
-            log_error "Could not probe whether $file is a symlink; failing closed."
-            return 1
-        fi
-        _pam_common_path_exists "$file" || exists=$?
-        case "$exists" in
-            2)
-                log_error "Could not probe $file; failing closed."
-                return 1
-                ;;
-            1) continue ;;
-        esac
-        records="$(_pam_tmp_file)" || {
-            log_error "Could not allocate a PAM parse buffer; failing closed."
+    if [ "$mode" = "preflight" ]; then
+        [ -n "$work" ] || {
+            log_error "No PAM graph work buffer for the mutation preflight; failing closed."
             return 1
         }
-        _pam_parse_file "$file" "$records" || parse_rc=$?
-        case "$parse_rc" in
+        _pam_graph_prepare "$work" '^@include common-auth$' "$_PAM_FP_SUDO_LINE" || return 1
+        return 0
+    fi
+
+    fresh="$(_pam_model_workdir)" || {
+        log_error "Could not allocate the PAM stack verification buffer; failing closed."
+        return 1
+    }
+    if [ -n "$_PAM_GRAPH_WORK" ] && [ -f "$_PAM_GRAPH_WORK/pre.manifest" ]; then
+        if ! python3 "$_PAM_MODEL_HELPER" affected "$_PAM_GRAPH_WORK/pre.manifest" \
+            > "$fresh/affected" 2> "$fresh/affected.err"; then
+            log_error "Could not read the affected-service manifest header: $(tr '\n' ' ' < "$fresh/affected.err")"
+            rm -rf -- "$fresh"
+            return 1
+        fi
+    else
+        _pam_graph_collect "$fresh" || {
+            rm -rf -- "$fresh"
+            return 1
+        }
+        _pam_graph_roots "$fresh" || {
+            rm -rf -- "$fresh"
+            return 1
+        }
+        _pam_graph_affected "$fresh" || {
+            rm -rf -- "$fresh"
+            return 1
+        }
+    fi
+    : > "$fresh/edges" || {
+        rm -rf -- "$fresh"
+        return 1
+    }
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        file="$(_pam_graph_file_for_tag "$tag")"
+        if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+            log_error "A service in the affected PAM closure ($tag) disappeared before verification; failing closed."
+            rm -rf -- "$fresh"
+            return 1
+        fi
+        rc=0
+        _pam_parse_file "$file" "$fresh/live.rec.$tag" common "$tag" || rc=$?
+        case "$rc" in
             0) ;;
             3)
-                log_error "Uncertain PAM rule syntax in $file ($(_pam_records_uncertain_reasons "$records")); refusing to modify PAM configuration."
-                rm -f -- "$records"
+                log_error "Uncertain PAM rule syntax in $file ($(_pam_records_uncertain_reasons "$fresh/live.rec.$tag")); refusing to claim sudo-only fingerprint."
+                rm -rf -- "$fresh"
                 return 1
                 ;;
             *)
-                log_error "Could not read $file through sudo while scanning for pam_fprintd.so; failing closed."
-                rm -f -- "$records"
+                log_error "Could not read $file through sudo while verifying the PAM closure; failing closed."
+                rm -rf -- "$fresh"
                 return 1
                 ;;
         esac
-        if _pam_records_have_fp "$records"; then
-            if [ "$is_link" -eq 0 ]; then
-                log_error "Symlinked $file contains an active pam_fprintd.so module line; refusing to install because it cannot be stripped without replacing the link (the GDM claim race would remain)."
-                rm -f -- "$records"
-                return 1
-            fi
-            _PAM_COMMON_FP_FOUND=1
-        fi
-        # Finding #1: per-group transformation preflight BEFORE publication.
-        if ! _pam_common_planned_proof "$records" "$base" "$file"; then
-            log_error "Removing the fingerprint rule from $file would change a per-management-group stack or its numeric jump target; refusing to modify PAM configuration."
-            rm -f -- "$records"
+        _pam_graph_add_edges "$fresh/live.rec.$tag" "$tag" "$fresh/edges" || {
+            rm -rf -- "$fresh"
             return 1
-        fi
-        rm -f -- "$records"
-    done
-    # Finding #1: the per-management-group model is part of the MUTATION
-    # PREFLIGHT, not a post-hoc claim. It runs here, before any snapshot
-    # publication, backup, sed or external tool call. Unsupported include /
-    # substack topologies and uncertain stacks fail closed with zero writes.
-    model_work="$(_pam_model_workdir)" || {
-        log_error "Could not allocate the PAM stack model buffer; failing closed."
-        return 1
-    }
-    model_manifest="$model_work/manifest"
-    model_desc="$model_work/descriptors"
-    if ! _pam_model_scan_common "$model_work" "$model_manifest" "$model_desc"; then
-        rm -rf -- "$model_work"
+        }
+    done < "$fresh/affected"
+
+    local opaque=""
+    grep -qxF sudo "$fresh/affected" && opaque="sudo"
+    if ! _pam_graph_write_manifest "$fresh" "$fresh/live.manifest" "$fresh/affected" \
+        "$fresh/live.rec" "$opaque"; then
+        rm -rf -- "$fresh"
         return 1
     fi
-    _PAM_NONFP_BASELINE="$(cat -- "$model_desc")"
-    rm -rf -- "$model_work"
+    # Same forward-only fp scope as the preflight. A reverse caller's own fp
+    # profile must not turn an otherwise verified install into a false refusal.
+    _pam_graph_roots "$fresh" || {
+        rm -rf -- "$fresh"
+        return 1
+    }
+    _pam_graph_fp_scope "$fresh" "$fresh/fp.affected" "$fresh/affected" || {
+        rm -rf -- "$fresh"
+        return 1
+    }
+    local fp_opaque=""
+    grep -qxF sudo "$fresh/fp.affected" && fp_opaque="sudo"
+    if ! _pam_graph_write_manifest "$fresh" "$fresh/fp.live.manifest" \
+        "$fresh/fp.affected" "$fresh/live.rec" "$fp_opaque"; then
+        rm -rf -- "$fresh"
+        return 1
+    fi
+    if ! python3 "$_PAM_MODEL_HELPER" fp-presence "$fresh/fp.live.manifest" \
+        > "$fresh/fp.descriptors" 2> "$fresh/fp.err"; then
+        log_error "Could not verify fingerprint-module presence across the managed PAM closure: $(tr '\n' ' ' < "$fresh/fp.err")"
+        rm -rf -- "$fresh"
+        return 1
+    fi
+    if ! _pam_fp_presence_decision "$fresh/fp.descriptors"; then
+        rm -rf -- "$fresh"
+        return 1
+    fi
+    if ! _pam_model_descriptors "$fresh/live.manifest" "$fresh/descriptors.raw" --nonfp; then
+        log_error "Unsupported PAM stack topology in the affected service closure; refusing to claim sudo-only fingerprint."
+        rm -rf -- "$fresh"
+        return 1
+    fi
+    awk -F '\t' '$2 != "sudo"' "$fresh/descriptors.raw" > "$fresh/descriptors" || {
+        rm -rf -- "$fresh"
+        return 1
+    }
+    _PAM_NONFP_BASELINE="$(cat -- "$fresh/descriptors")"
+    rm -rf -- "$fresh"
     return 0
 }
 
@@ -3133,8 +3664,9 @@ _pam_sudo_plan_and_verify() {
     local anchor="$1" label="$2"
     local file="$_PAM_SUDO_PATH" canonical="$_PAM_FP_SUDO_LINE"
     local original="" stripped="" planned="" records="" live_records="" planned_records=""
-    local work="" pre_manifest="" post_manifest="" live_manifest=""
+    local work="" pre_manifest="" post_manifest="" live_manifest="" local_pre=""
     local rc=0 inode="" count=0 has_fp=0 needs_mutation=1 kind start count_sed
+    local preplanned=0
     local -a sed_args=() sed_expr=()
 
     if [ ! -f "$file" ]; then
@@ -3168,108 +3700,168 @@ _pam_sudo_plan_and_verify() {
     live_manifest="$work/live.manifest"
     planned_records="$work/planned.records"
 
-    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
-    if ! sudo cat -- "$file" > "$original" 2> /dev/null; then
-        log_error "Could not snapshot $file before the sudo transformation; failing closed."
-        rm -rf -- "$work"
-        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-        return 1
-    fi
-    inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-    if [ -z "$inode" ]; then
-        log_error "Could not stat $file before the sudo transformation; failing closed."
-        rm -rf -- "$work"
-        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-        return 1
-    fi
-    _pam_parse_file "$original" "$records" sudo sudo "$canonical" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        log_error "Uncertain PAM rule syntax in $file (unreadable or uncertain); refusing to modify it."
-        rm -rf -- "$work"
-        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-        return 1
-    fi
-    count="$(grep -cFx -- "$canonical" "$original" 2> /dev/null || true)"
-    [ -n "$count" ] || count=0
-    if [ "$count" -gt 1 ]; then
-        log_error "Refusing to modify $file: the canonical sudo rule appears $count times (expected at most one)."
-        rm -rf -- "$work"
-        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-        return 1
+    # Re-review #20 finding #2: the Debian global preflight already proved the
+    # strip+insert from the PRE-MUTATION affected manifest.  Consume that exact
+    # plan and manifest instead of re-planning against common-* files that our
+    # direct strip has already changed; a drift guard rejects a stale plan.
+    if [ -n "$_PAM_GRAPH_WORK" ] && [ -f "$_PAM_GRAPH_WORK/sudo.planned" ]; then
+        preplanned=1
+        # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+        if ! sudo cat -- "$file" > "$live_records" 2> /dev/null \
+            || ! cmp -s "$_PAM_GRAPH_WORK/sudo.original" "$live_records"; then
+            log_error "$file changed after the global PAM proof; refusing to publish a stale sudo plan."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
+        cp -- "$_PAM_GRAPH_WORK/sudo.original" "$original" || return 1
+        cp -- "$_PAM_GRAPH_WORK/sudo.planned" "$planned" || return 1
+        cp -- "$_PAM_GRAPH_WORK/pre.rec.sudo" "$records" || return 1
+        cp -- "$_PAM_GRAPH_WORK/post.rec.sudo" "$planned_records" || return 1
+        pre_manifest="$_PAM_GRAPH_WORK/pre.manifest"
+        post_manifest="$_PAM_GRAPH_WORK/post.manifest"
+        needs_mutation="$(cat -- "$_PAM_GRAPH_WORK/sudo.needs-mutation")" || return 1
+        count="$(grep -cFx -- "$canonical" "$original" 2> /dev/null || true)"
+        [ -n "$count" ] || count=0
+        sed_args=(-i)
+        sed_expr=()
+        while IFS=$'\t' read -r kind start count_sed _ _; do
+            [ "$kind" = "R" ] || continue
+            has_fp=1
+            if [ "$count_sed" = "1" ]; then
+                sed_args+=(-e "${start}d")
+                sed_expr+=(-e "${start}d")
+            else
+                sed_args+=(-e "${start},$((start + count_sed - 1))d")
+                sed_expr+=(-e "${start},$((start + count_sed - 1))d")
+            fi
+        done < "$records"
     fi
 
-    # Plan the FULL transformation in caller-owned buffers. No live write yet.
-    sed_args=(-i)
-    sed_expr=()
-    while IFS=$'\t' read -r kind start count_sed _ _; do
-        [ "$kind" = "R" ] || continue
-        has_fp=1
-        if [ "$count_sed" = "1" ]; then
-            sed_args+=(-e "${start}d")
-            sed_expr+=(-e "${start}d")
-        else
-            sed_args+=(-e "${start},$((start + count_sed - 1))d")
-            sed_expr+=(-e "${start},$((start + count_sed - 1))d")
-        fi
-    done < "$records"
-    if [ "$count" -eq 1 ]; then
-        log_info "pam_fprintd already configured in $file."
-    fi
-    if [ "$count" -eq 1 ] && [ "$has_fp" -eq 1 ]; then
-        # PAM-90/97: a canonical line must NOT mask a second, real fp module.
-        log_error "Post-install verification failed: an active fingerprint module remains in $file (canonical line cannot mask a stale rule); refusing to claim fingerprint authentication."
-        rm -rf -- "$work"
-        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-        return 1
-    fi
-    if [ "$count" -eq 1 ] && [ "$has_fp" -eq 0 ]; then
-        # Already configured (PAM-90/97): still model the live stack and prove
-        # no additional stale fp rule survived; no insertion or sed is needed.
-        needs_mutation=0
-        cp -- "$original" "$planned" || {
-            log_error "Could not stage the unchanged sudo plan."
-            rm -rf -- "$work"
-            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-            return 1
-        }
-    else
-        if ! grep -qE "$anchor" "$original"; then
-            log_error "Refusing to modify $file: the sudo '$label' anchor is missing (fail closed)."
+    if [ "$preplanned" -eq 0 ]; then
+        # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+        if ! sudo cat -- "$file" > "$original" 2> /dev/null; then
+            log_error "Could not snapshot $file before the sudo transformation; failing closed."
             rm -rf -- "$work"
             rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
             return 1
         fi
-        if [ "${#sed_expr[@]}" -gt 0 ]; then
-            sed "${sed_expr[@]}" "$original" > "$stripped" || {
-                log_error "Could not stage the sudo strip plan."
+        inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
+        if [ -z "$inode" ]; then
+            log_error "Could not stat $file before the sudo transformation; failing closed."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
+        _pam_parse_file "$original" "$records" sudo sudo "$canonical" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            log_error "Uncertain PAM rule syntax in $file (unreadable or uncertain); refusing to modify it."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
+        count="$(grep -cFx -- "$canonical" "$original" 2> /dev/null || true)"
+        [ -n "$count" ] || count=0
+        if [ "$count" -gt 1 ]; then
+            log_error "Refusing to modify $file: the canonical sudo rule appears $count times (expected at most one)."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
+
+        # Plan the FULL transformation in caller-owned buffers. No live write yet.
+        sed_args=(-i)
+        sed_expr=()
+        while IFS=$'\t' read -r kind start count_sed _ _; do
+            [ "$kind" = "R" ] || continue
+            has_fp=1
+            if [ "$count_sed" = "1" ]; then
+                sed_args+=(-e "${start}d")
+                sed_expr+=(-e "${start}d")
+            else
+                sed_args+=(-e "${start},$((start + count_sed - 1))d")
+                sed_expr+=(-e "${start},$((start + count_sed - 1))d")
+            fi
+        done < "$records"
+        if [ "$count" -eq 1 ]; then
+            log_info "pam_fprintd already configured in $file."
+        fi
+        if [ "$count" -eq 1 ] && [ "$has_fp" -eq 1 ]; then
+            # PAM-90/97: a canonical line must NOT mask a second, real fp module.
+            log_error "Post-install verification failed: an active fingerprint module remains in $file (canonical line cannot mask a stale rule); refusing to claim fingerprint authentication."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
+        if [ "$count" -eq 1 ] && [ "$has_fp" -eq 0 ]; then
+            # Already configured (PAM-90/97): still model the live stack and prove
+            # no additional stale fp rule survived; no insertion or sed is needed.
+            needs_mutation=0
+            cp -- "$original" "$planned" || {
+                log_error "Could not stage the unchanged sudo plan."
                 rm -rf -- "$work"
                 rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
                 return 1
             }
         else
-            cp -- "$original" "$stripped" || {
-                log_error "Could not stage the sudo strip plan."
+            if ! grep -qE "$anchor" "$original"; then
+                log_error "Refusing to modify $file: the sudo '$label' anchor is missing (fail closed)."
+                rm -rf -- "$work"
+                rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+                return 1
+            fi
+            if [ "${#sed_expr[@]}" -gt 0 ]; then
+                sed "${sed_expr[@]}" "$original" > "$stripped" || {
+                    log_error "Could not stage the sudo strip plan."
+                    rm -rf -- "$work"
+                    rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+                    return 1
+                }
+            else
+                cp -- "$original" "$stripped" || {
+                    log_error "Could not stage the sudo strip plan."
+                    rm -rf -- "$work"
+                    rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+                    return 1
+                }
+            fi
+            sed "0,/$anchor/s//$canonical\n&/" "$stripped" > "$planned" || {
+                log_error "Could not stage the sudo insert plan."
                 rm -rf -- "$work"
                 rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
                 return 1
             }
         fi
-        sed "0,/$anchor/s//$canonical\n&/" "$stripped" > "$planned" || {
-            log_error "Could not stage the sudo insert plan."
-            rm -rf -- "$work"
-            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-            return 1
-        }
     fi
 
-    if ! _pam_model_manifest "$work" "$pre_manifest" "$records|sudo" \
-        || ! _pam_parse_file "$planned" "$planned_records" sudo sudo "$canonical" \
-        || ! _pam_model_manifest "$work" "$post_manifest" "$planned_records|sudo" \
-        || ! _pam_model_prove "$pre_manifest" "$post_manifest" "$file (planned sudo)" "$canonical"; then
+    # The preplanned path re-proves the SAME pre-mutation manifests; the local
+    # path still builds them here.  No common-* file is consulted in either.
+    if [ "$preplanned" -eq 0 ] \
+        && { ! _pam_model_manifest "$work" "$pre_manifest" "$records|sudo" \
+            || ! _pam_model_manifest "$work" "$post_manifest" "$planned_records|sudo"; }; then
         log_error "sudo strip+insert transformation cannot be proven safe for $file; no sed mutation was performed."
         rm -rf -- "$work"
         rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
         return 1
+    fi
+    # The preplanned path already proved these EXACT pre-mutation manifests in
+    # the batched preflight; re-running it here would only move an identical
+    # proof to a later (already mutated) point in time.
+    if [ "$preplanned" -eq 0 ] \
+        && ! _pam_model_prove "$pre_manifest" "$post_manifest" "$file (planned sudo)" "$canonical"; then
+        log_error "sudo strip+insert transformation cannot be proven safe for $file; no sed mutation was performed."
+        rm -rf -- "$work"
+        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+        return 1
+    fi
+    if [ "$preplanned" -eq 1 ]; then
+        inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
+        [ -n "$inode" ] || {
+            log_error "Could not stat $file before publishing the proven sudo plan; failing closed."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        }
     fi
 
     if ! _pam_verify_sudo_no_fp "$planned" || [ "$(grep -cFx -- "$canonical" "$planned")" != "1" ]; then
@@ -3327,9 +3919,23 @@ _pam_sudo_plan_and_verify() {
     fi
     rc=0
     _pam_parse_file "$file" "$records" sudo sudo "$canonical" || rc=$?
+    # The global pre-mutation manifest covers every affected service; the live
+    # sudo check is deliberately sudo-only so post-convergence args rewrites in
+    # common-* stay governed by T3's explicit allowlist, not by this local proof.
+    if [ "$preplanned" -eq 1 ]; then
+        # Both sides are sudo-only and built from RECORDS, never from the live
+        # common-* files (which the direct strip/convergence already changed).
+        local_pre="$work/live.pre.manifest"
+        printf '%s\n' "$_PAM_MODEL_SCHEMA" > "$local_pre" || return 1
+        printf 'sudo\t%s\n' "$_PAM_GRAPH_WORK/pre.rec.sudo" >> "$local_pre" || return 1
+        printf '%s\n' "$_PAM_MODEL_SCHEMA" > "$live_manifest" || return 1
+        printf 'sudo\t%s\n' "$records" >> "$live_manifest" || return 1
+    else
+        local_pre="$pre_manifest"
+        _pam_model_manifest "$work" "$live_manifest" "$records|sudo" || return 1
+    fi
     if [ "$rc" -ne 0 ] \
-        || ! _pam_model_manifest "$work" "$live_manifest" "$records|sudo" \
-        || ! _pam_model_prove "$pre_manifest" "$live_manifest" "$file (live sudo)" "$canonical" \
+        || ! _pam_model_prove "$local_pre" "$live_manifest" "$file (live sudo)" "$canonical" \
         || ! _pam_verify_sudo_no_fp "$file"; then
         log_error "Post-mutation sudo PAM verification failed for $file; restoring original bytes."
         inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
@@ -3397,15 +4003,23 @@ _configure_pam_fingerprint_body() {
     fi
 
     local sudo_pam="$_PAM_SUDO_PATH"
-    local converge_rc=0
+    local converge_rc=0 graph_work=""
 
     case "$DISTRO_FAMILY" in
         debian)
             # Fail-closed preflight FIRST: before the first-wins snapshot,
-            # backup, sed, tool call or sudo change. A symlinked common-* with
-            # an active fp module cannot be repaired here; abort without
-            # publishing anything so a later retry starts from clean state.
-            _pam_common_fp_scan || return $?
+            # backup, sed, tool call or sudo change. This now builds the whole
+            # affected-service dependency graph (reverse callers included),
+            # runs ONE batched planned proof of common removals + sudo insertion
+            # and freezes the non-fp baseline. An unreadable service, U record,
+            # escaping include/symlink, cycle, depth cap or incomplete graph
+            # aborts here with ZERO writes.
+            graph_work="$(_pam_model_workdir)" || return 1
+            if ! _pam_common_fp_scan preflight "$graph_work"; then
+                rm -rf -- "$graph_work"
+                _PAM_GRAPH_WORK=""
+                return 1
+            fi
             # Freeze the pre-mutation non-fp rule sequence for the T3
             # postcondition. Only the fp lines may disappear from it.
             _PAM_NONFP_EXPECTED="$_PAM_NONFP_BASELINE"
@@ -3421,13 +4035,22 @@ _configure_pam_fingerprint_body() {
             # gate: no backup, sed or converge may run until both halves are
             # published and verified. Then track every existing common-* file so
             # rollback restores ORIGINAL bytes.
-            _pam_snapshot_selection || return $?
-            _pam_backup_common_files || return $?
+            _pam_snapshot_selection || {
+                _pam_graph_work_release
+                return 1
+            }
+            _pam_backup_common_files || {
+                _pam_graph_work_release
+                return 1
+            }
             if [ "$_PAM_COMMON_FP_FOUND" -eq 1 ]; then
                 # Direct sed removes the fp lines immediately (closing the GDM
                 # race) without ever using `--remove`, which deletes the
                 # debconf profile selection outright.
-                _pam_strip_fprintd_from_common_files || return $?
+                _pam_strip_fprintd_from_common_files || {
+                    _pam_graph_work_release
+                    return 1
+                }
                 log_info "fprintd removed from common-* via direct line removal; original bytes are rollback-tracked."
             else
                 log_info "No pam_fprintd line in Debian common-* PAM files; nothing to strip."
@@ -3459,6 +4082,7 @@ _configure_pam_fingerprint_body() {
                 # live file. Force the snapshot back BEFORE returning failure;
                 # never consume it. The snapshot is the sole authority.
                 _pam_recover_failed_pam_transaction
+                _pam_graph_work_release
                 return 1
             fi
             # Final installed-state postcondition: prove the actual common-*
@@ -3470,8 +4094,10 @@ _configure_pam_fingerprint_body() {
                 # strip, so the live common-*/sudo state may be partially
                 # mutated. Recover from the snapshot, then report the failure.
                 _pam_recover_failed_pam_transaction
+                _pam_graph_work_release
                 return 1
             fi
+            _pam_graph_work_release
             ;;
         fedora)
             # NOTE: authselect's with-fingerprint profile injects

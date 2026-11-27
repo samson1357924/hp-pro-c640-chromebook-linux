@@ -14,7 +14,12 @@ Usage::
 
     pam_libpam_oracle.py self-test
     pam_libpam_oracle.py compare [--ignore-trace TAG]...
-                                [--include NAME=FILE]... PRE_CONF POST_CONF
+                                [--include NAME=FILE]...
+                                [--include-after NAME=FILE]... PRE_CONF POST_CONF
+
+``--include-after`` provides a DIFFERENT include payload for the post fixture,
+so a modified child service can be compared through its parent stack (re-review
+#20 finding #2) without changing the before fixture.
 
 ``self-test`` uses the reviewer's mixed auth/account fixture: removing the fp
 rule changes libpam's decision from 7 (auth failure) to 0 (success), so the
@@ -216,11 +221,12 @@ def _run_fixture(lib, workdir, fake, label, text, includes=()):
     return _authenticate(lib, confdir, trace_path)
 
 
-def compare(before_text, after_text, workdir, ignore_tags=(), includes=()):
+def compare(before_text, after_text, workdir, ignore_tags=(), includes=(), includes_after=None):
     lib = _libpam()
     fake = _compile_fake(workdir)
     before = _run_fixture(lib, workdir, fake, "before", before_text, includes)
-    after = _run_fixture(lib, workdir, fake, "after", after_text, includes)
+    after_includes = includes if includes_after is None else includes_after
+    after = _run_fixture(lib, workdir, fake, "after", after_text, after_includes)
     ignored = set(ignore_tags)
 
     def normalise(trace):
@@ -269,6 +275,7 @@ def main(argv):
         if mode == "compare":
             ignore_tags = []
             includes = []
+            includes_after = None
             rest = argv[2:]
             while "--ignore-trace" in rest:
                 spot = rest.index("--ignore-trace")
@@ -276,20 +283,32 @@ def main(argv):
                     return 2
                 ignore_tags.append(rest[spot + 1])
                 del rest[spot : spot + 2]
-            while "--include" in rest:
-                spot = rest.index("--include")
-                if spot + 1 >= len(rest) or "=" not in rest[spot + 1]:
-                    return 2
-                name, source = rest[spot + 1].split("=", 1)
-                includes.append((name, source))
-                del rest[spot : spot + 2]
+            for flag in ("--include", "--include-after"):
+                while flag in rest:
+                    spot = rest.index(flag)
+                    if spot + 1 >= len(rest) or "=" not in rest[spot + 1]:
+                        return 2
+                    name, source = rest[spot + 1].split("=", 1)
+                    if flag == "--include":
+                        includes.append((name, source))
+                    else:
+                        if includes_after is None:
+                            includes_after = list(includes)
+                        # Same name -> override, never duplicate: the post
+                        # fixture must see ONLY the after payload.
+                        includes_after = [
+                            pair for pair in includes_after if pair[0] != name
+                        ] + [(name, source)]
+                    del rest[spot : spot + 2]
             if len(rest) != 2:
                 return 2
             with open(rest[0], "r", encoding="utf-8") as handle:
                 before_text = handle.read()
             with open(rest[1], "r", encoding="utf-8") as handle:
                 after_text = handle.read()
-            return compare(before_text, after_text, workdir, ignore_tags, includes)
+            return compare(
+                before_text, after_text, workdir, ignore_tags, includes, includes_after
+            )
         print("unknown pam_libpam_oracle mode: {}".format(mode), file=sys.stderr)
         return 2
     except (OracleError, OSError) as exc:

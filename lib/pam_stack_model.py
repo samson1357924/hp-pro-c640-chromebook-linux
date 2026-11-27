@@ -21,12 +21,21 @@ one canonical sudo rule).  It never touches live PAM files and never sources
 lib/pam.sh.
 
 Manifest lines (tab separated): a mandatory first line
-``# pam-model-schema v2`` followed by ``<filetag>\\t<records-file>``.  Every
+``# pam-model-schema v2``, an OPTIONAL second line
+``# pam-model-affected\\t<tag>...`` (shell and Python must agree on the exact
+affected service set), followed by ``<filetag>\\t<records-file>``.  Every
 listed file is a service; records files contain V2/I/R/U/D rows (re-review #20
 finding #1: raw arguments travel hex-encoded in a V2 record, so a literal PAM
 TAB cannot shift a field boundary).  ``plan RECORDS`` emits the same records
 minus R and fp V2 rows using this single strict parser, so the shell filter
-and the consumer cannot disagree.  Exit codes:
+and the consumer cannot disagree.  ``fp-presence MANIFEST`` is the independent
+fp invariant over the forward scope of managed roots (it never filters with
+--nonfp).
+``closure ROOTS EDGES CAP`` computes the reverse/forward service dependency
+closure and fails closed on cycles or an excessive include depth;
+``forward ROOTS EDGES CAP`` computes the forward-only closure used to scope the
+fingerprint-presence invariant to managed roots and the files they include.
+Exit codes:
 0 = safe/match, 1 = unsafe transformation, 2 = unsupported topology/input,
 3 = usage error.
 """
@@ -55,6 +64,16 @@ NUMERIC_ACTION = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=([0-9]+)$")
 # args in a tab-separated field) is untrusted input and must be rejected, not
 # silently reinterpreted with a shifted field layout.
 MANIFEST_SCHEMA = "# pam-model-schema v2"
+# Re-review #20 finding #2: the shell enumerates the affected services and the
+# Python consumer proves them.  The header is the ONLY contract between the two
+# layers: if the declared set differs from the manifest's filetags, fail closed
+# instead of silently proving a smaller closure.
+AFFECTED_HEADER = "# pam-model-affected"
+# The sudo service is proven as a LOCAL rule change: its canonical insertion
+# precedes `@include common-auth`, and expanding that include would falsely
+# shift libpam's numeric jump arithmetic inside the included file.  The header
+# declares such services so shell and Python use the same boundary policy.
+OPAQUE_HEADER = "# pam-model-opaque-includes"
 V2_FIELDS = 10
 I_FIELDS = 6
 R_FIELDS = 5
@@ -258,8 +277,12 @@ class FileRules:
     uncertain: List[str] = field(default_factory=list)
 
 
-def _read_manifest(path: str) -> List[Tuple[str, str]]:
-    entries = []
+def _read_manifest_entries(
+    path: str,
+) -> Tuple[List[Tuple[str, str]], Optional[List[str]], frozenset]:
+    entries: List[Tuple[str, str]] = []
+    affected: Optional[List[str]] = None
+    opaque_names: Optional[List[str]] = None
     with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
         header = handle.readline().rstrip("\n")
         if header != MANIFEST_SCHEMA:
@@ -270,16 +293,168 @@ def _read_manifest(path: str) -> List[Tuple[str, str]]:
             )
         for line in handle:
             line = line.rstrip("\n")
+            if line.startswith(AFFECTED_HEADER + "\t"):
+                if affected is not None:
+                    raise Unsupported("duplicate affected-services header in model manifest")
+                affected = line.split("\t")[1:]
+                if not affected or any(not tag for tag in affected):
+                    raise Unsupported("malformed affected-services header in model manifest")
+                if len(affected) != len(set(affected)):
+                    raise Unsupported("affected-services header contains duplicates")
+                continue
+            if line.startswith(OPAQUE_HEADER + "\t"):
+                if opaque_names is not None:
+                    raise Unsupported("duplicate opaque-includes header in model manifest")
+                opaque_names = [name for name in line.split("\t")[1:] if name]
+                if not opaque_names or len(opaque_names) != len(set(opaque_names)):
+                    raise Unsupported("malformed opaque-includes header in model manifest")
+                continue
             if not line or line.startswith("#"):
                 raise Unsupported("unexpected header/comment in model manifest: {!r}".format(line))
             fields = line.split("\t")
             if len(fields) != 2 or not fields[0] or not fields[1]:
                 raise Unsupported("malformed model manifest line: {!r}".format(line))
             entries.append((fields[0], fields[1]))
+    # Hand-built manifests in the unit tests carry only the schema header; the
+    # affected header is optional there.  Production manifests always carry it,
+    # and a mismatch with the actual filetags is never ignored.
+    opaque: frozenset = frozenset()
+    if opaque_names is not None:
+        actual = {tag for tag, _ in entries}
+        if not set(opaque_names) <= actual:
+            raise Unsupported(
+                "opaque-includes header names services absent from the manifest: {}".format(
+                    sorted(set(opaque_names) - actual)
+                )
+            )
+        opaque = frozenset(opaque_names)
+    if affected is not None:
+        declared = set(affected)
+        actual = {tag for tag, _ in entries}
+        if declared != actual:
+            raise Unsupported(
+                "affected-services header disagrees with manifest filetags: {} vs {}".format(
+                    sorted(declared), sorted(actual)
+                )
+            )
     # An empty manifest (header only) is legitimate: a host/sandbox with none
     # of the managed service files present has no stack to prove, and adds no
     # risk.
-    return entries
+    return entries, affected, opaque
+
+
+def _read_manifest(path: str) -> List[Tuple[str, str]]:
+    return _read_manifest_entries(path)[0]
+
+
+def _affected_from_manifest(path: str) -> List[str]:
+    """Return the declared affected set; fail closed if the header is absent."""
+    _entries, affected, _opaque = _read_manifest_entries(path)
+    if affected is None:
+        raise Unsupported("manifest has no affected-services header")
+    return affected
+
+
+def _closure(roots_path: str, edges_path: str, cap_text: str) -> List[str]:
+    """Closed set of services reachable from roots in either edge direction.
+
+    `edges` lines are ``src\\ttarget`` forward include edges.  Reverse edges are
+    derived from the same lines, so an upstream service that includes a file
+    about to be changed is always in the proof.  A cycle or a forward chain
+    longer than the shared depth cap is unsupported, never an opaque boundary.
+    """
+    if not UINT_RE.match(cap_text):
+        raise Unsupported("malformed include depth cap")
+    cap = int(cap_text)
+    edges: Dict[str, List[str]] = {}
+    reverse: Dict[str, List[str]] = {}
+    with open(edges_path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            fields = line.split("\t")
+            if len(fields) != 2 or not fields[0] or not fields[1]:
+                raise Unsupported("malformed dependency edge: {!r}".format(line))
+            src, target = fields
+            edges.setdefault(src, []).append(target)
+            reverse.setdefault(target, []).append(src)
+    with open(roots_path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        roots = [line.rstrip("\n") for line in handle if line.strip()]
+    if not roots:
+        return []
+    affected = set(roots)
+    queue = list(roots)
+    while queue:
+        node = queue.pop()
+        for caller in reverse.get(node, []):
+            if caller not in affected:
+                affected.add(caller)
+                queue.append(caller)
+    seen: Dict[str, int] = {}
+    work = [(node, 0, (node,)) for node in sorted(affected)]
+    while work:
+        node, depth, path = work.pop(0)
+        if node in seen and seen[node] <= depth:
+            continue
+        seen[node] = depth
+        if depth > cap:
+            raise Unsupported("PAM include graph exceeds depth limit")
+        for target in edges.get(node, []):
+            if target in path:
+                raise Unsupported(
+                    "PAM include cycle: {}".format(" -> ".join(path + (target,)))
+                )
+            if target not in seen or seen[target] < depth + 1:
+                work.append((target, depth + 1, path + (target,)))
+    return sorted(seen)
+
+
+def _forward_closure(roots_path: str, edges_path: str, cap_text: str) -> List[str]:
+    """Services reachable from roots by following include edges FORWARD only.
+
+    This is the scope of the independent fingerprint-presence invariant: only
+    managed roots (common-* plus the sudo target) and the files THEY include
+    are ours to strip.  A service that merely includes a managed file is a
+    reverse caller: its OWN rules (including its own pam_fprintd.so line) are
+    not authorised for us to edit, so it must not be reported as an
+    "unauthorised custom included service".  The edges, cycle guard and depth
+    cap are the same as _closure(); only the traversal direction differs.
+    """
+    if not UINT_RE.match(cap_text):
+        raise Unsupported("malformed include depth cap")
+    cap = int(cap_text)
+    edges: Dict[str, List[str]] = {}
+    with open(edges_path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            fields = line.split("\t")
+            if len(fields) != 2 or not fields[0] or not fields[1]:
+                raise Unsupported("malformed dependency edge: {!r}".format(line))
+            edges.setdefault(fields[0], []).append(fields[1])
+    with open(roots_path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        roots = [line.rstrip("\n") for line in handle if line.strip()]
+    if not roots:
+        return []
+    seen: Dict[str, int] = {}
+    work = [(node, 0, (node,)) for node in sorted(set(roots))]
+    while work:
+        node, depth, path = work.pop(0)
+        if node in seen and seen[node] <= depth:
+            continue
+        seen[node] = depth
+        if depth > cap:
+            raise Unsupported("PAM include graph exceeds depth limit")
+        for target in edges.get(node, []):
+            if target in path:
+                raise Unsupported(
+                    "PAM include cycle: {}".format(" -> ".join(path + (target,)))
+                )
+            if target not in seen or seen[target] < depth + 1:
+                work.append((target, depth + 1, path + (target,)))
+    return sorted(seen)
 
 
 def _parse_v2(fields: Sequence[str], path: str) -> Rule:
@@ -427,19 +602,27 @@ def _number_handler_index(
     """Resolve a numeric jump in a flat, include-expanded group stack.
 
     ``N=0`` is libpam's "ignore" (no jump), NOT a jump to the next handler.
-    Returns (target-identity, supports-substack-safe).
+    Returns the landing handler identity. A substack is one opaque handler in
+    the parent stack, so a jump over it has a stable landing; only a jump over
+    an unresolved include boundary has an unprovable landing.
     """
     if n == 0:
-        return "ignore", False
+        return "ignore"
     target = src_index + n + 1
     if target >= len(handlers):
-        return "END", False
-    # A jump may not cross an opaque include/substack frame boundary: libpam
-    # cannot jump into (or through) a frame we did not expand.
+        return "END"
+    # An UNRESOLVED include is a frame whose handler count we do not know, so
+    # a jump across it has an unprovable landing. A substack is different:
+    # libpam counts the whole substack as ONE handler in the parent's group
+    # stack, whether or not we can see inside it. Jumping over it therefore
+    # has a stable landing; any change INSIDE a managed substack child is
+    # proved separately because that child is itself a manifest service.
+    # Only require the full landing proof where the child we could not model
+    # can actually move the landing.
     for handler in handlers[src_index + 1 : target + 1]:
-        if handler.rule.kind == "boundary":
-            raise Unsupported("numeric jump crosses an unresolved include/substack boundary")
-    return handlers[target].rule.instance_id, False
+        if handler.rule.kind == "boundary" and handler.rule.path.startswith("include:"):
+            raise Unsupported("numeric jump crosses an unresolved include boundary")
+    return handlers[target].rule.instance_id
 
 
 def _numeric_actions(control: str) -> List[Tuple[str, int]]:
@@ -468,6 +651,7 @@ def _expand(
     files: Dict[str, FileRules],
     include_path: Tuple[str, ...],
     depth: int,
+    opaque: frozenset = frozenset(),
 ) -> List[Handler]:
     if depth > MAX_INCLUDE_DEPTH:
         raise Unsupported("PAM include graph exceeds depth limit")
@@ -516,9 +700,9 @@ def _expand(
         for line, kind, target, scope in directives:
             if scope is not None and scope != group:
                 continue
-            # substack directives are boundaries in the parent frame; their
-            # inner jumps cannot be reasoned about by this model and are
-            # refused below.
+            # substack directives are single opaque boundaries in the parent
+            # frame; a jump over one has a stable landing, while a jump over an
+            # unresolved include boundary is refused by _number_handler_index.
             markers.append((line, kind, target))
         markers.sort(key=lambda item: item[0])
         for _line, what, payload in markers:
@@ -529,7 +713,28 @@ def _expand(
                 target = payload
                 if not target or "/" in target or ".." in target:
                     raise Unsupported("unsupported PAM include target {!r}".format(target))
-                expanded.extend(_expand(target, group, files, include_path + (service,), depth + 1))
+                if service in opaque:
+                    # Declared by the shell header (sudo): one opaque handler,
+                    # so inserting a rule before an @include cannot shift the
+                    # jump arithmetic of rules inside that included file.
+                    boundary = Rule(
+                        filetag=service,
+                        group=group,
+                        raw_type=group,
+                        kind="boundary",
+                        control="-",
+                        path="include:" + target,
+                        args=(),
+                        start=_line,
+                        fp=False,
+                        canon=False,
+                        include_path=include_path,
+                    )
+                    expanded.append(Handler(boundary, include_path))
+                    continue
+                expanded.extend(
+                    _expand(target, group, files, include_path + (service,), depth + 1, opaque)
+                )
             else:
                 boundary = Rule(
                     filetag=service,
@@ -549,52 +754,94 @@ def _expand(
     return handlers
 
 
+def _groups_for_service(
+    service: str,
+    files: Dict[str, FileRules],
+    seen: Tuple[str, ...] = (),
+    opaque: frozenset = frozenset(),
+) -> set:
+    """Management groups introduced by a service's own rules AND its includes.
+
+    Re-review #20 finding #2: a parent whose only account/session rules come
+    from `account include X` / `session include X` (or a group-agnostic
+    `@include X` carrying those groups) must still get expanded descriptors for
+    that group.  Typed directives contribute their own scope; `@include`
+    contributes the groups discovered in the target, transitively.  Cycle guard
+    is defensive: _expand() refuses cycles anyway.
+    """
+    if service in seen:
+        return set()
+    info = files.get(service)
+    if info is None:
+        return set()
+    groups = {rule.group for rule in info.modules} | {"auth"}
+    if service in opaque:
+        return groups
+    for _line, _kind, target, scope in info.includes:
+        if scope is not None:
+            groups.add(scope)
+        elif target in files:
+            groups |= _groups_for_service(target, files, seen + (service,), opaque)
+    return groups
+
+
 def _descriptors(manifest: str) -> Dict[Tuple[str, str], List[Descriptor]]:
     files: Dict[str, FileRules] = {}
-    for tag, path in _read_manifest(manifest):
+    _entries, _affected, opaque = _read_manifest_entries(manifest)
+    for tag, path in _entries:
         if tag in files:
             raise Unsupported("duplicate filetag {} in manifest".format(tag))
         files[tag] = _read_file(path)
     services = list(files)
     result: Dict[Tuple[str, str], List[Descriptor]] = {}
     for service in services:
-        # Same group set as the independent oracle: groups that actually hold
-        # module rules, always including auth. Include/substack directives are
-        # markers inside those groups, never standalone stack entries.
-        groups = sorted({rule.group for rule in files[service].modules} | {"auth"})
+        # Groups from own modules, include-record scopes and @include targets,
+        # always including auth. Include/substack directives are markers inside
+        # those groups, never standalone stack entries.
+        groups = sorted(_groups_for_service(service, files, (), opaque))
         for group in groups:
-            handlers = _expand(service, group, files, (), 0)
+            handlers = _expand(service, group, files, (), 0, opaque)
             # Assign dup indices over the full expansion so identical modules
             # from different include paths remain distinguishable.
             _assign_dup_indices([handler.rule for handler in handlers])
-            has_jump = any(
-                control.startswith("[") and bool(_numeric_actions(control))
-                for handler in handlers
-                for control in [handler.rule.control]
-            )
-            if has_jump and any(
-                handler.rule.kind == "boundary"
-                and handler.rule.path.startswith("substack:")
-                for handler in handlers
-            ):
-                raise Unsupported(
-                    "numeric jump combined with an unmodelled substack in {}/{}".format(
-                        service, group
-                    )
-                )
+            # No blanket "numeric jump + substack" rejection: a substack is
+            # one opaque frame in this group stack, so a numeric jump that
+            # merely skips it has a stable landing. _number_handler_index()
+            # still fails closed when a jump crosses an UNRESOLVED include,
+            # and _prove() still compares each jump's landing identity before
+            # and after the planned edit. A service's legitimate profile is
+            # not an unmodelled boundary just because it has both a substack
+            # and an unrelated jump.
             descriptors = []
             for index, handler in enumerate(handlers):
                 rule = handler.rule
                 actions = _numeric_actions(rule.control)
                 targets = []
                 for action, number in actions:
-                    target_id, _ = _number_handler_index(handlers, index, number)
+                    target_id = _number_handler_index(handlers, index, number)
                     if target_id.startswith("include:") or target_id.startswith("substack:"):
                         raise Unsupported("numeric jump into a boundary")
                     targets.append(target_id)
                 descriptors.append(Descriptor(service, group, rule, tuple(targets), tuple(a for a, _ in actions)))
             result[(service, group)] = descriptors
     return result
+
+
+def _fp_presence(manifest: str) -> List[str]:
+    """Independent invariant: every fp descriptor in the managed forward scope.
+
+    This deliberately does NOT use ``--nonfp`` descriptors: filtering fp rules
+    out and then concluding "no fp" is not a proof of absence.  Every service
+    named by the manifest (validated against the affected header) is expanded
+    for all of its groups, and only rules with fp=1 are reported.  An empty
+    result means "no reachable fp descriptor", not "not looked".
+    """
+    found = []
+    for descriptors in _descriptors(manifest).values():
+        for descriptor in descriptors:
+            if descriptor.rule.fp:
+                found.append(descriptor.render())
+    return sorted(found)
 
 
 def _canonical_match(rule: Rule, canonical: Sequence[str]) -> bool:
@@ -675,9 +922,13 @@ def _prove(pre_manifest: str, post_manifest: str, canonical: Optional[str]) -> i
 
 
 def main(argv: Sequence[str]) -> int:
-    if len(argv) < 3:
+    if len(argv) < 2:
         sys.stderr.write(
             "usage: pam_stack_model.py descriptors [--nonfp] MANIFEST\n"
+            "       pam_stack_model.py fp-presence MANIFEST\n"
+            "       pam_stack_model.py affected MANIFEST\n"
+            "       pam_stack_model.py closure ROOTS EDGES DEPTH_CAP\n"
+            "       pam_stack_model.py forward ROOTS EDGES DEPTH_CAP\n"
             "       pam_stack_model.py prove [--canonical LINE] PRE POST\n"
             "       pam_stack_model.py plan RECORDS\n"
         )
@@ -704,6 +955,22 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if mode == "prove" and len(args) == 2:
             return _prove(args[0], args[1], canonical)
+        if mode == "fp-presence" and len(args) == 1 and not canonical and not nonfp:
+            for line in _fp_presence(args[0]):
+                print(line)
+            return 0
+        if mode == "affected" and len(args) == 1 and not canonical and not nonfp:
+            for tag in _affected_from_manifest(args[0]):
+                print(tag)
+            return 0
+        if mode == "closure" and len(args) == 3 and not canonical and not nonfp:
+            for tag in _closure(args[0], args[1], args[2]):
+                print(tag)
+            return 0
+        if mode == "forward" and len(args) == 3 and not canonical and not nonfp:
+            for tag in _forward_closure(args[0], args[1], args[2]):
+                print(tag)
+            return 0
         if mode == "plan" and len(args) == 1 and not canonical and not nonfp:
             for line in _plan_file(args[0]):
                 sys.stdout.write(line)

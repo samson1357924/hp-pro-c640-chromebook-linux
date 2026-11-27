@@ -425,15 +425,36 @@ def _resolver_for(path):
     return resolver
 
 
+def _groups_for(rules, tag, resolver, seen=()):
+    """Groups owned by a service: own modules, typed include scopes and @include targets."""
+    if tag in seen:
+        return set()
+    groups = {"auth"} | {
+        r["group"] for r in rules if r["kind"] == "module" and r["group"]
+    }
+    for rule in rules:
+        if rule["kind"] not in ("include", "substack"):
+            continue
+        if rule["group"]:
+            # A typed directive introduces only its own management group.
+            groups.add(rule["group"])
+        elif rule["kind"] == "include":
+            nested = resolver(rule["path"])
+            if nested is not None:
+                groups |= _groups_for(nested, rule["path"], resolver, seen + (tag,))
+    return groups
+
+
 def _descriptors(rules, tag, resolver):
     """Return (descriptors, unsafe) for all groups of one service."""
     descriptors = []
     unsafe = False
-    # Match the product model: groups with actual module rules, always auth.
-    # Include/substack directives are markers inside a group, not a group of
-    # their own (otherwise a session substack would create a phantom session
-    # descriptor that the product does not emit).
-    groups = sorted({"auth"} | {r["group"] for r in rules if r["kind"] == "module" and r["group"]})
+    # Match the product model: groups with actual module rules, groups named by
+    # typed include/substack directives, and (for @include) groups discovered in
+    # the included file, always auth. Re-review #20 finding #2: a parent whose
+    # only account/session rules come from an include must still emit expanded
+    # descriptors for that group.
+    groups = sorted(_groups_for(rules, tag, resolver))
     for group in groups:
         expanded = _expand(rules, tag, group, (), resolver)
         counters = {}
