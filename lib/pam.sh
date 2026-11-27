@@ -111,6 +111,11 @@ _PAM_NONFP_CONVERGENCE_SHAPES+=("$(printf '%b' 'P\tcommon-auth\tauth\tcommon-aut
 _PAM_NONFP_CONVERGENCE_OLD+=('6e756c6c6f6b.7472795f66697273745f70617373')
 _PAM_NONFP_CONVERGENCE_NEW+=('6e756c6c6f6b')
 _PAM_MODEL_HELPER="$SCRIPT_DIR_PAM/pam_stack_model.py"
+# Re-review #20 finding #1: EVERY model manifest carries this header as its
+# first line. The Python consumer refuses any manifest without it, so a stale
+# v1 records file (raw args, possible TAB) can never be silently reinterpreted
+# as v2. Keep in sync with pam_stack_model.py's MANIFEST_SCHEMA.
+_PAM_MODEL_SCHEMA='# pam-model-schema v2'
 _PAM_SAVED_DIR="${CROS_ENABLEMENT_PAM_SAVED_DIR:-/var/lib/pam}"
 _PAM_SEL_SIDECAR="${CROS_ENABLEMENT_PAM_SELECTION_FILE:-${MANIFEST_FILE%/*}/pam-selection}"
 _PAM_SAVED_SNAPSHOT_DIR="${_PAM_SEL_SIDECAR}.saved"
@@ -145,9 +150,18 @@ _PAM_COMMON_ENTRIES_LEGACY=0
 # control flow: it emits raw rule facts and the exact physical line ranges;
 # per-management-group jump arithmetic lives in pam_stack_model.py (re-review
 # #19 finding #1). A file-global module index is NEVER computed here.
-#   V <type> <control> <path> <start> <filetag> <args> <fp> <canon> <argsfp>
+# Re-review #20 finding #1: the tab envelope is VERSIONED. Every manifest
+# produced by _pam_model_manifest starts with `# pam-model-schema v2`, and the
+# only module-rule record in v2 is V2. Raw argument bytes are NEVER written
+# into a tab-separated field: a literal TAB (or a TAB inside a bracketed
+# argument) is legal PAM syntax and would shift fp/canon/argsfp in a consumer.
+# Instead <hexargs> is `h` followed by the two-digit lowercase hex of every
+# raw argument byte, so it can contain no TAB and its field boundary is
+# unambiguous. The argsfp algorithm/values are UNCHANGED (the ce9e832 narrow
+# try_first_pass allowlist keys on those exact hex strings).
+#   V2 <type> <control> <path> <start> <filetag> <hexargs> <fp> <canon> <argsfp>
 #                                                    raw parsed rule facts
-#     <args>   raw argument bytes (T2 byte-compare + human diagnostics)
+#     <hexargs> h + hex(raw argument bytes) (`h` = zero arguments)
 #     <argsfp> injective hex encoding of the libpam-tokenised argument vector
 #              (Phase C/#3; empty for ZERO arguments, or when an unsupported
 #              escape made the rule U)
@@ -174,8 +188,18 @@ function nocmt(s,   p) { p = index(s, "#"); if (p > 0) s = substr(s, 1, p - 1); 
 function emitR(l, c, t, m) { printf "R\t%d\t%d\t%s\t%s\n", l, c, t, m }
 function emitD(l) { printf "D\t%d\n", l }
 function emitU(l, why) { printf "U\t%d\t%s\n", l, why }
-function emitV(t, c, p, l, f, a, fp, cn, afp) {
-    printf "V\t%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%s\n", t, c, p, l, f, a, fp, cn, afp
+# V2 transport encoding ONLY: hex-encode every raw argument byte with the same
+# LC_ALL=C ordinal map argfp() uses. `h` prefix distinguishes the empty vector
+# (`h`) and makes the token rejectable by a strict /^h[0-9a-f]*$/ validator.
+# This does NOT change argsfp: argfp() still fingerprints the ORIGINAL raw
+# bytes, so the ce9e832 allowlist values stay byte-identical.
+function hexargs(s,   out, i) {
+    out = "h"
+    for (i = 1; i <= length(s); i++) out = out sprintf("%02x", ORD[substr(s, i, 1)])
+    return out
+}
+function emitV2(t, c, p, l, f, a, fp, cn, afp) {
+    printf "V2\t%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%s\n", t, c, p, l, f, hexargs(a), fp, cn, afp
 }
 # <scope>: `@` = group-agnostic @ directive; raw type = type-prefixed directive.
 function emitI(l, k, target, f, s) { printf "I\t%d\t%s\t%s\t%s\t%s\n", l, k, target, f, s }
@@ -384,7 +408,7 @@ BEGIN {
     args = rest
     sub(/^[ \t]*[^ \t]+/, "", args)
     args = trim(args)
-    emitV(type, control, path, start, filetag, args, removable(base, allowed) ? 1 : 0, allowed, \
+    emitV2(type, control, path, start, filetag, args, removable(base, allowed) ? 1 : 0, allowed, \
         argfp(args, start))
     if (removable(base, allowed)) emitR(start, count, type, base)
 }
@@ -471,11 +495,21 @@ _pam_nonfp_addition_allowed() {
 # BOTH argsfp slots (field 6 of the `|`-joined instance id and tab field 9)
 # set to $2; every other byte is untouched. A malformed descriptor returns 1
 # so a shape key can never be built from an untrusted/partial line.
+# Re-review #20 finding #1: validate the WHOLE descriptor shape, not just the
+# instance-id split. A short/extra tab field, a non-boolean dash/fp flag or a
+# non-hex/mismatched argsfp is untrusted input and must fail closed instead of
+# being rewritten into a plausible-looking shape key.
 _pam_nonfp_descriptor_with_argsfp() {
     awk -F '\t' -v afp="$2" '
-        BEGIN { OFS = "\t" }
+        BEGIN {
+            OFS = "\t"
+            afp_re = "^(([0-9a-f][0-9a-f])+(\\.([0-9a-f][0-9a-f])+)*)?$"
+        }
         {
-            if ($1 != "P" || split($4, p, "|") != 7) exit 1
+            if ($1 != "P" || NF != 12 || split($4, p, "|") != 7) exit 1
+            if ($9 !~ afp_re || p[6] !~ afp_re || p[6] != $9) exit 1
+            if ($6 !~ /^[01]$/ || $10 !~ /^[01]$/) exit 1
+            if (p[1] == "" || p[2] == "" || p[4] == "" || p[5] == "" || p[7] == "") exit 1
             p[6] = afp
             key = p[1]
             for (i = 2; i <= 7; i++) key = key "|" p[i]
@@ -499,7 +533,10 @@ _pam_nonfp_apply_known_convergence() {
         printf '%s\n' "$line"
         return 0
     }
-    afp="$(awk -F '\t' '$1 == "P" { print $9 }' <<< "$line")"
+    afp="$(awk -F '\t' '
+        BEGIN { afp_re = "^(([0-9a-f][0-9a-f])+(\\.([0-9a-f][0-9a-f])+)*)?$" }
+        $1 == "P" && NF == 12 && $9 ~ afp_re { print $9 }
+    ' <<< "$line")"
     [ -n "$afp" ] || {
         printf '%s\n' "$line"
         return 0
@@ -553,8 +590,14 @@ _pam_nonfp_seq_contains() {
             # The helper runs in a command substitution (subshell), so derive
             # the audit values in THIS shell from the two descriptors instead
             # of relying on a global the helper cannot write back.
-            oldfp="$(awk -F '\t' '$1 == "P" { print $9 }' <<< "$line")"
-            newfp="$(awk -F '\t' '$1 == "P" { print $9 }' <<< "$rewritten")"
+            oldfp="$(awk -F '\t' '
+                BEGIN { afp_re = "^(([0-9a-f][0-9a-f])+(\\.([0-9a-f][0-9a-f])+)*)?$" }
+                $1 == "P" && NF == 12 && $9 ~ afp_re { print $9 }
+            ' <<< "$line")"
+            newfp="$(awk -F '\t' '
+                BEGIN { afp_re = "^(([0-9a-f][0-9a-f])+(\\.([0-9a-f][0-9a-f])+)*)?$" }
+                $1 == "P" && NF == 12 && $9 ~ afp_re { print $9 }
+            ' <<< "$rewritten")"
             log_info "known convergence arg rewrite accepted for non-fp PAM rule ($oldfp -> $newfp); try_first_pass was only meaningful behind the removed fingerprint module."
         fi
         effective+="$rewritten"$'\n'
@@ -643,7 +686,7 @@ _pam_model_manifest() {
     local work="$1" manifest="$2" spec rec tag line kind start target
     local target_file target_rec exists=0 depth=0
     shift 2
-    : > "$manifest" || return 1
+    printf '%s\n' "$_PAM_MODEL_SCHEMA" > "$manifest" || return 1
     local -a queue=() next=()
     for spec in "$@"; do
         rec="${spec%%|*}"
@@ -705,6 +748,15 @@ _pam_model_descriptors() {
     python3 "$_PAM_MODEL_HELPER" descriptors "$1" $nonfp > "$2"
 }
 
+# $1=records file, stdout=planned records. The FILTER lives in the same Python
+# parser that consumes the manifest (re-review #20 finding #1): shell must not
+# hard-code a V field position when a raw TAB could once have shifted it.
+# plan mode validates EVERY record strictly and fails closed (rc 2) on a
+# malformed V2/I/R/U/D row, so no unvalidated record reaches the proof.
+_pam_model_plan() {
+    python3 "$_PAM_MODEL_HELPER" plan "$1"
+}
+
 # $1=pre manifest, $2=post manifest, $3=label, $4=optional canonical line.
 _pam_model_prove() {
     local pre="$1" post="$2" label="$3" canonical="${4:-}" rc=0 reason=""
@@ -759,15 +811,17 @@ _pam_model_scan_common() { # $1=work dir, $2=manifest, $3=descriptors output
 # jump targets for the planned stack.
 _pam_common_planned_proof() { # $1=records, $2=filetag, $3=label
     local records="$1" tag="$2" label="$3"
-    local work="" pre="" post="" planned=""
+    local work="" pre="" post="" planned="" plan_err=""
     work="$(_pam_model_workdir)" || return 1
     pre="$work/pre.manifest"
     post="$work/post.manifest"
     planned="$work/planned.records"
-    if ! awk -F '\t' '$1 != "R" && !($1 == "V" && $8 == "1")' "$records" > "$planned" \
+    plan_err="$work/plan.err"
+    if ! _pam_model_plan "$records" > "$planned" 2> "$plan_err" \
         || ! _pam_model_manifest "$work" "$pre" "$records|$tag" \
         || ! _pam_model_manifest "$work" "$post" "$planned|$tag" \
         || ! _pam_model_prove "$pre" "$post" "$label (planned common stack)"; then
+        log_error "Could not build/validate the planned $tag record set: $(tr '\n' ' ' < "$plan_err" 2> /dev/null)"
         rm -rf -- "$work"
         return 1
     fi
@@ -3044,7 +3098,7 @@ _pam_verify_sudo_no_fp() { # $1=sudo PAM file
     if [ "$count" != "1" ]; then
         # Phase C/#3: name an argsfp mismatch when a pam_fprintd.so rule is
         # still present but its arguments differ from the canonical vector.
-        argsfp_note="$(awk -F '\t' '$1 == "V" && $4 == "pam_fprintd.so" && $9 != "1" {
+        argsfp_note="$(awk -F '\t' '$1 == "V2" && $4 == "pam_fprintd.so" && $9 != "1" {
             printf " (a pam_fprintd.so rule with argsfp %s is present)", $10
         }' "$records" 2> /dev/null)"
         log_error "Post-install verification failed: the canonical sudo fingerprint line appears $count times in $file (expected exactly 1)$argsfp_note; refusing to claim fingerprint authentication."

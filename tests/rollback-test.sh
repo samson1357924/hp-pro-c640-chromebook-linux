@@ -15177,8 +15177,14 @@ EOF
         _pam_parse_file "$2" "$work/pre.rec" common common-auth || exit $?
         _pam_parse_file "$3" "$work/post.rec" common common-auth || exit $?
         _pam_parse_file "$4/extra" "$work/extra.rec" common extra || exit $?
-        printf "common-auth\t%s\nextra\t%s\n" "$work/pre.rec" "$work/extra.rec" > "$work/pre.manifest"
-        printf "common-auth\t%s\nextra\t%s\n" "$work/post.rec" "$work/extra.rec" > "$work/post.manifest"
+        {
+            printf "%s\n" "# pam-model-schema v2"
+            printf "common-auth\t%s\nextra\t%s\n" "$work/pre.rec" "$work/extra.rec"
+        } > "$work/pre.manifest"
+        {
+            printf "%s\n" "# pam-model-schema v2"
+            printf "common-auth\t%s\nextra\t%s\n" "$work/post.rec" "$work/extra.rec"
+        } > "$work/post.manifest"
         python3 "$1/lib/pam_stack_model.py" prove "$work/pre.manifest" "$work/post.manifest"
         rc=$?
         rm -rf "$work"
@@ -15318,14 +15324,14 @@ test_pam_103_parity_include_and_control_norm() {
         source "$1/lib/pam.sh"
         rec="$(mktemp)"
         _pam_parse_file "$2" "$rec" common common-auth || exit $?
-        awk -F "\t" "\$1 == \"V\" { print \$3; exit }" "$rec"
+        awk -F "\t" "\$1 == \"V2\" { print \$3; exit }" "$rec"
         rm -f -- "$rec"
     ' _ "$REPO_ROOT" "$s/before/common-auth")"
     control_after="$(bash -c '
         source "$1/lib/pam.sh"
         rec="$(mktemp)"
         _pam_parse_file "$2" "$rec" common common-auth || exit $?
-        awk -F "\t" "\$1 == \"V\" { print \$3; exit }" "$rec"
+        awk -F "\t" "\$1 == \"V2\" { print \$3; exit }" "$rec"
         rm -f -- "$rec"
     ' _ "$REPO_ROOT" "$s/after/common-auth")"
     assert_eq "$control_before" "$control_after" \
@@ -15354,7 +15360,7 @@ test_pam_103_parity_include_and_control_norm() {
             source "$1/lib/pam.sh"
             rec="$(mktemp)"
             _pam_parse_file "$2" "$rec" common common-auth || exit $?
-            awk -F "\t" "\$1 == \"V\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
+            awk -F "\t" "\$1 == \"V2\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
             rm -f -- "$rec"
         ' _ "$REPO_ROOT" "$s/$variant/common-auth")"
         assert_eq "$oracle_fp" "$product_fp" \
@@ -15482,7 +15488,7 @@ EOF
         source "$1/lib/pam.sh"
         rec="$(mktemp)"
         _pam_parse_file "$2" "$rec" common common-auth || exit $?
-        awk -F "\t" "\$1 == \"V\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
+        awk -F "\t" "\$1 == \"V2\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
         rm -f -- "$rec"
     ' _ "$REPO_ROOT" "$s/tool.modified" | awk -F '\t' '$3 ~ /pam_unix/ { print $4 }')"
     assert_eq "$after_fp" "$product_fp" \
@@ -15545,14 +15551,14 @@ test_pam_102_sudo_canonical_args_change() {
         source "$1/lib/pam.sh"
         rec="$(mktemp)"
         _pam_parse_file "$2" "$rec" sudo sudo || exit $?
-        awk -F "\t" "\$1 == \"V\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
+        awk -F "\t" "\$1 == \"V2\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
         rm -f -- "$rec"
     ' _ "$REPO_ROOT" "$s/before/sudo")"
     product_after="$(bash -c '
         source "$1/lib/pam.sh"
         rec="$(mktemp)"
         _pam_parse_file "$2" "$rec" sudo sudo || exit $?
-        awk -F "\t" "\$1 == \"V\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
+        awk -F "\t" "\$1 == \"V2\" { printf \"%s\t%s\t%s\t%s\n\", \$5, \$3, \$4, \$10 }" "$rec"
         rm -f -- "$rec"
     ' _ "$REPO_ROOT" "$s/after/sudo")"
     assert_eq "$before_fp" "$product_before" \
@@ -15610,7 +15616,7 @@ test_pam_addition_allowlist_literal_match() {
         _PAM_DIR="$2"
         for v in before after; do
             _pam_parse_file "$2/$v" "$3/rec.$v" common common-auth || exit $?
-            printf "common-auth\t%s\n" "$3/rec.$v" > "$3/m.$v"
+            { printf "%s\n" "# pam-model-schema v2"; printf "common-auth\t%s\n" "$3/rec.$v"; } > "$3/m.$v"
             python3 "$1/lib/pam_stack_model.py" descriptors --nonfp "$3/m.$v" > "$3/d.$v" || exit $?
         done
     ' _ "$REPO_ROOT" "$s/model" "$s/model" > /dev/null 2>&1
@@ -15897,6 +15903,376 @@ EOF
     done
 }
 
+# --- re-review #20 finding #1: V2 tab-envelope regressions (PAM-108..113) ---
+# These helper seams read the PRODUCT V2 record field (not human-readable rule
+# text), so a field-boundary shift is observable rather than normalised away.
+
+# Product V2 record for the pam_unix rule: <control>|<fp>|<argsfp>.
+pam_v2_record_fields() { # $1=file, $2=scope
+    bash -c '
+        source "$1/lib/pam.sh"
+        rec="$(mktemp)"
+        _pam_parse_file "$2" "$rec" "$3" "$(basename -- "$2")" || { rc=$?; rm -f -- "$rec"; exit "$rc"; }
+        awk -F "\t" "\$1 == \"V2\" && \$4 ~ /pam_unix/ {
+            printf \"%s|%s|%s\\n\", \$3, \$8, \$10
+        }" "$rec"
+        rc=$?
+        rm -f -- "$rec"
+        exit "$rc"
+    ' _ "$REPO_ROOT" "$1" "$2"
+}
+
+# Product instance id reported by the model for the pam_unix rule.
+pam_v2_instance_id() { # $1=file, $2=filetag, $3=dir holding include targets
+    bash -c '
+        source "$1/lib/pam.sh"
+        _PAM_DIR="$4"
+        work="$(mktemp -d)"
+        _pam_parse_file "$2" "$work/rec" common "$3" || { rc=$?; rm -rf -- "$work"; exit "$rc"; }
+        _pam_model_manifest "$work" "$work/m" "$work/rec|$3" || { rc=$?; rm -rf -- "$work"; exit "$rc"; }
+        python3 "$1/lib/pam_stack_model.py" descriptors "$work/m" 2> /dev/null \
+            | awk -F "\t" "\$8 ~ /pam_unix/ { print \$4 }"
+        rc=${PIPESTATUS[0]}
+        rm -rf -- "$work"
+        exit "$rc"
+    ' _ "$REPO_ROOT" "$1" "$2" "$3"
+}
+
+# Count V2 records and malformed V2 records (wrong field count or non-hex
+# args token) in one product parse. Output is "<count>:<bad>".
+pam_v2_record_shape() { # $1=file
+    bash -c '
+        source "$1/lib/pam.sh"
+        rec="$(mktemp)"
+        _pam_parse_file "$2" "$rec" common common-auth || { rc=$?; rm -f -- "$rec"; exit "$rc"; }
+        awk -F "\t" "\$1 == \"V2\" {
+            n++
+            if (NF != 10 || \$7 !~ /^h[0-9a-f]*\$/) bad++
+        } END { printf \"%d:%d\\n\", n, bad+0 }" "$rec"
+        rc=$?
+        rm -f -- "$rec"
+        exit "$rc"
+    ' _ "$REPO_ROOT" "$1"
+}
+
+# Independent oracle argsfp for the pam_unix rule.
+pam_oracle_argsfp() { # $1=file
+    python3 "$_PAM_ORACLE" argsfp "$1" 2> /dev/null \
+        | awk -F '\t' '$2 ~ /success/ { print $4 }'
+}
+
+# PAM-108 (re-review #20 #1, literal TAB separator): two pam_unix argv that
+# differ only in the SECOND argument after a literal TAB must have different
+# argsfp and different model instance ids. Under the v1 raw-args envelope both
+# records had 11 fields, the old consumer unpacked fields[1:10] and read the
+# constant canon field "0" as argsfp: identical identity => T3 false-pass.
+# Mutation: revert emitV2/hexargs to the v1 raw args printf and this case
+# fails (both argsfp become "0", both instance ids become identical).
+test_pam_108_literal_tab_separator_field_boundary() {
+    local s a_fp b_fp a_iid b_iid a_oracle b_oracle
+    s="$(setup_pam_sandbox v2-literal-tab)"
+    printf 'auth [success=1 default=ignore] pam_unix.so nullok\ttry_first_pass\nauth required pam_permit.so\n' > "$s/a"
+    printf 'auth [success=1 default=ignore] pam_unix.so nullok\tuse_first_pass\nauth required pam_permit.so\n' > "$s/b"
+    # Fixture sensitivity: the second argument really is TAB-separated.
+    assert_contains "$(printf 'nullok\ttry_first_pass')" "$(cat "$s/a")" \
+        "PAM-108: fixture A really contains a literal TAB separator"
+    assert_contains "$(printf 'nullok\tuse_first_pass')" "$(cat "$s/b")" \
+        "PAM-108: fixture B really contains a different TAB-separated argument"
+    assert_eq "2:0" "$(pam_v2_record_shape "$s/a")" \
+        "PAM-108: all V2 records have exactly 10 fields and a hex args token"
+    a_fp="$(pam_v2_record_fields "$s/a" common | awk -F '|' '{print $3}')"
+    b_fp="$(pam_v2_record_fields "$s/b" common | awk -F '|' '{print $3}')"
+    assert_neq "$a_fp" "$b_fp" \
+        "PAM-108: different literal-TAB argv must produce different argsfp"
+    a_oracle="$(pam_oracle_argsfp "$s/a")"
+    b_oracle="$(pam_oracle_argsfp "$s/b")"
+    assert_eq "$a_oracle" "$a_fp" \
+        "PAM-108: product V2 argsfp matches the independent oracle (A)"
+    assert_eq "$b_oracle" "$b_fp" \
+        "PAM-108: product V2 argsfp matches the independent oracle (B)"
+    a_iid="$(pam_v2_instance_id "$s/a" common-auth "$s")"
+    b_iid="$(pam_v2_instance_id "$s/b" common-auth "$s")"
+    assert_neq "$a_iid" "$b_iid" \
+        "PAM-108: different literal-TAB argv must produce different instance ids"
+}
+
+# PAM-109 (bracket-internal TAB): a TAB INSIDE a bracketed module argument is
+# one libpam string byte, not a field separator. Two inner values differing in
+# `= 007` vs `= 7` must keep different argsfp/instance ids; the hexargs token
+# must carry the literal 0x09 byte instead of splitting the record.
+test_pam_109_bracket_internal_tab() {
+    local s a_fp b_fp a_iid b_iid a_oracle b_oracle a_hex
+    s="$(setup_pam_sandbox v2-bracket-tab)"
+    printf 'auth [success=1 default=ignore] pam_unix.so nullok [foo\tbar = 007]\nauth required pam_permit.so\n' > "$s/a"
+    printf 'auth [success=1 default=ignore] pam_unix.so nullok [foo\tbar = 7]\nauth required pam_permit.so\n' > "$s/b"
+    assert_contains "$(printf '[foo\tbar = 007]')" "$(cat "$s/a")" \
+        "PAM-109: fixture really contains a TAB inside the bracketed argument"
+    a_hex="$(bash -c '
+        source "$1/lib/pam.sh"
+        rec="$(mktemp)"
+        _pam_parse_file "$2" "$rec" common common-auth || exit $?
+        awk -F "\t" "\$1 == \"V2\" && \$4 ~ /pam_unix/ { print \$7 }" "$rec"
+        rm -f -- "$rec"
+    ' _ "$REPO_ROOT" "$s/a")"
+    assert_contains '09' "$a_hex" \
+        "PAM-109: the bracket-internal TAB is hex-encoded as byte 09"
+    assert_eq "2:0" "$(pam_v2_record_shape "$s/a")" \
+        "PAM-109: bracket-internal TAB does not add a tab field"
+    a_fp="$(pam_v2_record_fields "$s/a" common | awk -F '|' '{print $3}')"
+    b_fp="$(pam_v2_record_fields "$s/b" common | awk -F '|' '{print $3}')"
+    assert_neq "$a_fp" "$b_fp" \
+        "PAM-109: different bracket-inner bytes must produce different argsfp"
+    a_oracle="$(pam_oracle_argsfp "$s/a")"
+    b_oracle="$(pam_oracle_argsfp "$s/b")"
+    assert_eq "$a_oracle" "$a_fp" \
+        "PAM-109: product V2 argsfp matches the independent oracle (A)"
+    assert_eq "$b_oracle" "$b_fp" \
+        "PAM-109: product V2 argsfp matches the independent oracle (B)"
+    a_iid="$(pam_v2_instance_id "$s/a" common-auth "$s")"
+    b_iid="$(pam_v2_instance_id "$s/b" common-auth "$s")"
+    assert_neq "$a_iid" "$b_iid" \
+        "PAM-109: different bracket-inner bytes must produce different instance ids"
+}
+
+# PAM-110 (fp/canon shift + shared planned filter): the fp rule itself carries
+# a literal TAB argument. The shell must not filter by a hard-coded V field
+# position; it must call the SAME Python plan parser that validates V2. Capture
+# the records handed to plan mode through a helper wrapper, then verify the
+# planned record set drops R + fp V2 only and keeps fp/canon/argsfp unshifted.
+# Mutation: restore the old `awk '$1 != "R" && !($1 == "V" && $8 == "1")'`
+# filter and the capture file never appears / the fp V record survives.
+test_pam_110_planned_filter_uses_v2_parser() {
+    local s rc expected_fp
+    s="$(setup_pam_sandbox v2-planned-filter)"
+    printf 'auth sufficient pam_fprintd.so max-tries=1\tfallback\nauth [success=1 default=ignore] pam_unix.so nullok\ttry_first_pass\nauth required pam_permit.so\n' > "$s/common-auth"
+    bash -c '
+        source "$1/lib/pam.sh"
+        _pam_parse_file "$2/common-auth" "$2/rec" common common-auth || exit $?
+    ' _ "$REPO_ROOT" "$s"
+    assert_eq "3:0" "$(pam_v2_record_shape "$s/common-auth")" \
+        "PAM-110: all V2 records (fp + non-fp) have exactly 10 fields"
+
+    cat > "$s/plan-wrapper.py" << 'PY'
+import os, shutil, sys
+if len(sys.argv) >= 3 and sys.argv[1] == "plan":
+    shutil.copyfile(sys.argv[2], os.environ["PAM_PLAN_CAPTURE"])
+os.execv("/usr/bin/python3", ["/usr/bin/python3", os.environ["PAM_REAL_HELPER"]] + sys.argv[1:])
+PY
+    rc=0
+    PAM_PLAN_CAPTURE="$s/plan.input" PAM_REAL_HELPER="$REPO_ROOT/lib/pam_stack_model.py" \
+        bash -c '
+            source "$1/lib/pam.sh"
+            _PAM_MODEL_HELPER="$2/plan-wrapper.py"
+            cp "$2/rec" "$2/rec.before"
+            _pam_common_planned_proof "$2/rec" common-auth v2-planned || exit $?
+            cmp -s "$2/rec" "$2/rec.before" || exit 9
+        ' _ "$REPO_ROOT" "$s" > /dev/null 2>&1 || rc=$?
+    assert_eq "0" "$rc" \
+        "PAM-110: the shell planned proof succeeds with TAB-bearing V2 records"
+    [ -f "$s/plan.input" ] && ok \
+        || fail "PAM-110: the shell filter really calls the shared Python plan parser"
+    assert_eq "$(file_hex "$s/rec.before")" "$(file_hex "$s/plan.input")" \
+        "PAM-110: plan mode received the unmodified product records"
+
+    python3 "$REPO_ROOT/lib/pam_stack_model.py" plan "$s/rec" > "$s/planned" \
+        || fail "PAM-110: Python plan mode rejected a valid V2 record set"
+    assert_eq "0" "$(grep -c '^R' "$s/planned" 2> /dev/null || true)" \
+        "PAM-110: planned records contain no removable fp line range"
+    assert_eq "2" "$(grep -c '^V2' "$s/planned" 2> /dev/null || true)" \
+        "PAM-110: planned records drop the fp V2 rule and keep the non-fp rules"
+    assert_eq "0:0" "$(awk -F '\t' '$1 == "V2" {
+        if (NF != 10 || $8 != "0" || $9 != "0" || $7 !~ /^h[0-9a-f]*$/) bad++
+    } END { printf "0:%d\n", bad+0 }' "$s/planned")" \
+        "PAM-110: fp/canon/args fields are not shifted in the planned record"
+    expected_fp="$(pam_oracle_argsfp "$s/common-auth")"
+    assert_eq "$expected_fp" "$(awk -F '\t' '$1 == "V2" { print $10 }' "$s/planned")" \
+        "PAM-110: the surviving rule keeps the true argsfp"
+}
+
+# PAM-111 (malformed V record rejected, zero writes): hand-built malformed
+# manifests (extra field, bad bool/int/hex/argsfp, forged argsfp, legacy v1
+# raw-args record) must all be rejected by descriptors/prove/plan. Mutation:
+# restore the old `len(fields) < 10` + fields[1:10] consumer and most cases
+# return 0 with descriptors printed, so this case fails.
+test_pam_111_malformed_v_record_fails_closed() {
+    local s good rc out plan_rc prove_rc v name
+    s="$(setup_pam_sandbox v2-malformed)"
+    printf 'auth [success=1 default=ignore] pam_unix.so nullok\ttry_first_pass\nauth required pam_permit.so\n' > "$s/common-auth"
+    bash -c '
+        source "$1/lib/pam.sh"
+        _pam_parse_file "$2/common-auth" "$2/good.rec" common common-auth || exit $?
+    ' _ "$REPO_ROOT" "$s"
+    good="$(grep '^V2' "$s/good.rec")"
+    [ -n "$good" ] && ok || fail "PAM-111: baseline V2 record was captured"
+    python3 - "$good" "$s" << 'PY'
+import sys
+good, base = sys.argv[1], sys.argv[2]
+f = good.split("\t")
+cases = {}
+def put(name, fields):
+    with open(base + "/bad." + name, "w") as fh:
+        fh.write("\t".join(fields) + "\n")
+put("fields11", f + ["extra"])
+x = list(f); x[7] = "2"; put("badbool", x)
+x = list(f); x[4] = "x"; put("badint", x)
+x = list(f); x[6] = "hZZ"; put("badhex", x)
+x = list(f); x[9] = "00zz"; put("badargsfp", x)
+x = list(f); x[9] = "6e756c6c6f6b"; put("forgedargsfp", x)
+put("v1raw", ["V"] + f[1:6] + ["nullok\ttry_first_pass"] + f[7:])
+PY
+    for v in fields11 badbool badint badhex badargsfp forgedargsfp v1raw; do
+        {
+            printf '# pam-model-schema v2\n'
+            printf 'common-auth\t%s\n' "$s/bad.$v"
+        } > "$s/m.$v"
+        rc=0
+        out="$(python3 "$REPO_ROOT/lib/pam_stack_model.py" descriptors "$s/m.$v" 2> /dev/null)" || rc=$?
+        assert_neq "0" "$rc" "PAM-111/$v: malformed V record is rejected"
+        assert_eq "" "$out" "PAM-111/$v: no descriptor is emitted from a malformed record"
+        plan_rc=0
+        python3 "$REPO_ROOT/lib/pam_stack_model.py" plan "$s/bad.$v" > "$s/planned.$v" 2> /dev/null || plan_rc=$?
+        assert_neq "0" "$plan_rc" "PAM-111/$v: plan mode rejects the malformed record too"
+        prove_rc=0
+        python3 "$REPO_ROOT/lib/pam_stack_model.py" prove "$s/m.$v" "$s/m.$v" > /dev/null 2>&1 || prove_rc=$?
+        assert_neq "0" "$prove_rc" "PAM-111/$v: prove rejects the malformed manifest"
+    done
+    # A missing schema header is equally untrusted (no silent v1 fallback).
+    { printf 'common-auth\t%s\n' "$s/good.rec"; } > "$s/m.noheader"
+    rc=0
+    python3 "$REPO_ROOT/lib/pam_stack_model.py" descriptors "$s/m.noheader" > /dev/null 2>&1 || rc=$?
+    assert_neq "0" "$rc" \
+        "PAM-111/noheader: a manifest without the v2 schema header fails closed"
+}
+
+# PAM-112 (external TAB argv rewrite): the tool rewrites the second argument
+# of a TAB-separated pam_unix rule. Both baseline and post have the same v1
+# field count, so the old consumer read "0" from both and T3 false-passed.
+# With V2 the argsfp changes, T3 fails closed and force recovery restores the
+# exact original bytes. Mutation: restore v1 raw args and install rc becomes 0.
+test_pam_112_external_tab_argv_rewrite_fails_t3() {
+    local s log a_fp b_fp
+    s="$(setup_pam_sandbox v2-external-tab-rewrite)"
+    pam_write_full_stack "$s"
+    /usr/bin/python3 - "$s/pam/common-auth" << 'PY'
+import sys
+p = sys.argv[1]
+with open(p) as fh:
+    text = fh.read()
+text = text.replace('pam_unix.so nullok', 'pam_unix.so nullok\ttry_first_pass')
+with open(p, 'w') as fh:
+    fh.write(text)
+PY
+    cp -a "$s/pam/common-auth" "$s/original.common-auth"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig" "\$@"
+/usr/bin/python3 - "\$CROS_ENABLEMENT_PAM_DIR/common-auth" <<'PY'
+import sys
+p = sys.argv[1]
+with open(p) as fh:
+    text = fh.read()
+text = text.replace('pam_unix.so nullok\ttry_first_pass', 'pam_unix.so nullok\tuse_first_pass')
+with open(p, 'w') as fh:
+    fh.write(text)
+PY
+cp "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$s/tool.modified"
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-112: an external TAB argv rewrite fails the T3 non-fp gate"
+    assert_contains "$(printf 'nullok\tuse_first_pass')" "$(cat "$s/tool.modified" 2> /dev/null || echo '')" \
+        "PAM-112: the tool really rewrote the TAB-separated argv"
+    assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-112: failed transaction force-restored the original bytes"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "changed during convergence" "$log" \
+        "PAM-112: the argsfp change is named as a T3 failure"
+    assert_contains "Failed PAM transaction recovered" "$log" \
+        "PAM-112: forced recovery succeeded"
+    a_fp="$(pam_v2_record_fields "$s/original.common-auth" common | awk -F '|' '{print $3}')"
+    b_fp="$(pam_v2_record_fields "$s/tool.modified" common | awk -F '|' '{print $3}')"
+    assert_neq "$a_fp" "$b_fp" \
+        "PAM-112: the product records the two TAB argv as different argsfp"
+}
+
+# PAM-113 (ce9e832 compatibility): the narrow try_first_pass convergence
+# allowlist keys on descriptor bytes. The V2 transport must not change those
+# bytes: the model's exact P descriptor for the allowlisted argv, redacted with
+# `<argsfp>`, must equal the historical shape, and applying the allowlist must
+# rewrite both argsfp slots byte-identically. Also prove the new strict P
+# field/argsfp gate refuses a malformed descriptor. PAM-106/PAM-107 remain
+# registered end-to-end tests for the same allowlist.
+test_pam_113_ce9e832_descriptor_continuity() {
+    local s values shape old afp new desc rewritten bad out rc
+    values="$(bash -c '
+        source "$1/lib/pam.sh"
+        printf "%s\n%s\n%s\n" "${_PAM_NONFP_CONVERGENCE_SHAPES[0]}" \
+            "${_PAM_NONFP_CONVERGENCE_OLD[0]}" "${_PAM_NONFP_CONVERGENCE_NEW[0]}"
+    ' _ "$REPO_ROOT")"
+    shape="$(printf '%s\n' "$values" | sed -n 1p)"
+    old="$(printf '%s\n' "$values" | sed -n 2p)"
+    new="$(printf '%s\n' "$values" | sed -n 3p)"
+    assert_eq $'P\tcommon-auth\tauth\tcommon-auth|auth||pam_unix.so|[success=1 default=ignore]|<argsfp>|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t<argsfp>\t0\tcommon-auth|auth||pam_permit.so|required||0\tsuccess=1' \
+        "$shape" \
+        "PAM-113: the ce9e832 descriptor shape is byte-identical"
+    assert_eq '6e756c6c6f6b.7472795f66697273745f70617373' "$old" \
+        "PAM-113: the ce9e832 OLD argsfp value is byte-identical"
+    assert_eq '6e756c6c6f6b' "$new" \
+        "PAM-113: the ce9e832 NEW argsfp value is byte-identical"
+
+    s="$(setup_pam_sandbox v2-descriptor-continuity)"
+    pam_write_full_stack "$s"
+    /usr/bin/sed -i -e 's|pam_unix.so nullok$|pam_unix.so nullok try_first_pass|' \
+        "$s/pam/common-auth"
+    desc="$(bash -c '
+        source "$1/lib/pam.sh"
+        _PAM_DIR="$3"
+        work="$(mktemp -d)"
+        _pam_parse_file "$3/common-auth" "$work/rec" common common-auth || exit $?
+        _pam_model_manifest "$work" "$work/m" "$work/rec|common-auth" || exit $?
+        python3 "$1/lib/pam_stack_model.py" descriptors --nonfp "$work/m" 2> /dev/null \
+            | awk -F "\t" "\$8 ~ /pam_unix/ { print; exit }"
+        rc=${PIPESTATUS[0]}
+        rm -rf "$work"
+        exit "$rc"
+    ' _ "$REPO_ROOT" "$s" "$s/pam")"
+    afp="$(printf '%s\n' "$desc" | awk -F '\t' '{print $9}')"
+    assert_eq "$old" "$afp" \
+        "PAM-113: the product model still serialises the allowlisted OLD argsfp"
+    rewritten="$(bash -c '
+        source "$1/lib/pam.sh"
+        _pam_nonfp_apply_known_convergence "$2" || exit $?
+    ' _ "$REPO_ROOT" "$desc")"
+    assert_eq "$(printf '%s\n' "$desc" | /usr/bin/sed "s/$old/$new/g")" "$rewritten" \
+        "PAM-113: the allowlist rewrites both argsfp slots byte-identically"
+    out="$(bash -c '
+        source "$1/lib/pam.sh"
+        _pam_nonfp_descriptor_with_argsfp "$2" "<argsfp>" || exit $?
+    ' _ "$REPO_ROOT" "$desc")"
+    assert_eq "$shape" "$out" \
+        "PAM-113: the product descriptor redacts to the historical shape key"
+
+    bad="$(printf '%s\n' "$desc" | /usr/bin/sed 's/\tpam_unix.so\t/\tpam_unix.so/')"
+    rc=0
+    bash -c '
+        source "$1/lib/pam.sh"
+        _pam_nonfp_descriptor_with_argsfp "$2" "<argsfp>" > /dev/null || exit $?
+    ' _ "$REPO_ROOT" "$bad" > /dev/null 2>&1 || rc=$?
+    assert_neq "0" "$rc" \
+        "PAM-113: a short/malformed P descriptor fails the strict shell gate"
+    bad="$(printf '%s\n' "$desc" | /usr/bin/sed "s/$old/00zz/g")"
+    rc=0
+    bash -c '
+        source "$1/lib/pam.sh"
+        _pam_nonfp_descriptor_with_argsfp "$2" "<argsfp>" > /dev/null || exit $?
+    ' _ "$REPO_ROOT" "$bad" > /dev/null 2>&1 || rc=$?
+    assert_neq "0" "$rc" \
+        "PAM-113: a non-hex argsfp P descriptor fails the strict shell gate"
+}
+
 test_pam_92_mixed_management_groups_fails_closed
 test_pam_93_same_module_multi_instance_fails_closed
 test_pam_94_include_expansion_parity
@@ -15916,6 +16292,12 @@ test_pam_addition_allowlist_literal_match
 test_pam_105_deep_include_closure_fail_closed
 test_pam_known_convergence_arg_rewrite
 test_pam_known_convergence_near_miss_fails_closed
+test_pam_108_literal_tab_separator_field_boundary
+test_pam_109_bracket_internal_tab
+test_pam_110_planned_filter_uses_v2_parser
+test_pam_111_malformed_v_record_fails_closed
+test_pam_112_external_tab_argv_rewrite_fails_t3
+test_pam_113_ce9e832_descriptor_continuity
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

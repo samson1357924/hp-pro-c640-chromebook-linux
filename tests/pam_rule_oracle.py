@@ -30,7 +30,8 @@ Modes (argv):
                             rule; the injective hex token-vector fingerprint.
 * ``fp-lines FILE``       - physical line numbers of fp rules (1-based).
 * ``strip FILE``          - file bytes with only fp rule lines removed.
-* ``records FILE``        - V/R/D/U/I records (product awk parser shape).
+* ``records FILE``        - V2/R/D/U/I records (product awk parser shape,
+                            schema v2: raw args are hex-encoded in field 7).
 * ``landings FILE``       - ``<line><TAB><source-id><TAB><target>`` per jump.
 * ``stack FILE``          - product-compatible per-group descriptors (P lines)
                             for every non-fp rule, including expanded includes.
@@ -94,6 +95,16 @@ def _encode_tokens(tokens):
     vectors can produce the same string.  Every byte except the explicitly
     normalised ones is preserved."""
     return ".".join(token.encode("utf-8", "surrogateescape").hex() for token in tokens)
+
+
+def _encode_args_raw(raw):
+    """V2 transport field: 'h' + hex of every RAW argument byte.
+
+    This is the oracle's independent twin of lib/pam.sh's hexargs() and lets
+    the ``records`` mode produce a v2 envelope that the product parser must
+    accept without any field shifting (re-review #20 finding #1).
+    """
+    return "h" + raw.encode("utf-8", "surrogateescape").hex()
 
 
 def _norm_numeric(value):
@@ -321,13 +332,13 @@ def _parse(path):
         else:
             records.append(
                 (
-                    "V",
+                    "V2",
                     rule_type,
                     control,
                     module_path,
                     start,
                     filetag,
-                    " ".join(args),
+                    _encode_args_raw(args_raw),
                     1 if rule["fp"] else 0,
                     1 if logical == CANONICAL_LINE else 0,
                     argsfp_value,

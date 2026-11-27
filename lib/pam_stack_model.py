@@ -20,12 +20,18 @@ a planned edit only removes fingerprint rules (and optionally inserts exactly
 one canonical sudo rule).  It never touches live PAM files and never sources
 lib/pam.sh.
 
-Manifest lines (tab separated): ``<filetag>\\t<records-file>``.  Every listed
-file is a service; records files contain V/I/R/U/D rows.  Exit codes:
+Manifest lines (tab separated): a mandatory first line
+``# pam-model-schema v2`` followed by ``<filetag>\\t<records-file>``.  Every
+listed file is a service; records files contain V2/I/R/U/D rows (re-review #20
+finding #1: raw arguments travel hex-encoded in a V2 record, so a literal PAM
+TAB cannot shift a field boundary).  ``plan RECORDS`` emits the same records
+minus R and fp V2 rows using this single strict parser, so the shell filter
+and the consumer cannot disagree.  Exit codes:
 0 = safe/match, 1 = unsafe transformation, 2 = unsupported topology/input,
 3 = usage error.
 """
 
+import re
 import sys
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -42,7 +48,26 @@ TYPES = {
     "-session",
     "-session-noninteractive",
 }
-NUMERIC_ACTION = __import__("re").compile(r"^[A-Za-z_][A-Za-z0-9_]*=([0-9]+)$")
+NUMERIC_ACTION = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=([0-9]+)$")
+# Re-review #20 finding #1: the tab envelope is versioned. The shell writes
+# this header as the FIRST line of every manifest and only ever emits V2
+# records with hex-encoded arguments. A v1 records file (raw TAB-containing
+# args in a tab-separated field) is untrusted input and must be rejected, not
+# silently reinterpreted with a shifted field layout.
+MANIFEST_SCHEMA = "# pam-model-schema v2"
+V2_FIELDS = 10
+I_FIELDS = 6
+R_FIELDS = 5
+D_FIELDS = 2
+UINT_RE = re.compile(r"^[0-9]+$")
+HEX_ARGS_RE = re.compile(r"^h[0-9a-f]*$")
+ARGSFP_RE = re.compile(r"^(?:[0-9a-f]+(?:\.[0-9a-f]+)*)?$")
+BRACKET_ACTION_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*=(?:ignore|bad|die|ok|done|reset|end|[0-9]+)$"
+)
+SIMPLE_CONTROLS = frozenset(
+    ("required", "requisite", "sufficient", "optional", "binding", "substack", "include", "omit")
+)
 # MUST match _PAM_MODEL_MAX_INCLUDE_DEPTH in lib/pam.sh. The shell builder is
 # authoritative about which targets exist in the PAM dir: it resolves every
 # reachable include up to this depth and fails closed on an existing target it
@@ -77,6 +102,62 @@ def _argsfp_canonical(args: Sequence[str]) -> str:
     return ".".join(
         token.encode("utf-8", "surrogateescape").hex() for token in args
     )
+
+
+def _tokenize_args(raw: str) -> Tuple[str, ...]:
+    """Python twin of lib/pam.sh's awk argfp() tokenizer (transport validation).
+
+    ``raw`` is the V2 hex field decoded BYTE-for-BYTE (latin-1), so each Python
+    character is exactly one awk/LC_ALL=C byte. Space and TAB separate tokens;
+    a bracketed group is ONE token with its outer brackets removed and its one
+    recognised escape (``\\]`` -> ``]``) de-escaped. Anything the awk parser
+    would have turned into a U record is rejected here instead of being
+    guessed at.
+    """
+    tokens: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == " " or ch == "\t":
+            i += 1
+            continue
+        chars: List[str] = []
+        if ch == "[":
+            i += 1
+            closed = False
+            while i < n:
+                ch = raw[i]
+                if ch == "\\":
+                    if i + 1 >= n or raw[i + 1] != "]":
+                        raise Unsupported("unsupported escape in V2 module args")
+                    chars.append("]")
+                    i += 2
+                    continue
+                if ch == "]":
+                    i += 1
+                    closed = True
+                    break
+                chars.append(ch)
+                i += 1
+            if not closed:
+                raise Unsupported("unbalanced bracket in V2 module args")
+            if not chars:
+                raise Unsupported("empty bracket argument in V2 module args")
+        else:
+            while i < n and raw[i] != " " and raw[i] != "\t":
+                ch = raw[i]
+                if ch == "\\":
+                    raise Unsupported("unsupported escape outside bracket in V2 module args")
+                chars.append(ch)
+                i += 1
+        tokens.append("".join(chars))
+    return tuple(tokens)
+
+
+def _argsfp_from_tokens(tokens: Sequence[str]) -> str:
+    """Byte-exact twin of awk argfp()'s hex join, for V2 cross-checking."""
+    return ".".join(token.encode("latin-1").hex() for token in tokens)
 
 
 @dataclass
@@ -180,75 +261,164 @@ class FileRules:
 def _read_manifest(path: str) -> List[Tuple[str, str]]:
     entries = []
     with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        header = handle.readline().rstrip("\n")
+        if header != MANIFEST_SCHEMA:
+            raise Unsupported(
+                "missing or wrong PAM model schema header {!r} (expected {!r})".format(
+                    header, MANIFEST_SCHEMA
+                )
+            )
         for line in handle:
             line = line.rstrip("\n")
             if not line or line.startswith("#"):
-                continue
+                raise Unsupported("unexpected header/comment in model manifest: {!r}".format(line))
             fields = line.split("\t")
-            if len(fields) < 2 or not fields[0] or not fields[1]:
+            if len(fields) != 2 or not fields[0] or not fields[1]:
                 raise Unsupported("malformed model manifest line: {!r}".format(line))
             entries.append((fields[0], fields[1]))
-    # An empty manifest is legitimate: a host/sandbox with none of the managed
-    # service files present has no stack to prove, and adds no risk.
+    # An empty manifest (header only) is legitimate: a host/sandbox with none
+    # of the managed service files present has no stack to prove, and adds no
+    # risk.
     return entries
+
+
+def _parse_v2(fields: Sequence[str], path: str) -> Rule:
+    """Validate ONE V2 record and cross-check its argsfp against its args.
+
+    Field count is EXACT (a raw TAB in v1 args produced 11 fields and silently
+    shifted fp/canon/argsfp in the old consumer). Every scalar token has a
+    strict shape, and the hex-encoded raw argument bytes are re-tokenised with
+    the same rules as the awk argfp() so a forged/mismatched argsfp cannot
+    survive into a descriptor identity.
+    """
+    if len(fields) != V2_FIELDS:
+        raise Unsupported(
+            "malformed V2 record (expected {} fields, got {}) in {}".format(
+                V2_FIELDS, len(fields), path
+            )
+        )
+    raw_type, control, module_path, start, tag, hex_args, fp_s, canon_s, argsfp_s = fields[1:10]
+    if _norm_group(raw_type) not in TYPES:
+        raise Unsupported("unknown PAM type {!r} in {}".format(raw_type, path))
+    if not tag or not module_path or any(c in module_path for c in "[]=\t"):
+        raise Unsupported("malformed V2 module path/tag in {}".format(path))
+    if not control:
+        raise Unsupported("empty V2 control in {}".format(path))
+    if control.startswith("["):
+        if not control.endswith("]") or "[" in control[1:-1]:
+            raise Unsupported("malformed V2 bracket control in {}".format(path))
+        for action in control[1:-1].split():
+            if not BRACKET_ACTION_RE.match(action):
+                raise Unsupported("uncertain V2 bracket control action in {}".format(path))
+    elif control not in SIMPLE_CONTROLS:
+        raise Unsupported("unknown V2 control {!r} in {}".format(control, path))
+    if not UINT_RE.match(start) or int(start) < 1:
+        raise Unsupported("malformed V2 line number in {}".format(path))
+    if fp_s not in ("0", "1") or canon_s not in ("0", "1"):
+        raise Unsupported("malformed V2 boolean in {}".format(path))
+    if not HEX_ARGS_RE.match(hex_args):
+        raise Unsupported("malformed V2 hex args token in {}".format(path))
+    if not ARGSFP_RE.match(argsfp_s):
+        raise Unsupported("malformed V2 argsfp token in {}".format(path))
+    if argsfp_s:
+        for token in argsfp_s.split("."):
+            if len(token) < 2 or len(token) % 2:
+                raise Unsupported("malformed V2 argsfp hex token in {}".format(path))
+    raw = bytes.fromhex(hex_args[1:]).decode("latin-1")
+    tokens = _tokenize_args(raw)
+    computed = _argsfp_from_tokens(tokens)
+    if computed != argsfp_s:
+        raise Unsupported(
+            "V2 argsfp mismatch in {}: record has {!r}, decoded args imply {!r}".format(
+                path, argsfp_s, computed
+            )
+        )
+    return Rule(
+        filetag=tag,
+        group=_norm_group(raw_type),
+        raw_type=raw_type,
+        kind="module",
+        control=control,
+        path=module_path,
+        args=tokens,
+        start=int(start),
+        fp=fp_s == "1",
+        canon=canon_s == "1",
+        argsfp=argsfp_s,
+    )
+
+
+def _parse_record(fields: Sequence[str], path: str):
+    """Validate one record; return (kind, payload, keep_in_plan).
+
+    This is the SINGLE parser used by both the descriptor consumer and the
+    planned-record filter, so shell and Python can never disagree about what a
+    V2 field means.
+    """
+    kind = fields[0]
+    if kind == "V2":
+        rule = _parse_v2(fields, path)
+        return kind, rule, not rule.fp
+    if kind == "I":
+        # I <start> <kind> <target> <filetag> <scope>
+        if len(fields) != I_FIELDS:
+            raise Unsupported("malformed I record in {}".format(path))
+        if fields[2] not in ("include", "substack"):
+            raise Unsupported("unknown I kind in {}".format(path))
+        if not fields[3] or not fields[4]:
+            raise Unsupported("empty I target/tag in {}".format(path))
+        if not UINT_RE.match(fields[1]):
+            raise Unsupported("malformed I line number in {}".format(path))
+        scope = fields[5]
+        group = None if scope in ("", "@") else _norm_group(scope)
+        if group is not None and group not in TYPES:
+            raise Unsupported("unknown PAM include scope {}".format(scope))
+        return kind, (int(fields[1]), fields[2], fields[3], group, fields[4]), True
+    if kind == "R":
+        if len(fields) != R_FIELDS or not UINT_RE.match(fields[1]) or not UINT_RE.match(fields[2]):
+            raise Unsupported("malformed R record in {}".format(path))
+        return kind, None, False  # sed line ranges are the awk parser's business
+    if kind == "D":
+        if len(fields) != D_FIELDS:
+            raise Unsupported("malformed D record in {}".format(path))
+        return kind, None, True
+    if kind == "U":
+        if len(fields) < 3:
+            raise Unsupported("malformed U record in {}".format(path))
+        return kind, "\t".join(fields[1:]), True
+    raise Unsupported("unknown record {!r} in {}".format(kind, path))
 
 
 def _read_file(path: str) -> FileRules:
     info = FileRules(filetag="")
     with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
         for line in handle:
-            fields = line.rstrip("\n").split("\t")
-            kind = fields[0]
-            if kind == "V":
-                # V <type> <control> <path> <start> <filetag> <args> <fp>
-                #   <canon> <argsfp>
-                # Phase C/#3: a V record without argsfp is untrusted input;
-                # fail closed instead of silently falling back to a lossy
-                # whitespace-collapsed key.
-                if len(fields) < 10:
-                    raise Unsupported("short V record (missing argsfp) in {}".format(path))
-                raw_type, control, module_path, start, tag, args_s, fp_s, canon_s, argsfp_s = fields[1:10]
-                if _norm_group(raw_type) not in TYPES:
-                    raise Unsupported("unknown PAM type {}".format(raw_type))
-                info.filetag = tag
-                info.modules.append(
-                    Rule(
-                        filetag=tag,
-                        group=_norm_group(raw_type),
-                        raw_type=raw_type,
-                        kind="module",
-                        control=control,
-                        path=module_path,
-                        args=tuple(args_s.split()) if args_s else (),
-                        start=int(start),
-                        fp=fp_s == "1",
-                        canon=canon_s == "1",
-                        argsfp=argsfp_s,
-                    )
-                )
+            kind, payload, _keep = _parse_record(line.rstrip("\n").split("\t"), path)
+            if kind == "V2":
+                rule = payload
+                info.filetag = rule.filetag
+                info.modules.append(rule)
             elif kind == "I":
-                # I <start> <kind> <target> <filetag> <scope>
-                # `@` (or an empty legacy scope) applies to EVERY group; a raw
-                # type (`auth`, `-session`, ...) applies only to that group.
-                if len(fields) < 6:
-                    raise Unsupported("short I record in {}".format(path))
-                scope = fields[5]
-                group = None if scope in ("", "@") else _norm_group(scope)
-                if group is not None and group not in TYPES:
-                    raise Unsupported("unknown PAM include scope {}".format(scope))
-                info.includes.append((int(fields[1]), fields[2], fields[3], group))
-                info.filetag = fields[4]
-            elif kind == "R":
-                continue  # sed line ranges are the awk parser's business
+                info.includes.append(payload[:4])
+                info.filetag = payload[4]
             elif kind == "U":
-                info.uncertain.append("\t".join(fields[1:]))
-            elif kind == "D":
-                continue
-            else:
-                raise Unsupported("unknown record {!r} in {}".format(kind, path))
+                info.uncertain.append(payload)
     if info.uncertain:
         raise Unsupported("uncertain PAM syntax: {}".format("; ".join(info.uncertain)))
     return info
+
+
+def _plan_file(path: str) -> List[str]:
+    """Emit records minus R and fp V2 rows, using the SAME strict parser."""
+    planned: List[str] = []
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
+        for line in handle:
+            kind, payload, keep = _parse_record(line.rstrip("\n").split("\t"), path)
+            if kind == "U":
+                raise Unsupported("uncertain PAM syntax: {}".format(payload))
+            if keep:
+                planned.append(line)
+    return planned
 
 
 def _number_handler_index(
@@ -509,6 +679,7 @@ def main(argv: Sequence[str]) -> int:
         sys.stderr.write(
             "usage: pam_stack_model.py descriptors [--nonfp] MANIFEST\n"
             "       pam_stack_model.py prove [--canonical LINE] PRE POST\n"
+            "       pam_stack_model.py plan RECORDS\n"
         )
         return 3
     mode = argv[1]
@@ -533,6 +704,10 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if mode == "prove" and len(args) == 2:
             return _prove(args[0], args[1], canonical)
+        if mode == "plan" and len(args) == 1 and not canonical and not nonfp:
+            for line in _plan_file(args[0]):
+                sys.stdout.write(line)
+            return 0
     except Unsupported as exc:
         sys.stderr.write("UNSUPPORTED PAM topology: {}\n".format(exc))
         return 2
