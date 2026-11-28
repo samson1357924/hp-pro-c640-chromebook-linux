@@ -598,7 +598,12 @@ STUB_ID_G_FAIL=0
 HOOK_FAILPOINT=""
 HOOK_VERIFY_FAILPOINT=""
 HOOK_VERIFY_SWAP_VALUE=""
+HOOK_VERIFY_COUNT_FILE=""
+HOOK_VERIFY_CLOEXEC_FILE=""
 HOOK_TEST_MODE=""
+# Wall-clock bound for EVERY hook invocation (seconds, 0 = no timeout).  The
+# liveness cases lower it to prove the root verifier cannot block resume.
+HOOK_TIMEOUT_S=0
 HOOK_OUTSIDE="$TMP_DIR/boundary-victim"
 STUB_GNOME_ACTIVE=false
 STUB_FDO_ACTIVE=false
@@ -633,6 +638,9 @@ reset_case() {
     rm -rf "$CYCLE_FILE" 2> /dev/null || true
     rm -f "$HANDOFF_DIR"/.c640-kbd-handoff.* "$STATE_DIR"/.c640-kbd-* \
         2> /dev/null || true
+    # Verifier failpoints can leave a hardlink/symlink target in the handoff
+    # dir; remove them so later liveness cases start from a clean entry set.
+    rm -f "$HANDOFF_DIR"/.c640-kbd-verify* 2> /dev/null || true
     # 9ag chmods the pinned dir to 0755; restore 0700 so later cases start
     # from the same clean state (even though the override path skips the check).
     if [ -d "$HANDOFF_DIR" ]; then
@@ -663,7 +671,10 @@ reset_case() {
     HOOK_FAILPOINT=""
     HOOK_VERIFY_FAILPOINT=""
     HOOK_VERIFY_SWAP_VALUE=""
+    HOOK_VERIFY_COUNT_FILE=""
+    HOOK_VERIFY_CLOEXEC_FILE=""
     HOOK_TEST_MODE=""
+    HOOK_TIMEOUT_S=0
     HOOK_OUTSIDE="$TMP_DIR/boundary-victim"
 }
 
@@ -716,15 +727,33 @@ run_hook() {
     if [ -n "$HOOK_VERIFY_SWAP_VALUE" ]; then
         env_args+=("C640_KBD_VERIFY_TEST_SWAP_VALUE=$HOOK_VERIFY_SWAP_VALUE")
     fi
+    if [ -n "$HOOK_VERIFY_COUNT_FILE" ]; then
+        env_args+=("C640_KBD_VERIFY_TEST_COUNT_FILE=$HOOK_VERIFY_COUNT_FILE")
+    fi
+    if [ -n "$HOOK_VERIFY_CLOEXEC_FILE" ]; then
+        env_args+=("C640_KBD_VERIFY_TEST_CLOEXEC_FILE=$HOOK_VERIFY_CLOEXEC_FILE")
+    fi
     if [ -n "$HOOK_TEST_MODE" ]; then
         env_args+=("C640_KBD_TEST_MODE=$HOOK_TEST_MODE")
     fi
     # The old D-Bus knobs are removed so resolution is deterministic.
-    env -u SUDO_USER -u C640_KBD_SLEEP_USER -u C640_KBD_SLEEP_UID \
-        -u C640_KBD_SLEEP_BUS -u C640_KBD_SLEEP_DELAY \
-        -u C640_KBD_TEST_MODE -u C640_KBD_VERIFY_TEST_FAILPOINT \
-        -u C640_KBD_VERIFY_TEST_SWAP_VALUE \
-        "${env_args[@]}" "$HOOK" "$@" >> "$PUBLISH_OUT" 2>> "$HOOK_ERR"
+    local -a hook_cmd=(
+        env -u SUDO_USER -u C640_KBD_SLEEP_USER -u C640_KBD_SLEEP_UID
+        -u C640_KBD_SLEEP_BUS -u C640_KBD_SLEEP_DELAY
+        -u C640_KBD_TEST_MODE -u C640_KBD_VERIFY_TEST_FAILPOINT
+        -u C640_KBD_VERIFY_TEST_SWAP_VALUE
+        -u C640_KBD_VERIFY_TEST_COUNT_FILE
+        -u C640_KBD_VERIFY_TEST_CLOEXEC_FILE
+        "${env_args[@]}" "$HOOK" "$@"
+    )
+    # Every invocation is wall-clock bounded when requested; a blocking-open
+    # regression must show up as a timeout instead of hanging the suite.
+    if [ "${HOOK_TIMEOUT_S:-0}" -gt 0 ] 2> /dev/null; then
+        timeout -s KILL "$HOOK_TIMEOUT_S" "${hook_cmd[@]}" \
+            >> "$PUBLISH_OUT" 2>> "$HOOK_ERR" || true
+    else
+        "${hook_cmd[@]}" >> "$PUBLISH_OUT" 2>> "$HOOK_ERR" || true
+    fi
 }
 
 # Source the hook read-only and call its session resolver directly, so the
@@ -1896,6 +1925,145 @@ assert_absent "H9: no commit marker" "$CYCLE_FILE"
 assert_eq "H9: suspend publish record retained" "1" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
 assert_log_matches "H9: rollback warned" "$HOOK_ERR" 'cycle commit marker publish failed'
 assert_log_matches "H9: marker publish failure warned" "$HOOK_ERR" 'missing/insecure'
+
+# --- finding #3: nonblocking bounded root verifier -------------------------
+# All cases use scratch fixtures and an external wall-clock bound; none
+# suspends real hardware.  Each failpoint is test-mode-only and lives at the
+# syscall boundary so the fix (not just the assertion) is falsifiable.
+
+# L1. A precheck-to-open FIFO swap must NOT block the root post hook.
+#     O_NONBLOCK makes open return; fstat/S_ISREG rejects the FIFO.
+reset_case
+run_hook pre suspend
+HOOK_VERIFY_FAILPOINT=preopen-swap-fifo
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+l1_start="${EPOCHREALTIME/./}"
+run_hook post suspend
+l1_end="${EPOCHREALTIME/./}"
+l1_ms=$(((l1_end - l1_start) / 1000))
+assert_absent "L1: FIFO swap publishes no flag" "$RESUME_FILE"
+assert_log_matches "L1: FIFO rejected as non-regular" "$HOOK_ERR" 'not-regular'
+assert_eq "L1: no additional publish record" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+if [ "$l1_ms" -lt 1500 ]; then
+    ok "L1: post returned within wall-clock bound (${l1_ms}ms)"
+else
+    bad "L1: post blocked for ${l1_ms}ms"
+fi
+
+# L2. A symlink swap pointing at a HARDLINK of the very same inode must be
+#     refused by O_NOFOLLOW: removing that flag would follow it and publish.
+reset_case
+run_hook pre suspend
+L2_IDENT="$(cut -d' ' -f2 "$CYCLE_FILE")"
+HOOK_VERIFY_FAILPOINT=preopen-swap-symlink
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_absent "L2: same-inode symlink swap publishes no flag" "$RESUME_FILE"
+assert_log_matches "L2: symlink rejected by fd verifier" "$HOOK_ERR" 'FAIL IO'
+assert_eq "L2: symlink target keeps the original inode" "$L2_IDENT" \
+    "$(stat -Lc '%d:%i' "$SUSPEND_FILE" 2> /dev/null || echo '<missing>')"
+assert_eq "L2: no additional publish record" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# L3. A directory swap must be rejected explicitly as non-regular; dropping
+#     S_ISREG would instead produce a different (inode) detail.
+reset_case
+run_hook pre suspend
+HOOK_VERIFY_FAILPOINT=preopen-swap-dir
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_absent "L3: directory swap publishes no flag" "$RESUME_FILE"
+assert_log_matches "L3: directory rejected as non-regular" "$HOOK_ERR" 'not-regular'
+assert_eq "L3: no additional publish record" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# L4. Same-inode oversize append: the cap is len(expected)+1, so a read-to-EOF
+#     verifier would see bad-framing instead of oversize.
+reset_case
+run_hook pre suspend
+printf '%s' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >> "$SUSPEND_FILE"
+: > "$HOOK_ERR"
+HOOK_TIMEOUT_S=2
+run_hook post suspend
+assert_absent "L4: oversize append publishes no flag" "$RESUME_FILE"
+assert_log_matches "L4: oversize rejected by size cap" "$HOOK_ERR" 'invalid suspend handoff \(oversize\)'
+assert_eq "L4: no additional publish record" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# L5. Appending a SECOND valid record must also be rejected at the cap, not
+#     parsed as a well-formed single record after an unbounded read.
+reset_case
+run_hook pre suspend
+L5_TOKEN="$(suspend_token)"
+printf '%s 7 published\n' "$L5_TOKEN" >> "$SUSPEND_FILE"
+: > "$HOOK_ERR"
+HOOK_TIMEOUT_S=2
+run_hook post suspend
+assert_absent "L5: second valid record publishes no flag" "$RESUME_FILE"
+assert_log_matches "L5: appended record rejected as oversize" "$HOOK_ERR" 'invalid suspend handoff \(oversize\)'
+assert_eq "L5: no additional publish record" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# L6. Infinite-read simulation with a byte counter: the reader never signals
+#     EOF.  A bounded reader stops at cap == len(expected)+1; a read-to-EOF
+#     mutation times out and/or drives the counter past the cap.
+reset_case
+run_hook pre suspend
+L6_TOKEN="$(cut -d' ' -f1 "$CYCLE_FILE")"
+L6_CAP=$(($(printf '%s 7 published\n' "$L6_TOKEN" | wc -c) + 1))
+HOOK_VERIFY_FAILPOINT=infinite-read
+HOOK_VERIFY_COUNT_FILE="$TMP_DIR/verify-read-count"
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+rm -f "$HOOK_VERIFY_COUNT_FILE"
+: > "$HOOK_ERR"
+l6_start="${EPOCHREALTIME/./}"
+run_hook post suspend
+l6_end="${EPOCHREALTIME/./}"
+l6_ms=$(((l6_end - l6_start) / 1000))
+assert_absent "L6: infinite reader publishes no flag" "$RESUME_FILE"
+assert_log_matches "L6: infinite reader rejected as oversize" "$HOOK_ERR" 'invalid suspend handoff \(oversize\)'
+assert_eq "L6: reader stopped at expected+1 bytes (cap $L6_CAP)" "$L6_CAP" \
+    "$(cat "$HOOK_VERIFY_COUNT_FILE" 2> /dev/null || echo '<missing>')"
+assert_eq "L6: no additional publish record" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+if [ "$l6_ms" -lt 1500 ]; then
+    ok "L6: bounded read returned within wall clock (${l6_ms}ms)"
+else
+    bad "L6: read loop blocked for ${l6_ms}ms"
+fi
+
+# L7. Every new failpoint is inert without C640_KBD_TEST_MODE=1 (only the
+#     existing ignored-hook WARN), and the test-mode CLOEXEC check proves both
+#     pinned fds are non-inheritable.
+reset_case
+run_hook pre suspend
+HOOK_VERIFY_FAILPOINT=preopen-swap-fifo
+HOOK_VERIFY_COUNT_FILE="$TMP_DIR/inert-count"
+HOOK_VERIFY_CLOEXEC_FILE="$TMP_DIR/inert-cloexec"
+HOOK_TIMEOUT_S=2
+rm -f "$TMP_DIR/inert-count" "$TMP_DIR/inert-cloexec"
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_resume_flag "L7: no test mode, failpoints inert and flag still published" "suspend" "$RESUME_FILE" "7"
+assert_log_matches "L7: ignored hooks warned without test mode" "$HOOK_ERR" 'verify test hooks ignored'
+assert_absent "L7: no-test-mode count file untouched" "$TMP_DIR/inert-count"
+assert_absent "L7: no-test-mode cloexec marker untouched" "$TMP_DIR/inert-cloexec"
+assert_eq "L7: no-test-mode emits three OK records" "3" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+reset_case
+run_hook pre suspend
+HOOK_VERIFY_FAILPOINT=cloexec-check
+HOOK_VERIFY_CLOEXEC_FILE="$TMP_DIR/cloexec-marker"
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+rm -f "$TMP_DIR/cloexec-marker"
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_file "L7: dfd and sfd are CLOEXEC" "$TMP_DIR/cloexec-marker" "cloexec-ok"
+assert_resume_flag "L7: cloexec check keeps the normal verdict" "suspend" "$RESUME_FILE" "7"
+assert_eq "L7: cloexec check emits three OK records" "3" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then

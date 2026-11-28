@@ -42,6 +42,11 @@
 # through ONE pinned directory fd + O_NOFOLLOW opened descriptor (fstat plus a
 # byte-exact read from that same fd), so a same-inode value rewrite or an
 # inode swap with identical text cannot smuggle a different value through.
+# The verifier opens that descriptor O_NONBLOCK|O_CLOEXEC and rejects a
+# non-regular file by fstat BEFORE any read: a precheck-to-open FIFO swap
+# cannot block the root hook waiting for a writer.  It reads at most
+# len(expected)+1 bytes (never to EOF) and fails closed as `oversize` at
+# that cap.
 # The root marker is the LAST step of a successful pre; a failed pre leaves no
 # marker, so a stale handoff from a previous cycle can never be adopted after
 # this resume.  The committed value is carried in the resume flag so the daemon
@@ -899,12 +904,14 @@ _read_cycle_commit() {
 }
 
 # Verify the suspend handoff against the root marker through ONE opened
-# descriptor.  The directory is pinned with O_DIRECTORY|O_NOFOLLOW and the
-# file is opened with O_NOFOLLOW via dir_fd; fstat supplies the incarnation
-# identity and EVERY byte is read from that SAME fd before the byte-exact
-# comparison with "<token> <value> published\n".  No pathname is re-resolved
-# after the open, so swapping the directory entry mid-verification cannot
-# change the verdict.  Stdout is either "VALUE <value>" (success) or
+# descriptor.  The directory is pinned with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC
+# and the file is opened O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC via dir_fd;
+# fstat supplies the incarnation identity and rejects non-regular files
+# BEFORE any read, so a precheck-to-open FIFO swap cannot block the root
+# hook.  At most len(expected)+1 bytes are read from that SAME fd (never to
+# EOF); reaching the cap fails closed as STRUCT oversize.  No pathname is
+# re-resolved after the open, so swapping the directory entry mid-verification
+# cannot change the verdict.  Stdout is either "VALUE <value>" (success) or
 # "FAIL <TOKEN|VALUE|INODE|STRUCT|IO> <detail>" (failure); it deliberately
 # never prints an `OK ` record, preserving the publisher stdout contract.
 _verify_suspend_fd() {
@@ -925,7 +932,9 @@ _verify_suspend_fd() {
     _vtest_mode="${C640_KBD_TEST_MODE:-}"
     if [ "$_vtest_mode" != 1 ]; then
         if [ -n "${C640_KBD_VERIFY_TEST_FAILPOINT:-}" ] \
-            || [ -n "${C640_KBD_VERIFY_TEST_SWAP_VALUE:-}" ]; then
+            || [ -n "${C640_KBD_VERIFY_TEST_SWAP_VALUE:-}" ] \
+            || [ -n "${C640_KBD_VERIFY_TEST_COUNT_FILE:-}" ] \
+            || [ -n "${C640_KBD_VERIFY_TEST_CLOEXEC_FILE:-}" ]; then
             log_warn "verify test hooks ignored (C640_KBD_TEST_MODE is not 1)"
         fi
     fi
@@ -933,11 +942,16 @@ _verify_suspend_fd() {
 import os, stat, sys
 
 dirpath, name, token, expected_ident, expected_value, test_mode = sys.argv[1:7]
-# The test-only failpoints are gated by an explicit C640_KBD_TEST_MODE=1;
-# otherwise an inherited env var must have no effect on the verdict.
+# Every verifier test knob is gated by an explicit C640_KBD_TEST_MODE=1;
+# otherwise an inherited env var can neither change the verdict nor write a
+# test marker.
 failpoint = os.environ.get("C640_KBD_VERIFY_TEST_FAILPOINT", "") if test_mode == "1" else ""
 swap_value = os.environ.get("C640_KBD_VERIFY_TEST_SWAP_VALUE", "9") if test_mode == "1" else "9"
+count_file = os.environ.get("C640_KBD_VERIFY_TEST_COUNT_FILE", "") if test_mode == "1" else ""
+cloexec_file = os.environ.get("C640_KBD_VERIFY_TEST_CLOEXEC_FILE", "") if test_mode == "1" else ""
 dfd = sfd = None
+read_bytes = 0
+cloexec_flags = []
 
 
 def inode(st):
@@ -949,14 +963,105 @@ def emit(verdict, detail=""):
     sys.exit(1)
 
 
+def one_line(text):
+    return str(text).replace("\r", "-").replace("\n", "-").replace(" ", "-")
+
+
+expected = ("%s %s published\n" % (token, expected_value)).encode("utf-8")
+# Never let a hostile/malformed expected record turn len(expected)+1 into an
+# unbounded read bound.
+if len(expected) > 128:
+    emit("STRUCT", "expected-too-long")
+cap = len(expected) + 1
+
+
+def record_read_count():
+    if not count_file:
+        return
+    try:
+        with open(count_file, "w") as handle:
+            handle.write("%d\n" % read_bytes)
+    except OSError:
+        pass
+
+
+def write_cloexec_ok():
+    if not cloexec_file:
+        return
+    with open(cloexec_file, "w") as handle:
+        handle.write("cloexec-ok\n")
+
+
+real_read = os.read
+
+
+def traced_read(fd, size):
+    global read_bytes
+    chunk = real_read(fd, size)
+    if failpoint == "infinite-read" and not chunk:
+        # EOF is never signalled: a read-to-EOF verifier would spin here
+        # forever.  The bounded loop stops at cap regardless.
+        chunk = b"X" * size
+    read_bytes += len(chunk)
+    record_read_count()
+    return chunk
+
+
+if failpoint == "infinite-read":
+    os.read = traced_read
+
+
+real_open = os.open
+
+
+def traced_open(path, flags, *args, **kwargs):
+    fd = real_open(path, flags, *args, **kwargs)
+    if failpoint == "cloexec-check":
+        cloexec_flags.append(bool(flags & os.O_CLOEXEC))
+    return fd
+
+
+if failpoint == "cloexec-check":
+    os.open = traced_open
+
 try:
-    dfd = os.open(dirpath, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    dfd = os.open(
+        dirpath, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    )
     if not stat.S_ISDIR(os.fstat(dfd).st_mode):
         emit("IO", "not-a-directory")
-    sfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    # Test-only pre-open entry swaps.  The shell -f/-L precheck has already
+    # passed, so these exercise the exact precheck -> open race.  The
+    # directory stays pinned by dfd; O_NOFOLLOW rejects a symlink,
+    # O_NONBLOCK keeps a FIFO from waiting for a writer, and fstat/S_ISREG
+    # rejects both non-regular types BEFORE any read.
+    if failpoint == "preopen-swap-fifo":
+        os.unlink(name, dir_fd=dfd)
+        os.mkfifo(name, 0o600, dir_fd=dfd)
+    elif failpoint == "preopen-swap-symlink":
+        linkname = ".c640-kbd-verify-link.%d.%s" % (os.getpid(), os.urandom(6).hex())
+        os.link(name, linkname, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.unlink(name, dir_fd=dfd)
+        os.symlink(linkname, name, dir_fd=dfd)
+    elif failpoint == "preopen-swap-dir":
+        os.unlink(name, dir_fd=dfd)
+        os.mkdir(name, 0o700, dir_fd=dfd)
+    sfd = os.open(
+        name,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        dir_fd=dfd,
+    )
     sst = os.fstat(sfd)
     if not stat.S_ISREG(sst.st_mode):
         emit("IO", "not-regular")
+    if failpoint == "cloexec-check":
+        # PEP 446 makes fds non-inheritable even without O_CLOEXEC, so check
+        # the actual flags handed to os.open at the syscall boundary, plus
+        # the resulting inheritable state.
+        if len(cloexec_flags) != 2 or not all(cloexec_flags) \
+            or os.get_inheritable(dfd) or os.get_inheritable(sfd):
+            emit("IO", "cloexec-missing")
+        write_cloexec_ok()
     actual_ident = "%d:%d" % inode(sst)
     # Test-mode only: force the identity gate to pass even for a swapped inode.
     # Only the byte-exact value gate can then stop a tampered payload.
@@ -975,20 +1080,21 @@ try:
             0o600,
             dir_fd=dfd,
         )
-        data = ("%s %s published\n" % (token, swap_value)).encode("utf-8")
+        sdata = ("%s %s published\n" % (token, swap_value)).encode("utf-8")
         written = 0
-        while written < len(data):
-            written += os.write(tfd, data[written:])
+        while written < len(sdata):
+            written += os.write(tfd, sdata[written:])
         os.close(tfd)
         os.rename(tname, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-    chunks = []
-    while True:
-        chunk = os.read(sfd, 4096)
+    data = bytearray()
+    while len(data) < cap:
+        chunk = os.read(sfd, cap - len(data))
         if not chunk:
             break
-        chunks.append(chunk)
-    data = b"".join(chunks)
-    expected = ("%s %s published\n" % (token, expected_value)).encode("utf-8")
+        data.extend(chunk)
+    if len(data) >= cap:
+        emit("STRUCT", "oversize")
+    data = bytes(data)
     if data == expected:
         sys.stdout.write("VALUE %s\n" % expected_value)
         sys.exit(0)
@@ -1008,7 +1114,9 @@ try:
         emit("VALUE", actual_value)
     emit("STRUCT", "mismatch")
 except Exception as exc:
-    sys.stdout.write("FAIL IO %s\n" % str(exc).replace(" ", "-"))
+    # One line, always: an exception detail must not smuggle a newline into
+    # the journal or produce an unbounded retry loop.
+    sys.stdout.write("FAIL IO %s\n" % one_line(exc))
     sys.exit(1)
 finally:
     if sfd is not None:
@@ -1052,10 +1160,17 @@ _verify_cycle_commit() {
     _token=""
     _svalue=""
     _read_cycle_commit || return 1
-    if [ -z "$HANDOFF_DIR" ] || [ ! -f "$HANDOFF_DIR/$SUSPEND_HANDOFF" ] \
-        || [ -L "$HANDOFF_DIR/$SUSPEND_HANDOFF" ]; then
-        log_warn "resume handoff skipped (fail-closed): suspend handoff missing/unsafe"
+    if [ -z "$HANDOFF_DIR" ]; then
+        log_warn "resume handoff skipped (fail-closed): no handoff directory"
         return 1
+    fi
+    # The -f/-L precheck is advisory only (a fast diagnostic): it is NOT the
+    # verdict source because it is not atomic with the verifier's open.  The
+    # dir_fd verifier below always decides, even for an entry that looks
+    # missing/unsafe here, and fails closed through its own single fd.
+    if [ ! -f "$HANDOFF_DIR/$SUSPEND_HANDOFF" ] \
+        || [ -L "$HANDOFF_DIR/$SUSPEND_HANDOFF" ]; then
+        log_warn "resume handoff precheck advisory: suspend handoff missing/unsafe"
     fi
     if ! _verify_suspend_fd "$HANDOFF_DIR" "$SUSPEND_HANDOFF" \
         "$CYCLE_TOKEN" "$CYCLE_IDENTITY" "$CYCLE_VALUE"; then
