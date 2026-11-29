@@ -9483,6 +9483,9 @@ setup_pam_sandbox() {
     mkdir -p "$s/pam" "$s/backups" "$s/manifest" "$s/stub" "$s/debconf" "$s/savedir"
     : > "$s/tool.log"
     : > "$s/sed.log"
+    # re-review #20 finding #5: publication observations replace the historical
+    # two-sed count. One line per atomic publish operation (success path).
+    : > "$s/publish.log"
     # A readable debconf selection is part of a valid Debian fixture: the
     # snapshot gate now fails closed when the key is absent (PAM-24c/27c/28).
     # Cases that need "key absent" must call pam_unset_selection() explicitly.
@@ -9513,14 +9516,30 @@ for _a in "$@"; do
     [ "$_a" = "-i" ] && _mutation=1
 done
 [ "$_mutation" = "1" ] && printf '%s\n' "$*" >> "${STUB_SED_LOG:?PAM sed stub missing log}"
-# Phase A mutation seam: corrupt a line-deleting sed by appending ONE extra
-# deletion, so T2 must detect the lost non-fp line.
-if [ "${STUB_SED_CORRUPT:-0}" = "1" ] && [ "$_mutation" = "1" ]; then
+# Phase A mutation seam: corrupt a LIVE line-deleting `sed -i` by appending one
+# extra deletion, so T2 must detect the lost non-fp line (PAM-79).
+# Re-review #20 finding #5: the sudo path no longer has two LIVE `sed -i`
+# calls. A second, opt-in flag injects the SAME fault into the non-in-place
+# PLAN-stage sed (`sed -e ... "$original" > "$stripped"`), so the negative
+# control stays sensitive to the new single publication: a corrupted plan must
+# fail the proof/read-back with zero writes. Kept separate because PAM-79's
+# live common-* strip must still run to reach its own T2 assertion.
+if [ "${STUB_SED_CORRUPT:-0}" = "1" ] \
+    && { [ "$_mutation" = "1" ] || [ "${STUB_SED_CORRUPT_PLAN:-0}" = "1" ]; }; then
     _has_d=0
+    _prev_e=0
+    _in_txn=0
     for _a in "$@"; do
-        case "$_a" in *d) _has_d=1 ;; esac
+        case "$_a" in *.pam-txn.*) _in_txn=1 ;; esac
+        if [ "$_prev_e" = "1" ]; then
+            case "$_a" in [0-9]*d | [0-9]*,[0-9]*d) _has_d=1 ;; esac
+            _prev_e=0
+        fi
+        [ "$_a" = "-e" ] && _prev_e=1
     done
-    if [ "$_has_d" = "1" ]; then
+    # Never corrupt the transaction's OWN plan derivation: that would fail
+    # before the sudo plan under test and hide the sensitivity we are probing.
+    if [ "$_has_d" = "1" ] && [ "$_in_txn" -eq 0 ]; then
         # sed's LAST argument is the target file; insert one extra deletion.
         _n=$#
         _m=$((_n - 1))
@@ -10025,7 +10044,7 @@ pam_record_count() {
 # the sandbox snippet so a re-inject fault cannot leak into later cases.
 run_pam_install() {
     local sandbox="$1" distro="$2" fail_rollback="${3:-0}" rewrite_common="${4:-0}" reinject_fp="${5:-0}"
-    local sed_corrupt="${6:-0}" stat_drift="${7:-0}"
+    local sed_corrupt="${6:-0}" stat_drift="${7:-0}" hide_acl="${8:-0}" plan_corrupt="${9:-0}"
     export CROS_ENABLEMENT_PAM_SUDO_PATH CROS_ENABLEMENT_PAM_DIR
     export CROS_ENABLEMENT_PAM_SAVED_DIR="$sandbox/savedir"
     export CROS_ENABLEMENT_PAM_SELECTION_FILE="$sandbox/manifest/pam-selection"
@@ -10034,17 +10053,31 @@ run_pam_install() {
         # pam-auth-update stub, `command -v` must NOT find the real tool and
         # rewrite the host /var/lib/pam/seen + debconf DB (reviewer P0).
         export PATH="$2/stub:/usr/bin:/bin"
+        # PAM-144: model a minimal CI container with NO ACL/xattr tools. Build
+        # an alternate bin dir containing every tool except getfacl/setfacl/
+        # getfattr/setfattr so `command -v` genuinely fails.
+        if [ "${9:-0}" = "1" ]; then
+            mkdir -p "$2/noacl"
+            for _bin in /usr/bin/* /bin/*; do
+                _b="${_bin##*/}"
+                case "$_b" in getfacl | setfacl | getfattr | setfattr) continue ;; esac
+                [ -e "$2/noacl/$_b" ] || ln -s "$_bin" "$2/noacl/$_b" 2> /dev/null || :
+            done
+            export PATH="$2/stub:$2/noacl"
+        fi
         export STUB_SED_LOG="$2/sed.log" STUB_TOOL_LOG="$2/tool.log"
+        export STUB_PAM_PUBLISH_LOG="$2/publish.log"
         export STUB_DEBCONF_PROFILES="$2/debconf/profiles"
         export STUB_DEBCONF_SEEN="$2/debconf/seen"
         export STUB_FAIL_ROLLBACK_PY="$4" STUB_PAM_REWRITE_COMMON="$5" STUB_PAM_REINJECT_FP="$6"
         export STUB_SED_CORRUPT="$7" STUB_STAT_DRIFT="$8"
+        export STUB_SED_CORRUPT_PLAN="${10:-0}"
         export STUB_STAT_DRIFT_MARK="$2/stat-drift.mark"
         source "$1/lib/pam.sh"
         DISTRO_FAMILY="$3" DISTRO_ID="$3"
         configure_pam_fingerprint
         printf "%s\n" "$?" > "$2/install.rc"
-    ' "$distro" "$fail_rollback" "$rewrite_common" "$reinject_fp" "$sed_corrupt" "$stat_drift"
+    ' "$distro" "$fail_rollback" "$rewrite_common" "$reinject_fp" "$sed_corrupt" "$stat_drift" "$hide_acl" "$plan_corrupt"
 }
 
 # Uninstall step: mirror _uninstall_fp_body() ordering — rollback FIRST, then
@@ -10226,10 +10259,15 @@ test_pam_1_preexisting_exact_line_survives() {
 }
 
 # PAM-2: original sudo PAM has OTHER fprintd/rust_fp lines. Install backs up
-# and rewrites (2 sed calls); rollback restores the original bytes, and the
-# post-rollback sed must NOT delete them again.
+# and publishes one fully proven stack; rollback restores the original bytes,
+# and the post-rollback path must NOT delete them again.
+# Re-review #20 #5 mapping: the historical two `sed -i` calls were the strip
+# and insert of ONE logical sudo rewrite. The safety property is "exactly one
+# atomic publication of proven bytes and no live sudo sed", not the historical
+# tool budget. Counting STUB_PAM_PUBLISH_LOG preserves that property while the
+# old count would now demand an unsafe intermediate write.
 test_pam_2_preexisting_other_fp_lines_survive() {
-    local s before sed_after_install
+    local s before sed_after_install publish_after_install
     s="$(setup_pam_sandbox other-lines)"
     pam_write_initial_files "$s" other none
     before="$(file_hex "$s/pam/sudo")"
@@ -10237,12 +10275,15 @@ test_pam_2_preexisting_other_fp_lines_survive() {
     CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
         run_pam_install "$s" debian
     sed_after_install="$(wc -l < "$s/sed.log")"
+    publish_after_install="$(wc -l < "$s/publish.log")"
     CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
         run_pam_uninstall "$s" debian
 
     assert_eq "0" "$(cat "$s/rollback.rc" 2> /dev/null || echo MISSING)" "PAM-2: rollback rc 0"
-    assert_eq "2" "$sed_after_install" "PAM-2: install used exactly two sed calls"
+    assert_eq "1" "$publish_after_install" "PAM-2: install published the proven sudo stack exactly once"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" "PAM-2: no live sed -i touched sudo"
     assert_eq "$sed_after_install" "$(wc -l < "$s/sed.log")" "PAM-2: uninstall added no sed call"
+    assert_eq "$publish_after_install" "$(wc -l < "$s/publish.log")" "PAM-2: uninstall made no publication"
     assert_eq "$before" "$(file_hex "$s/pam/sudo")" "PAM-2: original sudo PAM bytes identical"
     assert_eq "0" "$(pam_record_count "$s")" "PAM-2: manifest record consumed"
 }
@@ -10375,8 +10416,12 @@ test_pam_7_disable_body_has_no_sed() {
 # PAM-8 (Tier 2): every existing Debian common-* file is backed up (because
 # --package can rewrite all of them), fp lines are stripped by a DIRECT sed,
 # the tool is called once to converge state, and rollback restores all bytes.
+# Re-review #20 #5 mapping: the old "3 sed = 1 common strip + 2 sudo" counted a
+# strip-only intermediate that is now unproven and forbidden. We keep the
+# common-auth strip assertion and require ONE atomic sudo publication with no
+# live sudo sed; the byte round-trip below is unchanged.
 test_pam_8_all_common_files_tracked_and_converged() {
-    local s stack_before sed_after_install
+    local s stack_before sed_after_install publish_after_install
     s="$(setup_pam_sandbox common-auth)"
     pam_write_full_stack "$s"
     pam_write_selection "$s" 'unix, fprintd'
@@ -10385,6 +10430,7 @@ test_pam_8_all_common_files_tracked_and_converged() {
     CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
         run_pam_install "$s" debian
     sed_after_install="$(wc -l < "$s/sed.log")"
+    publish_after_install="$(wc -l < "$s/publish.log")"
 
     assert_eq "1" "$(grep -cF -- 'pam-auth-update --package' "$s/tool.log")" \
         "PAM-8: exactly one --package convergence call on install"
@@ -10392,8 +10438,10 @@ test_pam_8_all_common_files_tracked_and_converged() {
         "PAM-8: --remove is never called"
     assert_eq "1" "$(grep -cE '^-i -e [0-9]+(,[0-9]+)?d ' "$s/sed.log")" \
         "PAM-8: one direct, line-numbered fp strip on common-auth"
-    assert_eq "3" "$sed_after_install" \
-        "PAM-8: three install sed calls (1 common strip + 2 sudo)"
+    assert_eq "1" "$publish_after_install" \
+        "PAM-8: one atomic publication of the fully proven sudo stack"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-8: no live sed -i touched sudo"
     assert_eq "6" "$(pam_record_count "$s")" \
         "PAM-8: sudo + all five common-* files tracked for rollback"
 
@@ -10410,6 +10458,8 @@ test_pam_8_all_common_files_tracked_and_converged() {
         "PAM-8: uninstall wrote the snapshotted selection back"
     assert_eq "$sed_after_install" "$(wc -l < "$s/sed.log")" \
         "PAM-8: uninstall added no sed call"
+    assert_eq "$publish_after_install" "$(wc -l < "$s/publish.log")" \
+        "PAM-8: uninstall made no publication"
     assert_eq "0" "$(pam_record_count "$s")" "PAM-8: manifest records consumed"
 }
 
@@ -13907,8 +13957,16 @@ EOF
         "PAM-69: exactly the two continued physical lines were removed"
     assert_eq "auth required pam_unix.so nullok # pam_fprintd.so" "$actual" \
         "PAM-69: the non-fp line survives byte-for-byte"
+    # The 1,2d assertion is about the COMMON-auth logical line and is retained:
+    # it is the continuation-line safety property, not a sudo publication.
     assert_eq "1" "$(grep -cE '^-i -e 1,2d ' "$s/sed.log")" \
         "PAM-69: one sed -i call with the exact 1,2d range"
+    # Re-review #20 #5: the other historical sed budget (sudo strip + insert)
+    # is now one atomic publication of the fully proven bytes.
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-69: one atomic publication of the proven sudo stack"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-69: no live sed -i touched sudo"
 }
 
 # PAM-70: uncertain syntax fails closed BEFORE any write (zero mutations).
@@ -14011,7 +14069,7 @@ EOF
 
 # PAM-72: with no fp rule at all, install must preserve every common-* byte.
 test_pam_72_no_fp_bytes_preserved() {
-    local s before after sed_after
+    local s before after
     s="$(setup_pam_sandbox no-fp-preserve)"
     pam_write_initial_files "$s" none none
     pam_write_selection "$s" 'unix'
@@ -14032,8 +14090,12 @@ EOF
         "PAM-72: install rc 0"
     after="$(file_hex "$s/pam/common-auth")"
     assert_eq "$before" "$after" "PAM-72: common-auth bytes are unchanged"
-    sed_after="$(wc -l < "$s/sed.log")"
-    assert_eq "2" "$sed_after" "PAM-72: only the two sudo sed calls ran"
+    # Historical "two sudo sed calls" was strip+insert = one logical rewrite.
+    # The equivalent property is one atomic publish and zero live sudo seds.
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-72: one atomic publication of the proven sudo stack"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-72: no live sed -i touched sudo"
     assert_eq "0" "$(grep -cE '^-i -e [0-9]+(,[0-9]+)?d ' "$s/sed.log")" \
         "PAM-72: no common-* line-deletion sed call"
     assert_contains "No pam_fprintd line" "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
@@ -14187,7 +14249,7 @@ EOF
 # PAM-76: the sudo half has the same inline-comment false positive. Comment
 # lines mentioning fprintd/rust_fp must survive; only real module lines go.
 test_pam_76_sudo_inline_comment_survives() {
-    local s before sed_after after
+    local s before after
     s="$(setup_pam_sandbox sudo-inline-comment)"
     pam_write_initial_files "$s" none none
     cat > "$s/pam/sudo" << 'EOF'
@@ -14203,9 +14265,13 @@ EOF
         run_pam_install "$s" debian
     assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
         "PAM-76: install rc 0"
-    sed_after="$(wc -l < "$s/sed.log")"
-    assert_eq "2" "$sed_after" \
-        "PAM-76: sudo still uses exactly 2 sed calls (PAM-2)"
+    # Re-review #20 #5: the historical two sudo `sed -i` calls (strip+insert)
+    # are now ONE atomic publication of the fully proven bytes; the inline
+    # comment preservation assertions below are unchanged.
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-76: one atomic publication of the proven sudo stack"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-76: no live sed -i touched sudo"
     after="$(cat "$s/pam/sudo")"
     assert_contains "auth required pam_unix.so # pam_fprintd.so fallback" "$after" \
         "PAM-76: pam_unix rule with inline comment survived"
@@ -14359,7 +14425,7 @@ EOF
 # PAM-82 (P2/sudo): a continued fp module line in sudo is removed by the SAME
 # parser (both physical lines), with exactly two sed calls and no residue.
 test_pam_82_sudo_continuation_stripped() {
-    local s before sed_after after
+    local s before after
     s="$(setup_pam_sandbox sudo-continuation)"
     pam_write_initial_files "$s" none none
     cat > "$s/pam/sudo" << 'EOF'
@@ -14374,8 +14440,12 @@ EOF
         run_pam_install "$s" debian
     assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
         "PAM-82: install rc 0"
-    sed_after="$(wc -l < "$s/sed.log")"
-    assert_eq "2" "$sed_after" "PAM-82: exactly two sudo sed calls (PAM-2)"
+    # PAM-2's two sudo seds were one strip + one insert; the safety property is
+    # one publication of the fully proven stack, never a strip-only state.
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-82: one atomic publication of the proven sudo stack"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-82: no live sed -i touched sudo"
     after="$(cat "$s/pam/sudo")"
     assert_eq "0" "$(grep -cFx -- '   max-tries=1' "$s/pam/sudo")" \
         "PAM-82: orphan continuation argument line was removed too"
@@ -17595,6 +17665,302 @@ test_pam_138_late_saved_file_metadata_is_conflict() {
         "PAM-138: no false success claim on late metadata drift"
 }
 
+# ---------------------------------------------------------------------------
+# Re-review #20 finding #5 (P2): one-shot atomic sudo publish.
+# All fault stubs below match ONLY the same-directory publication stage
+# (`.cros-pam-publish.XXXXXX`), so unrelated `mv`/`cp` calls stay untouched.
+# ---------------------------------------------------------------------------
+pam_publish_stub_commit_fail() { # $1=sandbox: fail the final rename, not the write
+    cat > "$1/stub/mv" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "$_a" in
+        *.cros-pam-publish.*)
+            printf '%s\n' "$*" >> "${STUB_COMMIT_FAIL_LOG:-/dev/null}"
+            exit 97
+            ;;
+    esac
+done
+exec /bin/mv "$@"
+EOF
+    chmod +x "$1/stub/mv"
+}
+
+pam_publish_stub_write_fail() { # $1=sandbox: fail the temp-file write, no commit
+    cat > "$1/stub/cp" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "$_a" in
+        *.cros-pam-publish.*)
+            printf '%s\n' "$*" >> "${STUB_WRITE_FAIL_LOG:-/dev/null}"
+            exit 98
+            ;;
+    esac
+done
+exec /bin/cp "$@"
+EOF
+    chmod +x "$1/stub/cp"
+}
+
+pam_publish_stub_observer() { # $1=sandbox: sample the live sudo bytes at commit
+    cat > "$1/stub/mv" << 'EOF'
+#!/usr/bin/env bash
+_pub=0
+for _a in "$@"; do
+    case "$_a" in *.cros-pam-publish.*) _pub=1 ;; esac
+done
+if [ "$_pub" = "1" ] && [ -n "${STUB_OBSERVE_LOG:-}" ]; then
+    _dest="${@: -1}"
+    : > "$STUB_OBSERVE_LOG"
+    _i=0
+    while [ "$_i" -lt 32 ]; do
+        python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$_dest" \
+            >> "$STUB_OBSERVE_LOG" 2> /dev/null || :
+        _i=$((_i + 1))
+    done
+fi
+/bin/mv "$@" || exit $?
+if [ "$_pub" = "1" ] && [ -n "${STUB_OBSERVE_LOG:-}" ]; then
+    _dest="${@: -1}"
+    _i=0
+    while [ "$_i" -lt 32 ]; do
+        python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$_dest" \
+            >> "$STUB_OBSERVE_LOG" 2> /dev/null || :
+        _i=$((_i + 1))
+    done
+fi
+exit 0
+EOF
+    chmod +x "$1/stub/mv"
+}
+
+# PAM-139: a failed `mv -T -f` commit must leave pre-op bytes, clean its stage,
+# call the operation handler once and keep the uninstall snapshot.
+test_pam_139_publish_commit_failure_recovers() {
+    local s before log
+    s="$(setup_pam_sandbox publish-commit-fail)"
+    pam_write_initial_files "$s" other none
+    before="$(file_hex "$s/pam/sudo")"
+    : > "$s/commit-fail.log"
+    pam_publish_stub_commit_fail "$s"
+
+    STUB_COMMIT_FAIL_LOG="$s/commit-fail.log" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-139: commit failure makes install non-zero"
+    assert_eq "1" "$(wc -l < "$s/commit-fail.log")" \
+        "PAM-139: the atomic rename was actually attempted"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "PAM-139: sudo restored byte-for-byte after the failed commit"
+    assert_eq "0" "$(find "$s/pam" -maxdepth 1 -name '.cros-pam-publish.*' | wc -l)" \
+        "PAM-139: no publication stage was left behind"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-139: no live sed fallback was used to recover"
+    assert_eq "1" "$(pam_record_count "$s")" \
+        "PAM-139: the first-wins sudo record is retained for uninstall"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Could not commit the atomic PAM publication" "$log" \
+        "PAM-139: commit failure is named explicitly"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-139: recovery went through the operation handler"
+}
+
+# PAM-140: a failed temp write must never reach the rename; same recovery.
+test_pam_140_publish_temp_write_failure_recovers() {
+    local s before log
+    s="$(setup_pam_sandbox publish-write-fail)"
+    pam_write_initial_files "$s" other none
+    before="$(file_hex "$s/pam/sudo")"
+    : > "$s/write-fail.log"
+    pam_publish_stub_write_fail "$s"
+
+    STUB_WRITE_FAIL_LOG="$s/write-fail.log" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-140: temp write failure makes install non-zero"
+    assert_eq "1" "$(wc -l < "$s/write-fail.log")" \
+        "PAM-140: the temp write was actually attempted"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-140: no live sed mutation happened"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "PAM-140: sudo still has its pre-op bytes"
+    assert_eq "0" "$(find "$s/pam" -maxdepth 1 -name '.cros-pam-publish.*' | wc -l)" \
+        "PAM-140: no publication stage was left behind"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "no commit attempted" "$log" \
+        "PAM-140: the write failure stopped before commit"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-140: recovery went through the operation handler"
+}
+
+# PAM-141: a concurrent reader sampling sudo at the commit instant may see only
+# the pre-op stack or the FULLY PROVEN planned stack. A restored two-sed path
+# has no atomic publish at all, so the observer log stays empty and this fails.
+test_pam_141_concurrent_reader_sees_only_proven_states() {
+    local s before final distinct log
+    s="$(setup_pam_sandbox publish-observer)"
+    pam_write_initial_files "$s" other none
+    before="$(file_hex "$s/pam/sudo")"
+    pam_publish_stub_observer "$s"
+
+    STUB_OBSERVE_LOG="$s/observe.log" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-141: install succeeded with the observation stub"
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-141: exactly one atomic publication was observed"
+    [ -s "$s/observe.log" ] && ok || fail "PAM-141: commit-time reader sampled the live file"
+    distinct="$(sort -u "$s/observe.log" 2> /dev/null | wc -l)"
+    assert_eq "2" "$distinct" \
+        "PAM-141: reader saw exactly two byte states (pre-op and proven plan)"
+    assert_eq "32" "$(grep -cFx -- "$before" "$s/observe.log" || true)" \
+        "PAM-141: all pre-commit reads were pre-op bytes"
+    final="$(file_hex "$s/pam/sudo")"
+    assert_neq "$before" "$final" \
+        "PAM-141: the published stack really differs from pre-op"
+    assert_eq "32" "$(grep -cFx -- "$final" "$s/observe.log" || true)" \
+        "PAM-141: every post-commit read was the fully proven plan"
+    assert_eq "1" "$(grep -cF -- "$s/pam/sudo"$'\t' "$s/publish.log" 2> /dev/null || true)" \
+        "PAM-141: the single atomic publish was the sudo file, not a common file"
+}
+
+# PAM-142: commit-before version drift (bytes changed after the plan was proved)
+# must cause ZERO product writes, a conflict classification, and no overwrite
+# of the concurrent editor's bytes.
+test_pam_142_commit_before_drift_zero_writes() {
+    local s before after log
+    s="$(setup_pam_sandbox publish-drift)"
+    pam_write_initial_files "$s" other none
+    before="$(file_hex "$s/pam/sudo")"
+    printf '%s\n' '#!/usr/bin/env bash' \
+        '[ -f "${STUB_DRIFT_ARMED:-}" ] || exit 0' \
+        'rm -f -- "$STUB_DRIFT_ARMED"' \
+        "printf '%s\\n' 'auth required pam_deny.so # external concurrent edit' >> \"\$1\"" \
+        'exit 0' > "$s/drift-hook.sh"
+    chmod +x "$s/drift-hook.sh"
+    : > "$s/drift.armed"
+
+    CROS_ENABLEMENT_PAM_PUBLISH_HOOK="$s/drift-hook.sh" STUB_DRIFT_ARMED="$s/drift.armed" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-142: drift after proof fails closed"
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-142: publish was attempted before the drift gate rejected it"
+    assert_eq "0" "$(find "$s/pam" -maxdepth 1 -name '.cros-pam-publish.*' | wc -l)" \
+        "PAM-142: drift gate created no temp file and no commit"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-142: no sed mutation at all"
+    after="$(file_hex "$s/pam/sudo")"
+    assert_neq "$before" "$after" \
+        "PAM-142: the concurrent editor's bytes remain (not overwritten by a stale plan)"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-142: txn kept for manual recovery on conflict"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "changed since its plan was proven" "$log" \
+        "PAM-142: drift gate reason is explicit"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-142: handler classified the live bytes as external drift"
+}
+
+# PAM-143: Debian/Fedora/SUSE/Arch all route a publish failure through the SAME
+# handler; none may return without restoring this invocation's pre-op bytes.
+test_pam_143_four_distro_publish_recovery_is_consistent() {
+    local distro s before log
+    for distro in debian fedora suse arch; do
+        s="$(setup_pam_sandbox "publish-distro-$distro")"
+        if [ "$distro" = debian ]; then
+            pam_write_initial_files "$s" other none
+        else
+            # Non-Debian anchor is `auth include system-auth`; a Debian-style
+            # `@include common-auth` fixture would fail the plan before publish
+            # and would NOT exercise this distro's publication path at all.
+            printf '%s\n' '# sudo PAM - Fedora/SUSE/Arch style' \
+                'auth sufficient pam_fprintd.so' \
+                'auth include system-auth' \
+                'auth required pam_env.so' > "$s/pam/sudo"
+        fi
+        before="$(file_hex "$s/pam/sudo")"
+        pam_publish_stub_commit_fail "$s"
+
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" "$distro"
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "PAM-143/$distro: publish failure returns non-zero"
+        assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+            "PAM-143/$distro: sudo restored to this invocation's pre-op bytes"
+        assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+            "PAM-143/$distro: no live sudo sed recovery"
+        assert_eq "0" "$(find "$s/pam" -maxdepth 1 -name '.cros-pam-publish.*' | wc -l)" \
+            "PAM-143/$distro: no stage left behind"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "PAM operation rollback complete" "$log" \
+            "PAM-143/$distro: the committed handler restored the state"
+    done
+}
+
+# PAM-144: on a minimal host without ACL/xattr tools the publication keeps the
+# exact bytes, mode and owner and only WARNS; it must not fail closed.
+test_pam_144_publish_metadata_without_acl_tools() {
+    local s before mode owner log
+    s="$(setup_pam_sandbox publish-no-acl)"
+    pam_write_initial_files "$s" other none
+    sudo chown 1000:1000 -- "$s/pam/sudo"
+    sudo chmod 0640 -- "$s/pam/sudo"
+    before="$(file_hex "$s/pam/sudo")"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian 0 0 0 0 0 1
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-144: missing ACL tools do not block publication"
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-144: exactly one publication happened"
+    mode="$(stat -c '%a' "$s/pam/sudo" 2> /dev/null || echo MISSING)"
+    owner="$(stat -c '%u:%g' "$s/pam/sudo" 2> /dev/null || echo MISSING)"
+    assert_eq "640" "$mode" "PAM-144: original mode preserved by the atomic replace"
+    assert_eq "1000:1000" "$owner" "PAM-144: original owner preserved by the atomic replace"
+    assert_neq "$before" "$(file_hex "$s/pam/sudo")" \
+        "PAM-144: the proven bytes really were published"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "optional metadata tools unavailable (ACL" "$log" \
+        "PAM-144: the ACL fallback is logged with the missing tool named"
+    assert_contains "mode/owner are preserved, continuing" "$log" \
+        "PAM-144: the fallback explicitly continues with strict mode/owner"
+}
+
+# PAM-145: corrupting the PLAN-stage non-in-place sed (the same fault PAM-79
+# injects into the live strip) must fail closed before any publication.
+test_pam_145_corrupt_plan_stage_fails_closed() {
+    local s before log
+    s="$(setup_pam_sandbox publish-plan-corrupt)"
+    cat > "$s/pam/sudo" << 'EOF'
+auth sufficient pam_fprintd.so
+auth required pam_unix.so nullok
+@include common-auth
+EOF
+    before="$(file_hex "$s/pam/sudo")"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian 0 0 0 1 0 0 1
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-145: a corrupted sudo plan fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "PAM-145: sudo bytes unchanged (zero mutations)"
+    assert_eq "0" "$(wc -l < "$s/publish.log")" \
+        "PAM-145: no publication of a corrupted plan"
+    assert_eq "0" "$(grep -cF -- "$s/pam/sudo" "$s/sed.log")" \
+        "PAM-145: no live sudo sed"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    # The corruption is caught by the pre-mutation global proof (Stage 2),
+    # before a txn or any write exists: that is a STRONGER fail-closed path than
+    # the handler and must not be weakened into a false "handler ran" claim.
+    assert_contains "not provably safe for all affected PAM services" "$log" \
+        "PAM-145: the global proof rejected the corrupted plan before mutation"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -17620,6 +17986,13 @@ test_pam_135_raw_debconf_reorder_is_conflict
 test_pam_136_seen_flag_drift_during_handler_tool_is_conflict
 test_pam_137_saved_comment_during_handler_tool_is_conflict
 test_pam_138_late_saved_file_metadata_is_conflict
+test_pam_139_publish_commit_failure_recovers
+test_pam_140_publish_temp_write_failure_recovers
+test_pam_141_concurrent_reader_sees_only_proven_states
+test_pam_142_commit_before_drift_zero_writes
+test_pam_143_four_distro_publish_recovery_is_consistent
+test_pam_144_publish_metadata_without_acl_tools
+test_pam_145_corrupt_plan_stage_fails_closed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

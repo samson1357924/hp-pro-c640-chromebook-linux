@@ -2917,7 +2917,7 @@ _pam_consume_snapshot() {
 _pam_restore_common_state_from_snapshot() {
     local force="${1:-0}"
     local fields base path present type mode owner link sha stage probe live
-    local live_norm snap_norm rc=0 entries_rc=0
+    local live_norm snap_norm restore_version rc=0 entries_rc=0
     fields="$(_pam_common_snapshot_fields)" || {
         log_error "Could not read $_PAM_COMMON_SNAPSHOT_DIR/state for the final common/sudo restore."
         return 1
@@ -2977,15 +2977,20 @@ _pam_restore_common_state_from_snapshot() {
                         continue
                     fi
                 fi
-                stage="${path}.cros-common-restore.$$"
-                sudo rm -f -- "$stage" 2> /dev/null
-                if ! sudo install -m 600 -- "$_PAM_COMMON_SNAPSHOT_DIR/files/$base" "$stage" \
-                    || ! sudo chown "$owner" -- "$stage" \
-                    || ! sudo chmod "$mode" -- "$stage" \
-                    || ! sudo cmp -s -- "$_PAM_COMMON_SNAPSHOT_DIR/files/$base" "$stage" \
-                    || ! sudo mv -T -f -- "$stage" "$path"; then
+                # re-review #20 finding #5: restore uses the SAME one-shot
+                # publisher as the sudo plan, fed by the txn snapshot bytes.
+                # The version is captured from the live file at restore time
+                # (after classification) because a prior atomic publish has
+                # already changed its dev:ino; the publisher still re-checks
+                # it immediately before commit and fails closed on drift.
+                restore_version="$(_pam_publish_version "$path")" || {
+                    rc=1
+                    continue
+                }
+                if ! _pam_atomic_publish_proven_bytes \
+                    "$_PAM_COMMON_SNAPSHOT_DIR/files/$base" "$path" "$restore_version" \
+                    "${path}.cros-common-restore.XXXXXX" "$mode:$owner"; then
                     log_error "Could not atomically restore PAM file $path from the common-state snapshot."
-                    sudo rm -f -- "$stage" 2> /dev/null
                     rc=1
                 fi
                 ;;
@@ -3226,6 +3231,147 @@ _pam_txn_sha() {
 # stat invocation, and a transaction snapshot must never itself create a drift.
 _pam_txn_devino() {
     sudo python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print("%d:%d" % (st.st_dev, st.st_ino))' "$1"
+}
+
+# --- one-shot atomic publication of proven PAM bytes (re-review #20 #5) ------
+# The version record binds EVERY property a publish may not silently change:
+# exact bytes (sha256), dev:ino, mode, uid:gid and link target. A symlink (or
+# any non-regular file) is refused: an atomic replace must never follow a link
+# swapped in after the plan was proved.
+#
+# STUB_PAM_PUBLISH_LOG is a test-only OBSERVATION seam that counts publication
+# operations. Historical mocks counted two in-place `sed -i` calls; the safety
+# property is "one proven publication", not the historical tool invocation.
+# CROS_ENABLEMENT_PAM_PUBLISH_HOOK is a test-only, deterministic drift probe
+# that runs BEFORE the re-read; production never sets either variable.
+_pam_publish_version() { # $1=file -> TAB record: dev:ino mode owner link sha
+    local path="$1" probe="" present="" type="" mode="" owner="" link="" sha="" devino=""
+    probe="$(_pam_probe_common_target "$path")" || return 1
+    IFS=$'\t' read -r present type mode owner link sha <<< "$probe"
+    case "$type" in
+        file) ;;
+        *)
+            log_error "Refusing to publish $path: expected a regular file, got '$type' (symlink/special files fail closed)."
+            return 1
+            ;;
+    esac
+    devino="$(_pam_txn_devino "$path")" || return 1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$devino" "$mode" "$owner" "$link" "$sha"
+}
+
+_pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp template] [$5=mode:owner]
+    local src="$1" file="$2" want="$3" template="${4:-}" target_meta="${5:-}" live="" probe="" sha="" dir="" stage=""
+    local mode="" owner="" missing="" label="" rc=0 acl_tools=1 label_tools=1
+    local post_mode="" post_owner="" post_link="" post_sha=""
+    if [ -z "$src" ] || [ -z "$file" ] || [ -z "$want" ] || ! _pam_fs_probe f "$src"; then
+        log_error "PAM atomic publish: missing proven bytes or version record for $file."
+        return 1
+    fi
+    if [ -n "${STUB_PAM_PUBLISH_LOG:-}" ] \
+        && ! printf '%s\t%s\n' "$file" "$src" >> "$STUB_PAM_PUBLISH_LOG"; then
+        log_warn "PAM atomic publish: could not record the publication observation for $file."
+    fi
+    if [ -n "${CROS_ENABLEMENT_PAM_PUBLISH_HOOK:-}" ] \
+        && [ -f "$CROS_ENABLEMENT_PAM_PUBLISH_HOOK" ] \
+        && ! sudo bash "$CROS_ENABLEMENT_PAM_PUBLISH_HOOK" "$file"; then
+        log_error "PAM atomic publish: the pre-commit drift probe failed for $file."
+        return 1
+    fi
+    # Re-read AND re-stat immediately before commit. Drift => ZERO writes; a
+    # concurrent editor's bytes are never overwritten by a stale proven plan.
+    live="$(_pam_publish_version "$file")" || {
+        log_error "Could not re-stat $file before the atomic publish; refusing to write."
+        return 1
+    }
+    if [ "$live" != "$want" ]; then
+        log_error "$file changed since its plan was proven (bytes/dev:ino/mode/owner/link target); refusing to publish, no write attempted."
+        return 1
+    fi
+    # The proven bytes may live in a root-only txn/snapshot buffer (PAM-19/49).
+    sha="$(sudo sha256sum -- "$src" | awk '{print $1}')" || {
+        log_error "Could not checksum the proven PAM bytes for $file."
+        return 1
+    }
+    IFS=$'\t' read -r _ mode owner _ _ <<< "$want"
+    # Restore overrides the LIVE metadata with the transaction snapshot's
+    # mode/owner; the version record itself still describes the live pre-state
+    # used for the drift gate (a tool may have rewritten mode 0600 -> 0644).
+    if [ -n "$target_meta" ]; then
+        IFS=: read -r mode owner <<< "$target_meta"
+    fi
+    dir="${file%/*}"
+    [ "$dir" = "$file" ] && dir="."
+    [ -n "$template" ] || template="${dir%/}/.cros-pam-publish.XXXXXX"
+    # Same directory => rename is atomic on the same filesystem. This staging
+    # file is the ONLY mutation point: a reader sees old or fully proven bytes,
+    # never the unproven strip-only intermediate. Restore passes its historical
+    # `.cros-common-restore.*` template so existing fault-injection seams keep
+    # targeting the same operation.
+    stage="$(sudo mktemp "$template")" || {
+        log_error "Could not create a same-directory publication stage for $file."
+        return 1
+    }
+    if ! sudo cp -- "$src" "$stage" || ! sudo cmp -s -- "$src" "$stage"; then
+        log_error "Could not write the proven bytes to the publication stage for $file; no commit attempted."
+        rc=1
+    fi
+    # ACL / MAC label are best effort: a minimal host (or CI container) without
+    # the tools keeps the mode/owner-preserving publication and only warns.
+    # They are applied BEFORE chmod/chown because setfacl also rewrites the
+    # permission bits from the source; the snapshot's mode/owner stay final.
+    if [ "$rc" -eq 0 ]; then
+        command -v getfacl > /dev/null 2>&1 && command -v setfacl > /dev/null 2>&1 || acl_tools=0
+        command -v getfattr > /dev/null 2>&1 && command -v setfattr > /dev/null 2>&1 || label_tools=0
+        if [ "$acl_tools" -eq 0 ] || [ "$label_tools" -eq 0 ]; then
+            [ "$acl_tools" -eq 0 ] && missing="ACL"
+            if [ "$label_tools" -eq 0 ]; then
+                [ -z "$missing" ] && missing="SELinux label" || missing="$missing, SELinux label"
+            fi
+            log_warn "PAM atomic publish: optional metadata tools unavailable ($missing) for $file; mode/owner are preserved, continuing."
+        else
+            if ! sudo getfacl -p -- "$file" 2> /dev/null \
+                | sudo setfacl --set-file=- -- "$stage" 2> /dev/null; then
+                log_warn "PAM atomic publish: could not copy the ACL of $file; continuing (best effort)."
+            fi
+            label="$(sudo getfattr -n security.selinux --only-values -- "$file" 2> /dev/null)" || label=""
+            if [ -n "$label" ] && ! sudo setfattr -n security.selinux -v "$label" -- "$stage" 2> /dev/null; then
+                log_warn "PAM atomic publish: could not copy the SELinux label of $file; continuing (best effort)."
+            fi
+        fi
+    fi
+    if [ "$rc" -eq 0 ] && ! sudo chmod "$mode" -- "$stage"; then
+        log_error "Could not set mode $mode on the publication stage for $file."
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ] && ! sudo chown "$owner" -- "$stage"; then
+        log_error "Could not set owner $owner on the publication stage for $file."
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ] && ! sudo mv -T -f -- "$stage" "$file"; then
+        log_error "Could not commit the atomic PAM publication to $file."
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        stage=""
+        if ! sudo cmp -s -- "$src" "$file"; then
+            log_error "PAM atomic publish: read-back of $file differs from the proven bytes ($sha)."
+            rc=1
+        else
+            probe="$(_pam_publish_version "$file")" || rc=1
+            if [ "$rc" -eq 0 ]; then
+                IFS=$'\t' read -r _ post_mode post_owner post_link post_sha <<< "$probe"
+                if [ "$post_mode" != "$mode" ] || [ "$post_owner" != "$owner" ] \
+                    || [ "$post_link" != "-" ] || [ "$post_sha" != "$sha" ]; then
+                    log_error "PAM atomic publish: post-commit metadata/read-back of $file disagrees with the proven version."
+                    rc=1
+                fi
+            fi
+        fi
+    fi
+    if [ -n "$stage" ]; then
+        sudo rm -f -- "$stage" 2> /dev/null || log_warn "Could not clean the PAM publication stage $stage."
+    fi
+    return "$rc"
 }
 
 # V2 records are compared by IDENTITY, not by physical line number: planning
@@ -5106,7 +5252,7 @@ _pam_sudo_plan_and_verify() {
     local original="" stripped="" planned="" records="" live_records="" planned_records=""
     local work="" pre_manifest="" post_manifest="" live_manifest="" local_pre=""
     local rc=0 count=0 has_fp=0 needs_mutation=1 kind start count_sed
-    local preplanned=0
+    local preplanned=0 plan_version="" version_sha="" captured_sha=""
     local -a sed_args=() sed_expr=()
 
     if [ ! -f "$file" ]; then
@@ -5270,6 +5416,30 @@ _pam_sudo_plan_and_verify() {
         fi
     fi
 
+    # Bind the plan to the EXACT live bytes/metadata we just proved. The
+    # publisher re-reads this version immediately before its single commit:
+    # any byte, dev:ino, mode, owner or link-target drift then means ZERO
+    # writes and a hand-off to the operation rollback handler.
+    plan_version="$(_pam_publish_version "$file")" || {
+        log_error "Could not capture the live sudo version for the atomic publish of $file; refusing to modify it."
+        rm -rf -- "$work"
+        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+        return 1
+    }
+    version_sha="$(sha256sum -- "$original" | awk '{print $1}')" || {
+        log_error "Could not checksum the sudo plan source for $file; refusing to modify it."
+        rm -rf -- "$work"
+        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+        return 1
+    }
+    IFS=$'\t' read -r _ _ _ _ captured_sha <<< "$plan_version"
+    if [ "$version_sha" != "$captured_sha" ]; then
+        log_error "$file changed between the sudo snapshot and the atomic-publish version capture; refusing to publish a stale plan."
+        rm -rf -- "$work"
+        rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+        return 1
+    fi
+
     # The preplanned path re-proves the SAME pre-mutation manifests; the local
     # path still builds them here.  No common-* file is consulted in either.
     # The local path must also PARSE the planned bytes into records: the
@@ -5311,8 +5481,10 @@ _pam_sudo_plan_and_verify() {
         return 1
     fi
 
-    # Only now may we mutate the live file. Preserve the two-sed budget:
-    # one (possibly no-op) strip + one insert; a canonical-only file gets zero.
+    # Only now may we publish. re-review #20 finding #5: the FULLY PROVEN
+    # planned bytes are committed with ONE same-directory atomic replace; no
+    # unproven strip-only intermediate is ever visible to a concurrent sudo.
+    # A canonical-only file needs_mutation=0 and performs ZERO publications.
     if [ "$needs_mutation" -eq 1 ]; then
         backup_file_manifest_aware "$file" "fingerprint" || {
             log_error "Could not track $file for rollback; refusing to modify it."
@@ -5321,42 +5493,22 @@ _pam_sudo_plan_and_verify() {
             return 1
         }
         # A non-Debian caller plans locally; publish that proven plan into the
-        # txn BEFORE the first live sed (the Debian plan was staged at begin).
+        # txn BEFORE touching the live file (the Debian plan was staged at begin).
         if [ "$preplanned" -eq 0 ] && ! _pam_txn_set_planned sudo "$planned"; then
             log_error "Could not record the proven sudo plan in the operation transaction; refusing to modify $file."
             rm -rf -- "$work"
             rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
             return 1
         fi
-        if [ "${#sed_args[@]}" -gt 1 ]; then
-            if ! sudo sed "${sed_args[@]}" "$file"; then
-                log_error "Could not strip stale fingerprint rules from $file; the operation rollback handler will restore this invocation's pre-mutation state."
-                rm -rf -- "$work"
-                rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-                return 1
-            fi
-        else
-            sudo sed -i -e '/^$/!b' "$file" || {
-                log_error "Could not run the no-op sudo strip sed on $file."
-                rm -rf -- "$work"
-                rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-                return 1
-            }
+        if ! _pam_atomic_publish_proven_bytes "$planned" "$file" "$plan_version"; then
+            log_error "Could not publish the proven sudo plan to $file; the operation rollback handler will restore this invocation's pre-mutation state."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
         fi
-        # The two-sed path deliberately has an intermediate state (finding #5
-        # fixes it later): record OUR intermediate bytes so the rollback drift
-        # test can distinguish them from an external editor.
-        _pam_txn_observe sudo "$file" || log_warn "Could not record the post-strip sudo bytes in the operation transaction."
-        if [ "$count" -ne 1 ] || [ "$has_fp" -ne 0 ]; then
-            sudo sed -i "0,/$anchor/s//$canonical\n&/" "$file" || {
-                log_error "Could not insert the canonical sudo rule into $file; the operation rollback handler will restore this invocation's pre-mutation state."
-                _pam_txn_observe sudo "$file" || :
-                rm -rf -- "$work"
-                rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-                return 1
-            }
-        fi
-        _pam_txn_observe sudo "$file" || log_warn "Could not record the final sudo bytes in the operation transaction."
+        # Observation for the txn's three-state drift classifier only. This is
+        # NEVER a recovery write (no inode-bound _pam_restore_bytes here).
+        _pam_txn_observe sudo "$file" || log_warn "Could not record the published sudo bytes in the operation transaction."
     fi
     # Live bytes must be byte-identical to the proven plan (T2).
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
@@ -5396,6 +5548,20 @@ _pam_sudo_plan_and_verify() {
     rm -rf -- "$work"
     rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
     log_success "sudo fingerprint PAM configured; strip+insert transformation proven safe and verified byte-exact."
+    return 0
+}
+
+# Thin wrapper for ALL four mutation-capable distros: plan+prove+atomic publish,
+# and on ANY failure route through the single committed operation rollback
+# handler. No caller may return without first invoking the handler. NixOS and
+# the unimplemented default never reach this wrapper (no mutation at all).
+_pam_configure_sudo_checked() { # $1=anchor regex $2=label $3=reason
+    local anchor="$1" label="$2" reason="${3:-sudo plan/publish failure}" rc=0
+    _pam_sudo_plan_and_verify "$anchor" "$label" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        _pam_rollback_operation_txn "$reason" || rc=1
+        return "$rc"
+    fi
     return 0
 }
 
@@ -5539,15 +5705,11 @@ _configure_pam_fingerprint_body() {
                 log_warn "PAM profile convergence returned rc $converge_rc; NOT verified: authentication control flow unverified / stale jump counts are not assumed safe. Install only continues if the explicit postcondition re-proves every jump endpoint; snapshot halves stay for uninstall."
             fi
 
-            # Finding #1 / PAM-96: one strip+insert preflight for sudo, before
-            # any live sed. Anchor loss and provably unsafe stack changes now
-            # fail closed instead of warning while claiming success.
-            if ! _pam_sudo_plan_and_verify '^@include common-auth$' '@include common-auth'; then
-                # A failed sudo verify may already have mutated the live file
-                # (including the historical two-sed intermediate state). The
-                # per-invocation txn is the authority; the first-wins snapshot
-                # stays untouched for uninstall.
-                _pam_rollback_operation_txn "sudo plan/publish failure"
+            # Finding #1 / PAM-96 and #5: one strip+insert preflight for sudo,
+            # then ONE atomic publication of the fully proven bytes. The wrapper
+            # routes every failure to the operation handler; the first-wins
+            # uninstall snapshot stays untouched.
+            if ! _pam_configure_sudo_checked '^@include common-auth$' '@include common-auth'; then
                 _pam_graph_work_release
                 return 1
             fi
@@ -5580,10 +5742,7 @@ _configure_pam_fingerprint_body() {
                 sudo authselect disable-feature with-fingerprint 2> /dev/null || true
                 sudo authselect apply-changes 2> /dev/null || true
             fi
-            if ! _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth'; then
-                _pam_rollback_operation_txn "sudo plan/publish failure"
-                return 1
-            fi
+            _pam_configure_sudo_checked '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return 1
             _pam_txn_release
             ;;
         suse)
@@ -5595,10 +5754,7 @@ _configure_pam_fingerprint_body() {
                 log_info "Removing fprintd from common-auth/system-auth to avoid GDM claim race..."
                 sudo pam-config -d --fprintd 2> /dev/null || true
             fi
-            if ! _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth'; then
-                _pam_rollback_operation_txn "sudo plan/publish failure"
-                return 1
-            fi
+            _pam_configure_sudo_checked '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return 1
             _pam_txn_release
             ;;
         arch)
@@ -5607,10 +5763,7 @@ _configure_pam_fingerprint_body() {
             # includes system-auth and would race the dedicated
             # gdm-fingerprint PAM worker for the single fprintd device Claim
             # on unlock (GNOME/gdm#1071). Enable fingerprint for sudo only.
-            if ! _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth'; then
-                _pam_rollback_operation_txn "sudo plan/publish failure"
-                return 1
-            fi
+            _pam_configure_sudo_checked '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return 1
             _pam_txn_release
             ;;
         nixos)
