@@ -782,9 +782,11 @@ finally:
 }
 
 # --- Per-cycle handoff identity (finding #2) -------------------------------
-# A token is <epoch>-<pid>-<random_hex>.  grep -E is used because this hook is
-# /bin/sh; the daemon has its own matching bash regex.
-_CYCLE_TOKEN_RE='^[0-9]+-[0-9]+-[0-9a-f]{6,12}$'
+# A token is <epoch>-<pid>-<random_hex>.  Bounded digit counts are part of the
+# framing contract for the untrusted pointer; the same shape is enforced by the
+# fd reader below and by the root marker check.  grep -E is used because this
+# hook is /bin/sh; the daemon has its own matching bash regex.
+_CYCLE_TOKEN_RE='^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$'
 
 _new_cycle_token() {
     _te="$(date +%s 2> /dev/null || echo '')"
@@ -804,19 +806,231 @@ _new_cycle_token() {
     printf '%s-%s-%s\n' "$_te" "$$" "$_tr"
 }
 
-# Read the CURRENT cycle's token from the user-readable pointer.  A missing,
-# malformed, multi-line or non-regular pointer is a legacy/no-owner signal:
-# the caller falls back to the fixed handoff names.  The pointer itself is
-# never deleted by invalidation; it is overwritten only after the new pair is
-# completely published.
+# The single canonical reason for every pointer-reader failure.  Existing WARN
+# strings are unchanged; this one is added so callers cannot silently downgrade
+# a present-invalid pointer to the legacy fixed names.
+_pointer_read_fail() {
+    log_warn "generation pointer read failed (fail-closed): $1/$2${3:+ ($3)}"
+}
+
+# Three-state reader for the user-writable generation pointer.  Sets
+# POINTER_STATUS to ABSENT (the directory or entry genuinely does not exist),
+# OK (strictly validated token in POINTER_TOKEN) or FAIL.  FAIL returns nonzero
+# and MUST stop the operation before any handoff mutation; it never selects the
+# fixed legacy names.  The python helper's one-line record is captured by the
+# shell here and never reaches hook stdout.  The helper is the sole verdict
+# source: pathname prechecks are not atomic with open and are deliberately not
+# used, exactly as in the Stage 3 suspend verifier.
 _read_pointer_token() {
-    _rp="$1"
-    [ -f "$_rp" ] && [ ! -L "$_rp" ] || return 1
-    _rp_tok="$(cat "$_rp" 2> /dev/null || echo '')"
-    _rp_tok="${_rp_tok%$_NL}"
-    case "$_rp_tok" in *"$_NL"*) return 1 ;; esac
-    printf '%s\n' "$_rp_tok" | grep -Eq "$_CYCLE_TOKEN_RE" || return 1
-    printf '%s\n' "$_rp_tok"
+    _pr_dir="$1"
+    _pr_name="$2"
+    POINTER_STATUS="FAIL"
+    POINTER_TOKEN=""
+    if ! command -v python3 > /dev/null 2>&1; then
+        _pointer_read_fail "$_pr_dir" "$_pr_name" "python3 unavailable"
+        return 1
+    fi
+    _pr_test_mode="${C640_KBD_TEST_MODE:-}"
+    if [ "$_pr_test_mode" != 1 ] \
+        && { [ -n "${C640_KBD_POINTER_READ_TEST_FAILPOINT:-}" ] \
+            || [ -n "${C640_KBD_POINTER_READ_TEST_COUNT_FILE:-}" ] \
+            || [ -n "${C640_KBD_POINTER_READ_TEST_CLOEXEC_FILE:-}" ]; }; then
+        log_warn "pointer reader test hooks ignored (C640_KBD_TEST_MODE is not 1)"
+    fi
+    if ! _prout="$(python3 -c '
+import os
+import re
+import stat
+import sys
+
+dirpath, name, test_mode = sys.argv[1:4]
+# Every pointer-reader test knob has a distinct prefix and is inert unless the
+# shell passes an explicit C640_KBD_TEST_MODE=1.  An inherited env value alone
+# cannot change the verdict or write a marker.
+failpoint = os.environ.get("C640_KBD_POINTER_READ_TEST_FAILPOINT", "") if test_mode == "1" else ""
+count_file = os.environ.get("C640_KBD_POINTER_READ_TEST_COUNT_FILE", "") if test_mode == "1" else ""
+cloexec_file = os.environ.get("C640_KBD_POINTER_READ_TEST_CLOEXEC_FILE", "") if test_mode == "1" else ""
+CAP = 64
+TOKEN_RE = re.compile(rb"^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$")
+dfd = sfd = None
+read_bytes = 0
+cloexec_flags = []
+
+
+def one_line(text):
+    return str(text).replace("\r", "-").replace("\n", "-").replace(" ", "-")
+
+
+def emit(record):
+    sys.stdout.write(record + "\n")
+    sys.exit(0 if record == "ABSENT" or record.startswith("OK ") else 1)
+
+
+def fail(detail):
+    emit("FAIL " + one_line(detail))
+
+
+def record_count():
+    if not count_file:
+        return
+    try:
+        with open(count_file, "w") as handle:
+            handle.write("%d\n" % read_bytes)
+    except OSError:
+        pass
+
+
+def write_cloexec_ok():
+    if not cloexec_file:
+        return
+    with open(cloexec_file, "w") as handle:
+        handle.write("cloexec-ok\n")
+
+
+real_read = os.read
+
+
+def traced_read(fd, size):
+    global read_bytes
+    chunk = real_read(fd, size)
+    if failpoint == "infinite-read" and not chunk:
+        # EOF is never signalled: a read-to-EOF reader would spin here.  The
+        # fixed 64-byte cap must stop the loop regardless.
+        chunk = b"X" * size
+    read_bytes += len(chunk)
+    record_count()
+    return chunk
+
+
+if failpoint == "infinite-read":
+    os.read = traced_read
+
+real_open = os.open
+
+
+def traced_open(path, flags, *args, **kwargs):
+    fd = real_open(path, flags, *args, **kwargs)
+    if failpoint == "cloexec-check":
+        cloexec_flags.append(bool(flags & os.O_CLOEXEC))
+    return fd
+
+
+if failpoint == "cloexec-check":
+    os.open = traced_open
+
+real_fstat = os.fstat
+
+
+def traced_fstat(fd):
+    st = real_fstat(fd)
+    if failpoint == "forced-nonregular" and fd == sfd:
+        # Valid-looking bytes on a NON-regular entry type: only the fstat /
+        # S_ISREG gate may reject this.  Without that gate the token parses.
+        st = os.stat_result((stat.S_IFIFO | (st.st_mode & 0o7777),) + tuple(st)[1:])
+    return st
+
+
+if failpoint == "forced-nonregular":
+    os.fstat = traced_fstat
+
+try:
+    try:
+        dfd = os.open(
+            dirpath, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except FileNotFoundError:
+        emit("ABSENT")
+    if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+        fail("dir-not-directory")
+    # Test-only precheck -> open swaps.  The old shell -f/-L precheck would
+    # already have passed at this boundary.  O_NOFOLLOW/O_NONBLOCK and the
+    # fstat type gate, not a pathname check, must decide the verdict.
+    if failpoint in ("preopen-swap-fifo", "preopen-swap-symlink", "preopen-swap-dir"):
+        os.unlink(name, dir_fd=dfd)
+        if failpoint == "preopen-swap-fifo":
+            os.mkfifo(name, 0o600, dir_fd=dfd)
+        elif failpoint == "preopen-swap-dir":
+            os.mkdir(name, 0o700, dir_fd=dfd)
+        else:
+            linkname = ".c640-kbd-pointer-link.%d.%s" % (os.getpid(), os.urandom(6).hex())
+            os.link(name, linkname, src_dir_fd=dfd, dst_dir_fd=dfd)
+            os.unlink(name, dir_fd=dfd)
+            os.symlink(linkname, name, dir_fd=dfd)
+    try:
+        sfd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=dfd,
+        )
+    except FileNotFoundError:
+        emit("ABSENT")
+    sst = os.fstat(sfd)
+    if failpoint == "cloexec-check":
+        # PEP 446 makes fds non-inheritable even without O_CLOEXEC, so verify
+        # the flags at the syscall boundary plus the actual inheritable state.
+        if len(cloexec_flags) != 2 or not all(cloexec_flags) \
+            or os.get_inheritable(dfd) or os.get_inheritable(sfd):
+            fail("cloexec-missing")
+        write_cloexec_ok()
+    if not stat.S_ISREG(sst.st_mode):
+        fail("not-regular")
+    data = bytearray()
+    while len(data) < CAP:
+        chunk = os.read(sfd, CAP - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if len(data) >= CAP:
+        fail("oversize")
+    data = bytes(data)
+    if data.count(b"\n") != 1 or not data.endswith(b"\n"):
+        fail("bad-framing")
+    body = data[:-1]
+    if not TOKEN_RE.fullmatch(body):
+        fail("bad-token")
+    emit("OK " + body.decode("ascii"))
+except SystemExit:
+    raise
+except Exception as exc:
+    fail("IO " + one_line(exc))
+finally:
+    if sfd is not None:
+        os.close(sfd)
+    if dfd is not None:
+        os.close(dfd)
+' "$_pr_dir" "$_pr_name" "$_pr_test_mode")"; then
+        _detail="${_prout#FAIL }"
+        [ "$_detail" != "$_prout" ] || _detail="reader error"
+        _pointer_read_fail "$_pr_dir" "$_pr_name" "$_detail"
+        return 1
+    fi
+    case "$_prout" in
+        ABSENT)
+            POINTER_STATUS="ABSENT"
+            return 0
+            ;;
+        "OK "*)
+            _pr_tok="${_prout#OK }"
+            case "$_pr_tok" in
+                '' | *"$_NL"*)
+                    _pointer_read_fail "$_pr_dir" "$_pr_name" "invalid reader record"
+                    return 1
+                    ;;
+            esac
+            if [ "${#_pr_tok}" -gt 34 ] \
+                || ! printf '%s\n' "$_pr_tok" | grep -Eq "$_CYCLE_TOKEN_RE"; then
+                _pointer_read_fail "$_pr_dir" "$_pr_name" "invalid reader record"
+                return 1
+            fi
+            POINTER_STATUS="OK"
+            POINTER_TOKEN="$_pr_tok"
+            return 0
+            ;;
+        *)
+            _pointer_read_fail "$_pr_dir" "$_pr_name" "invalid reader record"
+            return 1
+            ;;
+    esac
 }
 
 # Remove one previous-cycle handoff only when it is a regular file.  A symlink
@@ -838,42 +1052,67 @@ _invalidate_one_handoff() {
 }
 
 # Invalidate EVERY artifact of the previous cycle before minting a new token.
-# With a pointer, only the OLD token's unique pair is removed; the pointer is
-# deliberately kept until the new pair is published LAST by pre.  Without a
-# pointer the legacy fixed names are removed for upgrade compatibility.  The
-# daemon's retry-epoch / restore-gen / adopted-cycle / cycle-begin files are
-# never touched here (Phase D's coordination tokens are not ours to truncate).
+# With an OK pointer, only the OLD token's unique pair is removed; the pointer
+# is deliberately kept until the new pair is published LAST by pre.  Only an
+# ABSENT pointer selects the legacy fixed names.  A FAIL aborts here, before
+# any removal and before any new publication; it never falls back to legacy.
+# Both pointers are read in a preflight phase so a FAIL in the second directory
+# cannot leave the first one half-invalidated.  The daemon's retry-epoch /
+# restore-gen / adopted-cycle / cycle-begin files are never touched here.
 _invalidate_previous_cycle() {
     _irc=0
     _old="$(cat "$CYCLE_UID_FILE" 2> /dev/null || echo '')"
     _old="${_old%$_NL}"
+    _old_status="SKIP"
+    _old_token=""
+    _old_dir=""
     case "$_old" in
         '' | *[!0-9]*) : ;;
         *)
             _old_dir="$RUN_USER_ROOT/$_old"
-            _old_token="$(_read_pointer_token "$_old_dir/$HANDOFF_POINTER" 2> /dev/null || echo '')"
-            if [ -n "$_old_token" ]; then
+            if ! _read_pointer_token "$_old_dir" "$HANDOFF_POINTER"; then
+                return 1
+            fi
+            _old_status="$POINTER_STATUS"
+            _old_token="$POINTER_TOKEN"
+            ;;
+    esac
+    _override_status="ABSENT"
+    _override_token=""
+    if [ -n "$HANDOFF_DIR" ]; then
+        if ! _read_pointer_token "$HANDOFF_DIR" "$HANDOFF_POINTER"; then
+            return 1
+        fi
+        _override_status="$POINTER_STATUS"
+        _override_token="$POINTER_TOKEN"
+    fi
+    if [ -n "$_old_dir" ]; then
+        case "$_old_status" in
+            OK)
                 for _f in "$_old_dir/$_old_token.suspend" "$_old_dir/$_old_token.resume"; do
                     _invalidate_one_handoff "$_f" || _irc=1
                 done
-            else
+                ;;
+            ABSENT)
                 for _f in "$_old_dir/$SUSPEND_HANDOFF" "$_old_dir/$RESUME_HANDOFF"; do
                     _invalidate_one_handoff "$_f" || _irc=1
                 done
-            fi
-            ;;
-    esac
+                ;;
+        esac
+    fi
     if [ -n "$HANDOFF_DIR" ]; then
-        _old_token="$(_read_pointer_token "$HANDOFF_DIR/$HANDOFF_POINTER" 2> /dev/null || echo '')"
-        if [ -n "$_old_token" ]; then
-            for _f in "$HANDOFF_DIR/$_old_token.suspend" "$HANDOFF_DIR/$_old_token.resume"; do
-                _invalidate_one_handoff "$_f" || _irc=1
-            done
-        else
-            for _f in "$HANDOFF_DIR/$SUSPEND_HANDOFF" "$HANDOFF_DIR/$RESUME_HANDOFF"; do
-                _invalidate_one_handoff "$_f" || _irc=1
-            done
-        fi
+        case "$_override_status" in
+            OK)
+                for _f in "$HANDOFF_DIR/$_override_token.suspend" "$HANDOFF_DIR/$_override_token.resume"; do
+                    _invalidate_one_handoff "$_f" || _irc=1
+                done
+                ;;
+            ABSENT)
+                for _f in "$HANDOFF_DIR/$SUSPEND_HANDOFF" "$HANDOFF_DIR/$RESUME_HANDOFF"; do
+                    _invalidate_one_handoff "$_f" || _irc=1
+                done
+                ;;
+        esac
     fi
     if [ -L "$CYCLE_FILE" ] || [ -d "$CYCLE_FILE" ] \
         || { [ -e "$CYCLE_FILE" ] && [ ! -f "$CYCLE_FILE" ]; }; then
@@ -1210,18 +1449,28 @@ _verify_cycle_commit() {
         return 1
     fi
     # Pointer mode binds THREE identities: root marker token, pointer token
-    # and the suspend payload token checked by the fd verifier below.  Without
-    # a pointer we keep the fixed names for upgrade compatibility.
-    _pointer_token="$(_read_pointer_token "$HANDOFF_DIR/$HANDOFF_POINTER" 2> /dev/null || echo '')"
-    if [ -n "$_pointer_token" ]; then
-        if [ "$_pointer_token" != "$CYCLE_TOKEN" ]; then
-            log_warn "resume handoff skipped (fail-closed): pointer token $_pointer_token disagrees with cycle marker $CYCLE_TOKEN"
-            return 1
-        fi
-        _suspend_name="$_pointer_token.suspend"
-        _resume_name="$_pointer_token.resume"
-        _resume_path="$HANDOFF_DIR/$_resume_name"
+    # and the suspend payload token checked by the fd verifier below.  Only an
+    # ABSENT pointer keeps the fixed names for upgrade compatibility; a FAIL
+    # stopped in the reader returns here and never reaches the fixed names.
+    if ! _read_pointer_token "$HANDOFF_DIR" "$HANDOFF_POINTER"; then
+        return 1
     fi
+    case "$POINTER_STATUS" in
+        OK)
+            _pointer_token="$POINTER_TOKEN"
+            if [ "$_pointer_token" != "$CYCLE_TOKEN" ]; then
+                log_warn "resume handoff skipped (fail-closed): pointer token $_pointer_token disagrees with cycle marker $CYCLE_TOKEN"
+                return 1
+            fi
+            _suspend_name="$_pointer_token.suspend"
+            _resume_name="$_pointer_token.resume"
+            _resume_path="$HANDOFF_DIR/$_resume_name"
+            ;;
+        ABSENT) : ;;
+        *)
+            return 1
+            ;;
+    esac
     # The -f/-L precheck is advisory only (a fast diagnostic): it is NOT the
     # verdict source because it is not atomic with the verifier's open.  The
     # dir_fd verifier below always decides, even for an entry that looks

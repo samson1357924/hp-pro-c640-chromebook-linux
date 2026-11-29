@@ -625,6 +625,10 @@ STUB_RACE_TARGET=""
 STUB_PYTHON_FAIL=0
 STUB_ID_G_FAIL=0
 HOOK_FAILPOINT=""
+HOOK_POINTER_FAILPOINT=""
+HOOK_POINTER_READ_FAILPOINT=""
+HOOK_POINTER_READ_COUNT_FILE=""
+HOOK_POINTER_READ_CLOEXEC_FILE=""
 HOOK_VERIFY_FAILPOINT=""
 HOOK_VERIFY_SWAP_VALUE=""
 HOOK_VERIFY_COUNT_FILE=""
@@ -670,6 +674,7 @@ reset_case() {
     rm -f "$HANDOFF_DIR/c640-kbd-backlight.suspend" "$HANDOFF_DIR/c640-kbd-backlight.resume" \
         2> /dev/null || true
     # Stage 6: unique per-cycle pairs and the pointer are per-case state too.
+    rm -rf "$HANDOFF_POINTER_FILE" 2> /dev/null || true
     rm -f "$HANDOFF_POINTER_FILE" "$HANDOFF_DIR"/[0-9]*-[0-9]*-*.suspend \
         "$HANDOFF_DIR"/[0-9]*-[0-9]*-*.resume 2> /dev/null || true
     rm -f "$RUN_USER_ROOT"/[0-9]*/c640-kbd-backlight.current \
@@ -678,7 +683,8 @@ reset_case() {
     refresh_handoff_paths
     # Verifier failpoints can leave a hardlink/symlink target in the handoff
     # dir; remove them so later liveness cases start from a clean entry set.
-    rm -f "$HANDOFF_DIR"/.c640-kbd-verify* 2> /dev/null || true
+    rm -f "$HANDOFF_DIR"/.c640-kbd-verify* "$HANDOFF_DIR"/.c640-kbd-pointer-link.* \
+        2> /dev/null || true
     # 9ag chmods the pinned dir to 0755; restore 0700 so later cases start
     # from the same clean state (even though the override path skips the check).
     if [ -d "$HANDOFF_DIR" ]; then
@@ -708,6 +714,9 @@ reset_case() {
     STUB_ID_G_FAIL=0
     HOOK_FAILPOINT=""
     HOOK_POINTER_FAILPOINT=""
+    HOOK_POINTER_READ_FAILPOINT=""
+    HOOK_POINTER_READ_COUNT_FILE=""
+    HOOK_POINTER_READ_CLOEXEC_FILE=""
     HOOK_VERIFY_FAILPOINT=""
     HOOK_VERIFY_SWAP_VALUE=""
     HOOK_VERIFY_COUNT_FILE=""
@@ -773,6 +782,17 @@ run_hook() {
     if [ -n "$HOOK_VERIFY_CLOEXEC_FILE" ]; then
         env_args+=("C640_KBD_VERIFY_TEST_CLOEXEC_FILE=$HOOK_VERIFY_CLOEXEC_FILE")
     fi
+    # Pointer-reader knobs: distinct C640_KBD_POINTER_READ_TEST_* prefix and
+    # still gated by C640_KBD_TEST_MODE=1 inside the hook.
+    if [ -n "$HOOK_POINTER_READ_FAILPOINT" ]; then
+        env_args+=("C640_KBD_POINTER_READ_TEST_FAILPOINT=$HOOK_POINTER_READ_FAILPOINT")
+    fi
+    if [ -n "$HOOK_POINTER_READ_COUNT_FILE" ]; then
+        env_args+=("C640_KBD_POINTER_READ_TEST_COUNT_FILE=$HOOK_POINTER_READ_COUNT_FILE")
+    fi
+    if [ -n "$HOOK_POINTER_READ_CLOEXEC_FILE" ]; then
+        env_args+=("C640_KBD_POINTER_READ_TEST_CLOEXEC_FILE=$HOOK_POINTER_READ_CLOEXEC_FILE")
+    fi
     if [ -n "$HOOK_TEST_MODE" ]; then
         env_args+=("C640_KBD_TEST_MODE=$HOOK_TEST_MODE")
     fi
@@ -785,6 +805,9 @@ run_hook() {
         -u C640_KBD_VERIFY_TEST_SWAP_VALUE
         -u C640_KBD_VERIFY_TEST_COUNT_FILE
         -u C640_KBD_VERIFY_TEST_CLOEXEC_FILE
+        -u C640_KBD_POINTER_READ_TEST_FAILPOINT
+        -u C640_KBD_POINTER_READ_TEST_COUNT_FILE
+        -u C640_KBD_POINTER_READ_TEST_CLOEXEC_FILE
         "${env_args[@]}" "$HOOK" "$@"
     )
     # Every invocation is wall-clock bounded when requested; a blocking-open
@@ -1605,7 +1628,11 @@ assert_absent "dir symlink: no handoff at override path" "$_link_dir/c640-kbd-ba
 assert_absent "dir symlink: no handoff in target dir" "$_target_dir/c640-kbd-backlight.suspend"
 assert_no_handoff_publish "dir symlink: no OK record"
 assert_snapshot_same "dir symlink: target dir unchanged" "$_target_dir" "$_target_before"
-assert_log_matches "dir symlink: fail-closed WARN" "$HOOK_ERR" 'cannot publish .*\.suspend'
+# The bounded pointer reader now rejects the symlinked directory BEFORE the
+# publisher runs, so either fail-closed WARN is valid: the mutation assertions
+# above are the real contract (nothing published into the target).
+assert_log_matches "dir symlink: fail-closed WARN" "$HOOK_ERR" \
+    'generation pointer read failed \(fail-closed\)|cannot publish .*\.suspend'
 assert_file "dir symlink: root state still saved" "$STATE_DIR/state" "7"
 rm -rf "$_link_dir" "$_target_dir"
 
@@ -2190,6 +2217,215 @@ assert_file "H12: pointer unchanged by post" "$HANDOFF_POINTER_FILE" "$H12_TOKEN
 assert_mode "H12: unique resume 0600" "600" "$HANDOFF_DIR/$H12_TOKEN.resume"
 assert_owner "H12: unique resume owned by the session user" "$(id -u):$(id -g)" "$HANDOFF_DIR/$H12_TOKEN.resume"
 assert_publish_identity "H12: unique resume identity is the 3rd publish" "$HANDOFF_DIR/$H12_TOKEN.resume" 3
+
+# --- Stage 2 (23rd re-review R23-02): bounded pointer reader ----------------
+# The pointer is user-writable root input.  Every fixture here is scratch data;
+# no real suspend, no real /run/user and no huge allocation on the host beyond
+# a single 10 KB scratch file.  The reader's knobs use the distinct
+# C640_KBD_POINTER_READ_TEST_* prefix and are inert without test mode.
+POINTER_FAIL_RE='generation pointer read failed \(fail-closed\)'
+pointer_no_mutation() {
+    local tag="$1"
+    assert_no_handoff_publish "$tag: no publish record"
+    assert_absent "$tag: no root commit marker" "$CYCLE_FILE"
+    assert_eq "$tag: no handoff pair created" "" \
+        "$(find "$HANDOFF_DIR" -maxdepth 1 \
+            \( -name '*.suspend' -o -name '*.resume' \) -print -quit 2> /dev/null || echo '')"
+}
+pointer_no_fail_warn() {
+    local tag="$1"
+    if grep -Eq "$POINTER_FAIL_RE" "$HOOK_ERR" 2> /dev/null; then
+        bad "$tag: unexpected pointer reader failure"
+    else
+        ok "$tag: no pointer reader failure"
+    fi
+}
+
+# P0. ABSENT control: with no pointer the fixed legacy names are still the
+# invalidation targets, and pre/post keep their normal two/one OK contract.
+reset_case
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$SUSPEND_FILE"
+printf '%s 0 suspend 7\n' "$C640_TEST_TOKEN" > "$RESUME_FILE"
+run_hook pre suspend
+assert_absent "P0: ABSENT pointer removes legacy suspend" \
+    "$HANDOFF_DIR/c640-kbd-backlight.suspend"
+assert_absent "P0: ABSENT pointer removes legacy resume" \
+    "$HANDOFF_DIR/c640-kbd-backlight.resume"
+P0_TOKEN="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
+if [[ "$P0_TOKEN" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+    ok "P0: fresh pointer published after legacy invalidation"
+else
+    bad "P0: fresh pointer published after legacy invalidation (got '$P0_TOKEN')"
+fi
+assert_suspend_handoff "P0: unique suspend published" "7" "$(handoff_path "$HANDOFF_DIR" suspend)"
+assert_eq "P0: pre emits exactly two OK records" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+pointer_no_fail_warn "P0"
+run_hook post suspend
+assert_resume_flag "P0: post still publishes through the pointer" "suspend" \
+    "$(handoff_path "$HANDOFF_DIR" resume)" "7"
+
+# P1. Oversized pointer: a 10 KB epoch field still matches an UNBOUNDED regex,
+# but must be rejected by the fixed 64-byte cap before any handoff mutation.
+reset_case
+printf '%010000d-1000-a1b2c3d4e5f6\n' 0 > "$HANDOFF_POINTER_FILE"
+P1_SHA="$(sha256sum "$HANDOFF_POINTER_FILE" | cut -d' ' -f1)"
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+p1_start="${EPOCHREALTIME/./}"
+run_hook pre suspend
+p1_end="${EPOCHREALTIME/./}"
+p1_ms=$(((p1_end - p1_start) / 1000))
+assert_log_matches "P1: oversize pointer fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "P1: oversize reason recorded" "$HOOK_ERR" '\(oversize\)'
+assert_eq "P1: pointer bytes untouched" "$P1_SHA" \
+    "$(sha256sum "$HANDOFF_POINTER_FILE" | cut -d' ' -f1)"
+pointer_no_mutation "P1"
+if [ "$p1_ms" -lt 1500 ]; then
+    ok "P1: oversize read returned within wall-clock bound (${p1_ms}ms)"
+else
+    bad "P1: oversize read blocked for ${p1_ms}ms"
+fi
+
+# P2. FIFO at the pointer path: O_NONBLOCK must let open return and fstat must
+# reject the non-regular type.  Removing O_NONBLOCK makes this case time out.
+reset_case
+mkfifo -m 600 "$HANDOFF_POINTER_FILE"
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+p2_start="${EPOCHREALTIME/./}"
+run_hook pre suspend
+p2_end="${EPOCHREALTIME/./}"
+p2_ms=$(((p2_end - p2_start) / 1000))
+assert_log_matches "P2: FIFO pointer fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "P2: FIFO rejected as non-regular" "$HOOK_ERR" '\(not-regular\)'
+pointer_no_mutation "P2"
+if [ "$p2_ms" -lt 1500 ]; then
+    ok "P2: FIFO open returned within wall-clock bound (${p2_ms}ms)"
+else
+    bad "P2: FIFO open blocked for ${p2_ms}ms"
+fi
+
+# P3. Directory at the pointer path: opening a directory succeeds on Linux, so
+# only the fstat/S_ISREG gate can reject it without a pathname precheck.
+reset_case
+mkdir "$HANDOFF_POINTER_FILE"
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_log_matches "P3: directory pointer fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "P3: directory rejected as non-regular" "$HOOK_ERR" '\(not-regular\)'
+pointer_no_mutation "P3"
+
+# P4. Precheck-to-open swaps at the exact old -f/-L boundary.  The valid token
+# is present when the (removed) shell precheck would have passed; O_NOFOLLOW,
+# O_NONBLOCK and fstat must still fail closed on the swapped entry.
+for P4_KIND in fifo symlink dir; do
+    reset_case
+    printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+    HOOK_POINTER_READ_FAILPOINT="preopen-swap-$P4_KIND"
+    HOOK_TEST_MODE=1
+    HOOK_TIMEOUT_S=2
+    : > "$HOOK_ERR"
+    run_hook pre suspend
+    assert_log_matches "P4-$P4_KIND: swapped pointer fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
+    pointer_no_mutation "P4-$P4_KIND"
+done
+
+# P5. Valid-looking bytes but a forced non-regular fstat result: only the type
+# gate may reject.  Removing S_ISREG lets the token parse and publish.
+reset_case
+printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+HOOK_POINTER_READ_FAILPOINT=forced-nonregular
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_log_matches "P5: non-regular fstat fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "P5: type gate reason recorded" "$HOOK_ERR" '\(not-regular\)'
+pointer_no_mutation "P5"
+
+# P6. Infinite-read simulation with a byte counter.  A read-to-EOF pointer
+# reader would spin forever; the fixed 64-byte cap must stop at exactly 64.
+reset_case
+printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+HOOK_POINTER_READ_FAILPOINT=infinite-read
+HOOK_POINTER_READ_COUNT_FILE="$TMP_DIR/pointer-read-count"
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+rm -f "$HOOK_POINTER_READ_COUNT_FILE"
+: > "$HOOK_ERR"
+p6_start="${EPOCHREALTIME/./}"
+run_hook pre suspend
+p6_end="${EPOCHREALTIME/./}"
+p6_ms=$(((p6_end - p6_start) / 1000))
+assert_eq "P6: reader stopped at the 64-byte cap" "64" \
+    "$(cat "$HOOK_POINTER_READ_COUNT_FILE" 2> /dev/null || echo '<missing>')"
+assert_log_matches "P6: infinite reader rejected as oversize" "$HOOK_ERR" '\(oversize\)'
+assert_log_matches "P6: infinite reader fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
+pointer_no_mutation "P6"
+if [ "$p6_ms" -lt 1500 ]; then
+    ok "P6: bounded read returned within wall-clock bound (${p6_ms}ms)"
+else
+    bad "P6: read loop blocked for ${p6_ms}ms"
+fi
+
+# P7. Every reader failpoint is inert without C640_KBD_TEST_MODE=1: production
+# still publishes, writes no marker, and only warns that the hook was ignored.
+reset_case
+printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+HOOK_POINTER_READ_FAILPOINT=infinite-read
+HOOK_POINTER_READ_COUNT_FILE="$TMP_DIR/inert-pointer-count"
+HOOK_TIMEOUT_S=2
+rm -f "$HOOK_POINTER_READ_COUNT_FILE"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_log_matches "P7: ignored reader hooks warned" "$HOOK_ERR" \
+    'pointer reader test hooks ignored \(C640_KBD_TEST_MODE is not 1\)'
+assert_absent "P7: inert reader wrote no count file" "$TMP_DIR/inert-pointer-count"
+assert_eq "P7: pre emits exactly two OK records" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+pointer_no_fail_warn "P7"
+assert_suspend_handoff "P7: normal publication after inert knobs" "7" \
+    "$(handoff_path "$HANDOFF_DIR" suspend)"
+
+# P7b. The test-mode CLOEXEC check proves BOTH pinned fds carry O_CLOEXEC.
+reset_case
+printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+HOOK_POINTER_READ_FAILPOINT=cloexec-check
+HOOK_POINTER_READ_CLOEXEC_FILE="$TMP_DIR/pointer-cloexec"
+HOOK_TEST_MODE=1
+HOOK_TIMEOUT_S=2
+rm -f "$HOOK_POINTER_READ_CLOEXEC_FILE"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_file "P7b: pointer dir and entry fds are CLOEXEC" \
+    "$HOOK_POINTER_READ_CLOEXEC_FILE" "cloexec-ok"
+assert_eq "P7b: cloexec check keeps two OK records" "2" \
+    "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# P8. python3 unavailable is a FAIL, not a legacy downgrade.  Both pre and post
+# stop before mutating the handoff set, and no fixed-name file appears.
+reset_case
+printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+P8_BEFORE="$(snapshot_dir "$HANDOFF_DIR")"
+STUB_PYTHON_FAIL=1
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_log_matches "P8: pre reader fails closed without python3" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "P8: python3 reason recorded" "$HOOK_ERR" 'python3 unavailable'
+assert_eq "P8: handoff dir unchanged" "$P8_BEFORE" "$(snapshot_dir "$HANDOFF_DIR")"
+assert_no_handoff_publish "P8: pre emitted no publish record"
+assert_absent "P8: no root marker" "$CYCLE_FILE"
+
+reset_case
+prime_cycle 7 "$C640_TEST_TOKEN" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
+P8_POST_BEFORE="$(snapshot_dir "$HANDOFF_DIR")"
+STUB_PYTHON_FAIL=1
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_log_matches "P8: post reader fails closed without python3" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_eq "P8: post handoff dir unchanged" "$P8_POST_BEFORE" "$(snapshot_dir "$HANDOFF_DIR")"
+assert_no_handoff_publish "P8: post emitted no publish record"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
