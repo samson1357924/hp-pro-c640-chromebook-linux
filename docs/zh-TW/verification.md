@@ -130,7 +130,7 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1027 通過、0 失敗** | 以 stub 為基礎的單元測試；第二十輪最後 stage HEAD 的 push 前本機執行（見下） |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **450 通過、0 失敗** | 以 stub 為基礎的單元測試；第二十輪最後 stage HEAD 的 push 前本機執行（見下）；review 時點 `8ba9ddb` 的 CI 為 369/3（H6），見第十九次段落 |
-| `tests/rollback-test.sh` | **2897 通過、0 失敗** | 需 root；第二十輪最後 stage HEAD 的 push 前本機執行（見下） |
+| `tests/rollback-test.sh` | **2905 通過、0 失敗** | 需 root；最終 push SHA `b02b781` 的 CI（job `141270007891`）；push 前 stage HEAD 的本機執行為 2897 |
 | `keyboard/tests/loginctl-contract-check.sh` | **CONTRACT OK**（本機 systemd host） | 新的唯讀 schema 檢查：`Session.User` 為 `User=<數字 uid>`、`UID=` 只屬 User object、session ID 可為英數；非 systemd host 印出 `SKIP`——**不是**真實 S3 測試 |
 | `keyboard/tests/keyd-dualrole-uinput.py` | **22 PASS** | 2026-10-31 歷史 live run（22 PASS），真實 virtual uinput／非 stub——**並非目前 HEAD 的 live run**；`acbc3b9` 後 chord guard 預期已變更，HEAD 上只重跑自我測試 |
 
@@ -138,7 +138,11 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 stage HEAD `9ef485b` 上、push 之前的本機執行**——daemon **1027 通過／0 失敗**、
 hook **450 通過／0 失敗**、rollback **2897 通過／0 失敗**（本文件同步 commit 與
 push 在其後）。它們是本機 stub／root 執行，**不是 CI 結果**。只有**push 出去的
-SHA** 的 CI run 是驗收依據；若數字不同，本文件會同步更新。
+SHA** 的 CI run 是驗收依據。最終 push SHA `b02b781` 的 CI 全數通過，包括
+[Backup / Rollback Sandbox job `141270007891`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007891)
+的 **2905 通過／0 失敗**、
+[Validate hwdb, udev & keyd job `141270007302`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572177/job/141270007302)
+與[真實 pam-auth-update helper job `141270007883`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007883)。
 
 出處：stub 測試套件為本機重跑；Python／診斷自我測試為 synthetic（合成）檢查；
 22 PASS 是 2026-10-31 的歷史 live run，並未在 HEAD 重跑。

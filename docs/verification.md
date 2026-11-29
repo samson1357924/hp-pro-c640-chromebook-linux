@@ -139,7 +139,7 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1027 passed, 0 failed** | stub-based unit suite; local pre-push run on the final twentieth-round stage HEAD (below) |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **450 passed, 0 failed** | stub-based unit suite; local pre-push run on the final twentieth-round stage HEAD (below); review-time CI was 369/3 (H6) at `8ba9ddb` — see the nineteenth section |
-| `tests/rollback-test.sh` | **2897 passed, 0 failed** | root required; local pre-push run on the final twentieth-round stage HEAD (below) |
+| `tests/rollback-test.sh` | **2905 passed, 0 failed** | root required; CI on the final pushed SHA `b02b781` (job `141270007891`); the local pre-push stage HEAD run was 2897 |
 | `keyboard/tests/loginctl-contract-check.sh` | **CONTRACT OK** (local systemd host) | new read-only schema check: `Session.User` = `User=<numeric uid>`, `UID=` only on the User object, alphanumeric session IDs; prints `SKIP` on a non-systemd host — **not** a real-S3 test |
 | `keyboard/tests/keyd-dualrole-uinput.py` | **22 PASS** | 2026-10-31 historical live run (22 PASS), real virtual uinput / not a stub — **not a current-HEAD live run**; after `acbc3b9` the chord-guard expectation changed and only the self-test was re-run on HEAD |
 
@@ -148,8 +148,10 @@ numbers are **local runs on the final stage HEAD `9ef485b` before push** —
 daemon **1027 passed / 0 failed**, hook **450 passed / 0 failed**, rollback
 **2897 passed / 0 failed** (this docs commit and the push come afterwards). They
 are local stub/root runs, **not** CI results. The CI runs of the **pushed SHA**
-are the only acceptance evidence; this document will be synced to those numbers
-if they differ.
+are the only acceptance evidence. On the final pushed SHA `b02b781` all CI
+checks passed, including [Backup / Rollback Sandbox job `141270007891`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007891) with
+**2905 passed / 0 failed**, [Validate hwdb, udev & keyd job `141270007302`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572177/job/141270007302),
+and [the real pam-auth-update helper job `141270007883`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007883).
 
 Provenance: stub suites were re-run locally; the Python/diagnostic self-tests are synthetic
 checks; the 22 PASS is a 2026-10-31 historical live run, not re-run on HEAD.
