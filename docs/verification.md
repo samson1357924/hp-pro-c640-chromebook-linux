@@ -149,9 +149,10 @@ daemon **1027 passed / 0 failed**, hook **450 passed / 0 failed**, rollback
 **2897 passed / 0 failed** (this docs commit and the push come afterwards). They
 are local stub/root runs, **not** CI results. The CI runs of the **pushed SHA**
 are the only acceptance evidence. On the final pushed SHA `b02b781` all CI
-checks passed, including [Backup / Rollback Sandbox job `141270007891`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007891) with
-**2905 passed / 0 failed**, [Validate hwdb, udev & keyd job `141270007302`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572177/job/141270007302),
-and [the real pam-auth-update helper job `141270007883`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007883).
+checks passed, including Backup / Rollback Sandbox job `141270007891` with
+**2905 passed / 0 failed**, Validate hwdb, udev & keyd job `141270007302`, and
+the real pam-auth-update helper job `141270007883` (links in the CI provenance
+section below).
 
 Provenance: stub suites were re-run locally; the Python/diagnostic self-tests are synthetic
 checks; the 22 PASS is a 2026-10-31 historical live run, not re-run on HEAD.

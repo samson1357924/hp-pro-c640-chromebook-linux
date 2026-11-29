@@ -139,10 +139,10 @@ stage HEAD `9ef485b` 上、push 之前的本機執行**——daemon **1027 通�
 hook **450 通過／0 失敗**、rollback **2897 通過／0 失敗**（本文件同步 commit 與
 push 在其後）。它們是本機 stub／root 執行，**不是 CI 結果**。只有**push 出去的
 SHA** 的 CI run 是驗收依據。最終 push SHA `b02b781` 的 CI 全數通過，包括
-[Backup / Rollback Sandbox job `141270007891`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007891)
-的 **2905 通過／0 失敗**、
-[Validate hwdb, udev & keyd job `141270007302`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572177/job/141270007302)
-與[真實 pam-auth-update helper job `141270007883`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/46238572157/job/141270007883)。
+Backup / Rollback Sandbox job `141270007891` 的 **2905 通過／0 失敗**、
+Validate hwdb, udev & keyd job `141270007302`、
+以及真實 pam-auth-update helper job `141270007883`（連結見下方 CI provenance
+段落）。
 
 出處：stub 測試套件為本機重跑；Python／診斷自我測試為 synthetic（合成）檢查；
 22 PASS 是 2026-10-31 的歷史 live run，並未在 HEAD 重跑。
