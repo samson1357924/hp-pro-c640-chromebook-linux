@@ -66,11 +66,11 @@ diagnostic bundle.
 | keyd option B | 🟢 | **Installed 2026-10-31** (keyd 2.5.0-5 as `/usr/bin/keyd.rvaiya`) with `overloadt2(meta, capslock, 200)`. Virtual uinput test (19:45:37, `keyboard/tests/keyd-dualrole-uinput.py`) PASS: tap Search→`CAPSLOCK` only (no `META`, no guard), all ten Search+top-row chords→`F1`-`F10` (the current test now expects the `[meta:M]` layer's `LEFTCTRL` chord guard), all ten top-row keys alone→their media keycode, hold Search alone→bare `LEFTMETA` release with **no `LEFTCTRL` guard**. Syntax is checked in CI with keyd 2.6.0 (`keyd check`) only; behaviour is verified on this device with 2.5.0-5 only — other versions unverified (upstream 2.6.x has known `overloadt2` differences). Real-key passive capture (`18:14:47-18:15:18`): lone hold released as bare `LEFTMETA` (GNOME overview opened on screen), tap sent `CAPSLOCK` only, single brightness/mute/volume presses changed brightness and volume, Search+Back sent `F1`. Journal shows `match 0001:0001 (AT Translated Set 2 keyboard)` and `ignoring 0000:0006 (Video Bus)` |
 | hwdb DMI match (real modalias) | 🟢 | `udevadm test /sys/class/input/event2` applies `KEYBOARD_KEY_*` via the `evdev:atkbd:` lookup even with the firmware's extra `br0.0:efr0.0` fields; non-`atkbd` lookups printing `No entry found from hwdb` is expected |
 | kbd backlight udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` installed 2026-10-31; `TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` = `-rw-rw---- root plugdev`, user write succeeds without sudo after `udevadm trigger --subsystem-match=leds` |
-| kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — 976 daemon cases pass after the re-review fixes (below); the 2026-11-22 real S3 result is historical (old hook) and is **pending on the target machine** for this HEAD — see below |
+| kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — local pre-push runs on the final twentieth-round stage HEAD report 1027 daemon cases passed / 0 failed (below); the 2026-11-22 real S3 result is historical (old hook) and the twentieth-round changes have **not** had real HP c640 suspend/resume acceptance — real S3 is a merge blocker, not a push blocker (see below) |
 | kbd backlight user service | 🟢 | `/etc/systemd/user/`, globally enabled and **active for uid 1000** (`systemctl --global is-enabled`, `systemctl --user is-active` both OK); `StandardError=journal` makes daemon log lines visible in `journalctl --user -u c640-kbd-backlight-sync.service` |
-| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); 398 hook cases pass locally (CI is authoritative for this round). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); **current HEAD is pending on the target machine** (details below) |
+| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are **pending on the target machine** for real suspend/resume, locked defer and unlocked restore — a merge blocker, not a push blocker (details below) |
 
-#### Real S3 acceptance — historical 2026-11-22 record; current HEAD PENDING
+#### Real S3 acceptance — historical 2026-11-22 record; current HEAD PENDING (twentieth round also pending; merge blocker)
 
 > [!IMPORTANT]
 > **This round did NOT re-run real S3 on the HP Pro c640 with the latest HEAD.**
@@ -82,12 +82,26 @@ diagnostic bundle.
 > (2026-11-22) hardware evidence from the **old hook** and **cannot substitute
 > for this round's acceptance**. Every ⚠️ row must be re-executed on the target
 > machine before claiming real S3 support for this HEAD.
+>
+> **Twentieth re-review (2026-11-27):** the nonblocking bounded root verifier
+> and the pointer/per-cycle generation-owned cleanup have **not** been exercised
+> by real HP c640 suspend/resume, locked defer or unlocked restore acceptance;
+> the 2026-11-22 result below belongs to an older hook. Real S3 is a **merge
+> blocker, not a push blocker** — the staged fixes are merge-ready only after
+> that hardware acceptance.
 
 | Check | Result (this HEAD) | Historical evidence (2026-11-22, old hook) |
 | :--- | :---: | :--- |
 | **Branch A — resume while still locked** | ⚠️ **Pending — to run on target machine (待執行／目標機)** | Suspend entry `04:34:19` → exit `04:34:39` (first run) and `04:48:37` → `04:48:58` (second run, after `faa458e`); ScreenSaver still `true`, brightness `2`, `state=30` preserved, `handoff.suspend` consumed, `handoff.resume` retained; journal `ignoring blank-side suspend handoff 0; keeping saved user brightness 30`, `resume deferred: ScreenSaver still active (saved=30)`. |
 | **Branch B — restore after unlock** | ⚠️ **Pending — to run on target machine (待執行／目標機)** | `loginctl unlock-session 2` → `ScreenSaver inactive -> restoring kbd backlight`, `restoring brightness 30`; brightness/gsd/UPower all `30`; state and both handoff files consumed. |
 | **Final machine state** | ⚠️ **Pending — to run on target machine (待執行／目標機)** | Locked again, brightness/gsd/UPower in sync, service enabled + active globally and per user, `state=30`. |
+
+**Merge-blocker status:** every row above is still ⚠️ for the twentieth-round
+HEAD: neither the nonblocking bounded root verifier nor the generation-owned
+cleanup has passed real HP c640 suspend/resume, locked defer or unlocked
+restore. The 2026-11-22 column is historical evidence from an older hook and
+cannot be promoted to current acceptance. The checklist below is unchanged and
+remains the required hardware gate before merge (not before push).
 
 **Target-machine checklist (must be executed on the HP Pro c640 with this HEAD):**
 
@@ -119,15 +133,23 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-11-26)
+#### Current status and unit-test totals (as of 2026-11-27)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **976 passed, 0 failed** | stub-based unit suite |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **398 passed, 0 failed** | stub-based unit suite; review-time CI was 369/3 (H6) at `8ba9ddb` — see the nineteenth section |
-| `tests/rollback-test.sh` | **2508 passed, 0 failed** | root required |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1027 passed, 0 failed** | stub-based unit suite; local pre-push run on the final twentieth-round stage HEAD (below) |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **450 passed, 0 failed** | stub-based unit suite; local pre-push run on the final twentieth-round stage HEAD (below); review-time CI was 369/3 (H6) at `8ba9ddb` — see the nineteenth section |
+| `tests/rollback-test.sh` | **2897 passed, 0 failed** | root required; local pre-push run on the final twentieth-round stage HEAD (below) |
 | `keyboard/tests/loginctl-contract-check.sh` | **CONTRACT OK** (local systemd host) | new read-only schema check: `Session.User` = `User=<numeric uid>`, `UID=` only on the User object, alphanumeric session IDs; prints `SKIP` on a non-systemd host — **not** a real-S3 test |
 | `keyboard/tests/keyd-dualrole-uinput.py` | **22 PASS** | 2026-10-31 historical live run (22 PASS), real virtual uinput / not a stub — **not a current-HEAD live run**; after `acbc3b9` the chord-guard expectation changed and only the self-test was re-run on HEAD |
+
+**Provenance of the totals above (twentieth re-review):** the 1027 / 450 / 2897
+numbers are **local runs on the final stage HEAD `9ef485b` before push** —
+daemon **1027 passed / 0 failed**, hook **450 passed / 0 failed**, rollback
+**2897 passed / 0 failed** (this docs commit and the push come afterwards). They
+are local stub/root runs, **not** CI results. The CI runs of the **pushed SHA**
+are the only acceptance evidence; this document will be synced to those numbers
+if they differ.
 
 Provenance: stub suites were re-run locally; the Python/diagnostic self-tests are synthetic
 checks; the 22 PASS is a 2026-10-31 historical live run, not re-run on HEAD.
@@ -148,6 +170,23 @@ fixes below changed those totals locally to **976/398/2508**; only the CI run on
 is carried over. This document deliberately names no "new HEAD SHA", which a later commit
 would invalidate.
 
+**CI provenance at the twentieth re-review (review-time facts only; baseline HEAD
+`a1b4d17`):** at review time **7 of 7 workflows succeeded**. The
+[Validate hwdb, udev & keyd job `140259640352` / run `45923563013`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/45923563013/job/140259640352)
+reported daemon **976 passed / 0 failed** and sleep hook **398 passed / 0
+failed**; the
+[Backup / Rollback Sandbox job `140259640120` / run `45923562881`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/45923562881/job/140259640120)
+reported **2541 passed / 0 failed**; the
+[Real PAM helper + libpam oracle job `140259640042`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/45923562881/job/140259640042)
+saw `seen=true/false` round-trip OK, PAM-77 rejecting a custom jump stack with
+rc 1 and original bytes unchanged (no sidecar), baseline round-trip OK, the
+libpam self-test reducing unsafe mixed-group decisions from 7 to 0. The separate
+[Shell Scripts & Workflows Lint job `140259640083` / run `45923563013`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/45923563013/job/140259640083)
+also succeeded. These are **review-time facts about `a1b4d17`**, not evidence for
+any of the six fixes that followed. Only the CI runs of the **final pushed SHA**
+are acceptance evidence for this round; this document will be synced to those
+numbers if they differ.
+
 At the seventeenth re-review the Backup/Rollback job was still running; the
 **same SHA `9bba61d`** later completed all 7 workflows green
 (Backup/Rollback `2026-11-25T12:08:02Z`, 2248/688/234). Those four seventeenth-re-review
@@ -165,13 +204,16 @@ kernel map and there is still **no raw `MSC_SCAN` capture** — confirming the r
 requires `--scan` (or plain `evtest` without `--grab`) after stopping keyd.
 
 **No new real S3 run.** The 2026-11-22 (fifth-round) acceptance table above remains the
-only hardware record; the sixth through **nineteenth** re-reviews below changed code and
+only hardware record; the sixth through **twentieth** re-reviews below changed code and
 were validated with stub/unit tests and CI only. In particular the new session selector
 (`User=<uid>`), root handoff write boundary, the four seventeenth-re-review fixes
 (PAM rule parser, fd-pinned publisher, per-cycle identity, common-mode cancellation) and
 the four nineteenth-re-review fixes (per-group PAM model, payload binding, argsfp/recovery,
 cycle-aware login1 cleanup) have **not** been exercised by a real S3 cycle on the HP Pro
-c640 — see the checklist above and the read-only real-machine observation below.
+c640 — see the checklist above and the read-only real-machine observation below. The
+twentieth round adds a nonblocking bounded root verifier and pointer/per-cycle
+generation-owned cleanup; neither has passed real HP c640 suspend/resume, locked defer or
+unlocked restore. Real S3 remains a **merge blocker, not a push blocker**.
 
 #### Fourteenth re-review — hardening summary (2026-11-24)
 
@@ -436,7 +478,121 @@ treats only `ScreenSaver.ActiveChanged` as a blank trigger, while Wayland with
 `idle-dim=true` / `idle-brightness=30` can blank the screen with ScreenSaver still inactive;
 the Tier 2 brightness-signal / IdleMonitor path is not implemented (default off). A real S3
 cycle / lock-unlock on this HEAD is **still pending** (authorised, scheduled after this
-push); the 2026-11-22 record remains historical evidence from the old hook.
+push); the 2026-11-22 record remains historical evidence from the old hook. The
+twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are
+also untested on hardware: no real HP c640 suspend/resume, locked defer or unlocked
+restore has been observed for them. Real S3 is a **merge blocker, not a push blocker**.
+
+#### Twentieth re-review — hardening summary (2026-11-27)
+
+This fork adds six fix commits after the nineteenth re-review (staged 2026-11-27
+through 2026-11-29), plus this documentation sync commit. The review baseline was
+`a1b4d17`, which already carried the previous round's eight commits
+(`14c5c53`, `602acd6`, `ce083849`, `45bd76c`, `4d31b78`, `2d00e0b`, `ce9e832`,
+`a1b4d17`); their fixes (per-group PAM jump model, H6 payload binding,
+argsfp/zero-addition and delayed-true handling) stay closed and are not reopened.
+The twentieth re-review raised **six new findings (4 × P1 + 2 × P2)** and returned
+REQUEST CHANGES even though CI was 7/7 green at `a1b4d17`: **a green CI alone
+does not justify merge**.
+
+* `6826932` — **unambiguous V-record schema with strict cross-layer validation
+  (#1, P1 blocker).** The tab-enveloped model manifest now carries a mandatory
+  `# pam-model-schema v2` header and `V2` records: module arguments are
+  hex-encoded, so no variable field can contain a literal TAB and field
+  boundaries are unique. The shell emitter and the Python consumer share the
+  strict schema — field count, booleans, integers, hex tokens and the arguments
+  fingerprint are validated and the fingerprint is cross-checked against a
+  re-tokenisation of the decoded arguments; a malformed record fails closed
+  with zero descriptors. The fixed-position shell planned filter moved into a
+  shared Python `plan` mode, and P descriptor reads gained NF/regex checks. The
+  `argsfp` algorithm and the `ce9e832` `try_first_pass` allowlist stay
+  byte-identical. PAM-108 through PAM-113 cover literal TAB, bracket-internal
+  TAB, the planned filter, malformed records, an external TAB argv rewrite
+  through T3, and allowlist continuity; reverting to the v1 emitter, the old
+  `len(fields) < 10` consumer or the old fixed filter kills them.
+* `0de957e` — **reverse-caller dependency closure, fail-closed on unresolvable
+  topology (#2, P1 blocker).** The model now enumerates every PAM service into
+  a dependency graph with reverse callers and derives the affected closure from
+  the managed roots. One batched proof over the whole affected closure (common,
+  sudo and all affected services) runs **before any mutation**, and the sudo
+  plan consumes that pre-mutation manifest instead of already-changed live
+  files. An independent fp-presence invariant scoped to the forward closure of
+  the managed roots replaces `--nonfp` as the "no fingerprint" evidence; a
+  fingerprint reachable only through a custom included file therefore fails
+  closed instead of being reported as sudo-only. Unresolvable, escaping,
+  unreadable or unenumerable topology fails closed before any write, and
+  substack semantics were refined against real libpam (one opaque handler, only
+  changed/crossing jumps matter). PAM-114 through PAM-126 plus refined PAM-95
+  and PAM-102 cover parent jumps, include-only groups, nested custom fp,
+  multi-file joint mutation, proof ordering and symlink/hidden-call controls;
+  mutations M1–M5 are all killed.
+* `271d34d` — **nonblocking bounded root handoff verifier (#3, P1 blocker).**
+  The root hook opens the handoff through `dir_fd` with
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` and validates `S_ISREG` by `fstat`
+  **before** any read, so a precheck-to-open FIFO swap returns immediately and
+  fails closed instead of blocking the root hook. The shell `-f`/`-L` precheck
+  is advisory only; the fd verifier is the sole verdict source. Reads are
+  capped at expected length plus one with an oversize rejection, the expected
+  length is guarded, every I/O exception maps to a single-line `FAIL IO`, and
+  test-mode-only failpoints (preopen FIFO/symlink/directory swap, infinite
+  reader, CLOEXEC check) are inert without `C640_KBD_TEST_MODE`. H5/H6/H6b–H6e/H7
+  and the stdout contract are unchanged; L1–L7 scratch regressions are killed
+  by six mutations. Hook suite 398 → 428 passed / 0 failed here.
+* `a428922` — **per-operation PAM transaction with three-state drift and full
+  debconf plus saved-profile restoration (#4, P1).** The immutable uninstall
+  first-wins snapshot is untouched; each invocation takes its own txn directory
+  before any mutation, recording and read-back-verifying the debconf value and
+  `seen` flag, savedir metadata, every saved profile's bytes, and all `common-*`
+  and sudo bytes/metadata/planned state. A single rollback handler serves every
+  post-mutation failure with a three-state drift test: live equal to the txn
+  snapshot is skipped, live equal to our planned/post-tool state is restored,
+  and anything else is an external edit — conflict, no overwrite, keep live and
+  both snapshots and require manual recovery. Restore reasserts the debconf
+  value and `seen` and the saved profile bytes after the external tool call,
+  then verifies the final bytes. PAM-127 through PAM-138 fault-inject the
+  reinstall-after-admin-edit, second-file strip failure, saved-byte drift and
+  non-Debian cases; eight mutations are killed.
+* `dd64f9c` — **one-shot atomic sudo publication with a commit-before version
+  gate (#5, P2).** `_pam_publish_version` plus
+  `_pam_atomic_publish_proven_bytes` re-read and re-stat the live file before
+  commit and compare bytes SHA-256, `dev:ino`, mode, owner and link target;
+  symlinks fail closed. A same-directory temp file is the only mutation point,
+  ACL/label handling is best effort, and `mv -T -f` is the single atomic commit
+  followed by a readback check. Both live `sed -i` edits are gone, restore uses
+  the same publisher with txn snapshot bytes, and Debian, Fedora, SUSE and Arch
+  all route through the checked wrapper. PAM-139 through PAM-145 cover commit
+  failure, temp write failure, a two-state concurrent reader (never a
+  strip-only stack), commit-before drift with zero writes, four-distro recovery
+  and metadata fallback; three mutations are killed. Historical two-sed mocks
+  now assert publication counts, preserving the original safety property.
+* `9ef485b` — **pointer plus per-cycle generation ownership for sleep cleanup
+  (#6, P2).** Each cycle gets unique handoff paths derived from its token; the
+  root hook publishes a user-readable pointer **last** as the publication
+  barrier, so a pair is invisible to the consumer until the pointer flips.
+  Invalidation reads the old token from the pointer and removes only that
+  token's files, never the pointer. The daemon resolves paths lazily from the
+  pointer and, for `kept=0`, publishes a cleanup barrier snapshot and
+  revalidates pointer identity, unique suspend bytes, resume presence, token
+  and committed field, agreement class, adopted-cycle state and nonce before
+  deleting only the old token's files; any mismatch aborts with no `rm` and no
+  fence. No blocking lock can wait for the user daemon while `user.slice` is
+  frozen, and a legacy handoff without a pointer is never deleted by the
+  daemon. Hook proof, adopt and cleanup share one validity contract: a present
+  committed value is authoritative, a disagreement only warns, token agreement
+  is required and no-flag remains legal. D18–D23 and H10–H12 plus a tightened
+  D21a fence assertion are killed by fixed-path `rm`, removed revalidation and
+  early-pointer mutations; D11–D17 and H5–H7 are byte-identical. Daemon suite
+  976 → 1027 and hook suite 428 → 450 passed / 0 failed here.
+
+Every stage went through implementer → **two independent reviewers** → fixer
+loops → commit, with review rounds that found and closed further gaps. Each
+finding has falsifiable negative tests and mutations: reverting the fix must
+kill them; no existing assertion was merely relaxed to make CI green. The local
+pre-push totals are daemon **1027**, hook **450**, rollback **2897**, all 0
+failures, and the review-time CI facts are recorded above — but **a green CI is
+not sufficient grounds to merge**. Real HP c640 suspend/resume, locked defer and
+unlocked restore for the nonblocking verifier and generation-owned cleanup are
+**still pending**: real S3 is a merge blocker, not a push blocker.
 
 #### Sixth re-review fixes (2026-11-23, unit-tested)
 
@@ -745,7 +901,7 @@ as "provided for your distro, verify on your own hardware":
 | **keyd keyboard config** | `keyboard/keyd/cros.conf` | 🟢 installed 2026-10-31; `overloadt2` verified with the virtual uinput test (tap→CapsLock, hold→bare Meta, Search+top row→F1-F10) and with real-key passive capture on the same day |
 | **PipeWire phantom-jack patch** | `audio/patches/acp-phantom-jack.patch` | ❌ current PipeWire 1.6.2 already handles jack state (patch is for older versions) |
 | **Touchscreen / touchpad** | stock kernel drivers (`elan_i2c`) | ⚠️ modules present (`i2c-ELAN0000/0001`), but **no functional gesture test in evidence** |
-| **Keyboard backlight sync (ScreenBlank)** | `keyboard/c640-kbd-backlight-sync`, `61-chromeos-kbd-backlight.rules`, `c640-kbd-backlight-sync.service`, `c640-kbd-backlight-sleep.sh` | 🟢 installed + hardware-verified 2026-10-31 (event-driven `gdbus`/`ScreenSaver` 2→0→2, `--test-blank`/`--test-unblank` PASS, sysfs `0660 root:plugdev`, sleep hook save/restore 6→0→6 — a pre-refactor direct invocation; the current hook is a pure handoff writer — see §3). CI asserts deployed daemon/unit/hook are byte-identical to the repo and runs shell unit tests (976 daemon + 398 hook + 2508 rollback, the last as root); on the local host the installed daemon actually matches `a03e4a0`, which predates all four nineteenth-re-review fixes (observed at the time of the read-only audit), so that byte-identical claim is a CI assertion, not a local fact (see the nineteenth real-machine observation). The **2026-11-22** full real S3 freeze/thaw (locked defer + unlocked restore) is historical evidence from the old hook — **current HEAD is pending on the target machine** (see §3) |
+| **Keyboard backlight sync (ScreenBlank)** | `keyboard/c640-kbd-backlight-sync`, `61-chromeos-kbd-backlight.rules`, `c640-kbd-backlight-sync.service`, `c640-kbd-backlight-sleep.sh` | 🟢 installed + hardware-verified 2026-10-31 (event-driven `gdbus`/`ScreenSaver` 2→0→2, `--test-blank`/`--test-unblank` PASS, sysfs `0660 root:plugdev`, sleep hook save/restore 6→0→6 — a pre-refactor direct invocation; the current hook is a pure handoff writer — see §3). CI asserts deployed daemon/unit/hook are byte-identical to the repo and runs shell unit tests (local pre-push runs on the final twentieth-round stage HEAD: 1027 daemon + 450 hook + 2897 rollback, the last as root; the pushed SHA's CI numbers will be synced if they differ); on the local host the installed daemon actually matches `a03e4a0`, which predates all four nineteenth-re-review fixes (observed at the time of the read-only audit), so that byte-identical claim is a CI assertion, not a local fact (see the nineteenth real-machine observation). The **2026-11-22** full real S3 freeze/thaw (locked defer + unlocked restore) is historical evidence from an older hook; the twentieth-round nonblocking verifier and generation-owned cleanup have **not** had real HP c640 suspend/resume acceptance — **real S3 is a merge blocker, not a push blocker** (see §3) |
 | **Sleep-wake via key/fingerprint** | stock ACPI | ⚠️ lid-open S3 resume verified (journal `PM: suspend exit`); key/fingerprint wake untested |
 | **Known issue — dark panel after lid open** | i915 PSR/FBC/GuC quirks (see §15) | 🟡 quirk installed but **did not fix it**: screen stays dark until a keypress after lid-open S3 resume — user accepted, remedies still open |
 | **Arch / Fedora / openSUSE / NixOS packaging** | `fingerprint/packaging/PKGBUILD`, `*.spec`, distro docs | ❌ only **Ubuntu 26.04** hardware-tested; CI runs the installer's source build in Arch/Fedora/Ubuntu containers, but the `PKGBUILD`/`.spec` packaging definitions themselves are **not exercised by CI** |
@@ -863,7 +1019,21 @@ cat /sys/power/mem_sleep
   four nineteenth-re-review fixes, observed at the time of the read-only audit) and the
   backlight staying on at 30 when the screen blacks out — a known Tier 2
   limitation, not a regression; real S3 / lock-unlock on this HEAD still pending;
-  22 PASS keyd live run remains historical, Tier 2 not implemented)
+  22 PASS keyd live run remains historical, Tier 2 not implemented),
+  2026-11-27 (twentieth re-review — this fork: six fix commits `6826932`,
+  `0de957e`, `271d34d`, `a428922`, `dd64f9c`, `9ef485b` plus this documentation
+  sync commit; six new findings 4 × P1 + 2 × P2, all closed with two independent
+  reviewers per stage, falsifiable negative tests and mutations and no relaxed
+  assertions; local pre-push totals at the final stage HEAD were rollback 2897 /
+  daemon 1027 / hook 450, 0 failures, while the review-time CI at `a1b4d17` was
+  7/7 success with daemon 976/0, hook 398/0 and rollback 2541/0 — the pushed
+  SHA's own CI is the only acceptance evidence; V2 PAM records with strict
+  validation, reverse-caller closure with fail-closed topology, a per-operation
+  transaction with three-state drift and full debconf/saved-profile restore,
+  one-shot atomic sudo publication with a commit-before version gate, a
+  nonblocking bounded root verifier, and pointer/per-cycle generation-owned
+  cleanup; **no real S3, locked defer or unlocked restore on this round — merge
+  blocker, not push blocker**; 2026-11-22 remains historical for an older hook)
 * **OS / kernel**: Ubuntu 26.04 LTS; `7.0.0-38-generic` for the 2026-10-31
   keyboard/backlight session, `7.0.0-29-generic` for the 2026-08 evidence bundle
 * **Firmware**: MrChromebox `2606.1`
