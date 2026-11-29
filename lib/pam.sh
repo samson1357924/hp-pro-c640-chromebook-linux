@@ -110,6 +110,22 @@ _PAM_NONFP_CONVERGENCE_NEW=()
 _PAM_NONFP_CONVERGENCE_SHAPES+=("$(printf '%b' 'P\tcommon-auth\tauth\tcommon-auth|auth||pam_unix.so|[success=1 default=ignore]|<argsfp>|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t<argsfp>\t0\tcommon-auth|auth||pam_permit.so|required||0\tsuccess=1')")
 _PAM_NONFP_CONVERGENCE_OLD+=('6e756c6c6f6b.7472795f66697273745f70617373')
 _PAM_NONFP_CONVERGENCE_NEW+=('6e756c6c6f6b')
+# The reverse-caller closure (#2) expands a shared common-auth rule into one
+# descriptor PER upstream service: field 2 is the service, and the third
+# component of each instance id is that service (occasionally with one safe
+# suffix, e.g. service `su-l` uses instance path `su-l/su`). The real
+# pam-auth-update convergence therefore also appears in this expanded form.
+# Accept exactly one expanded shape: the service is a single safe token, the
+# instance path must be that exact token or that token plus one safe suffix,
+# the path must agree in BOTH instance ids, and EVERY other field stays literal.
+# A service-mismatched, different-module, different-control or different-landing
+# descriptor is still a fail-closed T3 failure.
+_PAM_NONFP_CONVERGENCE_EXPANDED_SHAPES=()
+_PAM_NONFP_CONVERGENCE_EXPANDED_OLD=()
+_PAM_NONFP_CONVERGENCE_EXPANDED_NEW=()
+_PAM_NONFP_CONVERGENCE_EXPANDED_SHAPES+=("$(printf '%b' 'P\t<service>\tauth\tcommon-auth|auth|<service-path>|pam_unix.so|[success=1 default=ignore]|<argsfp>|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t<argsfp>\t0\tcommon-auth|auth|<service-path>|pam_permit.so|required||0\tsuccess=1')")
+_PAM_NONFP_CONVERGENCE_EXPANDED_OLD+=('6e756c6c6f6b.7472795f66697273745f70617373')
+_PAM_NONFP_CONVERGENCE_EXPANDED_NEW+=('6e756c6c6f6b')
 # Test seam only: a sandbox may wrap the helper to capture/manipulate mode
 # calls; production always uses the bundled strict parser.
 _PAM_MODEL_HELPER="${CROS_ENABLEMENT_PAM_MODEL_HELPER:-$SCRIPT_DIR_PAM/pam_stack_model.py}"
@@ -535,9 +551,51 @@ _pam_nonfp_descriptor_with_argsfp() {
     ' <<< "$1"
 }
 
+# Expanded-service variant of the shape key above: redact BOTH argsfp slots,
+# the field-2 service token and the instance-path token. The path must be the
+# exact service or that service plus one safe suffix, and must agree in BOTH
+# instance ids; any disagreement or malformed field fails closed.
+_pam_nonfp_descriptor_expanded_shape() {
+    awk -F '\t' -v afp="$2" '
+        BEGIN {
+            OFS = "\t"
+            afp_re = "^(([0-9a-f][0-9a-f])+(\\.([0-9a-f][0-9a-f])+)*)?$"
+            svc_re = "^[A-Za-z0-9._-]+$"
+        }
+        {
+            if ($1 != "P" || NF != 12 || split($4, p, "|") != 7 \
+                || split($11, q, "|") != 7) exit 1
+            if ($9 !~ afp_re || p[6] !~ afp_re || p[6] != $9) exit 1
+            if ($6 !~ /^[01]$/ || $10 !~ /^[01]$/) exit 1
+            svc = $2
+            path = p[3]
+            if (svc !~ svc_re || path != q[3]) exit 1
+            if (path != svc) {
+                # A service may use one safe suffix in the instance path,
+                # e.g. `su-l` publishes `su-l/su`. Require the exact service
+                # prefix followed by a single slash and one safe token; a
+                # different service or a multi-component path fails closed.
+                if (substr(path, 1, length(svc) + 1) != svc "/") exit 1
+                if (substr(path, length(svc) + 2) !~ svc_re) exit 1
+            }
+            if (p[1] == "" || p[2] == "" || p[4] == "" || p[5] == "" \
+                || p[7] == "" || q[1] == "" || q[2] == "" || q[4] == "" \
+                || q[5] == "" || q[7] == "") exit 1
+            p[3] = "<service-path>"
+            q[3] = "<service-path>"
+            p[6] = afp
+            $2 = "<service>"
+            $4 = p[1]
+            for (i = 2; i <= 7; i++) $4 = $4 "|" p[i]
+            $9 = afp
+            $11 = q[1]
+            for (i = 2; i <= 7; i++) $11 = $11 "|" q[i]
+            print
+        }
+    ' <<< "$1"
+}
+
 # $1=one expected P descriptor. If it matches a built-in convergence entry
-# EXACTLY (literal shape key + literal old argsfp in BOTH slots), print the
-# descriptor rewritten to the new argsfp; otherwise print $1 unchanged.
 _pam_nonfp_apply_known_convergence() {
     local line="$1" shape afp candidate i
     shape="$(_pam_nonfp_descriptor_with_argsfp "$line" '<argsfp>')" || {
@@ -572,6 +630,27 @@ _pam_nonfp_apply_known_convergence() {
         if [ "$shape" = "${_PAM_NONFP_CONVERGENCE_SHAPES[i]}" ] \
             && [ "$afp" = "${_PAM_NONFP_CONVERGENCE_OLD[i]}" ]; then
             _pam_nonfp_descriptor_with_argsfp "$line" "${_PAM_NONFP_CONVERGENCE_NEW[i]}"
+            return 0
+        fi
+    done
+    # Reverse-caller closure expands one shared rule into one descriptor per
+    # upstream service. The same real-tool convergence then appears with a
+    # service token in field 2 and a service path (service, optionally with one
+    # safe suffix such as su-l/su) in the third instance-id component.
+    expanded_shape="$(_pam_nonfp_descriptor_expanded_shape "$line" '<argsfp>')" || {
+        printf '%s\n' "$line"
+        return 0
+    }
+    [ -n "$expanded_shape" ] || {
+        printf '%s\n' "$line"
+        return 0
+    }
+    for i in "${!_PAM_NONFP_CONVERGENCE_EXPANDED_SHAPES[@]}"; do
+        if [ "$expanded_shape" = "${_PAM_NONFP_CONVERGENCE_EXPANDED_SHAPES[i]}" ] \
+            && [ "$afp" = "${_PAM_NONFP_CONVERGENCE_EXPANDED_OLD[i]}" ]; then
+            # Rewrite only the argsfp slots; keep the original service and
+            # every other byte of the descriptor untouched.
+            _pam_nonfp_descriptor_with_argsfp "$line" "${_PAM_NONFP_CONVERGENCE_EXPANDED_NEW[i]}"
             return 0
         fi
     done

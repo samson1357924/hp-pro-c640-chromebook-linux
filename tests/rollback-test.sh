@@ -16405,6 +16405,60 @@ test_pam_113_ce9e832_descriptor_continuity() {
         "PAM-113: a non-hex argsfp P descriptor fails the strict shell gate"
 }
 
+# Re-review #20 CI follow-up: after the reverse-caller closure, a shared
+# common-auth rule is expanded into one descriptor PER upstream service. The
+# real pam-auth-update try_first_pass convergence must be accepted in that
+# expanded form too, while a service mismatch or any other field change stays
+# fail closed. Mirrors the actual CI descriptor for the `chfn` service.
+test_pam_146_expanded_service_convergence_continuity() {
+    local old new desc expected rewritten bad shape su_l su_l_expected
+    old='6e756c6c6f6b.7472795f66697273745f70617373'
+    new='6e756c6c6f6b'
+    desc="$(printf '%b' "P\tchfn\tauth\tcommon-auth|auth|chfn|pam_unix.so|[success=1 default=ignore]|$old|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t$old\t0\tcommon-auth|auth|chfn|pam_permit.so|required||0\tsuccess=1")"
+    expected="$(printf '%b' "P\tchfn\tauth\tcommon-auth|auth|chfn|pam_unix.so|[success=1 default=ignore]|$new|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t$new\t0\tcommon-auth|auth|chfn|pam_permit.so|required||0\tsuccess=1")"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$desc")"
+    assert_eq "$expected" "$rewritten" \
+        "PAM-146: the expanded-service try_first_pass convergence is accepted"
+
+    shape="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_descriptor_expanded_shape "$2" "<argsfp>"' _ "$REPO_ROOT" "$desc")"
+    assert_eq "$(printf '%b' 'P\t<service>\tauth\tcommon-auth|auth|<service-path>|pam_unix.so|[success=1 default=ignore]|<argsfp>|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t<argsfp>\t0\tcommon-auth|auth|<service-path>|pam_permit.so|required||0\tsuccess=1')" \
+        "$shape" \
+        "PAM-146: the expanded descriptor redacts service path and both argsfp slots"
+
+    # The real tool uses an instance path with one safe suffix for the su-l
+    # alias. It must be accepted exactly like the plain service form.
+    su_l="$(printf '%b' "P\tsu-l\tauth\tcommon-auth|auth|su-l/su|pam_unix.so|[success=1 default=ignore]|$old|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t$old\t0\tcommon-auth|auth|su-l/su|pam_permit.so|required||0\tsuccess=1")"
+    su_l_expected="$(printf '%b' "P\tsu-l\tauth\tcommon-auth|auth|su-l/su|pam_unix.so|[success=1 default=ignore]|$new|0\tauth\t0\t[success=1 default=ignore]\tpam_unix.so\t$new\t0\tcommon-auth|auth|su-l/su|pam_permit.so|required||0\tsuccess=1")"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$su_l")"
+    assert_eq "$su_l_expected" "$rewritten" \
+        "PAM-146: the real su-l/su instance path convergence is accepted"
+
+    # A service that disagrees between field 2 and either instance id, a
+    # different module, a different landing, or an instance path with an
+    # extra component must not be rewritten; those are exactly the near-misses
+    # the real tool never emits.
+    bad="$(printf '%s\n' "$desc" | /usr/bin/sed 's/^P\tchfn\tauth/P\tchsh\tauth/')"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$bad")"
+    assert_eq "$bad" "$rewritten" \
+        "PAM-146: a mismatched service token is not rewritten"
+    bad="$(printf '%s\n' "$desc" | /usr/bin/sed 's/pam_unix\.so/pam_permit.so/g')"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$bad")"
+    assert_eq "$bad" "$rewritten" \
+        "PAM-146: a different module is not rewritten"
+    bad="$(printf '%s\n' "$desc" | /usr/bin/sed 's/pam_permit\.so|required/pam_deny.so|required/')"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$bad")"
+    assert_eq "$bad" "$rewritten" \
+        "PAM-146: a different numeric jump landing is not rewritten"
+    bad="$(printf '%s\n' "$su_l" | /usr/bin/sed 's|su-l/su|su-l/su/more|g')"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$bad")"
+    assert_eq "$bad" "$rewritten" \
+        "PAM-146: an instance path with more than one suffix is not rewritten"
+    bad="$(printf '%s\n' "$su_l" | /usr/bin/sed 's|su-l/su|other/su-l/su|g')"
+    rewritten="$(bash -c 'source "$1/lib/pam.sh"; _pam_nonfp_apply_known_convergence "$2"' _ "$REPO_ROOT" "$bad")"
+    assert_eq "$bad" "$rewritten" \
+        "PAM-146: an instance path with a different service is not rewritten"
+}
+
 test_pam_92_mixed_management_groups_fails_closed
 test_pam_93_same_module_multi_instance_fails_closed
 test_pam_94_include_expansion_parity
@@ -16430,6 +16484,7 @@ test_pam_110_planned_filter_uses_v2_parser
 test_pam_111_malformed_v_record_fails_closed
 test_pam_112_external_tab_argv_rewrite_fails_t3
 test_pam_113_ce9e832_descriptor_continuity
+test_pam_146_expanded_service_convergence_continuity
 
 # --- re-review #20 finding #2: affected-service dependency closure -----------
 # Shared helper: a wrapper around the model helper that records WHICH manifests
