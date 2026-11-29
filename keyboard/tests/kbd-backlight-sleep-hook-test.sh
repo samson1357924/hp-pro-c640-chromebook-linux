@@ -38,7 +38,28 @@ HOOK_MARKER_DIR="$TMP_DIR/publish-markers"
 FALLBACK_DIR="$TMP_DIR/tmp-fallback"
 SUSPEND_FILE="$HANDOFF_DIR/c640-kbd-backlight.suspend"
 RESUME_FILE="$HANDOFF_DIR/c640-kbd-backlight.resume"
+HANDOFF_POINTER_FILE="$HANDOFF_DIR/c640-kbd-backlight.current"
 CYCLE_FILE="$STATE_DIR/cycle"
+# Stage 6: in pointer mode the live pair lives at <token>.suspend/.resume.
+# Resolve through the pointer after every hook invocation so the EXISTING
+# assertions keep checking the files the hook actually published; with no
+# pointer (legacy fixtures / failed pre) this returns the fixed names.
+handoff_path() {
+    local dir="$1" kind="$2" token
+    if [ -f "$dir/c640-kbd-backlight.current" ]; then
+        token="$(cat "$dir/c640-kbd-backlight.current" 2> /dev/null || echo '')"
+        token="${token%$'\n'}"
+        if [[ "$token" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+            printf '%s/%s.%s\n' "$dir" "$token" "$kind"
+            return 0
+        fi
+    fi
+    printf '%s/c640-kbd-backlight.%s\n' "$dir" "$kind"
+}
+refresh_handoff_paths() {
+    SUSPEND_FILE="$(handoff_path "$HANDOFF_DIR" suspend)"
+    RESUME_FILE="$(handoff_path "$HANDOFF_DIR" resume)"
+}
 C640_TEST_TOKEN="1763800000-1000-a1b2c3d4e5f6"
 C640_OLD_TOKEN="1763700000-1000-001122334455"
 # The independent oracle runs with the runner's ORIGINAL PATH and the real
@@ -79,6 +100,14 @@ assert_absent() {
         bad "$label (file still exists)"
     else
         ok "$label"
+    fi
+}
+assert_present() {
+    local label="$1" file="$2"
+    if [ -e "$file" ]; then
+        ok "$label"
+    else
+        bad "$label (file missing)"
     fi
 }
 assert_empty_log() {
@@ -638,6 +667,15 @@ reset_case() {
     rm -rf "$CYCLE_FILE" 2> /dev/null || true
     rm -f "$HANDOFF_DIR"/.c640-kbd-handoff.* "$STATE_DIR"/.c640-kbd-* \
         2> /dev/null || true
+    rm -f "$HANDOFF_DIR/c640-kbd-backlight.suspend" "$HANDOFF_DIR/c640-kbd-backlight.resume" \
+        2> /dev/null || true
+    # Stage 6: unique per-cycle pairs and the pointer are per-case state too.
+    rm -f "$HANDOFF_POINTER_FILE" "$HANDOFF_DIR"/[0-9]*-[0-9]*-*.suspend \
+        "$HANDOFF_DIR"/[0-9]*-[0-9]*-*.resume 2> /dev/null || true
+    rm -f "$RUN_USER_ROOT"/[0-9]*/c640-kbd-backlight.current \
+        "$RUN_USER_ROOT"/[0-9]*/[0-9]*-[0-9]*-*.suspend \
+        "$RUN_USER_ROOT"/[0-9]*/[0-9]*-[0-9]*-*.resume 2> /dev/null || true
+    refresh_handoff_paths
     # Verifier failpoints can leave a hardlink/symlink target in the handoff
     # dir; remove them so later liveness cases start from a clean entry set.
     rm -f "$HANDOFF_DIR"/.c640-kbd-verify* 2> /dev/null || true
@@ -669,6 +707,7 @@ reset_case() {
     STUB_PYTHON_FAIL=0
     STUB_ID_G_FAIL=0
     HOOK_FAILPOINT=""
+    HOOK_POINTER_FAILPOINT=""
     HOOK_VERIFY_FAILPOINT=""
     HOOK_VERIFY_SWAP_VALUE=""
     HOOK_VERIFY_COUNT_FILE=""
@@ -700,6 +739,7 @@ run_hook() {
         "C640_KBD_PUBLISH_TEST_FAILPOINT=$HOOK_FAILPOINT"
         "C640_KBD_PUBLISH_TEST_OUTSIDE=$HOOK_OUTSIDE"
         "C640_KBD_PUBLISH_TEST_MARKER_DIR=$HOOK_MARKER_DIR"
+        "C640_KBD_POINTER_TEST_FAILPOINT=${HOOK_POINTER_FAILPOINT:-}"
         "STUB_LOGINCTL_MODE=$STUB_LOGINCTL_MODE"
         "STUB_UID_FIELD=$STUB_UID_FIELD"
         "STUB_GNOME_ACTIVE=$STUB_GNOME_ACTIVE"
@@ -741,6 +781,7 @@ run_hook() {
         env -u SUDO_USER -u C640_KBD_SLEEP_USER -u C640_KBD_SLEEP_UID
         -u C640_KBD_SLEEP_BUS -u C640_KBD_SLEEP_DELAY
         -u C640_KBD_TEST_MODE -u C640_KBD_VERIFY_TEST_FAILPOINT
+        -u C640_KBD_POINTER_TEST_FAILPOINT
         -u C640_KBD_VERIFY_TEST_SWAP_VALUE
         -u C640_KBD_VERIFY_TEST_COUNT_FILE
         -u C640_KBD_VERIFY_TEST_CLOEXEC_FILE
@@ -754,6 +795,7 @@ run_hook() {
     else
         "${hook_cmd[@]}" >> "$PUBLISH_OUT" 2>> "$HOOK_ERR" || true
     fi
+    refresh_handoff_paths
 }
 
 # Source the hook read-only and call its session resolver directly, so the
@@ -894,9 +936,9 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=real
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_suspend_handoff "loginctl: suspend handoff in uid runtime dir" "7" "$_user_dir/c640-kbd-backlight.suspend"
-assert_mode "loginctl: suspend handoff 0600" "600" "$_user_dir/c640-kbd-backlight.suspend"
-assert_owner "loginctl: suspend handoff chowned to session user" "$(id -u):$(id -g)" "$_user_dir/c640-kbd-backlight.suspend"
+assert_suspend_handoff "loginctl: suspend handoff in uid runtime dir" "7" "$(handoff_path "$_user_dir" suspend)"
+assert_mode "loginctl: suspend handoff 0600" "600" "$(handoff_path "$_user_dir" suspend)"
+assert_owner "loginctl: suspend handoff chowned to session user" "$(id -u):$(id -g)" "$(handoff_path "$_user_dir" suspend)"
 assert_file "loginctl: pre pins the chosen uid root-only" "$STATE_DIR/session-uid" "$(id -u)"
 assert_mode "loginctl: cycle uid file is 0600" "600" "$STATE_DIR/session-uid"
 # fchmod/fchown now happen inside the pinned python helper, so the old
@@ -904,7 +946,7 @@ assert_mode "loginctl: cycle uid file is 0600" "600" "$STATE_DIR/session-uid"
 # evidence is the `OK dev:ino` record plus the real stat mode/owner above;
 # failpoints 9u/9y make the fchown/fchmod steps independently falsifiable.
 assert_log_matches "loginctl: suspend publish identity recorded" "$PUBLISH_OUT" '^OK [0-9]+:[0-9]+$'
-assert_publish_identity "loginctl: suspend identity matches inode" "$_user_dir/c640-kbd-backlight.suspend" 1
+assert_publish_identity "loginctl: suspend identity matches inode" "$(handoff_path "$_user_dir" suspend)" 1
 assert_log_matches "loginctl: selected session/seat logged" "$HOOK_ERR" "selected session 3 on seat seat0 for uid $(id -u)"
 assert_log_matches "loginctl: handoff path logged" "$HOOK_ERR" "pre handoff dir $_user_dir for uid $(id -u)"
 assert_log_matches "loginctl: show-session consulted" "$LOGINCTL_LOG" '^loginctl show-session 3$'
@@ -915,10 +957,10 @@ printf '0\n' > "$FAKE_SYSFS"
 run_hook post suspend
 assert_file "loginctl: post leaves sysfs alone" "$FAKE_SYSFS" "0"
 assert_file "loginctl: state retained" "$STATE_DIR/state" "7"
-assert_mode "loginctl: resume handoff 0600" "600" "$_user_dir/c640-kbd-backlight.resume"
-assert_owner "loginctl: resume handoff chowned to session user" "$(id -u):$(id -g)" "$_user_dir/c640-kbd-backlight.resume"
+assert_mode "loginctl: resume handoff 0600" "600" "$(handoff_path "$_user_dir" resume)"
+assert_owner "loginctl: resume handoff chowned to session user" "$(id -u):$(id -g)" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "loginctl: resume publish identity recorded" "$PUBLISH_OUT" '^OK [0-9]+:[0-9]+$'
-assert_publish_identity "loginctl: resume identity matches inode" "$_user_dir/c640-kbd-backlight.resume" 3
+assert_publish_identity "loginctl: resume identity matches inode" "$(handoff_path "$_user_dir" resume)" 3
 assert_log_matches "loginctl: post handoff path logged" "$HOOK_ERR" "post handoff dir $_user_dir for uid $(id -u)"
 if grep -q 'list-sessions --no-legend' "$LOGINCTL_LOG"; then
     ok "loginctl list-sessions --no-legend consulted"
@@ -941,15 +983,15 @@ mkdir -p "$RUN_USER_ROOT/$_nobody_uid"
 chmod 700 "$RUN_USER_ROOT/$_nobody_uid"
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_suspend_handoff "idle-ssh: handoff in local graphical user's dir" "7" "$_user_dir/c640-kbd-backlight.suspend"
-assert_absent "idle-ssh: no handoff in idle SSH user's dir" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.suspend"
+assert_suspend_handoff "idle-ssh: handoff in local graphical user's dir" "7" "$(handoff_path "$_user_dir" suspend)"
+assert_absent "idle-ssh: no handoff in idle SSH user's dir" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" suspend)"
 assert_log_matches "idle-ssh: show-session checked both sessions" "$LOGINCTL_LOG" '^loginctl show-session 4$'
 assert_log_matches "idle-ssh: selected session 3 on seat0" "$HOOK_ERR" "selected session 3 on seat seat0 for uid $(id -u)"
 printf '0\n' > "$FAKE_SYSFS"
 run_hook post suspend
-assert_resume_flag "idle-ssh: resume flag written for graphical user" "suspend" "$_user_dir/c640-kbd-backlight.resume"
-assert_absent "idle-ssh: no resume flag in SSH user's dir" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.resume"
-assert_mode "idle-ssh: resume handoff only in graphical dir" "600" "$_user_dir/c640-kbd-backlight.resume"
+assert_resume_flag "idle-ssh: resume flag written for graphical user" "suspend" "$(handoff_path "$_user_dir" resume)"
+assert_absent "idle-ssh: no resume flag in SSH user's dir" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" resume)"
+assert_mode "idle-ssh: resume handoff only in graphical dir" "600" "$(handoff_path "$_user_dir" resume)"
 assert_empty_log "idle-ssh: no gdbus calls" "$GDBUS_LOG"
 
 # 9c. Greeter + user on the same seat: the greeter (Class=greeter) is never
@@ -961,8 +1003,8 @@ mkdir -p "$RUN_USER_ROOT/$_nobody_uid"
 chmod 700 "$RUN_USER_ROOT/$_nobody_uid"
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_suspend_handoff "greeter+user: handoff in the user session dir" "7" "$_user_dir/c640-kbd-backlight.suspend"
-assert_absent "greeter+user: no handoff in greeter's dir" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.suspend"
+assert_suspend_handoff "greeter+user: handoff in the user session dir" "7" "$(handoff_path "$_user_dir" suspend)"
+assert_absent "greeter+user: no handoff in greeter's dir" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" suspend)"
 assert_log_matches "greeter+user: show-session checked greeter" "$LOGINCTL_LOG" '^loginctl show-session 5$'
 assert_log_matches "greeter+user: selected the user session" "$HOOK_ERR" "selected session 6 on seat seat0 for uid $(id -u)"
 assert_log_matches "greeter+user: seat active session verified" "$LOGINCTL_LOG" '^loginctl show-seat seat0 -p ActiveSession$'
@@ -979,15 +1021,15 @@ mkdir -p "$_user_dir" "$_other_dir"
 chmod 700 "$_user_dir" "$_other_dir"
 run_hook pre suspend
 assert_file "ambiguous: root state still saved" "$STATE_DIR/state" "7"
-assert_absent "ambiguous: no suspend handoff in seat0 user dir" "$_user_dir/c640-kbd-backlight.suspend"
-assert_absent "ambiguous: no suspend handoff in seat1 user dir" "$_other_dir/c640-kbd-backlight.suspend"
+assert_absent "ambiguous: no suspend handoff in seat0 user dir" "$(handoff_path "$_user_dir" suspend)"
+assert_absent "ambiguous: no suspend handoff in seat1 user dir" "$(handoff_path "$_other_dir" suspend)"
 assert_absent "ambiguous: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_log_matches "ambiguous: fail-closed WARN names 2 candidates" "$HOOK_ERR" 'session selection fail-closed: 2 candidates'
 assert_log_matches "ambiguous: fail-closed WARN names both sessions" "$HOOK_ERR" 'session 10 on seat seat0, session 11 on seat seat1'
 assert_log_matches "ambiguous: show-session checked both seats" "$LOGINCTL_LOG" '^loginctl show-session 11$'
 run_hook post suspend
-assert_absent "ambiguous: no resume flag in seat0 user dir" "$_user_dir/c640-kbd-backlight.resume"
-assert_absent "ambiguous: no resume flag in seat1 user dir" "$_other_dir/c640-kbd-backlight.resume"
+assert_absent "ambiguous: no resume flag in seat0 user dir" "$(handoff_path "$_user_dir" resume)"
+assert_absent "ambiguous: no resume flag in seat1 user dir" "$(handoff_path "$_other_dir" resume)"
 assert_log_matches "ambiguous: post fails closed without cycle uid" "$HOOK_ERR" 'no cycle uid file'
 
 # 9e. pre/post split: the session changes between the two phases.  post
@@ -1000,9 +1042,9 @@ run_hook pre suspend
 STUB_LOGINCTL_MODE=pre-post-other
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_resume_flag "pre/post split: resume flag uses pre's uid dir" "suspend" "$_user_dir/c640-kbd-backlight.resume"
+assert_resume_flag "pre/post split: resume flag uses pre's uid dir" "suspend" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "pre/post split: WARN reports the changed session" "$HOOK_ERR" 'session changed since pre'
-assert_absent "pre/post split: no resume flag in the new session's dir" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.resume"
+assert_absent "pre/post split: no resume flag in the new session's dir" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" resume)"
 
 # 9f. SUDO_USER is only a hint at most: a sudo issued from an SSH session
 #     must not override the loginctl-verified local graphical user.
@@ -1014,8 +1056,8 @@ mkdir -p "$RUN_USER_ROOT/$_nobody_uid"
 chmod 700 "$RUN_USER_ROOT/$_nobody_uid"
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_suspend_handoff "SUDO_USER hint: handoff still in graphical user's dir" "7" "$_user_dir/c640-kbd-backlight.suspend"
-assert_absent "SUDO_USER hint: no handoff in SUDO_USER's dir" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.suspend"
+assert_suspend_handoff "SUDO_USER hint: handoff still in graphical user's dir" "7" "$(handoff_path "$_user_dir" suspend)"
+assert_absent "SUDO_USER hint: no handoff in SUDO_USER's dir" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" suspend)"
 
 # 9g. Runtime dir validation: pre/post must never create, chmod or chown a
 #     user runtime dir.  Missing, wrong-owner or world-writable dirs fail
@@ -1025,7 +1067,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=bad-dir-missing
 run_hook pre suspend
 assert_file "runtime dir missing: root state still saved" "$STATE_DIR/state" "7"
-assert_absent "runtime dir missing: no handoff" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.suspend"
+assert_absent "runtime dir missing: no handoff" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" suspend)"
 assert_absent "runtime dir missing: hook did not create the dir" "$RUN_USER_ROOT/$_nobody_uid"
 assert_log_matches "runtime dir missing: fail-closed WARN" "$HOOK_ERR" 'runtime dir .* missing/insecure'
 
@@ -1035,7 +1077,7 @@ STUB_LOGINCTL_MODE=bad-dir-owner
 mkdir -p "$RUN_USER_ROOT/$_nobody_uid"
 chmod 700 "$RUN_USER_ROOT/$_nobody_uid"
 run_hook pre suspend
-assert_absent "runtime dir wrong owner: no handoff" "$RUN_USER_ROOT/$_nobody_uid/c640-kbd-backlight.suspend"
+assert_absent "runtime dir wrong owner: no handoff" "$(handoff_path "$RUN_USER_ROOT/$_nobody_uid" suspend)"
 assert_log_matches "runtime dir wrong owner: fail-closed WARN" "$HOOK_ERR" 'runtime dir .* missing/insecure'
 assert_mode "runtime dir wrong owner: hook did not chmod it" "700" "$RUN_USER_ROOT/$_nobody_uid"
 assert_empty_log "runtime dir wrong owner: hook did not chown it" "$CHOWN_LOG"
@@ -1046,7 +1088,7 @@ STUB_LOGINCTL_MODE=bad-dir-mode
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 chmod 777 "$_user_dir"
 run_hook pre suspend
-assert_absent "runtime dir world-writable: no handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "runtime dir world-writable: no handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_log_matches "runtime dir world-writable: fail-closed WARN" "$HOOK_ERR" 'runtime dir .* missing/insecure'
 assert_mode "runtime dir world-writable: hook did not tighten it" "777" "$_user_dir"
 
@@ -1059,7 +1101,7 @@ run_hook pre suspend
 chmod 777 "$_user_dir"
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_absent "runtime dir invalidated before post: no resume flag" "$_user_dir/c640-kbd-backlight.resume"
+assert_absent "runtime dir invalidated before post: no resume flag" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "runtime dir invalidated before post: fail-closed WARN" "$HOOK_ERR" 'runtime dir .* missing/insecure'
 
 # 9h. State=closing is not a live graphical session either.
@@ -1068,7 +1110,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=closing
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_absent "closing session: no handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "closing session: no handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_log_matches "closing session: fail-closed WARN" "$HOOK_ERR" 'session selection fail-closed: no active local graphical user session'
 
 # 9i. Load-bearing gates.  Each stub below fails ONLY ONE gate (Active /
@@ -1080,7 +1122,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=active-no
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_absent "gate Active=no: no handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "gate Active=no: no handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_absent "gate Active=no: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_log_matches "gate Active=no: fail-closed WARN" "$HOOK_ERR" 'session selection fail-closed: no active local graphical user session'
 
@@ -1089,7 +1131,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=remote-yes
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_absent "gate Remote=yes: no handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "gate Remote=yes: no handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_absent "gate Remote=yes: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_log_matches "gate Remote=yes: fail-closed WARN" "$HOOK_ERR" 'session selection fail-closed: no active local graphical user session'
 
@@ -1098,7 +1140,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=type-tty
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_absent "gate Type=tty: no handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "gate Type=tty: no handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_absent "gate Type=tty: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_log_matches "gate Type=tty: fail-closed WARN" "$HOOK_ERR" 'session selection fail-closed: no active local graphical user session'
 
@@ -1110,7 +1152,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=seat-active
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_suspend_handoff "gate seat ActiveSession: handoff written" "7" "$_user_dir/c640-kbd-backlight.suspend"
+assert_suspend_handoff "gate seat ActiveSession: handoff written" "7" "$(handoff_path "$_user_dir" suspend)"
 assert_log_matches "gate seat ActiveSession: chose the seat's active session" "$HOOK_ERR" "selected session 41 on seat seat0 for uid $(id -u)"
 assert_log_matches "gate seat ActiveSession: second session was examined" "$LOGINCTL_LOG" '^loginctl show-session 42$'
 assert_log_matches "gate seat ActiveSession: show-seat consulted" "$LOGINCTL_LOG" '^loginctl show-seat seat0 -p ActiveSession$'
@@ -1122,7 +1164,7 @@ HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=greeter-active
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_absent "gate Class=greeter: no handoff for greeter" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "gate Class=greeter: no handoff for greeter" "$(handoff_path "$_user_dir" suspend)"
 assert_absent "gate Class=greeter: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_log_matches "gate Class=greeter: greeter was examined" "$LOGINCTL_LOG" '^loginctl show-session 50$'
 assert_log_matches "gate Class=greeter: show-seat agreed with greeter" "$LOGINCTL_LOG" '^loginctl show-seat seat0 -p ActiveSession$'
@@ -1141,7 +1183,7 @@ run_hook pre suspend
 chmod 644 "$STATE_DIR/session-uid" 2> /dev/null || true
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_absent "cycle uid 0644: no resume flag" "$_user_dir/c640-kbd-backlight.resume"
+assert_absent "cycle uid 0644: no resume flag" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "cycle uid 0644: post fails closed" "$HOOK_ERR" "$STATE_DIR/session-uid is not 0600"
 
 reset_case
@@ -1150,15 +1192,15 @@ STUB_LOGINCTL_MODE=real
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
 assert_file "stale pin setup: previous cycle pinned uid" "$STATE_DIR/session-uid" "$(id -u)"
-rm -f "$_user_dir/c640-kbd-backlight.suspend" "$_user_dir/c640-kbd-backlight.resume"
+rm -f "$(handoff_path "$_user_dir" suspend)" "$(handoff_path "$_user_dir" resume)"
 STUB_LOGINCTL_MODE=closing
 : > "$HOOK_ERR"
 run_hook pre suspend
 assert_absent "stale pin: pre cleared the pin after failed selection" "$STATE_DIR/session-uid"
-assert_absent "stale pin: no new handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "stale pin: no new handoff" "$(handoff_path "$_user_dir" suspend)"
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_absent "stale pin: post did not reuse the old uid" "$_user_dir/c640-kbd-backlight.resume"
+assert_absent "stale pin: post did not reuse the old uid" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "stale pin: post fails closed without cycle uid" "$HOOK_ERR" 'no cycle uid file'
 
 # 9k. post's _session_uid call is verification only.  A 0-candidate or
@@ -1172,7 +1214,7 @@ run_hook pre suspend
 STUB_LOGINCTL_MODE=closing
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_resume_flag "post verification (0 candidates): resume flag still written" "suspend" "$_user_dir/c640-kbd-backlight.resume"
+assert_resume_flag "post verification (0 candidates): resume flag still written" "suspend" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "post verification (0 candidates): pinned uid still used" "$HOOK_ERR" 'verification only; pinned uid still used'
 if grep -q 'no handoff' "$HOOK_ERR"; then
     bad "post verification (0 candidates): misleading 'no handoff' log"
@@ -1188,7 +1230,7 @@ run_hook pre suspend
 STUB_LOGINCTL_MODE=ambiguous
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_resume_flag "post verification (2 candidates): resume flag still written" "suspend" "$_user_dir/c640-kbd-backlight.resume"
+assert_resume_flag "post verification (2 candidates): resume flag still written" "suspend" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "post verification (2 candidates): pinned uid still used" "$HOOK_ERR" 'verification only; pinned uid still used'
 if grep -q 'no handoff' "$HOOK_ERR"; then
     bad "post verification (2 candidates): misleading 'no handoff' log"
@@ -1223,13 +1265,13 @@ STUB_UID_FIELD=UID
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
 assert_file "legacy-UID schema: root state still saved" "$STATE_DIR/state" "7"
-assert_absent "legacy-UID schema: no suspend handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "legacy-UID schema: no suspend handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_absent "legacy-UID schema: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_log_matches "legacy-UID schema: 0-candidate WARN" "$HOOK_ERR" 'session selection fail-closed: no active local graphical user session'
 assert_log_matches "legacy-UID schema: show-session still consulted" "$LOGINCTL_LOG" '^loginctl show-session 3$'
 printf '0\n' > "$FAKE_SYSFS"
 run_hook post suspend
-assert_absent "legacy-UID schema: no resume flag" "$_user_dir/c640-kbd-backlight.resume"
+assert_absent "legacy-UID schema: no resume flag" "$(handoff_path "$_user_dir" resume)"
 
 # 9n. Session IDs are strings, not decimal-only: systemd's session_id_valid()
 #     accepts [A-Za-z0-9]+, e.g. c1.  The hook must call show-session c1,
@@ -1241,7 +1283,7 @@ STUB_LOGINCTL_MODE=c-prefix
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 assert_eq "c-prefix id: _session_uid resolves uid" "$(id -u)" "$(_probe_session_uid)"
 run_hook pre suspend
-assert_suspend_handoff "c-prefix id: suspend handoff written" "7" "$_user_dir/c640-kbd-backlight.suspend"
+assert_suspend_handoff "c-prefix id: suspend handoff written" "7" "$(handoff_path "$_user_dir" suspend)"
 assert_file "c-prefix id: uid pinned in pre" "$STATE_DIR/session-uid" "$(id -u)"
 assert_log_matches "c-prefix id: selected session c1 on seat seat0" "$HOOK_ERR" "selected session c1 on seat seat0 for uid $(id -u)"
 assert_log_matches "c-prefix id: show-session c1 consulted" "$LOGINCTL_LOG" '^loginctl show-session c1$'
@@ -1249,7 +1291,7 @@ assert_log_matches "c-prefix id: show-seat ActiveSession consulted" "$LOGINCTL_L
 printf '0\n' > "$FAKE_SYSFS"
 : > "$HOOK_ERR"
 run_hook post suspend
-assert_resume_flag "c-prefix id: post wrote resume flag using pinned uid" "suspend" "$_user_dir/c640-kbd-backlight.resume"
+assert_resume_flag "c-prefix id: post wrote resume flag using pinned uid" "suspend" "$(handoff_path "$_user_dir" resume)"
 assert_log_matches "c-prefix id: post used pinned uid dir" "$HOOK_ERR" "post handoff dir $_user_dir for uid $(id -u)"
 
 # 9o. Negative session-ID cases: special characters, reserved aliases and
@@ -1274,7 +1316,7 @@ else
 fi
 : > "$HOOK_ERR"
 run_hook pre suspend
-assert_absent "ambiguous ids: no suspend handoff" "$RUN_USER_ROOT/$(id -u)/c640-kbd-backlight.suspend"
+assert_absent "ambiguous ids: no suspend handoff" "$(handoff_path "$RUN_USER_ROOT/$(id -u)" suspend)"
 assert_absent "ambiguous ids: no cycle uid pinned" "$STATE_DIR/session-uid"
 assert_file "ambiguous ids: root state still saved" "$STATE_DIR/state" "7"
 
@@ -1333,15 +1375,19 @@ reset_case
 HOOK_FAILPOINT='dir-swap'
 _replacement_before="$(snapshot_dir "$HANDOFF_DIR")"
 run_hook pre suspend
-if [ -f "$HANDOFF_DIR.swapped/${SUSPEND_FILE##*/}" ]; then
+# The pointer publish is intentionally aborted by the failpoint, so the unique
+# suspend file is found by name in the PINNED (swapped-aside) directory.
+_swapped_suspend="$(find "$HANDOFF_DIR.swapped" -maxdepth 1 -name '*.suspend' -print -quit 2> /dev/null || echo '')"
+[ -n "$_swapped_suspend" ] || _swapped_suspend="$HANDOFF_DIR.swapped/c640-kbd-backlight.suspend"
+if [ -f "$_swapped_suspend" ]; then
     ok "dir-swap: handoff published into the pinned directory"
 else
     bad "dir-swap: handoff was diverted by the pathname swap"
 fi
 assert_snapshot_same "dir-swap: new dir at original path stays empty" \
     "$HANDOFF_DIR" "$_replacement_before"
-assert_suspend_handoff "dir-swap: pinned-dir handoff content" "7" "$HANDOFF_DIR.swapped/${SUSPEND_FILE##*/}"
-assert_publish_identity "dir-swap: identity matches pinned inode" "$HANDOFF_DIR.swapped/${SUSPEND_FILE##*/}" 1
+assert_suspend_handoff "dir-swap: pinned-dir handoff content" "7" "$_swapped_suspend"
+assert_publish_identity "dir-swap: identity matches pinned inode" "$_swapped_suspend" 1
 assert_no_handoff_temp "dir-swap: no temp in pinned dir" "$HANDOFF_DIR.swapped"
 assert_no_handoff_temp "dir-swap: no temp in replacement dir" "$HANDOFF_DIR"
 assert_empty_log "dir-swap: cp never called" "$CP_LOG"
@@ -1410,7 +1456,7 @@ assert_absent "rename fail: no suspend handoff published" "$SUSPEND_FILE"
 assert_file "rename fail: root state still saved" "$STATE_DIR/state" "7"
 assert_snapshot_same "rename fail: handoff dir entry set unchanged" "$HANDOFF_DIR" "$_handoff_before"
 assert_no_handoff_publish "rename fail: no OK record"
-assert_log_matches "rename fail: WARN cannot publish" "$HOOK_ERR" 'cannot publish .*c640-kbd-backlight\.suspend'
+assert_log_matches "rename fail: WARN cannot publish" "$HOOK_ERR" 'cannot publish .*\.suspend'
 assert_log_matches "rename fail: reason recorded" "$HOOK_ERR" 'injected rename failure'
 assert_empty_log "rename fail: no cp fallback" "$CP_LOG"
 assert_no_handoff_temp "rename fail: temp cleaned up"
@@ -1427,7 +1473,7 @@ HOOK_FAILPOINT=ownership
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 _dir_before="$(snapshot_dir "$_user_dir")"
 run_hook pre suspend
-assert_absent "ownership fail: no suspend handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "ownership fail: no suspend handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_no_handoff_publish "ownership fail: no OK record"
 assert_snapshot_same "ownership fail: handoff dir unchanged" "$_user_dir" "$_dir_before"
 assert_log_matches "ownership fail: WARN names fchown failure" "$HOOK_ERR" 'injected fchown failure'
@@ -1444,7 +1490,7 @@ STUB_ID_G_FAIL=1
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 _dir_before="$(snapshot_dir "$_user_dir")"
 run_hook pre suspend
-assert_absent "id-g fail: no suspend handoff" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "id-g fail: no suspend handoff" "$(handoff_path "$_user_dir" suspend)"
 assert_no_handoff_publish "id-g fail: no OK record"
 assert_snapshot_same "id-g fail: runtime dir unchanged" "$_user_dir" "$_dir_before"
 assert_log_matches "id-g fail: WARN names gid failure" "$HOOK_ERR" 'cannot resolve gid'
@@ -1521,7 +1567,7 @@ run_hook post suspend
 assert_snapshot_same "post rename fail: suspend handoff unchanged" "$HANDOFF_DIR" "$_handoff_before"
 assert_absent "post rename fail: no resume handoff" "$RESUME_FILE"
 assert_no_handoff_publish "post rename fail: no OK record"
-assert_log_matches "post rename fail: WARN cannot publish" "$HOOK_ERR" 'cannot publish .*c640-kbd-backlight\.resume'
+assert_log_matches "post rename fail: WARN cannot publish" "$HOOK_ERR" 'cannot publish .*\.resume'
 assert_log_matches "post rename fail: reason recorded" "$HOOK_ERR" 'injected rename failure'
 assert_no_handoff_temp "post rename fail: temp cleaned up"
 
@@ -1559,7 +1605,7 @@ assert_absent "dir symlink: no handoff at override path" "$_link_dir/c640-kbd-ba
 assert_absent "dir symlink: no handoff in target dir" "$_target_dir/c640-kbd-backlight.suspend"
 assert_no_handoff_publish "dir symlink: no OK record"
 assert_snapshot_same "dir symlink: target dir unchanged" "$_target_dir" "$_target_before"
-assert_log_matches "dir symlink: fail-closed WARN" "$HOOK_ERR" 'cannot publish .*c640-kbd-backlight\.suspend'
+assert_log_matches "dir symlink: fail-closed WARN" "$HOOK_ERR" 'cannot publish .*\.suspend'
 assert_file "dir symlink: root state still saved" "$STATE_DIR/state" "7"
 rm -rf "$_link_dir" "$_target_dir"
 
@@ -1569,7 +1615,11 @@ rm -rf "$_link_dir" "$_target_dir"
 reset_case
 HOOK_FAILPOINT=post-swap
 run_hook pre suspend
-assert_file "post-swap: foreign entry not treated as handoff" "$SUSPEND_FILE" "FOREIGN"
+# Failpoint leaves FOREIGN at the unique suspend path; no pointer is published
+# after the failed pair, so locate the entry by name instead of the fixed name.
+_foreign_suspend="$(find "$HANDOFF_DIR" -maxdepth 1 -type f -name '*.suspend' -print -quit 2> /dev/null || echo '')"
+[ -n "$_foreign_suspend" ] || _foreign_suspend="$SUSPEND_FILE"
+assert_file "post-swap: foreign entry not treated as handoff" "$_foreign_suspend" "FOREIGN"
 assert_no_handoff_publish "post-swap: no OK record"
 assert_log_matches "post-swap: WARN names identity mismatch" "$HOOK_ERR" 'published identity mismatch'
 assert_no_handoff_temp "post-swap: no temp left"
@@ -1584,12 +1634,12 @@ STUB_LOGINCTL_MODE=real
 HOOK_FAILPOINT='root-creator'
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_suspend_handoff "root-creator: handoff content" "7" "$_user_dir/c640-kbd-backlight.suspend"
+assert_suspend_handoff "root-creator: handoff content" "7" "$(handoff_path "$_user_dir" suspend)"
 assert_owner "root-creator: owner is resolved uid:gid" "$(id -u):$(id -g)" \
-    "$_user_dir/c640-kbd-backlight.suspend"
+    "$(handoff_path "$_user_dir" suspend)"
 assert_log_matches "root-creator: records OK dev:ino" "$PUBLISH_OUT" '^OK [0-9]+:[0-9]+$'
 assert_publish_identity "root-creator: identity matches inode" \
-    "$_user_dir/c640-kbd-backlight.suspend" 1
+    "$(handoff_path "$_user_dir" suspend)" 1
 assert_no_handoff_temp "root-creator: no temp left" "$_user_dir"
 
 # 9ae. FAILPOINT `post-mode`: published entry keeps its inode but its mode is
@@ -1611,7 +1661,7 @@ STUB_LOGINCTL_MODE=real
 HOOK_FAILPOINT='post-owner'
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
-assert_absent "post-owner: handoff removed" "$_user_dir/c640-kbd-backlight.suspend"
+assert_absent "post-owner: handoff removed" "$(handoff_path "$_user_dir" suspend)"
 assert_no_handoff_publish "post-owner: no OK record"
 assert_log_matches "post-owner: WARN owner mismatch" "$HOOK_ERR" 'published owner mismatch'
 assert_no_handoff_temp "post-owner: no temp left" "$_user_dir"
@@ -1636,7 +1686,7 @@ find "$RUN_USER_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 run_hook pre suspend
 assert_file "no user: root state still saved" "$STATE_DIR/state" "7"
 assert_absent "no user: no suspend handoff" "$SUSPEND_FILE"
-assert_absent "no user: no handoff in runtime root" "$RUN_USER_ROOT/$(id -u)/c640-kbd-backlight.suspend"
+assert_absent "no user: no handoff in runtime root" "$(handoff_path "$RUN_USER_ROOT/$(id -u)" suspend)"
 assert_log_matches "no user: fail-closed WARN" "$HOOK_ERR" 'session selection fail-closed: no active local graphical user session'
 run_hook post suspend
 assert_absent "no user: no resume handoff" "$RESUME_FILE"
@@ -2064,6 +2114,82 @@ run_hook post suspend
 assert_file "L7: dfd and sfd are CLOEXEC" "$TMP_DIR/cloexec-marker" "cloexec-ok"
 assert_resume_flag "L7: cloexec check keeps the normal verdict" "suspend" "$RESUME_FILE" "7"
 assert_eq "L7: cloexec check emits three OK records" "3" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# --- Stage 6 (20th re-review #6): pointer barrier / unique pairs -----------
+# Existing H8/H9 already cover same-second tokens and marker rollback, so the
+# three new cases continue the numbering as H10-H12.
+
+# H10. The pointer is the LAST publish of pre.  A test-only failpoint at that
+#      exact step leaves the unique suspend pair AND the root marker complete
+#      while the pointer still names the old/absent generation: a
+#      pointer-aware consumer cannot see the pair.  Without test mode the
+#      failpoint is inert and only warns, so production is unchanged.
+reset_case
+HOOK_POINTER_FAILPOINT='before-publish'
+HOOK_TEST_MODE=1
+run_hook pre suspend
+assert_absent "H10: pointer not published yet" "$HANDOFF_POINTER_FILE"
+assert_file "H10: root state still saved" "$STATE_DIR/state" "7"
+H10_SUSPEND="$(find "$HANDOFF_DIR" -maxdepth 1 -name '*.suspend' -print -quit 2> /dev/null || echo '')"
+[ -n "$H10_SUSPEND" ] || H10_SUSPEND="$SUSPEND_FILE"
+assert_suspend_handoff "H10: unique suspend complete before pointer" "7" "$H10_SUSPEND"
+if [ -f "$CYCLE_FILE" ]; then
+    ok "H10: root commit marker complete before pointer"
+else
+    bad "H10: root commit marker complete before pointer"
+fi
+assert_log_matches "H10: failpoint WARN" "$HOOK_ERR" 'pointer publication interrupted by test failpoint'
+assert_eq "H10: only two OK records before pointer" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+reset_case
+HOOK_POINTER_FAILPOINT='before-publish'
+HOOK_TEST_MODE=''
+run_hook pre suspend
+H10B_TOKEN="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
+if [[ "$H10B_TOKEN" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+    ok "H10b: production publishes the pointer despite the knob"
+else
+    bad "H10b: production publishes the pointer despite the knob"
+fi
+assert_suspend_handoff "H10b: unique pair visible through the pointer" "7" "$(handoff_path "$HANDOFF_DIR" suspend)"
+assert_log_matches "H10b: ignored-hook warning" "$HOOK_ERR" 'pointer test hook ignored \(C640_KBD_TEST_MODE is not 1\)'
+
+# H11. pre invalidates ONLY the old token's unique pair and keeps the pointer
+#      until the new pair is complete.  The pointer then names a fresh token.
+reset_case
+H11_OLD="$C640_OLD_TOKEN"
+printf '%s 7 published\n' "$H11_OLD" > "$HANDOFF_DIR/$H11_OLD.suspend"
+printf '%s %s suspend 7\n' "$H11_OLD" "$(date +%s)" > "$HANDOFF_DIR/$H11_OLD.resume"
+printf '%s\n' "$H11_OLD" > "$HANDOFF_POINTER_FILE"
+printf '%s %s 7\n' "$H11_OLD" "$(stat -c '%d:%i' "$HANDOFF_DIR/$H11_OLD.suspend")" > "$CYCLE_FILE"
+chmod 600 "$CYCLE_FILE"
+run_hook pre suspend
+H11_NEW="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
+if [[ "$H11_NEW" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]] && [ "$H11_NEW" != "$H11_OLD" ]; then
+    ok "H11: pointer names a fresh token"
+else
+    bad "H11: pointer names a fresh token (got '$H11_NEW')"
+fi
+assert_absent "H11: old unique suspend removed" "$HANDOFF_DIR/$H11_OLD.suspend"
+assert_absent "H11: old unique resume removed" "$HANDOFF_DIR/$H11_OLD.resume"
+assert_present "H11: pointer itself never unlinked" "$HANDOFF_POINTER_FILE"
+assert_suspend_handoff "H11: new unique suspend published" "7" "$(handoff_path "$HANDOFF_DIR" suspend)"
+assert_cycle_marker "H11: root marker binds the new unique inode" "$H11_NEW" 7 "$CYCLE_FILE"
+run_hook post suspend
+assert_resume_flag "H11: new unique resume published" "suspend" "$(handoff_path "$HANDOFF_DIR" resume)" "7"
+
+# H12. post writes the resume flag at the pointer's UNIQUE resume path, with
+#      the fixed-name legacy path untouched, 0600 and the resolved owner.
+reset_case
+run_hook pre suspend
+H12_TOKEN="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
+run_hook post suspend
+assert_resume_flag "H12: unique resume path" "suspend" "$HANDOFF_DIR/$H12_TOKEN.resume" "7"
+assert_absent "H12: no fixed-name resume flag" "$HANDOFF_DIR/c640-kbd-backlight.resume"
+assert_file "H12: pointer unchanged by post" "$HANDOFF_POINTER_FILE" "$H12_TOKEN"
+assert_mode "H12: unique resume 0600" "600" "$HANDOFF_DIR/$H12_TOKEN.resume"
+assert_owner "H12: unique resume owned by the session user" "$(id -u):$(id -g)" "$HANDOFF_DIR/$H12_TOKEN.resume"
+assert_publish_identity "H12: unique resume identity is the 3rd publish" "$HANDOFF_DIR/$H12_TOKEN.resume" 3
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then

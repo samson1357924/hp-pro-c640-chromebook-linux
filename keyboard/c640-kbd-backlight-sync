@@ -50,6 +50,17 @@ STATE_FILE="$STATE_DIR/c640-kbd-backlight.state"
 # STATE_FILE (i.e. $XDG_RUNTIME_DIR).
 HANDOFF_SUSPEND_FILE="${C640_KBD_HANDOFF_SUSPEND:-$STATE_DIR/c640-kbd-backlight.suspend}"
 HANDOFF_RESUME_FILE="${C640_KBD_HANDOFF_RESUME:-$STATE_DIR/c640-kbd-backlight.resume}"
+# Stage 6 generation ownership.  The root hook publishes a user-readable
+# pointer LAST.  A pointer-aware consumer resolves it lazily to one token and
+# the two UNIQUE paths for that token; all adopt/consume/cleanup operations use
+# the resolved paths.  Without a pointer we stay on the fixed legacy names and
+# the residual cleanup NEVER deletes them (only the next hook pre does).
+HANDOFF_POINTER_FILE="${C640_KBD_HANDOFF_POINTER:-$STATE_DIR/c640-kbd-backlight.current}"
+CLEANUP_BARRIER_FILE="${C640_KBD_CLEANUP_BARRIER:-$STATE_DIR/c640-kbd-backlight.cleanup-barrier}"
+HANDOFF_MODE="legacy"
+HANDOFF_TOKEN=""
+HANDOFF_SUSPEND_PATH="$HANDOFF_SUSPEND_FILE"
+HANDOFF_RESUME_PATH="$HANDOFF_RESUME_FILE"
 # Per-cycle identity gates (Phase C).  These live in the USER state dir, not
 # in the root sleep hook's private $STATE_DIR/cycle commit marker.  A cycle is
 # adopted only when its token is at least as new as cycle-begin (with a small
@@ -84,6 +95,119 @@ _warn_hook_side_handoff() {
     [ "$candidate" != "$expected" ] || return 0
     if [ -f "$candidate" ]; then
         log_warn "handoff directory mismatch: hook wrote $candidate but daemon reads $expected (check XDG_RUNTIME_DIR / C640_KBD_HANDOFF_DIR)"
+    fi
+}
+
+# --- Stage 6: generation ownership / validity contract ---------------------
+# Lazily resolve the handoff pair.  Pointer mode means the root hook published
+# a complete pair under <token>.{suspend,resume}; the pointer is the
+# publication barrier.  A missing/malformed pointer is legacy mode: keep the
+# fixed names, but cleanup ownership is then impossible and must not delete.
+_resolve_handoff_paths() {
+    HANDOFF_MODE="legacy"
+    HANDOFF_TOKEN=""
+    HANDOFF_SUSPEND_PATH="$HANDOFF_SUSPEND_FILE"
+    HANDOFF_RESUME_PATH="$HANDOFF_RESUME_FILE"
+    local dir="${HANDOFF_SUSPEND_FILE%/*}" raw
+    if [ -f "$HANDOFF_POINTER_FILE" ] && [ ! -L "$HANDOFF_POINTER_FILE" ]; then
+        raw="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo "")"
+        raw="${raw%$'\n'}"
+        if [[ "$raw" != *$'\n'* ]] && [[ "$raw" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+            HANDOFF_MODE="pointer"
+            HANDOFF_TOKEN="$raw"
+            HANDOFF_SUSPEND_PATH="$dir/$raw.suspend"
+            HANDOFF_RESUME_PATH="$dir/$raw.resume"
+        fi
+    fi
+    return 0
+}
+
+# Shared validity contract (hook proof, adopt and cleanup barrier all use it):
+#   suspend "<token> <1-10 digits> published", token == pointer token;
+#   flag    "<token> <epoch> <action> [<committed>]", token == suspend token.
+# A present committed field is AUTHORITATIVE: a different suspend copy only
+# yields the `flag-disagree` class and a warning, never invalidity.  A missing
+# flag is a valid `no-flag` class (local restore fallback).  Sets _PAIR_TOKEN,
+# _PAIR_EPOCH, _PAIR_VALUE, _PAIR_COMMITTED and _PAIR_CLASS; rc 0 for a valid
+# pair class, 1 otherwise.
+_PAIR_TOKEN=""
+_PAIR_EPOCH=""
+_PAIR_VALUE=""
+_PAIR_COMMITTED=""
+_PAIR_CLASS=""
+_pair_validity_class() {
+    _PAIR_TOKEN=""
+    _PAIR_EPOCH=""
+    _PAIR_VALUE=""
+    _PAIR_COMMITTED=""
+    _PAIR_CLASS=""
+    local sraw rraw stok sepoch sval rtok rcomm
+    [ -f "$HANDOFF_SUSPEND_PATH" ] || {
+        _PAIR_CLASS="no-suspend"
+        return 1
+    }
+    sraw="$(cat "$HANDOFF_SUSPEND_PATH" 2> /dev/null || echo "")"
+    sraw="${sraw%$'\n'}"
+    if [[ "$sraw" == *$'\n'* ]] \
+        || ! [[ "$sraw" =~ ^([0-9]+)-([0-9]+)-([0-9a-f]{6,12})[[:blank:]]([0-9]+)[[:blank:]]published$ ]]; then
+        _PAIR_CLASS="invalid"
+        return 1
+    fi
+    sepoch="${BASH_REMATCH[1]}"
+    stok="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+    sval="${BASH_REMATCH[4]}"
+    [[ "$sepoch" =~ ^[0-9]{1,10}$ ]] || {
+        _PAIR_CLASS="invalid"
+        return 1
+    }
+    [[ "$sval" =~ ^[0-9]{1,10}$ ]] || {
+        _PAIR_CLASS="invalid"
+        return 1
+    }
+    if [ "$HANDOFF_MODE" = "pointer" ] && [ "$stok" != "$HANDOFF_TOKEN" ]; then
+        _PAIR_CLASS="invalid"
+        return 1
+    fi
+    _PAIR_TOKEN="$stok"
+    _PAIR_EPOCH="$sepoch"
+    _PAIR_VALUE="$sval"
+    if [ ! -f "$HANDOFF_RESUME_PATH" ]; then
+        _PAIR_CLASS="no-flag"
+        return 0
+    fi
+    rraw="$(cat "$HANDOFF_RESUME_PATH" 2> /dev/null || echo "")"
+    rraw="${rraw%$'\n'}"
+    if [[ "$rraw" == *$'\n'* ]] \
+        || ! [[ "$rraw" =~ ^([^[:blank:]]+)[[:blank:]]([0-9]{1,10})[[:blank:]]([A-Za-z]+)([[:blank:]]([0-9]{1,10}))?$ ]]; then
+        _PAIR_CLASS="invalid"
+        return 1
+    fi
+    rtok="${BASH_REMATCH[1]}"
+    rcomm="${BASH_REMATCH[5]:-}"
+    [ "$rtok" = "$stok" ] || {
+        _PAIR_CLASS="invalid"
+        return 1
+    }
+    _PAIR_COMMITTED="$rcomm"
+    if [ -n "$rcomm" ] && [ "$((10#$rcomm))" -ne "$((10#$sval))" ]; then
+        _PAIR_CLASS="flag-disagree"
+    else
+        _PAIR_CLASS="flag-agree"
+    fi
+    return 0
+}
+
+_pair_file_hash() {
+    if [ ! -f "$1" ]; then
+        printf 'absent'
+    elif command -v sha256sum > /dev/null 2>&1; then
+        sha256sum "$1" 2> /dev/null | awk '{print $1}'
+    elif command -v cksum > /dev/null 2>&1; then
+        cksum "$1" 2> /dev/null | awk '{print $1 ":" $2}'
+    else
+        # No hash primitive: cleanup must fail closed below, not treat every
+        # file as indistinguishable.
+        printf 'unavailable'
     fi
 }
 # Staging file used while a restore write is in flight.  STATE_FILE is renamed
@@ -1782,7 +1906,7 @@ _adopt_suspend_handoff_locked() {
     # cross-check against a resume flag or an already-adopted cycle.
     # Command substitution strips one trailing newline; extra lines are
     # explicitly refused.  A value of 0 is still a real value.
-    raw="$(cat "$HANDOFF_SUSPEND_FILE" 2> /dev/null || echo "")"
+    raw="$(cat "$HANDOFF_SUSPEND_PATH" 2> /dev/null || echo "")"
     raw="${raw%$'\n'}"
     # Use [[:blank:]] (space/tab), NOT [[:space:]]: in bash the latter also
     # matches CR, so "token 7\rpublished" would pass the parser and overwrite
@@ -1808,6 +1932,14 @@ _adopt_suspend_handoff_locked() {
     fi
     val=$((10#${val_raw}))
 
+    # Pointer mode: the suspend payload must belong to the generation the
+    # pointer currently names.  A flipped pointer means this data is from an
+    # older cycle; adopting it would overwrite the new cycle's state.
+    if [ "$HANDOFF_MODE" = "pointer" ] && [ "$token" != "$HANDOFF_TOKEN" ]; then
+        log_warn "suspend handoff token $token does not match pointer token $HANDOFF_TOKEN; daemon state left unchanged"
+        return "$RC_FAIL"
+    fi
+
     # Bound the epoch BEFORE arithmetic: $((10#<digits>)) wraps at 2^64, so a
     # >=20-digit epoch (e.g. 2^64+<fresh epoch>) would alias a stale token to
     # "fresh" and be adopted.  1-10 digits covers all real epoch values and
@@ -1821,8 +1953,8 @@ _adopt_suspend_handoff_locked() {
     # suspend copy plus a stale/forged flag must never be adopted together.
     # A missing flag is tolerated here (adopt-only callers still work); the
     # login1(false) monitor has its own no-flag gate below.
-    if [ -f "$HANDOFF_RESUME_FILE" ]; then
-        resume_raw="$(cat "$HANDOFF_RESUME_FILE" 2> /dev/null || echo "")"
+    if [ -f "$HANDOFF_RESUME_PATH" ]; then
+        resume_raw="$(cat "$HANDOFF_RESUME_PATH" 2> /dev/null || echo "")"
         resume_raw="${resume_raw%$'\n'}"
         # The 4th field (committed value) is optional for backward
         # compatibility with 3-column flags from an older hook, but a present
@@ -1848,6 +1980,18 @@ _adopt_suspend_handoff_locked() {
             val=$((10#$committed))
         fi
     fi
+
+    # One shared validity classifier for adopt / commit proof / cleanup
+    # barrier.  A `flag-disagree` class is VALID (committed wins, warned
+    # above); only a structural or token/pointer disagreement is refused.
+    _pair_validity_class || true
+    case "$_PAIR_CLASS" in
+        no-flag | flag-agree | flag-disagree) : ;;
+        *)
+            log_warn "suspend/resume pair invalid (class=$_PAIR_CLASS); daemon state left unchanged"
+            return "$RC_FAIL"
+            ;;
+    esac
 
     # Freshness: PrepareForSleep(true) publishes the current epoch into
     # cycle-begin and clears the stale handoff.  A handoff whose pre epoch is
@@ -1930,7 +2074,7 @@ _adopt_suspend_handoff_locked() {
             if ! _publish_adopted_cycle "$token"; then
                 return "$RC_DEFER"
             fi
-            rm -f "$HANDOFF_SUSPEND_FILE" 2> /dev/null || true
+            rm -f "$HANDOFF_SUSPEND_PATH" 2> /dev/null || true
             return 0
         fi
     fi
@@ -1950,7 +2094,7 @@ _adopt_suspend_handoff_locked() {
         return "$RC_DEFER"
     fi
     # Only the daemon consumes the handoff, and only after the value is ours.
-    rm -f "$HANDOFF_SUSPEND_FILE" 2> /dev/null || true
+    rm -f "$HANDOFF_SUSPEND_PATH" 2> /dev/null || true
     return 0
 }
 
@@ -1966,7 +2110,8 @@ _publish_adopted_cycle() {
 }
 
 adopt_suspend_handoff() {
-    if [ ! -f "$HANDOFF_SUSPEND_FILE" ]; then
+    _resolve_handoff_paths
+    if [ ! -f "$HANDOFF_SUSPEND_PATH" ]; then
         # Only an explicit override mismatch is diagnosable from here; there
         # is no cross-uid traversal and no cross-adoption.  The root hook's
         # journal carries the authoritative uid/session/path diagnostics.
@@ -2011,7 +2156,7 @@ _finish_resume_restore() {
     case "$rc" in
         "$RC_DONE")
             if [ "$consume" -eq 1 ]; then
-                rm -f "$HANDOFF_RESUME_FILE" 2> /dev/null || true
+                rm -f "$HANDOFF_RESUME_PATH" 2> /dev/null || true
                 log "resume: restore complete; resume flag consumed"
             else
                 log "resume: local restore complete; handoff left untouched"
@@ -2035,6 +2180,7 @@ _finish_resume_restore() {
 # go through restore_state() -> set_brightness(); this function never writes
 # sysfs/ectool directly.
 _handle_resume_locked() {
+    _resolve_handoff_paths
     # Thaw invalidates any D-Bus cache taken before suspend: drop it and
     # re-probe (Phase 1 semantics; FORCE_LEGACY still short-circuits in
     # ensure_backends).  A stale HAVE_*=1 must not write into a dead backend.
@@ -2091,7 +2237,7 @@ _restore_local_state_locked() {
             return "$RC_DEFER"
         fi
         if [ "$consume_flag" -eq 1 ]; then
-            rm -f "$HANDOFF_RESUME_FILE" 2> /dev/null || true
+            rm -f "$HANDOFF_RESUME_PATH" 2> /dev/null || true
             log "resume: no saved state; clearing resume flag (kernel likely preserved brightness)"
         else
             log "resume: no saved state; nothing to restore locally"
@@ -2220,7 +2366,7 @@ _restore_local_state_locked() {
                 fi
                 rm -f "$STATE_FILE" 2> /dev/null || true
                 if [ "$consume_flag" -eq 1 ]; then
-                    rm -f "$HANDOFF_RESUME_FILE" 2> /dev/null || true
+                    rm -f "$HANDOFF_RESUME_PATH" 2> /dev/null || true
                 fi
                 log "resume: ScreenSaver unknown but brightness already $saved; state consumed without writing"
                 flock -u 207 2> /dev/null || true
@@ -2272,6 +2418,7 @@ handle_resume() {
 # RESUME_LOCK as handle_resume(), but only restores the daemon's own state: it
 # never adopts a handoff, never deletes one and never writes adopted-cycle.
 restore_from_local_state() {
+    _resolve_handoff_paths
     (
         if ! exec 210> "$RESUME_LOCK"; then
             log_warn "local restore: cannot open resume lock $RESUME_LOCK"
@@ -2298,7 +2445,8 @@ restore_from_local_state() {
 # for a dead dbus-monitor that missed PrepareForSleep(false).  main() calls
 # this in the background so startup latency is unaffected.
 startup_resume_handoff() {
-    if [ ! -f "$HANDOFF_RESUME_FILE" ]; then
+    _resolve_handoff_paths
+    if [ ! -f "$HANDOFF_RESUME_PATH" ]; then
         return 0
     fi
     log "startup: resume handoff found; adopting after thaw"
@@ -2763,12 +2911,13 @@ monitor_screensaver_gdbus() {
 }
 
 # Extract a parseable, 1-10 digit epoch from the CURRENT suspend handoff.
-# A missing, malformed or overflowing handoff prints nothing and fails: it
-# cannot prove a committed cycle, so PrepareForSleep(true) may drop it.
+# Resolution is lazy: pointer mode reads the pointer and its unique pair;
+# legacy mode keeps the fixed names.  A malformed/absent pair prints nothing.
 _suspend_handoff_token_epoch() {
+    _resolve_handoff_paths
     local raw epoch
-    [ -f "$HANDOFF_SUSPEND_FILE" ] || return 1
-    raw="$(cat "$HANDOFF_SUSPEND_FILE" 2> /dev/null || echo "")"
+    [ -f "$HANDOFF_SUSPEND_PATH" ] || return 1
+    raw="$(cat "$HANDOFF_SUSPEND_PATH" 2> /dev/null || echo "")"
     raw="${raw%$'\n'}"
     [[ "$raw" != *$'\n'* ]] || return 1
     [[ "$raw" =~ ^([0-9]+)-([0-9]+)-([0-9a-f]{6,12})[[:blank:]]([0-9]+)[[:blank:]]published$ ]] || return 1
@@ -2777,62 +2926,95 @@ _suspend_handoff_token_epoch() {
     printf '%s\n' "$epoch"
 }
 
-# Commit proof for the CURRENT cycle: a resume flag whose token equals the
-# live (published) suspend handoff.  A Phase B 4-column flag additionally has
-# to carry the same committed value as the suspend copy; a legacy 3-column
-# flag from an older hook proves the commit by token identity alone, exactly
-# as adopt_suspend_handoff() accepts it.  Unlike a wall-clock epoch this proof
-# is causal: a clock rollback or a poisoned future cycle-begin cannot disprove
-# it.  Prints the token epoch on success; prints nothing when the flag is
-# missing, malformed, foreign or in disagreement (then the epoch fence may
-# still drop the pair).
+# Commit proof for the CURRENT cycle.  The shared classifier enforces the
+# whole contract: flag token == suspend token (and == pointer token in pointer
+# mode), while a present committed field is authoritative even when the
+# suspend copy disagrees.  A legacy 3-column flag is still a proof by token
+# identity.  Prints the token epoch on success, nothing otherwise.
 _current_cycle_commit_proof() {
-    local suspend_raw resume_raw token epoch value committed
-    [ -f "$HANDOFF_SUSPEND_FILE" ] && [ -f "$HANDOFF_RESUME_FILE" ] || return 1
-    suspend_raw="$(cat "$HANDOFF_SUSPEND_FILE" 2> /dev/null || echo "")"
-    suspend_raw="${suspend_raw%$'\n'}"
-    [[ "$suspend_raw" != *$'\n'* ]] || return 1
-    [[ "$suspend_raw" =~ ^([0-9]+)-([0-9]+)-([0-9a-f]{6,12})[[:blank:]]([0-9]+)[[:blank:]]published$ ]] || return 1
-    token="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
-    epoch="${BASH_REMATCH[1]}"
-    value="${BASH_REMATCH[4]}"
-    # Bound before 10# arithmetic: 2^64 wrap would alias an oversized token
-    # epoch / value into a plausible match for the current cycle.
-    [[ "$epoch" =~ ^[0-9]{1,10}$ ]] || return 1
-    [[ "$value" =~ ^[0-9]{1,10}$ ]] || return 1
-
-    resume_raw="$(cat "$HANDOFF_RESUME_FILE" 2> /dev/null || echo "")"
-    resume_raw="${resume_raw%$'\n'}"
-    [[ "$resume_raw" != *$'\n'* ]] || return 1
-    # Both wire formats are accepted: the 4th column is optional, just as it
-    # is in adopt_suspend_handoff().  Bound every numeric field before 10#
-    # arithmetic so an oversized copy cannot alias into a plausible match.
-    [[ "$resume_raw" =~ ^([^[:blank:]]+)[[:blank:]]([0-9]{1,10})[[:blank:]]([A-Za-z]+)([[:blank:]]([0-9]{1,10}))?$ ]] || return 1
-    [ "${BASH_REMATCH[1]}" = "$token" ] || return 1
-    committed="${BASH_REMATCH[5]:-}"
-    # A 3-column flag has no committed value: token identity with the live
-    # published suspend handoff IS the proof the legacy hook committed.  A
-    # present 4th column stays authoritative and must agree with suspend.
-    if [ -n "$committed" ] && [ "$((10#$committed))" -ne "$((10#$value))" ]; then
-        return 1
-    fi
-    printf '%s\n' "$epoch"
+    _resolve_handoff_paths
+    _pair_validity_class || return 1
+    case "$_PAIR_CLASS" in
+        flag-agree | flag-disagree) : ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$_PAIR_EPOCH"
 }
 
-# PrepareForSleep(true) cleanup (Phase D, 19th re-review P2).  A delayed signal
-# may arrive AFTER the hook's pre/post commit: never delete a handoff that is
-# not PROVABLY old.  Commit proof wins over wall-clock time: a flag matching
-# the live suspend token (and, when present, its committed value) IS this
-# cycle's commit, even when a rolled-back clock or a poisoned future
-# cycle-begin makes `epoch < begin - skew`.  Only without proof is the epoch
-# fence consulted; a
-# token that cannot be parsed or is provably older than begin-skew is dropped.
-# When cycle-begin is missing/invalid we cannot prove oldness either, so the
-# pair is kept and begin is anchored to the token.  Trade-off: a genuinely old
-# cycle could then be adopted, but adoption still needs the flag/token/
-# committed cross-check and the replay barrier, whereas discarding a valid
-# commit would feed a stale local value to the LED (wrong brightness).
+# Cleanup barrier: a snapshot of EVERY observation that made kept=0, published
+# BEFORE any unlink.  The consumer re-validates all of it after the (test-mode
+# only) gate; if anything changed, the pair belongs to another generation and
+# must be left alone.
+_publish_cleanup_barrier() {
+    if ! _atomic_publish_text "$1" "$CLEANUP_BARRIER_FILE"; then
+        log_warn "prepare-for-sleep: cannot publish cleanup barrier; handoffs kept"
+        return 1
+    fi
+    return 0
+}
+
+_cleanup_barrier_still_valid() {
+    local token="$1" old_suspend="$2" old_resume="$3" s_hash="$4" r_hash="$5"
+    local cls="$6" a_hash="$7" nonce="$8"
+    local raw ftoken fs fr fc fa fn
+    [ -f "$CLEANUP_BARRIER_FILE" ] || return 1
+    raw="$(cat "$CLEANUP_BARRIER_FILE" 2> /dev/null || echo "")"
+    raw="${raw%$'\n'}"
+    [[ "$raw" != *$'\n'* ]] || return 1
+    [[ "$raw" =~ ^([^[:blank:]]+)[[:blank:]]([^[:blank:]]+)[[:blank:]]([^[:blank:]]+)[[:blank:]]([^[:blank:]]+)[[:blank:]]([^[:blank:]]+)[[:blank:]]([^[:blank:]]+)$ ]] || return 1
+    ftoken="${BASH_REMATCH[1]}"
+    fs="${BASH_REMATCH[2]}"
+    fr="${BASH_REMATCH[3]}"
+    fc="${BASH_REMATCH[4]}"
+    fa="${BASH_REMATCH[5]}"
+    fn="${BASH_REMATCH[6]}"
+    # The barrier's nonce must still be ours.
+    [ "$fn" = "$nonce" ] || return 1
+    [ "$ftoken" = "$token" ] || return 1
+    [ "$fs" = "$s_hash" ] && [ "$fr" = "$r_hash" ] || return 1
+    [ "$fc" = "$cls" ] && [ "$fa" = "$a_hash" ] || return 1
+    # Re-resolve generation ownership: a pointer flip is an automatic abort,
+    # even if the old unique files happen to have identical bytes.
+    _resolve_handoff_paths
+    [ "$HANDOFF_MODE" = "pointer" ] || return 1
+    [ "$HANDOFF_TOKEN" = "$token" ] || return 1
+    [ "$HANDOFF_SUSPEND_PATH" = "$old_suspend" ] || return 1
+    [ "$HANDOFF_RESUME_PATH" = "$old_resume" ] || return 1
+    _pair_validity_class || true
+    [ "$_PAIR_CLASS" = "$cls" ] || return 1
+    [ "$(_pair_file_hash "$HANDOFF_SUSPEND_PATH")" = "$s_hash" ] || return 1
+    [ "$(_pair_file_hash "$HANDOFF_RESUME_PATH")" = "$r_hash" ] || return 1
+    [ "$(_pair_file_hash "$ADOPTED_CYCLE_FILE")" = "$a_hash" ] || return 1
+    return 0
+}
+
+# Deterministic interleaving gate.  Only active with BOTH C640_KBD_TEST_MODE=1
+# and an explicit gate file; production never waits here.  The gate is placed
+# between the barrier publication and the re-validation, so a test can publish
+# a complete new pair exactly in the window the finding describes.
+_cleanup_test_gate() {
+    local gate="${C640_KBD_CLEANUP_TEST_GATE:-}" started="${C640_KBD_CLEANUP_TEST_STARTED:-}" n=0
+    [ -n "$gate" ] || return 0
+    if [ "${C640_KBD_TEST_MODE:-}" != 1 ]; then
+        log_warn "cleanup test hooks ignored (C640_KBD_TEST_MODE is not 1)"
+        return 0
+    fi
+    [ -z "$started" ] || : > "$started" 2> /dev/null || true
+    while [ ! -e "$gate" ] && [ "$n" -lt 500 ]; do
+        /bin/sleep 0.02
+        n=$((n + 1))
+    done
+    return 0
+}
+
+# PrepareForSleep(true) cleanup (Phase D, 19th re-review P2 + Stage 6 #6).
+# A delayed signal may arrive AFTER the hook's pre/post commit: never delete a
+# handoff that is not PROVABLY old, and in pointer mode never delete a file
+# belonging to a generation that appeared after the decision.  Commit proof
+# wins over the wall-clock fence; without a pointer there is no generation
+# ownership, so the residual cleanup leaves the pair for the next hook pre.
 _prepare_for_sleep_true_cleanup() {
+    _resolve_handoff_paths
     local tok_epoch="" begin_raw="" kept=0 now_epoch=""
     if [ -f "$CYCLE_BEGIN_FILE" ]; then
         begin_raw="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo "")"
@@ -2847,7 +3029,7 @@ _prepare_for_sleep_true_cleanup() {
     elif tok_epoch="$(_suspend_handoff_token_epoch)" && [ -n "$tok_epoch" ]; then
         if [ -n "$begin_raw" ] \
             && ((10#$tok_epoch < 10#$begin_raw - C640_KBD_CYCLE_BEGIN_SKEW)); then
-            : # no proof, provably old: drop both handoffs and open a fresh fence
+            : # no proof, provably old: drop this generation's pair
         else
             # Missing/invalid begin, or a current token: not provably old.
             kept=1
@@ -2855,28 +3037,59 @@ _prepare_for_sleep_true_cleanup() {
     fi
     if [ "$kept" -eq 1 ]; then
         # Keep BOTH files: the resume flag is the commit proof, so a delayed
-        # signal must never split a committed cycle.  Anchoring to the token
-        # epoch (possibly LOWER than a poisoned begin) is the recovery path for
-        # that poisoned fence; it is a causal fence, never wall-clock time.
+        # signal must never split a committed cycle.
         if ! _atomic_publish_text "$tok_epoch" "$CYCLE_BEGIN_FILE"; then
             log_warn "prepare-for-sleep: cannot anchor cycle-begin to token $tok_epoch; resume will fail closed"
         fi
-        if [ -f "$HANDOFF_SUSPEND_FILE" ] && [ -f "$HANDOFF_RESUME_FILE" ]; then
+        if [ -f "$HANDOFF_SUSPEND_PATH" ] && [ -f "$HANDOFF_RESUME_PATH" ]; then
             log "keeping committed cycle handoff"
         fi
         return 0
     fi
-    rm -f "$HANDOFF_RESUME_FILE" "$HANDOFF_SUSPEND_FILE" 2> /dev/null || true
-    if [ -e "$HANDOFF_RESUME_FILE" ] || [ -e "$HANDOFF_SUSPEND_FILE" ] \
-        || [ -L "$HANDOFF_RESUME_FILE" ] || [ -L "$HANDOFF_SUSPEND_FILE" ]; then
-        log_warn "prepare-for-sleep: stale handoff could not be cleared; this cycle will fail closed"
+
+    # 2. kept=0.  Only a pointer-owned generation may be removed.  Publish the
+    #    barrier snapshot first, re-validate, then remove ONLY the old token's
+    #    unique files.  A mismatch aborts with no rm and no fence.
+    if [ "$HANDOFF_MODE" != "pointer" ]; then
+        # Still report an inert test knob here, but never wait for it in
+        # legacy mode: there is no generation to own the cleanup.
+        _cleanup_test_gate
+        log "prepare-for-sleep: legacy handoff has no generation owner; handoffs left for next hook pre"
+    else
+        local old_token="$HANDOFF_TOKEN" old_suspend="$HANDOFF_SUSPEND_PATH"
+        local old_resume="$HANDOFF_RESUME_PATH" cls s_hash r_hash a_hash nonce
+        _pair_validity_class || true
+        cls="$_PAIR_CLASS"
+        s_hash="$(_pair_file_hash "$old_suspend")"
+        r_hash="$(_pair_file_hash "$old_resume")"
+        a_hash="$(_pair_file_hash "$ADOPTED_CYCLE_FILE")"
+        if [ "$s_hash" = "unavailable" ] || [ "$r_hash" = "unavailable" ] \
+            || [ "$a_hash" = "unavailable" ]; then
+            log_warn "prepare-for-sleep: no hash primitive for cleanup barrier; handoffs kept"
+            return 0
+        fi
+        nonce="c640-$$-$RANDOM$RANDOM"
+        if ! _publish_cleanup_barrier "$old_token $s_hash $r_hash $cls $a_hash $nonce"; then
+            return 0
+        fi
+        _cleanup_test_gate
+        if ! _cleanup_barrier_still_valid "$old_token" "$old_suspend" "$old_resume" \
+            "$s_hash" "$r_hash" "$cls" "$a_hash" "$nonce"; then
+            log_warn "prepare-for-sleep: cleanup barrier invalidated; no handoff removed and no fence published"
+            return 0
+        fi
+        rm -f "$old_suspend" "$old_resume" 2> /dev/null || true
+        if [ -e "$old_suspend" ] || [ -e "$old_resume" ] \
+            || [ -L "$old_suspend" ] || [ -L "$old_resume" ]; then
+            log_warn "prepare-for-sleep: stale handoff could not be cleared; this cycle will fail closed"
+            return 0
+        fi
     fi
-    # 2. Monotonic wall-clock fence: a rolled-back `date +%s` must never lower
-    #    an existing begin and thereby admit an old cycle.  A poisoned FUTURE
-    #    begin is recovered by the commit-proof anchor above instead.  If
-    #    `date` fails, the existing begin is the only trustworthy epoch; with
-    #    no usable begin at all there is nothing safe to publish, so keep the
-    #    old fence instead of opening a zero/empty window.
+
+    # 3. Monotonic wall-clock fence: a rolled-back `date +%s` must never lower
+    #    an existing begin and thereby admit an old cycle.  If `date` fails,
+    #    the existing begin is the only trustworthy epoch; with no usable
+    #    begin at all there is nothing safe to publish, so keep the old fence.
     now_epoch="$(date +%s 2> /dev/null || printf '%s' "${begin_raw:-0}")"
     if [[ ! "$now_epoch" =~ ^[0-9]{1,10}$ ]] || [ "$((10#$now_epoch))" -eq 0 ]; then
         log_warn "prepare-for-sleep: clock unavailable and no valid cycle-begin; existing fence kept"
@@ -2900,6 +3113,7 @@ monitor_login1() {
                 _prepare_for_sleep_true_cleanup
                 ;;
             *boolean\ false*)
+                _resolve_handoff_paths
                 log "PrepareForSleep false -> daemon adopts handoff and restores"
                 # Finding #2 main gate: the hook publishes the resume flag
                 # ONLY after its root commit marker verified the fresh suspend
@@ -2908,7 +3122,7 @@ monitor_login1() {
                 # (Phase D fallback).  The sampler/unblank/startup paths stay
                 # flag-gated for adoption.
                 local rrc=0
-                if [ ! -f "$HANDOFF_RESUME_FILE" ]; then
+                if [ ! -f "$HANDOFF_RESUME_PATH" ]; then
                     # Finding #4: no committed cycle does NOT mean "no work".
                     # Restore the daemon's own state; never adopt a handoff.
                     log "login1: no resume flag; falling back to local daemon state"

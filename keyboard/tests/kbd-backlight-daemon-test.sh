@@ -96,6 +96,13 @@ export STUB_DBUS_STARTED STUB_DBUS_RELEASE STUB_DBUS_RELEASE_FALSE
 HANDOFF_DIR="$TMP_DIR/handoff"
 HANDOFF_SUSPEND_FILE="$HANDOFF_DIR/c640-kbd-backlight.suspend"
 HANDOFF_RESUME_FILE="$HANDOFF_DIR/c640-kbd-backlight.resume"
+# Stage 6: pointer mode's unique pairs and the cleanup barrier.  Passed as env
+# overrides BEFORE sourcing the daemon so production defaults stay untouched.
+HANDOFF_POINTER_FILE="$HANDOFF_DIR/c640-kbd-backlight.current"
+CLEANUP_BARRIER_FILE="$HANDOFF_DIR/c640-kbd-backlight.cleanup-barrier"
+export C640_KBD_HANDOFF_POINTER="$HANDOFF_POINTER_FILE"
+export C640_KBD_CLEANUP_BARRIER="$CLEANUP_BARRIER_FILE"
+export C640_KBD_TEST_MODE=0
 # Phase C per-cycle identity files (user-side, distinct from the root hook's
 # private commit marker).  Must be exported BEFORE sourcing the daemon.
 ADOPTED_CYCLE_FILE="$HANDOFF_DIR/c640-kbd-backlight.adopted-cycle"
@@ -694,6 +701,8 @@ reset_case() {
         "$D_STATE_DIR"/*.meta "$FAKE_SYSFS" "$FAKE_MAX" "$RAW_FILE" "$PCT_FILE" \
         "$HANDOFF_SUSPEND_FILE" "$HANDOFF_RESUME_FILE" "$HOOK_SUSPEND_FILE" \
         "$ADOPTED_CYCLE_FILE" "$CYCLE_BEGIN_FILE" \
+        "$HANDOFF_POINTER_FILE" "$CLEANUP_BARRIER_FILE" \
+        "$HANDOFF_DIR"/[0-9]*-[0-9]*-*.suspend "$HANDOFF_DIR"/[0-9]*-[0-9]*-*.resume \
         "$HOOK_HANDOFF_DIR"/c640-kbd-backlight.resume "$D_STATE_DIR"/*.resume.lock
     # Finding #4 state: write lock, guard marker, Tier-2 sentinel and the
     # controllable sleep gate.  Without this cleanup a gated guard from a
@@ -732,6 +741,9 @@ reset_case() {
     export STUB_GEN_RM_FAIL=0
     export STUB_GEN_DATE_STALE='' STUB_GEN_DATE_STALE_SECS=10
     export STUB_DATE_FAIL=0
+    # Stage 6 failpoints are test-mode only; reset so no case inherits a gate.
+    export C640_KBD_TEST_MODE=0 C640_KBD_CLEANUP_TEST_GATE='' \
+        C640_KBD_CLEANUP_TEST_STARTED=''
     export TMPDIR="$ORIG_TMPDIR"
     # Phase D: G3-27 leaves a DIRECTORY at the epoch path, so rm -rf (not just
     # rm -f) is required before seeding a valid numeric token.  Forgetting the
@@ -828,6 +840,21 @@ write_handoff_resume_committed() {
 
 write_resume_token() {
     printf '%s %s %s\n' "$1" "$(date +%s)" "${2:-suspend}" > "$HANDOFF_RESUME_FILE"
+}
+
+# Stage 6: move the just-written legacy fixtures to a token's unique paths and
+# flip the pointer LAST.  This is the shape the root hook publishes in pointer
+# mode; legacy cases deliberately do NOT call it.
+arm_pointer() {
+    local token="$1"
+    mkdir -p "$HANDOFF_DIR"
+    if [ -f "$HANDOFF_SUSPEND_FILE" ]; then
+        command mv -f "$HANDOFF_SUSPEND_FILE" "$HANDOFF_DIR/$token.suspend"
+    fi
+    if [ -f "$HANDOFF_RESUME_FILE" ]; then
+        command mv -f "$HANDOFF_RESUME_FILE" "$HANDOFF_DIR/$token.resume"
+    fi
+    printf '%s\n' "$token" > "$HANDOFF_POINTER_FILE"
 }
 
 run_fn() {
@@ -1085,6 +1112,19 @@ finish_gated_login1() {
         : > "$STUB_DBUS_RELEASE_FALSE"
     fi
     wait "$LOGIN1_PID" 2> /dev/null || true
+}
+
+# One-shot non-gated false signal for cases that do not need an interleaving.
+run_false_signal() {
+    cat > "$STUB_DIR/dbus-monitor" << 'STUB'
+#!/bin/sh
+printf 'signal 6 sender=:1.0 -> destination=:1.1 path=/org/freedesktop/login1\n'
+printf '   boolean false\n'
+STUB
+    chmod +x "$STUB_DIR/dbus-monitor"
+    : > "$DAEMON_ERR"
+    : > "$SET_LOG"
+    run_fn monitor_login1
 }
 
 # Hold the daemon's WRITE_LOCK (fd 209) from a separate process.  Used to park
@@ -5089,6 +5129,8 @@ reset_case
 # PrepareForSleep(true) may clear both and refresh the wall-clock fence.
 write_handoff_suspend_token "$C640_OLD_TOKEN" 7
 write_handoff_resume
+# Stage 6: stale cleanup is only allowed on a pointer-owned generation.
+arm_pointer "$C640_OLD_TOKEN"
 cat > "$STUB_DIR/dbus-monitor" << 'STUB'
 #!/bin/sh
 printf 'signal 6 sender=:1.0 -> destination=:1.1 path=/org/freedesktop/login1\n'
@@ -5097,8 +5139,8 @@ STUB
 chmod +x "$STUB_DIR/dbus-monitor"
 : > "$DAEMON_ERR"
 run_fn monitor_login1
-assert_absent "D9 (true): stale suspend handoff cleared" "$HANDOFF_SUSPEND_FILE"
-assert_absent "D9 (true): stale resume flag cleared" "$HANDOFF_RESUME_FILE"
+assert_absent "D9 (true): stale suspend handoff cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.suspend"
+assert_absent "D9 (true): stale resume flag cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.resume"
 _begin="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '')"
 if [[ "$_begin" =~ ^[0-9]+$ ]] && [ "$_begin" -gt 1763800000 ]; then
     ok "D9 (true): cycle-begin refreshed to the new sleep epoch"
@@ -5311,9 +5353,10 @@ start_gated_login1 0
 # 1763700000 is provably older than begin - skew (1763799995).
 write_handoff_suspend_token "$C640_OLD_TOKEN" 7
 write_handoff_resume
+arm_pointer "$C640_OLD_TOKEN"
 finish_gated_login1
-wait_for_absent "$HANDOFF_SUSPEND_FILE" || bad "D13: stale suspend handoff not cleared"
-wait_for_absent "$HANDOFF_RESUME_FILE" || bad "D13: stale resume flag not cleared"
+wait_for_absent "$HANDOFF_DIR/$C640_OLD_TOKEN.suspend" || bad "D13: stale suspend handoff not cleared"
+wait_for_absent "$HANDOFF_DIR/$C640_OLD_TOKEN.resume" || bad "D13: stale resume flag not cleared"
 ok "D13: provably stale handoffs cleared"
 _begin="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '')"
 if [[ "$_begin" =~ ^[0-9]+$ ]] && [ "$_begin" -gt 1763800000 ]; then
@@ -5484,18 +5527,254 @@ write_state 9
 printf '1763800123\n' > "$CYCLE_BEGIN_FILE"
 printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
 write_resume_token "$C640_FOREIGN_TOKEN" suspend
+arm_pointer "$C640_OLD_TOKEN"
 export STUB_DATE_FAIL=1
 run_fn _prepare_for_sleep_true_cleanup
 export STUB_DATE_FAIL=0
 assert_file "D17: existing cycle-begin kept on date failure" "$CYCLE_BEGIN_FILE" "1763800123"
-assert_absent "D17: stale suspend handoff cleared" "$HANDOFF_SUSPEND_FILE"
-assert_absent "D17: stale resume flag cleared" "$HANDOFF_RESUME_FILE"
+assert_absent "D17: stale suspend handoff cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.suspend"
+assert_absent "D17: stale resume flag cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.resume"
 if grep -Fq -- "$CYCLE_BEGIN_FILE" "$GEN_FAULT_LOG"; then
     ok "D17: cycle-begin published from the fallback epoch"
 else
     bad "D17: no cycle-begin publish from the fallback (GEN_FAULT_LOG: $(cat "$GEN_FAULT_LOG"))"
 fi
 assert_eq "D17: no brightness write from cleanup" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# --- Stage 6 (20th re-review #6): generation ownership ---------------------
+
+C640_NEW_TOKEN="1763800200-2000-abcdefabcdef"
+
+# D18. The residual race: cleanup decides kept=0, publishes its barrier, then
+#      the ROOT publishes a COMPLETE new pair (unique + pointer) before the
+#      rm.  Re-validation must abort: no rm, no fence, new pair intact, and
+#      the following false adopts exactly once with the new committed value.
+#      Mutation detectors: fixed-path rm deletes the fixed new-pair mirror;
+#      removing the barrier means the gate is never observed and this case
+#      fails the wait for $CLEANUP_BARRIER_FILE.
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+write_resume_token "$C640_FOREIGN_TOKEN" suspend
+arm_pointer "$C640_TEST_TOKEN"
+D18_STARTED="$TMP_DIR/d18-cleanup-started"
+D18_RELEASE="$TMP_DIR/d18-cleanup-release"
+rm -f "$D18_STARTED" "$D18_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED="$D18_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE="$D18_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D18_PID=$!
+if ! wait_for_file "$D18_STARTED"; then
+    bad "D18: cleanup gate was not reached"
+fi
+if ! wait_for_file "$CLEANUP_BARRIER_FILE"; then
+    bad "D18: cleanup barrier was not published before the rm window"
+fi
+# Root publication of cycle T_new.  The producer invalidates the OLD token's
+# unique files FIRST and flips the pointer LAST; a fixed-name mirror is seeded
+# too, so a regression to fixed-path rm becomes observable.
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$(date +%s)" > "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$(date +%s)" > "$HANDOFF_RESUME_FILE"
+command rm -f "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+printf '%s\n' "$C640_NEW_TOKEN" > "$HANDOFF_POINTER_FILE"
+: > "$D18_RELEASE"
+wait "$D18_PID" 2> /dev/null || true
+assert_absent "D18: old unique suspend removed by the new producer" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_file "D18: new unique suspend intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 6 published"
+assert_present "D18: new unique resume intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+assert_file "D18: pointer names the new token" "$HANDOFF_POINTER_FILE" "$C640_NEW_TOKEN"
+assert_file "D18: fixed-name new pair not deleted" "$HANDOFF_SUSPEND_FILE" "$C640_NEW_TOKEN 6 published"
+assert_file "D18: no cycle-begin fence after aborted cleanup" "$CYCLE_BEGIN_FILE" "1763800100"
+assert_log_matches "D18: barrier invalidation logged" "$DAEMON_ERR" 'cleanup barrier invalidated'
+run_false_signal
+assert_file "D18 (false): new committed value 6 restored" "$RAW_FILE" "6"
+assert_eq "D18 (false): exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "D18 (false): adopted-cycle records the new token" "$ADOPTED_CYCLE_FILE" "$C640_NEW_TOKEN"
+assert_absent "D18 (false): new unique suspend consumed once" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+
+# D18b. Positive control for unique-path rm: if another token's files appear
+#       DURING the barrier window while the pointer still names the old token,
+#       only the old token's unique files may be deleted.  A regression to
+#       fixed-path rm destroys the new pair's fixed mirror here.
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+write_resume_token "$C640_FOREIGN_TOKEN" suspend
+arm_pointer "$C640_TEST_TOKEN"
+D18B_STARTED="$TMP_DIR/d18b-cleanup-started"
+D18B_RELEASE="$TMP_DIR/d18b-cleanup-release"
+rm -f "$D18B_STARTED" "$D18B_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED="$D18B_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE="$D18B_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D18B_PID=$!
+if wait_for_file "$D18B_STARTED"; then
+    ok "D18b: barrier gate reached"
+else
+    bad "D18b: barrier gate reached"
+fi
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$(date +%s)" > "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$(date +%s)" > "$HANDOFF_RESUME_FILE"
+: > "$D18B_RELEASE"
+wait "$D18B_PID" 2> /dev/null || true
+assert_absent "D18b: old token's unique files removed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_file "D18b: other token's unique pair untouched" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 6 published"
+assert_file "D18b: fixed-name other pair untouched" "$HANDOFF_SUSPEND_FILE" "$C640_NEW_TOKEN 6 published"
+
+# D19. Unified validity contract: the committed field is authoritative even
+#      when it disagrees with the suspend copy.  The delayed true must KEEP
+#      the pair (despite a poisoned future begin), and false restores 9.
+#      Mutation: re-adding "committed must equal suspend" deletes both files,
+#      so false would restore the stale local 5 instead.
+reset_case
+write_state 5
+printf '1900000000\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+write_handoff_resume_committed 9
+arm_pointer "$C640_TEST_TOKEN"
+run_fn _prepare_for_sleep_true_cleanup
+assert_present "D19 (true): disagreeing pair suspend retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_present "D19 (true): disagreeing pair flag retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+assert_file "D19 (true): fence anchored to the token epoch" "$CYCLE_BEGIN_FILE" "1763800000"
+if wait_for_line "$DAEMON_ERR" '[c640-kbd-backlight-sync] keeping committed cycle handoff'; then
+    ok "D19 (true): committed cycle kept"
+else
+    bad "D19 (true): committed cycle kept"
+fi
+run_false_signal
+assert_file "D19 (false): authoritative committed value 9 restored" "$RAW_FILE" "9"
+assert_eq "D19 (false): exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_log_matches "D19 (false): disagreement only warned" "$DAEMON_ERR" 'using committed value 9'
+assert_file "D19 (false): adopted-cycle records the token" "$ADOPTED_CYCLE_FILE" "$C640_TEST_TOKEN"
+
+# D20. Unconsumed previous pair (resume flag still present) plus a pointer
+#      flip in the barrier window: the cleanup must not touch the new pair,
+#      and must not write adopted-cycle for a cycle it never adopted.
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 7\n' "$C640_FOREIGN_TOKEN" "$(date +%s)" > "$HANDOFF_RESUME_FILE"
+arm_pointer "$C640_TEST_TOKEN"
+D20_STARTED="$TMP_DIR/d20-cleanup-started"
+D20_RELEASE="$TMP_DIR/d20-cleanup-release"
+rm -f "$D20_STARTED" "$D20_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED="$D20_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE="$D20_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D20_PID=$!
+if wait_for_file "$D20_STARTED"; then
+    ok "D20: cleanup gate reached with an unconsumed pair"
+else
+    bad "D20: cleanup gate reached with an unconsumed pair"
+fi
+# New hook pre only publishes its suspend side so far; pointer still flips LAST.
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+command rm -f "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+printf '%s\n' "$C640_NEW_TOKEN" > "$HANDOFF_POINTER_FILE"
+: > "$D20_RELEASE"
+wait "$D20_PID" 2> /dev/null || true
+assert_absent "D20: old token's unique pair gone" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_absent "D20: old token's unique flag gone" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+assert_file "D20: new token's pair untouched" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 6 published"
+assert_file "D20: no fence published after pointer flip" "$CYCLE_BEGIN_FILE" "1763800100"
+assert_absent "D20: no adopted-cycle from cleanup" "$ADOPTED_CYCLE_FILE"
+
+# D21. An already consumed cycle: adopted-cycle is part of the barrier
+#      snapshot and must never be cleared by residual cleanup.  D21a lets the
+#      cleanup finish; D21b changes adopted-cycle inside the barrier window
+#      and requires a total abort (no rm, no fence).
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 7\n' "$C640_FOREIGN_TOKEN" "$(date +%s)" > "$HANDOFF_RESUME_FILE"
+arm_pointer "$C640_TEST_TOKEN"
+printf '%s\n' "$C640_TEST_TOKEN" > "$ADOPTED_CYCLE_FILE"
+run_fn _prepare_for_sleep_true_cleanup
+assert_file "D21a: adopted-cycle retained after cleanup" "$ADOPTED_CYCLE_FILE" "$C640_TEST_TOKEN"
+assert_absent "D21a: old suspend removed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+fence="$(/bin/cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '<missing>')"
+if [ "$fence" = "1763800100" ]; then
+    bad "D21a: fence refreshed (still the poisoned pre-cleanup value)"
+else
+    ok "D21a: fence refreshed"
+fi
+
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 7\n' "$C640_FOREIGN_TOKEN" "$(date +%s)" > "$HANDOFF_RESUME_FILE"
+arm_pointer "$C640_TEST_TOKEN"
+printf '%s\n' "$C640_TEST_TOKEN" > "$ADOPTED_CYCLE_FILE"
+D21_STARTED="$TMP_DIR/d21-cleanup-started"
+D21_RELEASE="$TMP_DIR/d21-cleanup-release"
+rm -f "$D21_STARTED" "$D21_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED="$D21_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE="$D21_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D21_PID=$!
+if wait_for_file "$D21_STARTED"; then
+    ok "D21b: barrier gate reached"
+else
+    bad "D21b: barrier gate reached"
+fi
+printf '%s\n' "$C640_FOREIGN_TOKEN" > "$ADOPTED_CYCLE_FILE"
+: > "$D21_RELEASE"
+wait "$D21_PID" 2> /dev/null || true
+assert_file "D21b: adopted-cycle change detected" "$ADOPTED_CYCLE_FILE" "$C640_FOREIGN_TOKEN"
+assert_present "D21b: suspend retained after adopted-cycle drift" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_present "D21b: flag retained after adopted-cycle drift" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+assert_file "D21b: no fence after adopted-cycle drift" "$CYCLE_BEGIN_FILE" "1763800100"
+assert_log_matches "D21b: barrier invalidation logged" "$DAEMON_ERR" 'cleanup barrier invalidated'
+
+# D22. PrepareForSleep(false) in pointer mode with NO flag: local restore
+#      only.  No adopt, no handoff deletion and no adopted-cycle write.
+reset_case
+write_state 9
+printf '1\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+arm_pointer "$C640_TEST_TOKEN"
+start_gated_login1_false
+finish_gated_login1
+assert_file "D22: local state 9 restored" "$RAW_FILE" "9"
+assert_eq "D22: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "D22: uncommitted unique suspend untouched" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend" "$C640_TEST_TOKEN 7 published"
+assert_absent "D22: no adopted-cycle written" "$ADOPTED_CYCLE_FILE"
+assert_log_matches "D22: local fallback logged" "$DAEMON_ERR" 'falling back to local daemon state'
+
+# D23. Legacy fixed names with NO pointer: there is no generation owner, so
+#      residual cleanup must leave the pair alone for the next hook pre.
+reset_case
+write_state 5
+printf '1900000000\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+write_resume_token "$C640_FOREIGN_TOKEN" suspend
+run_fn _prepare_for_sleep_true_cleanup
+assert_present "D23: legacy suspend retained" "$HANDOFF_SUSPEND_FILE"
+assert_present "D23: legacy flag retained" "$HANDOFF_RESUME_FILE"
+assert_absent "D23: no cleanup barrier in legacy mode" "$CLEANUP_BARRIER_FILE"
+assert_log_matches "D23: no-owner decision logged" "$DAEMON_ERR" 'no generation owner'
+assert_eq "D23: no brightness write from cleanup" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# D23b. The new gate knob is inert outside test mode and says so; production
+#       behaviour (here: legacy no-owner cleanup) is unchanged.
+reset_case
+printf '1900000000\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+export C640_KBD_TEST_MODE=0 C640_KBD_CLEANUP_TEST_GATE="$TMP_DIR/d23b-never" \
+    C640_KBD_CLEANUP_TEST_STARTED="$TMP_DIR/d23b-started"
+run_fn _prepare_for_sleep_true_cleanup
+assert_absent "D23b: gated wait never started" "$TMP_DIR/d23b-started"
+assert_log_matches "D23b: test hook ignored warning" "$DAEMON_ERR" 'cleanup test hooks ignored \(C640_KBD_TEST_MODE is not 1\)'
+assert_present "D23b: legacy handoff still present" "$HANDOFF_SUSPEND_FILE"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then

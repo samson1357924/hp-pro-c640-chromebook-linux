@@ -74,7 +74,17 @@
 # original inode.  python3 is therefore a runtime dependency of pre/post; if
 # it is unavailable, or any publish step fails, the hook warns and does not
 # publish (hook process still exits 0 so resume is never blocked).
-# The daemon-side paths are $XDG_RUNTIME_DIR/c640-kbd-backlight.{suspend,resume}.
+# Stage 6 generation ownership: in pointer mode each cycle gets UNIQUE paths
+#   $XDG_RUNTIME_DIR/<token>.suspend / <token>.resume
+# and a user-readable pointer
+#   $XDG_RUNTIME_DIR/c640-kbd-backlight.current : "<token>\n"
+# published LAST by pre.  The pointer is the publication barrier: until it
+# flips, the new pair does not exist for a pointer-aware consumer.  pre's
+# invalidation only removes the OLD token's unique files (never the pointer),
+# and post writes <token>.resume, so a delayed user-side cleanup can only
+# delete files of the generation it actually inspected.  Without a pointer the
+# fixed names below remain for upgrade compatibility; the daemon then never
+# deletes handoffs in its residual cleanup.
 # Both files are written with a trailing "\n"; the daemon must trim it when
 # reading the value (e.g. `read` or command substitution already strips it).
 # The hook NEVER deletes the handoff files: after a successful restore the
@@ -110,9 +120,10 @@
 # Before anything else, pre also invalidates the PREVIOUS cycle: it removes
 # the old user handoffs (both the pinned uid's runtime dir and an explicit
 # override dir) and the old root cycle marker, then verifies all of them are
-# absent.  The new root commit marker is written LAST, only after the suspend
-# handoff has been published successfully.  This hook never touches the
-# daemon's retry-epoch / restore-gen / adopted-cycle / cycle-begin files.
+# absent.  The new root commit marker is written after the suspend handoff;
+# the user-readable pointer is then published LAST as the barrier that makes
+# the pair visible.  This hook never touches the daemon's retry-epoch /
+# restore-gen / adopted-cycle / cycle-begin files.
 # `post` reads that file, validates
 # the uid and its runtime dir, and reuses it without re-selecting.  A missing
 # or invalid file fails closed.  The hook never creates, chmods or chowns a
@@ -147,6 +158,9 @@ CYCLE_UID_FILE="$STATE_DIR/session-uid"
 CYCLE_FILE="$STATE_DIR/cycle"
 SUSPEND_HANDOFF="c640-kbd-backlight.suspend"
 RESUME_HANDOFF="c640-kbd-backlight.resume"
+# Publication barrier.  Never unlinked by invalidation: it is the only way a
+# consumer can map a generation to its unique handoff pair.
+HANDOFF_POINTER="c640-kbd-backlight.current"
 # Literal newline for POSIX-sh trimming (dash has no $'\n').
 _NL='
 '
@@ -790,11 +804,45 @@ _new_cycle_token() {
     printf '%s-%s-%s\n' "$_te" "$$" "$_tr"
 }
 
+# Read the CURRENT cycle's token from the user-readable pointer.  A missing,
+# malformed, multi-line or non-regular pointer is a legacy/no-owner signal:
+# the caller falls back to the fixed handoff names.  The pointer itself is
+# never deleted by invalidation; it is overwritten only after the new pair is
+# completely published.
+_read_pointer_token() {
+    _rp="$1"
+    [ -f "$_rp" ] && [ ! -L "$_rp" ] || return 1
+    _rp_tok="$(cat "$_rp" 2> /dev/null || echo '')"
+    _rp_tok="${_rp_tok%$_NL}"
+    case "$_rp_tok" in *"$_NL"*) return 1 ;; esac
+    printf '%s\n' "$_rp_tok" | grep -Eq "$_CYCLE_TOKEN_RE" || return 1
+    printf '%s\n' "$_rp_tok"
+}
+
+# Remove one previous-cycle handoff only when it is a regular file.  A symlink
+# or directory destination is refused (fail closed) and never followed.
+_invalidate_one_handoff() {
+    _f="$1"
+    if [ -L "$_f" ] || [ -d "$_f" ] \
+        || { [ -e "$_f" ] && [ ! -f "$_f" ]; }; then
+        log_warn "previous cycle handoff skipped (fail-closed): unsafe destination entry $_f"
+        return 1
+    fi
+    [ -e "$_f" ] || return 0
+    rm -f "$_f" 2> /dev/null || return 1
+    if [ -e "$_f" ] || [ -L "$_f" ]; then
+        log_warn "previous cycle handoff could not be invalidated: $_f"
+        return 1
+    fi
+    return 0
+}
+
 # Invalidate EVERY artifact of the previous cycle before minting a new token.
-# Only hook-owned files are touched: the pinned uid's user handoffs, an
-# explicit override dir's handoffs and the root commit marker.  The daemon's
-# retry-epoch / restore-gen / adopted-cycle / cycle-begin files are never
-# touched here (Phase D's coordination tokens are not ours to truncate).
+# With a pointer, only the OLD token's unique pair is removed; the pointer is
+# deliberately kept until the new pair is published LAST by pre.  Without a
+# pointer the legacy fixed names are removed for upgrade compatibility.  The
+# daemon's retry-epoch / restore-gen / adopted-cycle / cycle-begin files are
+# never touched here (Phase D's coordination tokens are not ours to truncate).
 _invalidate_previous_cycle() {
     _irc=0
     _old="$(cat "$CYCLE_UID_FILE" 2> /dev/null || echo '')"
@@ -803,35 +851,29 @@ _invalidate_previous_cycle() {
         '' | *[!0-9]*) : ;;
         *)
             _old_dir="$RUN_USER_ROOT/$_old"
-            for _f in "$_old_dir/$SUSPEND_HANDOFF" "$_old_dir/$RESUME_HANDOFF"; do
-                if [ -L "$_f" ] || [ -d "$_f" ] \
-                    || { [ -e "$_f" ] && [ ! -f "$_f" ]; }; then
-                    log_warn "previous cycle handoff skipped (fail-closed): unsafe destination entry $_f"
-                    _irc=1
-                    continue
-                fi
-                rm -f "$_f" 2> /dev/null || _irc=1
-                if [ -e "$_f" ] || [ -L "$_f" ]; then
-                    log_warn "previous cycle handoff could not be invalidated: $_f"
-                    _irc=1
-                fi
-            done
+            _old_token="$(_read_pointer_token "$_old_dir/$HANDOFF_POINTER" 2> /dev/null || echo '')"
+            if [ -n "$_old_token" ]; then
+                for _f in "$_old_dir/$_old_token.suspend" "$_old_dir/$_old_token.resume"; do
+                    _invalidate_one_handoff "$_f" || _irc=1
+                done
+            else
+                for _f in "$_old_dir/$SUSPEND_HANDOFF" "$_old_dir/$RESUME_HANDOFF"; do
+                    _invalidate_one_handoff "$_f" || _irc=1
+                done
+            fi
             ;;
     esac
     if [ -n "$HANDOFF_DIR" ]; then
-        for _f in "$HANDOFF_DIR/$SUSPEND_HANDOFF" "$HANDOFF_DIR/$RESUME_HANDOFF"; do
-            if [ -L "$_f" ] || [ -d "$_f" ] \
-                || { [ -e "$_f" ] && [ ! -f "$_f" ]; }; then
-                log_warn "previous cycle handoff skipped (fail-closed): unsafe destination entry $_f"
-                _irc=1
-                continue
-            fi
-            rm -f "$_f" 2> /dev/null || _irc=1
-            if [ -e "$_f" ] || [ -L "$_f" ]; then
-                log_warn "previous cycle handoff could not be invalidated: $_f"
-                _irc=1
-            fi
-        done
+        _old_token="$(_read_pointer_token "$HANDOFF_DIR/$HANDOFF_POINTER" 2> /dev/null || echo '')"
+        if [ -n "$_old_token" ]; then
+            for _f in "$HANDOFF_DIR/$_old_token.suspend" "$HANDOFF_DIR/$_old_token.resume"; do
+                _invalidate_one_handoff "$_f" || _irc=1
+            done
+        else
+            for _f in "$HANDOFF_DIR/$SUSPEND_HANDOFF" "$HANDOFF_DIR/$RESUME_HANDOFF"; do
+                _invalidate_one_handoff "$_f" || _irc=1
+            done
+        fi
     fi
     if [ -L "$CYCLE_FILE" ] || [ -d "$CYCLE_FILE" ] \
         || { [ -e "$CYCLE_FILE" ] && [ ! -f "$CYCLE_FILE" ]; }; then
@@ -1159,20 +1201,38 @@ finally:
 _verify_cycle_commit() {
     _token=""
     _svalue=""
+    _suspend_name="$SUSPEND_HANDOFF"
+    _resume_name="$RESUME_HANDOFF"
+    _resume_path="$HANDOFF_DIR/$RESUME_HANDOFF"
     _read_cycle_commit || return 1
     if [ -z "$HANDOFF_DIR" ]; then
         log_warn "resume handoff skipped (fail-closed): no handoff directory"
         return 1
     fi
+    # Pointer mode binds THREE identities: root marker token, pointer token
+    # and the suspend payload token checked by the fd verifier below.  Without
+    # a pointer we keep the fixed names for upgrade compatibility.
+    _pointer_token="$(_read_pointer_token "$HANDOFF_DIR/$HANDOFF_POINTER" 2> /dev/null || echo '')"
+    if [ -n "$_pointer_token" ]; then
+        if [ "$_pointer_token" != "$CYCLE_TOKEN" ]; then
+            log_warn "resume handoff skipped (fail-closed): pointer token $_pointer_token disagrees with cycle marker $CYCLE_TOKEN"
+            return 1
+        fi
+        _suspend_name="$_pointer_token.suspend"
+        _resume_name="$_pointer_token.resume"
+        _resume_path="$HANDOFF_DIR/$_resume_name"
+    fi
     # The -f/-L precheck is advisory only (a fast diagnostic): it is NOT the
     # verdict source because it is not atomic with the verifier's open.  The
     # dir_fd verifier below always decides, even for an entry that looks
     # missing/unsafe here, and fails closed through its own single fd.
-    if [ ! -f "$HANDOFF_DIR/$SUSPEND_HANDOFF" ] \
-        || [ -L "$HANDOFF_DIR/$SUSPEND_HANDOFF" ]; then
+    if [ ! -f "$HANDOFF_DIR/$_suspend_name" ] \
+        || [ -L "$HANDOFF_DIR/$_suspend_name" ]; then
         log_warn "resume handoff precheck advisory: suspend handoff missing/unsafe"
     fi
-    if ! _verify_suspend_fd "$HANDOFF_DIR" "$SUSPEND_HANDOFF" \
+    # Stage 6 boundary: only the filename argument changes; the bounded,
+    # nonblocking fd verifier from Stage 3 is intentionally untouched.
+    if ! _verify_suspend_fd "$HANDOFF_DIR" "$_suspend_name" \
         "$CYCLE_TOKEN" "$CYCLE_IDENTITY" "$CYCLE_VALUE"; then
         return 1
     fi
@@ -1189,7 +1249,8 @@ _verify_cycle_commit() {
 # pre: publish the brightness the daemon must restore after thaw. The value
 # is the raw root reading (0 valid), NOT clamped here - clamping belongs to
 # the daemon's single-writer set_brightness path.  The root commit marker is
-# written LAST: no marker means no committed cycle for post/daemon to adopt.
+# written before the pointer: no marker means no committed cycle for
+# post/daemon to adopt, and no pointer means no visible pair.
 publish_suspend_handoff() {
     _invalidate_previous_cycle || return 1
     resolve_handoff_dir pre
@@ -1205,9 +1266,11 @@ publish_suspend_handoff() {
         log_warn "cannot mint cycle token; suspend handoff skipped"
         return 1
     }
+    # Unique per-cycle path: a stale user-side cleanup can only ever remove
+    # THIS token's files, never the next cycle's freshly published pair.
     # PUBLISHED_IDENTITY is captured for binding, but the Phase B stdout
     # contract is preserved by printing it back below.
-    if ! PUBLISHED_IDENTITY="$(_publish_handoff "$HANDOFF_DIR/$SUSPEND_HANDOFF" \
+    if ! PUBLISHED_IDENTITY="$(_publish_handoff "$HANDOFF_DIR/$_token.suspend" \
         "$_token $_curr published" "$HANDOFF_OWNER" "$HANDOFF_GID")"; then
         return 1
     fi
@@ -1235,11 +1298,34 @@ publish_suspend_handoff() {
     # flag as the authoritative restore value.
     if ! _commit_out="$(_publish_handoff "$CYCLE_FILE" "$_token $_ident $_curr" \
         "$_hook_uid" "$_hook_gid")"; then
-        rm -f "$CYCLE_FILE" "$HANDOFF_DIR/$SUSPEND_HANDOFF" 2> /dev/null || true
+        rm -f "$CYCLE_FILE" "$HANDOFF_DIR/$_token.suspend" 2> /dev/null || true
         log_warn "cycle commit marker publish failed; suspend handoff rolled back"
         return 1
     fi
     printf '%s\n' "$_commit_out"
+    # New failpoint is inert unless test mode is explicitly enabled; without
+    # it production always reaches the pointer publish below.
+    case "${C640_KBD_POINTER_TEST_FAILPOINT:-}" in
+        before-publish)
+            if [ "${C640_KBD_TEST_MODE:-}" = 1 ]; then
+                log_warn "pointer publication interrupted by test failpoint; new pair unpublished"
+                return 1
+            fi
+            log_warn "pointer test hook ignored (C640_KBD_TEST_MODE is not 1)"
+            ;;
+    esac
+    # Publication barrier: the pointer flips ONLY after both the unique pair
+    # and the root marker are complete.  Its OK record is consumed internally
+    # so the pre stdout contract stays exactly two OK records.
+    if ! _pointer_out="$(_publish_handoff "$HANDOFF_DIR/$HANDOFF_POINTER" \
+        "$_token" "$HANDOFF_OWNER" "$HANDOFF_GID")"; then
+        log_warn "cycle pointer publish failed; pair not visible to the daemon"
+        return 1
+    fi
+    if ! printf '%s\n' "$_pointer_out" | grep -Eq '^OK [0-9]+:[0-9]+$'; then
+        log_warn "invalid pointer publish record '$_pointer_out'; pair not visible"
+        return 1
+    fi
     return 0
 }
 
@@ -1252,7 +1338,10 @@ write_resume_handoff() {
     _verify_cycle_commit || return 1
     _epoch="$(date +%s 2> /dev/null || echo 0)"
     case "$_epoch" in '' | *[!0-9]*) _epoch=0 ;; esac
-    if ! PUBLISHED_IDENTITY="$(_publish_handoff "$HANDOFF_DIR/$RESUME_HANDOFF" \
+    # _verify_cycle_commit resolved the unique resume path from the same
+    # pointer that published this cycle's suspend pair (legacy falls back to
+    # the fixed file name).
+    if ! PUBLISHED_IDENTITY="$(_publish_handoff "$_resume_path" \
         "$_token $_epoch $_action $_svalue" "$HANDOFF_OWNER" "$HANDOFF_GID")"; then
         return 1
     fi
