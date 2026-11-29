@@ -3210,12 +3210,35 @@ _pam_restore_common_state_from_snapshot() {
     local force="${1:-0}"
     local fields base path present type mode owner link sha stage probe live
     local live_norm snap_norm restore_version rc=0 entries_rc=0
+    local conv_row="" conv_present="" conv_type="" conv_mode="" conv_owner=""
+    local conv_link="" conv_sha="" conv_absent=0 lp="" lt=""
+    local absent_version="" snap_version=""
     fields="$(_pam_common_snapshot_fields)" || {
         log_error "Could not read $_PAM_COMMON_SNAPSHOT_DIR/state for the final common/sudo restore."
         return 1
     }
     while IFS=$'\t' read -r base path present type mode owner link sha; do
         case "$base" in \#*) continue ;; esac
+        # R23-03: the post-convergence record is the ONLY authority for a
+        # transaction-owned absence. Read it from the per-operation txn (never
+        # from the retained uninstall snapshot); a legacy/uninstall caller has
+        # no such record and keeps the historical behaviour below.
+        conv_row=""
+        conv_present="" conv_type="" conv_mode="" conv_owner="" conv_link="" conv_sha=""
+        conv_absent=0
+        if [ -n "$_PAM_TXN_DIR" ] && [ -f "$_PAM_TXN_DIR/converged.targets" ]; then
+            conv_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' \
+                "$_PAM_TXN_DIR/converged.targets" 2> /dev/null)"
+            if [ -n "$conv_row" ]; then
+                IFS=$'\t' read -r _ conv_present conv_type conv_mode conv_owner \
+                    conv_link conv_sha <<< "$conv_row"
+                if [ "$conv_present" = 0 ] && [ "$conv_type" = absent ] \
+                    && [ "$conv_mode" = - ] && [ "$conv_owner" = - ] \
+                    && [ "$conv_link" = - ] && [ "$conv_sha" = - ]; then
+                    conv_absent=1
+                fi
+            fi
+        fi
         if _pam_fs_probe d "$path" && ! _pam_fs_probe l "$path"; then
             log_error "Refusing to restore PAM target $path: a directory occupies it (manual recovery required)."
             rc=1
@@ -3223,6 +3246,27 @@ _pam_restore_common_state_from_snapshot() {
         fi
         case "$type" in
             absent)
+                # Keep the historical rm -f path, but when a converged record
+                # exists it must still prove THIS absence: never delete an
+                # unrelated file that appeared at an originally absent target.
+                if [ -n "$conv_row" ] && [ "$conv_absent" -ne 1 ]; then
+                    log_error "Refusing to remove $path: the converged transaction record no longer proves its absence."
+                    rc=1
+                    continue
+                fi
+                if [ "$conv_absent" -eq 1 ]; then
+                    probe="$(_pam_probe_common_target "$path")" || {
+                        log_error "Could not probe PAM target $path before removing a converged absence."
+                        rc=1
+                        continue
+                    }
+                    IFS=$'\t' read -r lp lt _ <<< "$probe"
+                    if [ "$lp" != 0 ] || [ "$lt" != absent ]; then
+                        log_error "Refusing to remove $path: live state ($probe) no longer matches the converged absent record."
+                        rc=1
+                        continue
+                    fi
+                fi
                 if ! sudo rm -f -- "$path" || _pam_fs_probe e "$path" || _pam_fs_probe l "$path"; then
                     log_error "Could not remove PAM target $path recorded as originally absent."
                     rc=1
@@ -3255,6 +3299,41 @@ _pam_restore_common_state_from_snapshot() {
                 fi
                 ;;
             file)
+                # R23-03: snapshot=file + converged=present:0/type=absent +
+                # classifier=restore is the ONLY licence to recreate a missing
+                # original. The classified (absent) version is carried into the
+                # create helper; force=1 cannot skip its drift checks. An
+                # arbitrary absent target is never authority to overwrite.
+                if [ "$conv_absent" -eq 1 ] && [ -n "$_PAM_TXN_DIR" ] \
+                    && [ "${_PAM_TXN_CLASS[$base]:-}" = restore ]; then
+                    probe="$(_pam_probe_common_target "$path")" || {
+                        log_error "Could not probe $path before recreating a converged absence."
+                        rc=1
+                        continue
+                    }
+                    IFS=$'\t' read -r lp lt _ <<< "$probe"
+                    if [ "$lp" != 0 ] || [ "$lt" != absent ]; then
+                        log_error "PAM absent-target restore conflict: $path is no longer absent ($probe); forced recovery cannot bypass this drift check."
+                        rc=1
+                        continue
+                    fi
+                    absent_version="$(_pam_publish_expected_absent_version "$path")" || {
+                        rc=1
+                        continue
+                    }
+                    snap_version="$(printf '%s\t%s\t%s\t%s\t%s' "$type" "$mode" "$owner" "$link" "$sha")"
+                    if ! _pam_atomic_create_absent_proven_bytes \
+                        "$_PAM_COMMON_SNAPSHOT_DIR/files/$base" "$path" \
+                        "$absent_version" "$snap_version" \
+                        "${path}.cros-common-restore.XXXXXX"; then
+                        log_error "Could not recreate absent PAM file $path from the transaction snapshot."
+                        rc=1
+                    fi
+                    continue
+                fi
+                # A LIVE regular file is already authorised by the classifier's
+                # version decision; the publisher below only re-reads it as a
+                # drift gate, never as a new ownership decision.
                 # Re-applying over an ADMIN's semantic edit would destroy data
                 # that is not ours. A tool rewriting whitespace/mode is benign
                 # (its normalised line sequence is unchanged) and IS repaired here.
@@ -3597,8 +3676,8 @@ _pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp t
     # Same directory => rename is atomic on the same filesystem. This staging
     # file is the ONLY mutation point: a reader sees old or fully proven bytes,
     # never the unproven strip-only intermediate. Restore passes its historical
-    # `.cros-common-restore.*` template so existing fault-injection seams keep
-    # targeting the same operation.
+    # `${path}.cros-common-restore.XXXXXX` template so existing fault-injection
+    # seams keep targeting the same operation.
     stage="$(sudo mktemp "$template")" || {
         log_error "Could not create a same-directory publication stage for $file."
         return 1
@@ -3662,6 +3741,150 @@ _pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp t
     fi
     if [ -n "$stage" ]; then
         sudo rm -f -- "$stage" 2> /dev/null || log_warn "Could not clean the PAM publication stage $stage."
+    fi
+    return "$rc"
+}
+
+# R23-03: a transaction-owned removal can leave a target ABSENT even though the
+# snapshot says it was originally a regular file. The normal publisher refuses
+# absent targets, so restore needs a SEPARATE, strictly narrower protocol.
+# The version record below occupies the same five fields as
+# _pam_publish_version, but claims NO bytes, inode or metadata: "absent" in the
+# dev:ino slot and '-' everywhere else. It is the authorization captured from
+# the CLASSIFIED live absence, never a licence to overwrite a later writer.
+_pam_publish_expected_absent_version() { # $1=path -> absent - - - -
+    local path="$1" probe="" present="" type="" mode="" owner="" link="" sha=""
+    probe="$(_pam_probe_common_target "$path")" || return 1
+    IFS=$'\t' read -r present type mode owner link sha <<< "$probe"
+    if [ "$present" != "0" ] || [ "$type" != "absent" ]; then
+        log_error "Refusing to authorise an absent-target create for $path: live state is $probe."
+        return 1
+    fi
+    printf 'absent\t-\t-\t-\t-\n'
+}
+
+# Compare-and-CREATE for a proven snapshot whose live target is expected absent.
+# $1=proven bytes (txn snapshot), $2=live target,
+# $3=version from _pam_publish_expected_absent_version (the CLASSIFIED absence),
+# $4=snapshot version (type<TAB>mode<TAB>owner<TAB>link<TAB>sha),
+# $5=optional same-directory mktemp template. Metadata comes ONLY from $4: a
+# competing editor's mode/owner is never inherited or used as authorization.
+#
+# Protocol: prove absence -> stage bytes/metadata in the SAME directory -> test
+# hooks (only when explicitly armed by a test) -> FINAL absence re-read after
+# staging -> atomic `sudo ln -T --` WITHOUT -f (with -T, link(2) sees the final
+# component and fails EEXIST even when the target became a symlink to a
+# directory) -> full read-back of bytes/mode/owner/type/link against the
+# snapshot. The stage is unlinked unconditionally after that, and every failing
+# path removes only our stage, never a competitor's file. force=1 is
+# deliberately NOT an argument: no drift check may be bypassed.
+#
+# Scope limit: the live target is absent by definition, so there is no file to
+# copy an ACL or MAC label from, and the transaction state row records only
+# type/mode/owner/link/sha. Unlike the normal publisher, this path therefore
+# restores bytes and mode/owner/type/link but NOT ACL or SELinux labels. We do
+# not guess labels from a sibling file or the txn directory: applying a wrong
+# label would be worse than leaving the documented gap.
+_pam_atomic_create_absent_proven_bytes() {
+    local src="$1" file="$2" want="$3" snap="$4" template="${5:-}"
+    local dir="" stage="" sha="" live="" probe=""
+    local snap_type="" snap_mode="" snap_owner="" snap_link="" snap_sha=""
+    local post_mode="" post_owner="" post_link="" post_sha="" rc=0
+    if [ -z "$src" ] || [ -z "$file" ] || [ -z "$want" ] || [ -z "$snap" ] \
+        || ! _pam_fs_probe f "$src"; then
+        log_error "PAM absent-target create: missing proven bytes or version record for $file."
+        return 1
+    fi
+    IFS=$'\t' read -r snap_type snap_mode snap_owner snap_link snap_sha <<< "$snap"
+    if [ "$snap_type" != file ] || [ "$snap_link" != "-" ]; then
+        log_error "PAM absent-target create: the snapshot version of $file is not a regular file."
+        return 1
+    fi
+    live="$(_pam_publish_expected_absent_version "$file")" || return 1
+    if [ "$live" != "$want" ]; then
+        log_error "PAM absent-target create conflict: $file changed before staging; refusing to write."
+        return 1
+    fi
+    sha="$(sudo sha256sum -- "$src" | awk '{print $1}')" || {
+        log_error "PAM absent-target create: could not checksum the snapshot bytes for $file."
+        return 1
+    }
+    if [ "$sha" != "$snap_sha" ]; then
+        log_error "PAM absent-target create: snapshot bytes of $file disagree with the recorded sha256."
+        return 1
+    fi
+    dir="${file%/*}"
+    [ "$dir" = "$file" ] && dir="."
+    [ -n "$template" ] || template="${dir%/}/.cros-pam-absent-create.XXXXXX"
+    stage="$(sudo mktemp "$template")" || {
+        log_error "PAM absent-target create: could not stage a same-directory temp file for $file."
+        return 1
+    }
+    if ! sudo cp -- "$src" "$stage" || ! sudo cmp -s -- "$src" "$stage" \
+        || ! sudo chmod "$snap_mode" -- "$stage" \
+        || ! sudo chown "$snap_owner" -- "$stage"; then
+        log_error "PAM absent-target create: could not stage the proven bytes/metadata for $file; no create attempted."
+        rc=1
+    fi
+    # Test-only deterministic interleavings; production never sets these.
+    if [ "$rc" -eq 0 ] && [ -n "${CROS_ENABLEMENT_PAM_ABSENT_STAGE_HOOK:-}" ] \
+        && [ -f "$CROS_ENABLEMENT_PAM_ABSENT_STAGE_HOOK" ] \
+        && ! sudo bash "$CROS_ENABLEMENT_PAM_ABSENT_STAGE_HOOK" "$file" "$stage"; then
+        log_error "PAM absent-target create: the post-stage drift probe failed for $file."
+        rc=1
+    fi
+    # FINAL absence re-read AFTER staging and BEFORE the commit. This is the
+    # gate that a "just ln -f" mutation removes: it turns a race into an
+    # explicit conflict instead of relying only on EEXIST at commit time.
+    if [ "$rc" -eq 0 ]; then
+        live="$(_pam_publish_expected_absent_version "$file")" || {
+            log_error "PAM absent-target create conflict: $file reappeared before commit; refusing to overwrite it (no create attempted)."
+            rc=1
+        }
+        if [ "$rc" -eq 0 ] && [ "$live" != "$want" ]; then
+            log_error "PAM absent-target create conflict: $file reappeared before commit; refusing to overwrite it (no create attempted)."
+            rc=1
+        fi
+    fi
+    if [ "$rc" -eq 0 ] && [ -n "${CROS_ENABLEMENT_PAM_ABSENT_COMMIT_HOOK:-}" ] \
+        && [ -f "$CROS_ENABLEMENT_PAM_ABSENT_COMMIT_HOOK" ] \
+        && ! sudo bash "$CROS_ENABLEMENT_PAM_ABSENT_COMMIT_HOOK" "$file" "$stage"; then
+        log_error "PAM absent-target create: the pre-create drift probe failed for $file."
+        rc=1
+    fi
+    # No -f and WITH -T: link(2) atomically fails with EEXIST if a competitor
+    # won the race after the final re-read, including a symlink to a directory
+    # (without -T, ln follows it and deposits the stage INSIDE that directory).
+    # A hard link to the same-directory stage publishes fully staged
+    # bytes/metadata in one operation; ln does not consume its source, so the
+    # explicit unlink below removes the extra link, leaving the target intact.
+    if [ "$rc" -eq 0 ] && ! sudo ln -T -- "$stage" "$file" 2> /dev/null; then
+        log_error "PAM absent-target create conflict: $file was recreated before the atomic create (link(2) EEXIST); preserving the competitor's bytes."
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        if ! sudo cmp -s -- "$src" "$file"; then
+            log_error "PAM absent-target create: read-back bytes of $file differ from the proven snapshot."
+            rc=1
+        else
+            probe="$(_pam_publish_version "$file")" || rc=1
+            if [ "$rc" -eq 0 ]; then
+                IFS=$'\t' read -r _ post_mode post_owner post_link post_sha <<< "$probe"
+                if [ "$post_mode" != "$snap_mode" ] || [ "$post_owner" != "$snap_owner" ] \
+                    || [ "$post_link" != "-" ] || [ "$post_sha" != "$snap_sha" ]; then
+                    log_error "PAM absent-target create: post-create metadata/read-back of $file disagrees with the snapshot."
+                    rc=1
+                fi
+            fi
+        fi
+    fi
+    # Remove OUR stage on every exit: after a successful create it is a second
+    # hard link to the restored inode (ln does not consume its source), and on
+    # failure it must not survive either. $stage is deliberately NOT cleared on
+    # success so this one cleanup path covers both; a competitor's file is
+    # never touched here.
+    if [ -n "$stage" ]; then
+        sudo rm -f -- "$stage" 2> /dev/null || log_warn "Could not clean the PAM absent-create stage $stage."
     fi
     return "$rc"
 }

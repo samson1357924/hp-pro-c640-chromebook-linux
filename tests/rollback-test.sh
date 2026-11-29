@@ -18023,6 +18023,228 @@ EOF
         "PAM-145: the global proof rejected the corrupted plan before mutation"
 }
 
+# --- re-review #23 finding #3 (R23-03): recreate a missing original file ------
+# A tool deletes an originally existing managed file during convergence. The
+# real convergence stub runs FIRST so the txn records an absent converged
+# target; then the injected deletion makes the T3 postcondition fail. The
+# handler's own convergence call sees the already-absent target, so the live
+# absence is transaction-owned and must be recreated from the txn snapshot.
+pam_inject_t3_delete_tool() { # $1=sandbox
+    cp -a "$1/stub/pam-auth-update" "$1/stub/pam-auth-update.orig"
+    cat > "$1/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$1/stub/pam-auth-update.orig" "\$@"
+if [ -f "\$CROS_ENABLEMENT_PAM_DIR/common-auth" ]; then
+    cp -- "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$1/tool.modified" 2> /dev/null || true
+    rm -f -- "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+    printf 'deleted\n' > "$1/tool.deleted"
+fi
+exit 0
+EOF
+    chmod +x "$1/stub/pam-auth-update"
+}
+
+# A competitor recreates common-auth at a chosen point of the create protocol.
+# $2=hook path, $3=independent invocation log. The bytes are deliberately
+# different from the snapshot so any overwrite is falsifiable.
+pam_write_absent_competitor_hook() { # $1=sandbox $2=hook $3=log
+    cat > "$2" << EOF
+#!/usr/bin/env bash
+printf 'competitor recreated %s\n' "\$1" > "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+printf '%s\n' "\$1" >> "$3"
+exit 0
+EOF
+    chmod +x "$2"
+}
+
+# A competitor replaces the absent target with a symlink to a directory at the
+# commit seam. `ln` WITHOUT -T follows that symlink and deposits the stage
+# INSIDE the competitor's directory instead of failing.
+pam_write_absent_symlink_dir_competitor_hook() { # $1=sb $2=hook $3=log $4=dir
+    cat > "$2" << EOF
+#!/usr/bin/env bash
+ln -s -- "$4" "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+printf '%s\n' "\$1" >> "$3"
+exit 0
+EOF
+    chmod +x "$2"
+}
+
+# PAM-151: original bytes/mode/owner/type/link come back exactly, only the txn
+# is consumed, and the first-wins uninstall snapshot is byte-identical.
+test_pam_151_absent_original_file_restored_exactly() {
+    local s before halves log
+    s="$(setup_pam_sandbox absent-original-restore)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    sudo chown 0:0 -- "$s/pam/common-auth"
+    sudo chmod 0664 -- "$s/pam/common-auth"
+    # Publish the first-wins snapshots with a CLEAN tool first: the second
+    # install must leave those halves byte-identical.
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-151: the clean first install succeeded"
+    before="$(pam_common_state "$s" | grep '^common-auth')"
+    halves="$(pam_all_halves_hex "$s")"
+    pam_inject_t3_delete_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-151: a tool-deleted managed file fails the T3 postcondition"
+    assert_eq "deleted" "$(cat "$s/tool.deleted" 2> /dev/null || echo MISSING)" \
+        "PAM-151: the injected tool really deleted common-auth"
+    assert_eq "$before" "$(pam_common_state "$s" | grep '^common-auth')" \
+        "PAM-151: exact original type/mode/owner/link/bytes were recreated"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-151: the per-operation txn was consumed after verification"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-151: the first-wins uninstall snapshot is unchanged"
+    assert_eq "" "$(find "$s/pam" -maxdepth 1 -name '*cros-common-restore*' -print)" \
+        "PAM-151: the successful create left no stage file behind"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback class: common-auth=restore" "$log" \
+        "PAM-151: the live absence was classified as transaction-owned"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-151: the handler completed instead of requiring manual recovery"
+    assert_not_contains "manual recovery is required" "$log" \
+        "PAM-151: no manual recovery was claimed"
+    mv -f "$s/stub/pam-auth-update.orig" "$s/stub/pam-auth-update"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" debian
+    assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-151: uninstall still succeeds with the repaired file"
+}
+
+# PAM-152: a competitor recreates the target AFTER staging and BEFORE the
+# commit. The final absence re-read must name the conflict, leave the
+# competitor's bytes untouched, keep the txn and clean our stage.
+test_pam_152_absent_create_stage_reread_fails_closed() {
+    local s halves competitor log
+    s="$(setup_pam_sandbox absent-create-stage-race)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-152: the clean first install succeeded"
+    halves="$(pam_all_halves_hex "$s")"
+    pam_inject_t3_delete_tool "$s"
+    pam_write_absent_competitor_hook "$s" "$s/stage-hook.sh" "$s/stage-hook.log"
+
+    CROS_ENABLEMENT_PAM_ABSENT_STAGE_HOOK="$s/stage-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    competitor="competitor recreated $s/pam/common-auth"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-152: the staged race fails closed"
+    assert_eq "1" "$(wc -l < "$s/stage-hook.log" 2> /dev/null || echo 0)" \
+        "PAM-152: the post-stage injection really fired"
+    assert_eq "$competitor" "$(cat "$s/pam/common-auth" 2> /dev/null || echo MISSING)" \
+        "PAM-152: the competitor's bytes were preserved (no overwrite)"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-152: the txn is kept for manual recovery on conflict"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-152: the uninstall snapshot is unchanged on conflict"
+    assert_eq "" "$(find "$s/pam" -maxdepth 1 -name '*cros-common-restore*' -print)" \
+        "PAM-152: no create stage was left behind"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "reappeared before commit" "$log" \
+        "PAM-152: the final absence re-read named the race explicitly"
+    assert_contains "conflict" "$log" \
+        "PAM-152: the conflict was logged"
+}
+
+# PAM-153: a competitor recreates the target AFTER the final absence re-read
+# but BEFORE the commit. Only link(2) without -f can fail closed here; a
+# `mv -T -f` mutation overwrites the competitor and fails this case.
+test_pam_153_absent_create_commit_race_fails_closed() {
+    local s halves competitor log
+    s="$(setup_pam_sandbox absent-create-commit-race)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-153: the clean first install succeeded"
+    halves="$(pam_all_halves_hex "$s")"
+    pam_inject_t3_delete_tool "$s"
+    pam_write_absent_competitor_hook "$s" "$s/commit-hook.sh" "$s/commit-hook.log"
+
+    CROS_ENABLEMENT_PAM_ABSENT_COMMIT_HOOK="$s/commit-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    competitor="competitor recreated $s/pam/common-auth"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-153: the commit race fails closed"
+    assert_eq "1" "$(wc -l < "$s/commit-hook.log" 2> /dev/null || echo 0)" \
+        "PAM-153: the pre-create injection really fired"
+    assert_eq "$competitor" "$(cat "$s/pam/common-auth" 2> /dev/null || echo MISSING)" \
+        "PAM-153: the competitor's bytes survived the atomic create gate"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-153: the txn is kept on the EEXIST conflict"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-153: the uninstall snapshot is unchanged on conflict"
+    assert_eq "" "$(find "$s/pam" -maxdepth 1 -name '*cros-common-restore*' -print)" \
+        "PAM-153: no create stage was left behind"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "link(2) EEXIST" "$log" \
+        "PAM-153: the atomic create named the EEXIST conflict"
+    assert_contains "conflict" "$log" \
+        "PAM-153: the conflict was logged"
+}
+
+# PAM-154: a competitor can replace the absent target with a symlink to a
+# directory AFTER the final absence re-read but BEFORE the commit. `ln --`
+# follows such a symlink and writes the stage inside that directory; `ln -T --`
+# makes link(2) see the final component and fail EEXIST. Fail closed, preserve
+# the symlink and its empty directory, keep the txn, and leave no stage behind.
+test_pam_154_absent_create_symlink_dir_commit_race_fails_closed() {
+    local s halves compdir log
+    s="$(setup_pam_sandbox absent-create-symlink-dir-race)"
+    compdir="$s/competitor-dir"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-154: the clean first install succeeded"
+    halves="$(pam_all_halves_hex "$s")"
+    pam_inject_t3_delete_tool "$s"
+    mkdir -p -- "$compdir"
+    pam_write_absent_symlink_dir_competitor_hook "$s" "$s/commit-hook.sh" \
+        "$s/commit-hook.log" "$compdir"
+
+    CROS_ENABLEMENT_PAM_ABSENT_COMMIT_HOOK="$s/commit-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-154: the symlink-to-directory race fails closed"
+    assert_eq "1" "$(wc -l < "$s/commit-hook.log" 2> /dev/null || echo 0)" \
+        "PAM-154: the pre-create injection really fired"
+    [ -L "$s/pam/common-auth" ] && ok || fail "PAM-154: the competitor symlink was preserved"
+    assert_eq "$compdir" "$(readlink -- "$s/pam/common-auth" 2> /dev/null || echo MISSING)" \
+        "PAM-154: the competitor symlink still points at its directory"
+    assert_eq "" "$(find "$compdir" -mindepth 1 -maxdepth 1 -print)" \
+        "PAM-154: no stage file was deposited inside the competitor directory"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-154: the txn is kept on the EEXIST conflict"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-154: the uninstall snapshot is unchanged on conflict"
+    assert_eq "" "$(find "$s/pam" -maxdepth 1 -name '*cros-common-restore*' -print)" \
+        "PAM-154: no create stage was left behind"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "link(2) EEXIST" "$log" \
+        "PAM-154: the atomic create named the EEXIST conflict"
+    assert_contains "conflict" "$log" \
+        "PAM-154: the conflict was logged"
+}
+
 # --- re-review #23 finding #1 (R23-01): symlink alias identity + END jump -----
 # A managed root's jump is harmless in the root itself but becomes UNSAFE when
 # the same bytes are included from a caller with a prefix rule.  This fixture
@@ -18296,6 +18518,10 @@ test_pam_147_alias_only_success_control
 test_pam_148_alias_chain_and_unsafe_alias_cases
 test_pam_149_jump_to_end_over_unresolved_include_fails_closed
 test_pam_150_real_libpam_jump_end_unresolved_include
+test_pam_151_absent_original_file_restored_exactly
+test_pam_152_absent_create_stage_reread_fails_closed
+test_pam_153_absent_create_commit_race_fails_closed
+test_pam_154_absent_create_symlink_dir_commit_race_fails_closed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
