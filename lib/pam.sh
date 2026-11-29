@@ -164,6 +164,11 @@ _PAM_TXN_DIR=""
 # Per-target drift classification written by _pam_txn_classify(): skip,
 # restore or conflict. Kept global so the handler can apply per-file decisions.
 declare -A _PAM_TXN_CLASS=()
+# R23-04: the FULL version record that justified each classification is kept
+# beside the class. Restore consumes THIS record as its authorization; it never
+# re-probes live to invent a fresh authority (which would let drift be
+# "authorised" by itself). Parallel to _PAM_TXN_CLASS, reset with it.
+declare -A _PAM_TXN_VERSION=()
 
 # --- ONE PAM-aware rule parser for scan / strip / verify --------------------
 # Re-review #17 finding #1 (and Phase A): Linux-PAM has NO quoting syntax. The
@@ -3080,12 +3085,29 @@ _pam_restore_saved_dir_snapshot() {
 # reported by the caller as a WARNING but never fails the install: the
 # first-wins snapshot is kept so uninstall can converge later (PAM-16).
 _pam_converge_profiles() {
+    # Every invocation starts unproven: a failed/absent tool or a failed sample
+    # may never inherit authorship from an earlier successful convergence.
+    _pam_txn_set_author unproven || return 1
     if ! command -v pam-auth-update > /dev/null 2>&1; then
         log_warn "pam-auth-update is unavailable; keeping the selection snapshot for uninstall convergence."
+        _pam_txn_converge_seam unavailable || :
         return 2
     fi
     if ! sudo pam-auth-update --package; then
         log_warn "pam-auth-update --package failed; keeping the selection snapshot for uninstall convergence."
+        _pam_txn_converge_seam failed || :
+        return 1
+    fi
+    # The tool returned successfully. OUR sample of the resulting state is the
+    # product-owned witness; no variable is exported and no marker is expected.
+    if ! _pam_txn_prove_convergence; then
+        log_error "PAM convergence output could not be witnessed; its authorship stays unproven and rollback will fail closed."
+        _pam_txn_converge_seam sample-failed || :
+        return 1
+    fi
+    if ! _pam_txn_converge_seam proven; then
+        log_error "PAM convergence post-sample probe failed; its output stays unproven."
+        _pam_txn_set_author unproven || :
         return 1
     fi
     log_info "pam-auth-update --package converged the debconf selection and saved profiles (no fprintd)."
@@ -3210,9 +3232,10 @@ _pam_restore_common_state_from_snapshot() {
     local force="${1:-0}"
     local fields base path present type mode owner link sha stage probe live
     local live_norm snap_norm restore_version rc=0 entries_rc=0
+    local classified_version=""
     local conv_row="" conv_present="" conv_type="" conv_mode="" conv_owner=""
     local conv_link="" conv_sha="" conv_absent=0 lp="" lt=""
-    local absent_version="" snap_version=""
+    local absent_version="" snap_version="" conv_tmp=""
     fields="$(_pam_common_snapshot_fields)" || {
         log_error "Could not read $_PAM_COMMON_SNAPSHOT_DIR/state for the final common/sudo restore."
         return 1
@@ -3226,9 +3249,19 @@ _pam_restore_common_state_from_snapshot() {
         conv_row=""
         conv_present="" conv_type="" conv_mode="" conv_owner="" conv_link="" conv_sha=""
         conv_absent=0
-        if [ -n "$_PAM_TXN_DIR" ] && [ -f "$_PAM_TXN_DIR/converged.targets" ]; then
-            conv_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' \
-                "$_PAM_TXN_DIR/converged.targets" 2> /dev/null)"
+        if [ -n "$_PAM_TXN_DIR" ] && _pam_fs_probe f "$_PAM_TXN_DIR/converged.targets"; then
+            conv_tmp="$(_pam_tmp_file)" || {
+                rc=1
+                continue
+            }
+            if _pam_txn_read converged.targets > "$conv_tmp" 2> /dev/null; then
+                conv_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' \
+                    "$conv_tmp")"
+            else
+                log_error "Could not read the transaction's converged target record for $path; failing closed."
+                rc=1
+            fi
+            rm -f -- "$conv_tmp"
             if [ -n "$conv_row" ]; then
                 IFS=$'\t' read -r _ conv_present conv_type conv_mode conv_owner \
                     conv_link conv_sha <<< "$conv_row"
@@ -3350,17 +3383,28 @@ _pam_restore_common_state_from_snapshot() {
                 fi
                 # re-review #20 finding #5: restore uses the SAME one-shot
                 # publisher as the sudo plan, fed by the txn snapshot bytes.
-                # The version is captured from the live file at restore time
-                # (after classification) because a prior atomic publish has
-                # already changed its dev:ino; the publisher still re-checks
-                # it immediately before commit and fails closed on drift.
-                restore_version="$(_pam_publish_version "$path")" || {
-                    rc=1
-                    continue
-                }
+                # R23-04: the authorization is the version RECORDED AT
+                # CLASSIFICATION, not a fresh probe made here. Re-probing live
+                # would turn an administrator's post-classification edit into
+                # its own authorization and let force silently overwrite it.
+                # The publisher's final re-read still fails closed on drift;
+                # force=1 never bypasses that gate.
+                classified_version="${_PAM_TXN_VERSION[$base]:-}"
+                if [ -n "$_PAM_TXN_DIR" ] && [ -n "$classified_version" ] \
+                    && [ "$classified_version" != "-" ]; then
+                    restore_version="$classified_version"
+                else
+                    # No per-operation classification exists (normal uninstall
+                    # or a legacy txn): the historical live probe is the only
+                    # available version, and the publisher still re-reads it.
+                    restore_version="$(_pam_publish_version "$path")" || {
+                        rc=1
+                        continue
+                    }
+                fi
                 if ! _pam_atomic_publish_proven_bytes \
                     "$_PAM_COMMON_SNAPSHOT_DIR/files/$base" "$path" "$restore_version" \
-                    "${path}.cros-common-restore.XXXXXX" "$mode:$owner"; then
+                    "${path}.cros-common-restore.XXXXXX" "$mode:$owner" "$base"; then
                     log_error "Could not atomically restore PAM file $path from the common-state snapshot."
                     rc=1
                 fi
@@ -3590,6 +3634,7 @@ _pam_txn_release() {
         _PAM_TXN_DIR=""
     fi
     _PAM_TXN_CLASS=()
+    _PAM_TXN_VERSION=()
     return 0
 }
 
@@ -3614,7 +3659,18 @@ _pam_txn_devino() {
 # operations. Historical mocks counted two in-place `sed -i` calls; the safety
 # property is "one proven publication", not the historical tool invocation.
 # CROS_ENABLEMENT_PAM_PUBLISH_HOOK is a test-only, deterministic drift probe
-# that runs BEFORE the re-read; production never sets either variable.
+# that runs BEFORE the first re-read. R23-04 adds a DISTINCT seam,
+# CROS_ENABLEMENT_PAM_COMMIT_HOOK, which runs AFTER staging/chmod/chown but
+# BEFORE the SECOND (final) re-read; it is the only seam that exercises the
+# stage-ready-to-commit window. CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK runs
+# after the publisher's own read-back so a caller-side readback failure can be
+# injected. Production never sets any of them.
+#
+# HONEST LIMIT: `mv -T` is atomic for readers (no half-written file) but it is
+# NOT a compare-and-swap. A non-cooperating editor can still write between the
+# final re-read and the rename. What this function implements is a final
+# re-read plus fail-closed refusal, NOT linearizable CAS against an arbitrary
+# concurrent writer.
 _pam_publish_version() { # $1=file -> TAB record: dev:ino mode owner link sha
     local path="$1" probe="" present="" type="" mode="" owner="" link="" sha="" devino=""
     probe="$(_pam_probe_common_target "$path")" || return 1
@@ -3630,8 +3686,9 @@ _pam_publish_version() { # $1=file -> TAB record: dev:ino mode owner link sha
     printf '%s\t%s\t%s\t%s\t%s\n' "$devino" "$mode" "$owner" "$link" "$sha"
 }
 
-_pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp template] [$5=mode:owner]
-    local src="$1" file="$2" want="$3" template="${4:-}" target_meta="${5:-}" live="" probe="" sha="" dir="" stage=""
+_pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp template] [$5=mode:owner] [$6=txn base]
+    local src="$1" file="$2" want="$3" template="${4:-}" target_meta="${5:-}" base="${6:-}"
+    local live="" probe="" sha="" dir="" stage=""
     local mode="" owner="" missing="" label="" rc=0 acl_tools=1 label_tools=1
     local post_mode="" post_owner="" post_link="" post_sha=""
     if [ -z "$src" ] || [ -z "$file" ] || [ -z "$want" ] || ! _pam_fs_probe f "$src"; then
@@ -3718,6 +3775,27 @@ _pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp t
         log_error "Could not set owner $owner on the publication stage for $file."
         rc=1
     fi
+    # R23-04: the SECOND re-read. Staging, ACL/label copy, chmod and chown all
+    # took time since the first gate; an administrator may have replaced the
+    # live target in that window. The distinct test seam sits BEFORE this
+    # re-read so the fault-injection is falsifiable. Drift => ZERO live writes:
+    # no mv, our stage is removed by the common cleanup below.
+    if [ "$rc" -eq 0 ] && [ -n "${CROS_ENABLEMENT_PAM_COMMIT_HOOK:-}" ] \
+        && [ -f "$CROS_ENABLEMENT_PAM_COMMIT_HOOK" ] \
+        && ! sudo bash "$CROS_ENABLEMENT_PAM_COMMIT_HOOK" "$file" "$stage"; then
+        log_error "PAM atomic publish: the stage-ready-to-commit drift probe failed for $file."
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        live="$(_pam_publish_version "$file")" || {
+            log_error "Could not re-stat $file immediately before the atomic publish commit; refusing to write."
+            rc=1
+        }
+        if [ "$rc" -eq 0 ] && [ "$live" != "$want" ]; then
+            log_error "$file changed between staging and the final re-read (bytes/dev:ino/mode/owner/link target); refusing to publish, no commit attempted (final re-read + fail closed, not a CAS)."
+            rc=1
+        fi
+    fi
     if [ "$rc" -eq 0 ] && ! sudo mv -T -f -- "$stage" "$file"; then
         log_error "Could not commit the atomic PAM publication to $file."
         rc=1
@@ -3738,6 +3816,22 @@ _pam_atomic_publish_proven_bytes() { # $1=proven $2=live $3=version [$4=mktemp t
                 fi
             fi
         fi
+    fi
+    # R23-04: ONLY a publish that passed its own byte/metadata read-back records
+    # ownership evidence: the ACTUAL post-mv live dev:ino plus the staged bytes
+    # sha (already proved equal to $sha above). A verification failure AFTER
+    # this point must never copy arbitrary live bytes into the txn.
+    if [ "$rc" -eq 0 ] && [ -n "$base" ]; then
+        _pam_txn_note_published "$base" "$probe" \
+            || log_warn "Could not record the published version of $file in the operation transaction."
+    fi
+    # Test-only interleaving: an administrator edit AFTER our read-back but
+    # BEFORE the caller's own verification. Production never arms this seam.
+    if [ "$rc" -eq 0 ] && [ -n "${CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK:-}" ] \
+        && [ -f "$CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK" ] \
+        && ! sudo bash "$CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK" "$file"; then
+        log_error "PAM atomic publish: the post-publish drift probe failed for $file."
+        rc=1
     fi
     if [ -n "$stage" ]; then
         sudo rm -f -- "$stage" 2> /dev/null || log_warn "Could not clean the PAM publication stage $stage."
@@ -3907,6 +4001,33 @@ _pam_txn_install() {
     sudo install -m "${3:-644}" -- "$1" "$_PAM_TXN_DIR/$2"
 }
 
+# R23-04: the ONLY reader for transaction records. A non-root installer must
+# not open root-owned txn files directly: Stage 5 tightens the txn directory to
+# 0700 and its records to 0600. Every caller MUST check the return code; an
+# unreadable existing record is a conflict, never an empty "no match".
+_pam_txn_read() { # $1=txn-relative OR absolute path INSIDE the txn -> stdout
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    case "$1" in
+        "$_PAM_TXN_DIR"/*) sudo cat -- "$1" ;;
+        /*) return 1 ;; # never read arbitrary host paths through this helper
+        *) sudo cat -- "$_PAM_TXN_DIR/$1" ;;
+    esac
+}
+
+# Command-substitution form with a REAL return code (a bare `sudo cat | sed`
+# would hide read failures behind the pipe's last command).
+_pam_txn_read_content() { # $1=record -> content; rc 1 on read failure
+    local tmp="" rc=0
+    tmp="$(_pam_tmp_file)" || return 1
+    if ! _pam_txn_read "$1" > "$tmp" 2> /dev/null; then
+        rc=1
+    else
+        cat -- "$tmp" || rc=1
+    fi
+    rm -f -- "$tmp"
+    return "$rc"
+}
+
 # Re-review #20 finding #1: Fedora/Arch/SUSE never use debconf's
 # libpam-runtime key (and usually lack the tools). The transaction records
 # `none` there instead of making a raw selection read a hard gate; Debian
@@ -3927,24 +4048,50 @@ _pam_txn_debconf_mode() {
     esac
 }
 
+# Copy an OPTIONAL txn record into a caller-owned buffer through the sudo read
+# path. rc 0 = copied, 2 = genuinely absent, 1 = READ FAILURE (caller must fail
+# closed: an empty buffer must never look like "no owned value").
+_pam_txn_copy_record() { # $1=record $2=dest
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    _pam_fs_probe f "$_PAM_TXN_DIR/$1" || return 2
+    _pam_txn_read "$1" > "$2" 2> /dev/null || return 1
+    return 0
+}
+
 # Append one "base<TAB>sha" row to a txn record. The read/modify/write happens
 # in a caller-owned buffer because a non-root installer cannot write directly
 # into the root-owned transaction directory.
 _pam_txn_add_sha_row() { # $1=record $2=base $3=sha
-    local record="$1" base="$2" sha="$3" tmp
+    local record="$1" base="$2" sha="$3" tmp cur rc
+    [ -n "$_PAM_TXN_DIR" ] || return 1
     tmp="$(_pam_tmp_file)" || return 1
-    : > "$tmp" || {
+    cur="$(_pam_tmp_file)" || {
         rm -f -- "$tmp"
         return 1
     }
-    if [ -f "$_PAM_TXN_DIR/$record" ]; then
-        grep -vF "$base"$'\t' "$_PAM_TXN_DIR/$record" > "$tmp" 2> /dev/null || :
+    : > "$tmp" || {
+        rm -f -- "$tmp" "$cur"
+        return 1
+    }
+    _pam_txn_copy_record "$record" "$cur"
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+        log_error "Could not read the PAM transaction record $record; failing closed."
+        rm -f -- "$tmp" "$cur"
+        return 1
     fi
+    if [ "$rc" -eq 0 ]; then
+        awk -F '\t' -v b="$base" '$1 != b' "$cur" > "$tmp" || {
+            rm -f -- "$tmp" "$cur"
+            return 1
+        }
+    fi
+    rm -f -- "$cur"
     printf '%s\t%s\n' "$base" "$sha" >> "$tmp" || {
         rm -f -- "$tmp"
         return 1
     }
-    if ! _pam_txn_install "$tmp" "$record"; then
+    if ! _pam_txn_install "$tmp" "$record" 600; then
         rm -f -- "$tmp"
         return 1
     fi
@@ -3952,34 +4099,308 @@ _pam_txn_add_sha_row() { # $1=record $2=base $3=sha
     return 0
 }
 
-# Capture the exact bytes a managed target has AFTER one of our own writes.
-# This is still a three-state drift test in the handler: a live value belongs
-# to the transaction iff it equals the pre-op snapshot, the pre-proven planned
-# bytes, or the bytes WE just wrote (an injected/broken write may be neither).
-# An unrelated external edit matches none of the three and is never overwritten.
-_pam_txn_observe() { # $1=base $2=live file
-    local base="$1" file="$2" tmp sha
-    [ -n "$_PAM_TXN_DIR" ] || return 0
-    [ -f "$_PAM_TXN_DIR/state" ] || return 0
-    if ! _pam_fs_probe f "$file"; then
-        sudo rm -f -- "$_PAM_TXN_DIR/observed/$base" 2> /dev/null
-        _pam_txn_add_sha_row observed.sha "$base" "-"
+# --- R23-04 ownership records ------------------------------------------------
+# Replace (not append) one base's row in a tab-separated txn record. Every
+# write goes through a caller-owned buffer because a non-root installer cannot
+# write into the root-owned txn directory.
+_pam_txn_set_row() { # $1=record $2=base $3...=fields
+    local record="$1" base="$2" tmp="" cur="" line="$2" field rc
+    shift 2
+    for field in "$@"; do line="$line"$'\t'"$field"; done
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    tmp="$(_pam_tmp_file)" || return 1
+    cur="$(_pam_tmp_file)" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    : > "$tmp" || {
+        rm -f -- "$tmp" "$cur"
+        return 1
+    }
+    _pam_txn_copy_record "$record" "$cur"
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+        log_error "Could not read the PAM transaction record $record; failing closed."
+        rm -f -- "$tmp" "$cur"
+        return 1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        awk -F '\t' -v b="$base" '$1 != b' "$cur" > "$tmp" || {
+            rm -f -- "$tmp" "$cur"
+            return 1
+        }
+    fi
+    rm -f -- "$cur"
+    printf '%s\n' "$line" >> "$tmp" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    if ! _pam_txn_install "$tmp" "$record" 600; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+    return 0
+}
+
+_pam_txn_drop_row() { # $1=record $2=base
+    local record="$1" base="$2" tmp cur rc
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    tmp="$(_pam_tmp_file)" || return 1
+    cur="$(_pam_tmp_file)" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    _pam_txn_copy_record "$record" "$cur"
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+        log_error "Could not read the PAM transaction record $record; failing closed."
+        rm -f -- "$tmp" "$cur"
+        return 1
+    fi
+    if [ "$rc" -eq 2 ]; then
+        rm -f -- "$tmp" "$cur"
         return 0
     fi
+    awk -F '\t' -v b="$base" '$1 != b' "$cur" > "$tmp" || {
+        rm -f -- "$tmp" "$cur"
+        return 1
+    }
+    rm -f -- "$cur"
+    if ! _pam_txn_install "$tmp" "$record" 600; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+    return 0
+}
+
+# A successful publish records the ACTUAL write result: the live dev:ino after
+# mv and the sha of the staged bytes (already proved byte-identical by the
+# publisher). This is the only ownership evidence a post-publish verification
+# failure may rely on; live bytes are NEVER re-sampled as "our write".
+_pam_txn_note_published() { # $1=base $2=publish version (dev:ino mode owner link sha)
+    local base="$1" version="$2" devino="" mode="" owner="" link="" sha=""
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    _pam_fs_probe f "$_PAM_TXN_DIR/state" || return 0
+    IFS=$'\t' read -r devino mode owner link sha <<< "$version"
+    case "$devino" in
+        '' | -) return 1 ;;
+    esac
+    _pam_txn_set_row published.version "$base" \
+        "$devino" 1 file "$mode" "$owner" "$link" "$sha" ok
+}
+
+# Common writer for the observed ownership record. The bytes come from a
+# caller-owned buffer; the metadata/dev:ino come from the LIVE file at the
+# moment of the mutation (never from a later re-read).
+_pam_txn_write_observed() { # $1=base $2=bytes $3=sha $4=devino $5=mode $6=owner $7=link $8=status
+    local base="$1" bytes="$2" sha="$3" devino="$4" mode="$5" owner="$6" link="$7" status="$8"
+    _pam_txn_install "$bytes" "observed/$base" 600 || return 1
+    _pam_txn_add_sha_row observed.sha "$base" "$sha" || return 1
+    _pam_txn_set_row observed.version "$base" \
+        "$devino" 1 file "$mode" "$owner" "$link" "$sha" "$status"
+}
+
+# Record ownership of bytes WE produced from a caller-owned expected buffer and
+# the live dev:ino we wrote through. Used after a successful sed strip: it
+# binds the intended bytes, not an arbitrary later re-read of live state.
+_pam_txn_observe_between() { # $1=base $2=caller-owned expected bytes $3=live file
+    local base="$1" expected="$2" file="$3" sha="" devino="" probe=""
+    local mode="-" owner="-" link="-"
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    _pam_fs_probe f "$_PAM_TXN_DIR/state" || return 0
+    [ -f "$expected" ] || return 1
+    sha="$(sha256sum -- "$expected" | awk '{print $1}')" || return 1
+    devino="$(_pam_txn_devino "$file")" || return 1
+    probe="$(_pam_probe_common_target "$file")" || return 1
+    IFS=$'\t' read -r _ _ mode owner link _ <<< "$probe"
+    _pam_txn_write_observed "$base" "$expected" "$sha" "$devino" \
+        "$mode" "$owner" "$link" ok
+}
+
+# Corrupted-sed fallback. The exact post-mutation live bytes are claimed as
+# ours ONLY when they are a pure deletion-only subsequence of the caller-owned
+# EXPECTED bytes (same lines, same order, no added/changed/reordered line) and
+# the target's mode/owner/link still match the probe taken immediately before
+# the mutation. Anything else is marked failed: arbitrary live bytes are never
+# re-labelled as transaction-owned and cannot justify a later force restore.
+_pam_txn_observe() { # $1=base $2=expected $3=live file $4=pre-mutation probe
+    local base="$1" expected="$2" file="$3" pre="$4" tmp="" sha="" devino=""
+    local probe="" mode="-" owner="-" link="" pre_mode="" pre_owner="" pre_link=""
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    _pam_fs_probe f "$_PAM_TXN_DIR/state" || return 0
+    [ -f "$expected" ] || return 1
     tmp="$(_pam_tmp_file)" || return 1
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
     if ! sudo cat -- "$file" > "$tmp" 2> /dev/null; then
         rm -f -- "$tmp"
         return 1
     fi
+    probe="$(_pam_probe_common_target "$file")" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    IFS=$'\t' read -r _ _ mode owner link _ <<< "$probe"
+    IFS=$'\t' read -r _ _ pre_mode pre_owner pre_link _ <<< "$pre"
+    if [ "$mode" != "$pre_mode" ] || [ "$owner" != "$pre_owner" ] \
+        || [ "$link" != "$pre_link" ] \
+        || ! awk 'NR == FNR { e[++ne] = $0; next }
+            {
+                if (j >= ne) { bad = 1; exit }
+                while (j < ne && e[j + 1] != $0) j++
+                if (j < ne && e[j + 1] == $0) j++
+                else { bad = 1; exit }
+            }
+            END { if (bad) exit 1 }' "$expected" "$tmp"; then
+        rm -f -- "$tmp"
+        log_error "Post-sed PAM bytes are not a pure deletion of the expected bytes (or metadata changed); refusing to claim ownership of $file."
+        _pam_txn_note_failed_write "$base" || :
+        return 1
+    fi
     sha="$(sha256sum -- "$tmp" | awk '{print $1}')"
-    if ! _pam_txn_install "$tmp" "observed/$base"; then
+    devino="$(_pam_txn_devino "$file")" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    _pam_txn_write_observed "$base" "$tmp" "$sha" "$devino" \
+        "$mode" "$owner" "$link" ok
+    rm -f -- "$tmp"
+    return 0
+}
+
+# A write OCCURRED but its verification failed. Do NOT copy arbitrary live
+# bytes into observed.sha: that would let a same-mode/owner administrator edit
+# after our write be re-labelled as transaction-owned and silently reverted.
+# Ownership, if any, comes from published.version (the actual successful write)
+# or from an observed.version already recorded at the moment of mutation.
+_pam_txn_note_failed_write() { # $1=base
+    local base="$1"
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    sudo rm -f -- "$_PAM_TXN_DIR/observed/$base" 2> /dev/null
+    _pam_txn_drop_row observed.sha "$base" || return 1
+    _pam_txn_set_row observed.version "$base" - - - - - - - failed
+}
+
+# --- full version records for classification (R23-04) ------------------------
+# Seven fields: dev:ino present type mode owner link sha. A '-' dev:ino means
+# "unbound" (absent/link, or an older ownership record that cannot bind an
+# inode) and is a wildcard ONLY there. A product-owned converged.version record
+# carries a REAL dev:ino and is compared strictly; a replacement (even with
+# byte-identical content) is a conflict. Every other field is compared exactly,
+# so "sha alone" can never decide.
+_pam_txn_live_version() { # $1=path -> 7-field version record
+    local path="$1" probe="" present="" type="" mode="" owner="" link="" sha="" devino="-"
+    probe="$(_pam_probe_common_target "$path")" || return 1
+    IFS=$'\t' read -r present type mode owner link sha <<< "$probe"
+    if [ "$type" = file ]; then
+        devino="$(_pam_txn_devino "$path")" || return 1
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$devino" "$present" "$type" "$mode" "$owner" "$link" "$sha"
+}
+
+_pam_txn_version_equal() { # $1=record a $2=record b
+    local a="$1" b="$2" i
+    local -a av=() bv=()
+    IFS=$'\t' read -r -a av <<< "$a"
+    IFS=$'\t' read -r -a bv <<< "$b"
+    [ "${#av[@]}" -eq 7 ] && [ "${#bv[@]}" -eq 7 ] || return 1
+    if [ "${av[0]}" != "-" ] && [ "${bv[0]}" != "-" ] \
+        && [ "${av[0]}" != "${bv[0]}" ]; then
+        return 1
+    fi
+    for i in 1 2 3 4 5 6; do
+        [ "${av[$i]}" = "${bv[$i]}" ] || return 1
+    done
+    return 0
+}
+
+_pam_txn_publish_version_from_record() { # $1=7-field record -> publisher's 5 fields or '-'
+    local rec="$1" devino="" present="" type="" mode="" owner="" link="" sha=""
+    IFS=$'\t' read -r devino present type mode owner link sha <<< "$rec"
+    if [ "$present" != 1 ] || [ "$type" != file ] || [ "$devino" = "-" ]; then
+        printf '%s\n' "-"
+        return 0
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$devino" "$mode" "$owner" "$link" "$sha"
+}
+
+# --- product-owned convergence authorship proof (R23-04) ---------------------
+# There is NO nonce and NO tool cooperation. The trust boundary is OUR OWN
+# successful `sudo pam-auth-update --package` invocation followed immediately
+# by OUR OWN sample of the resulting targets: a full version record per target
+# (dev:ino, present, type, mode, owner, link, sha) is written before anything
+# else can classify it. Real sudo env_reset strips environment variables and
+# real pam-auth-update ignores them, so a nonce echo can never work in
+# production. HONEST LIMIT: an editor landing between the tool's return and
+# this immediate sample is indistinguishable from tool output without tool
+# cooperation; that window is documented, not claimed to be closed.
+_pam_txn_set_author() { # $1=proven|unproven
+    local value="$1" tmp
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    tmp="$(_pam_tmp_file)" || return 1
+    printf '%s\n' "$value" > "$tmp" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    # A status record, not a capability: 0600 like the other ownership records.
+    if ! _pam_txn_install "$tmp" "converged.author" 600; then
         rm -f -- "$tmp"
         return 1
     fi
     rm -f -- "$tmp"
-    _pam_txn_add_sha_row observed.sha "$base" "$sha"
     return 0
+}
+
+_pam_txn_prove_convergence() {
+    local base="" path="" version="" tmp="" rc=0
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    tmp="$(_pam_tmp_file)" || {
+        _pam_txn_set_author unproven || :
+        return 1
+    }
+    : > "$tmp" || {
+        rm -f -- "$tmp"
+        _pam_txn_set_author unproven || :
+        return 1
+    }
+    for base in "${_PAM_COMMON_BASES[@]}" sudo; do
+        if [ "$base" = sudo ]; then
+            path="$_PAM_SUDO_PATH"
+        else
+            path="$_PAM_DIR/$base"
+        fi
+        version="$(_pam_txn_live_version "$path")" || {
+            rc=1
+            break
+        }
+        printf '%s\t%s\n' "$base" "$version" >> "$tmp" || {
+            rc=1
+            break
+        }
+    done
+    if [ "$rc" -ne 0 ] || ! _pam_txn_install "$tmp" "converged.version" 600; then
+        log_error "Could not sample the full post-convergence PAM version records; convergence stays unproven."
+        rm -f -- "$tmp"
+        _pam_txn_set_author unproven || :
+        return 1
+    fi
+    rm -f -- "$tmp"
+    _pam_txn_set_author proven || return 1
+    return 0
+}
+
+# Test-only deterministic seam AFTER every convergence outcome and BEFORE any
+# classification. $1=txn dir, $2=sampled common-auth path, $3=outcome
+# (unavailable|failed|sample-failed|proven). Production never sets it. It lets
+# tests inject an edit after the product sample, force an unproven status, or
+# observe the record of a FAILED tool independently.
+_pam_txn_converge_seam() { # $1=outcome
+    [ -n "${CROS_ENABLEMENT_PAM_CONVERGE_HOOK:-}" ] || return 0
+    [ -f "$CROS_ENABLEMENT_PAM_CONVERGE_HOOK" ] || return 0
+    sudo bash "$CROS_ENABLEMENT_PAM_CONVERGE_HOOK" \
+        "$_PAM_TXN_DIR" "$_PAM_DIR/common-auth" "$1"
 }
 
 # Copy the live debconf selection and saved profile directory into the txn as
@@ -4204,6 +4625,13 @@ _pam_txn_begin() {
         _pam_txn_release
         return 1
     fi
+    # R23-04: no nonce/tool capability exists. Authorship is established later
+    # by OUR OWN sample immediately after a successful --package call; until
+    # then, and after any failed/absent tool, convergence stays unproven.
+    _pam_txn_set_author unproven || {
+        _pam_txn_release
+        return 1
+    }
 
     # Debconf is a Debian-only managed state. Fedora/Arch/SUSE call sites do
     # not use the libpam-runtime key and often lack the tools: a raw value read
@@ -4521,7 +4949,8 @@ _pam_txn_begin() {
 _pam_txn_validate() {
     local dir="$_PAM_TXN_DIR" fields="" base path sha="" rows=0
     local saved_sel="$_PAM_SEL_SIDECAR" debconf_mode=""
-    local rc=0
+    local rc=0 dev_ok=0 plan_ok=0
+    local dev_tmp="" plan_tmp="" saved_tmp=""
     [ -n "$dir" ] || return 1
     debconf_mode="$(_pam_txn_debconf_mode)" || {
         log_error "PAM operation transaction has an invalid debconf mode marker; failing closed."
@@ -4532,19 +4961,36 @@ _pam_txn_validate() {
         return 1
     fi
     fields="$(_pam_common_snapshot_fields "$dir")" || return 1
+    # Stage 5 tightens txn files to 0600: read every record through sudo into
+    # caller-owned buffers. An unreadable EXISTING record is a hard failure.
+    dev_tmp="$(_pam_tmp_file)" || return 1
+    plan_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$dev_tmp"
+        return 1
+    }
+    saved_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$dev_tmp" "$plan_tmp"
+        return 1
+    }
+    if _pam_fs_probe f "$dir/devino"; then
+        if _pam_txn_read devino > "$dev_tmp" 2> /dev/null; then dev_ok=1; else rc=1; fi
+    fi
+    if _pam_fs_probe f "$dir/planned.sha"; then
+        if _pam_txn_read planned.sha > "$plan_tmp" 2> /dev/null; then plan_ok=1; else rc=1; fi
+    fi
     while IFS=$'\t' read -r base path _; do
         case "$base" in \#*) continue ;; esac
         rows=$((rows + 1))
-        [ -f "$dir/devino" ] || {
+        [ "$dev_ok" -eq 1 ] || {
             rc=1
             continue
         }
-        grep -qF "$base"$'\t' "$dir/devino" || rc=1
-        [ -f "$dir/planned.sha" ] || {
+        grep -qF "$base"$'\t' "$dev_tmp" || rc=1
+        [ "$plan_ok" -eq 1 ] || {
             rc=1
             continue
         }
-        sha="$(grep -F "$base"$'\t' "$dir/planned.sha" | cut -f2)"
+        sha="$(grep -F "$base"$'\t' "$plan_tmp" | cut -f2)"
         case "$sha" in
             '' | -) ;;
             *)
@@ -4563,17 +5009,25 @@ _pam_txn_validate() {
         fi
         _PAM_SEL_SIDECAR="$saved_sel"
     fi
-    [ "$rc" -eq 0 ] || return 1
+    [ "$rc" -eq 0 ] || {
+        rm -f -- "$dev_tmp" "$plan_tmp" "$saved_tmp"
+        return 1
+    }
     # Every saved profile copy must match its recorded sha (independent of the
     # .common entry-set check performed by _pam_common_snapshot_readable).
-    [ -f "$dir/saved.sha" ] || rc=1
-    [ -f "$dir/saved.meta" ] || rc=1
-    if [ -f "$dir/saved.sha" ]; then
-        while IFS=$'\t' read -r base sha; do
-            [ -n "$base" ] || continue
-            [ "$(_pam_txn_sha "$dir/saved/$base")" = "$sha" ] || rc=1
-        done < "$dir/saved.sha"
+    _pam_fs_probe f "$dir/saved.sha" || rc=1
+    _pam_fs_probe f "$dir/saved.meta" || rc=1
+    if _pam_fs_probe f "$dir/saved.sha"; then
+        if _pam_txn_read saved.sha > "$saved_tmp" 2> /dev/null; then
+            while IFS=$'\t' read -r base sha; do
+                [ -n "$base" ] || continue
+                [ "$(_pam_txn_sha "$dir/saved/$base")" = "$sha" ] || rc=1
+            done < "$saved_tmp"
+        else
+            rc=1
+        fi
     fi
+    rm -f -- "$dev_tmp" "$plan_tmp" "$saved_tmp"
     return "$rc"
 }
 
@@ -4589,20 +5043,21 @@ _pam_txn_post_tool_removal_only() {
     local kind="$1" base="${2:-}" pre="" live="" row="" mode="" owner="" present=""
     local a="" b="" f="" list="" live_mode="" live_owner="" rc=0 sort_u=1
     local path="" type="" link="" sha="" probe="" lp="" lt="" lm="" lo="" ll=""
-    local pre_seen="" live_seen=""
+    local pre_seen="" live_seen="" sel_record="" meta_record="" state_record="" txn_bytes=""
     [ -n "$_PAM_TXN_DIR" ] || return 1
     case "$kind" in
         selection)
-            pre="$(sed '/^#/d' "$_PAM_TXN_DIR/selection" 2> /dev/null | tail -n 1)" || return 1
+            sel_record="$(_pam_txn_read_content selection)" || return 1
+            pre="$(printf '%s\n' "$sel_record" | sed '/^#/d' | tail -n 1)" || return 1
             live="$(_pam_read_selection 2> /dev/null)" || return 1
             # The seen flag is NOT tool-removable either: an FSET during the
             # handler's tool call is an administrator edit, even when the raw
             # value only LOST tokens. A legacy txn with no seen record has no
             # oracle, so it stays value-only (same rule as _pam_txn_classify).
-            if grep -q '^# cros-enablement: selection-seen=' \
-                "$_PAM_TXN_DIR/selection" 2> /dev/null; then
-                pre_seen="$(sed -n 's/^# cros-enablement: selection-seen=\(true\|false\)$/\1/p' \
-                    "$_PAM_TXN_DIR/selection" 2> /dev/null | tail -n 1)"
+            if printf '%s\n' "$sel_record" \
+                | grep -q '^# cros-enablement: selection-seen='; then
+                pre_seen="$(printf '%s\n' "$sel_record" \
+                    | sed -n 's/^# cros-enablement: selection-seen=\(true\|false\)$/\1/p' | tail -n 1)"
                 case "$pre_seen" in
                     true | false) ;;
                     *) return 1 ;;
@@ -4635,13 +5090,13 @@ _pam_txn_post_tool_removal_only() {
             sort_u=0
             # Metadata is never tool-removable: chmod/chown during the tool
             # call is an administrator edit (re-review #20 finding #4).
-            [ -f "$_PAM_TXN_DIR/saved.meta" ] || return 1
-            present="$(sed -n 's/^# cros-enablement: savedir-present=//p' \
-                "$_PAM_TXN_DIR/saved.meta" | tail -n 1)"
-            mode="$(sed -n 's/^# cros-enablement: savedir-mode=//p' \
-                "$_PAM_TXN_DIR/saved.meta" | tail -n 1)"
-            owner="$(sed -n 's/^# cros-enablement: savedir-owner=//p' \
-                "$_PAM_TXN_DIR/saved.meta" | tail -n 1)"
+            meta_record="$(_pam_txn_read_content saved.meta)" || return 1
+            present="$(printf '%s\n' "$meta_record" \
+                | sed -n 's/^# cros-enablement: savedir-present=//p' | tail -n 1)"
+            mode="$(printf '%s\n' "$meta_record" \
+                | sed -n 's/^# cros-enablement: savedir-mode=//p' | tail -n 1)"
+            owner="$(printf '%s\n' "$meta_record" \
+                | sed -n 's/^# cros-enablement: savedir-owner=//p' | tail -n 1)"
             case "$present" in
                 0)
                     if _pam_fs_probe d "$_PAM_SAVED_DIR" && ! _pam_fs_probe l "$_PAM_SAVED_DIR"; then
@@ -4683,11 +5138,12 @@ _pam_txn_post_tool_removal_only() {
                 live_mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR/$f")" || rc=1
                 live_owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR/$f")" || rc=1
                 [ "$live_mode" = "$mode" ] && [ "$live_owner" = "$owner" ] || rc=1
-            done < <(grep -v '^#' "$_PAM_TXN_DIR/saved.meta")
+            done < <(printf '%s\n' "$meta_record" | grep -v '^#')
             ;;
         target)
-            row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' \
-                "$_PAM_TXN_DIR/state" 2> /dev/null)"
+            state_record="$(_pam_txn_read_content state)" || return 1
+            row="$(printf '%s\n' "$state_record" \
+                | awk -F '\t' -v b="$base" '$1 == b { print; exit }')"
             [ -n "$row" ] || return 1
             IFS=$'\t' read -r _ path present type mode owner link sha <<< "$row"
             probe="$(_pam_probe_common_target "$path")" || return 1
@@ -4702,8 +5158,9 @@ _pam_txn_post_tool_removal_only() {
                 rm -f -- "$a"
                 return 1
             }
-            awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' \
-                "$_PAM_TXN_DIR/files/$base" > "$a" || rc=1
+            txn_bytes="$(_pam_txn_read_content "files/$base")" || return 1
+            printf '%s\n' "$txn_bytes" \
+                | awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' > "$a" || rc=1
             awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' "$path" > "$b" || rc=1
             ;;
         *) return 1 ;;
@@ -4730,51 +5187,164 @@ _pam_txn_post_tool_removal_only() {
 _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool only)
     local allow_removals="${1:-0}"
     local dir="$_PAM_TXN_DIR" fields="" base path
-    local live="" snapshot="" planned="" observed="" converged="" p_sha="" o_sha="" sha=""
+    local live="" snapshot="" published="" observed="" converged="" version="-"
+    local devino="" present="" type="" mode="" owner="" link="" sha="" snap_devino=""
+    local pub_row="" obs_row="" conv_row="" author="unproven" conv_devino=""
+    local pub_devino="" pub_present="" pub_type="" pub_mode="" pub_owner="" pub_link="" pub_sha="" pub_status=""
+    local obs_present="" obs_type="" obs_mode="" obs_owner="" obs_link="" obs_sha="" obs_status=""
+    local conv_present="" conv_type="" conv_mode="" conv_owner="" conv_link="" conv_sha=""
     local sel_live="" seen_live="" sel_snap="" seen_snap="" sel_conv="" seen_conv=""
-    local conv_row="" conv_present="" conv_type="" conv_mode="" conv_owner="" conv_link="" conv_sha=""
-    local rc=0 debconf_mode=""
+    local rc=0 debconf_mode="" read_rc=0 rec_tmp="" cur_tmp=""
     local saved_sel="$_PAM_SEL_SIDECAR"
 
     _PAM_TXN_CLASS=()
+    _PAM_TXN_VERSION=()
     debconf_mode="$(_pam_txn_debconf_mode)" || return 1
     fields="$(_pam_common_snapshot_fields "$dir")" || return 1
+    rec_tmp="$(_pam_tmp_file)" || return 1
+    cur_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$rec_tmp"
+        return 1
+    }
+    # Convergence output is owned ONLY when OUR OWN successful tool call was
+    # followed by OUR OWN full version sample (converged.author=proven). No
+    # nonce and no tool cooperation are involved. A proven status with an
+    # unreadable/unbound version record is invalid evidence and fails closed.
+    _pam_txn_copy_record converged.author "$rec_tmp"
+    read_rc=$?
+    case "$read_rc" in
+        0)
+            IFS=$'\r\n' read -r author < "$rec_tmp" || author=""
+            [ "$author" = proven ] || author=unproven
+            ;;
+        2) author=unproven ;; # legacy/uninitialised txn: no convergence oracle
+        *)
+            author=unproven
+            rc=1
+            ;;
+    esac
     while IFS=$'\t' read -r base path present type mode owner link sha; do
         case "$base" in \#*) continue ;; esac
-        live="$(_pam_probe_common_target "$path")" || {
+        live="$(_pam_txn_live_version "$path")" || {
             _PAM_TXN_CLASS[$base]=conflict
+            _PAM_TXN_VERSION[$base]="-"
             rc=1
             continue
         }
-        snapshot="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$present" "$type" "$mode" "$owner" "$link" "$sha")"
-        p_sha="$(grep -F "$base"$'\t' "$dir/planned.sha" | cut -f2)"
-        planned="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$present" "$type" "$mode" "$owner" "$link" "$p_sha")"
-        o_sha="$(grep -F "$base"$'\t' "$dir/observed.sha" 2> /dev/null | tail -n 1 | cut -f2)"
-        observed="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$present" "$type" "$mode" "$owner" "$link" "${o_sha:--}")"
-        conv_row=""
-        if [ -f "$dir/converged.targets" ]; then
-            conv_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$dir/converged.targets")"
+        snap_devino="-"
+        _pam_txn_copy_record devino "$cur_tmp"
+        read_rc=$?
+        case "$read_rc" in
+            0)
+                snap_devino="$(grep -F "$base"$'\t' "$cur_tmp" | tail -n 1 | cut -f2)"
+                [ -n "$snap_devino" ] || snap_devino="-"
+                ;;
+            2) : ;; # legacy txn without dev:ino evidence keeps the wildcard
+            *) rc=1 ;;
+        esac
+        snapshot="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+            "$snap_devino" "$present" "$type" "$mode" "$owner" "$link" "$sha")"
+        # Priority 2: a SUCCESSFUL publish's actual write result (live dev:ino
+        # plus staged sha), recorded at commit time — never re-sampled later.
+        published=""
+        pub_row=""
+        _pam_txn_copy_record published.version "$cur_tmp"
+        read_rc=$?
+        case "$read_rc" in
+            0) pub_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$cur_tmp")" ;;
+            2) : ;;
+            *) rc=1 ;;
+        esac
+        if [ -n "$pub_row" ]; then
+            IFS=$'\t' read -r _ pub_devino pub_present pub_type pub_mode \
+                pub_owner pub_link pub_sha pub_status <<< "$pub_row"
+            if [ "$pub_status" = ok ]; then
+                published="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+                    "$pub_devino" "$pub_present" "$pub_type" "$pub_mode" \
+                    "$pub_owner" "$pub_link" "$pub_sha")"
+            fi
         fi
+        # Priority 3: ownership observed AT the moment of our mutation. A
+        # note-failed-write row has status 'failed' and grants no ownership.
+        observed=""
+        obs_row=""
+        _pam_txn_copy_record observed.version "$cur_tmp"
+        read_rc=$?
+        case "$read_rc" in
+            0) obs_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$cur_tmp")" ;;
+            2) : ;;
+            *) rc=1 ;;
+        esac
+        if [ -n "$obs_row" ]; then
+            IFS=$'\t' read -r _ _ obs_present obs_type obs_mode \
+                obs_owner obs_link obs_sha obs_status <<< "$obs_row"
+            if [ "$obs_status" = ok ]; then
+                # The dev:ino is retained in observed.version as evidence of
+                # the inode we wrote, but a later sed-based convergence tool may
+                # legitimately replace that inode while keeping these exact
+                # bytes/metadata. Only the OTHER six fields are ownership-
+                # binding here; published.version and converged.version (our
+                # own commit/sample) keep their STRICT dev:ino comparison.
+                observed="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+                    - "$obs_present" "$obs_type" "$obs_mode" \
+                    "$obs_owner" "$obs_link" "$obs_sha")"
+            fi
+        fi
+        # Priority 4: PROVEN product-owned convergence only. converged.version
+        # is sampled by US immediately after our own successful tool call and
+        # carries a real dev:ino: a replacement OR an in-place change after that
+        # sample is a conflict with the txn retained. An author=proven record
+        # that cannot be read or has an unbound dev:ino is invalid evidence.
         converged=""
-        if [ -n "$conv_row" ]; then
-            IFS=$'\t' read -r _ conv_present conv_type conv_mode conv_owner conv_link conv_sha <<< "$conv_row"
-            converged="$(printf '%s\t%s\t%s\t%s\t%s\t%s' \
-                "$conv_present" "$conv_type" "$conv_mode" "$conv_owner" "$conv_link" "$conv_sha")"
+        conv_row=""
+        if [ "$author" = proven ]; then
+            _pam_txn_copy_record converged.version "$cur_tmp"
+            read_rc=$?
+            case "$read_rc" in
+                0) conv_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$cur_tmp")" ;;
+                *) rc=1 ;;
+            esac
+            if [ -n "$conv_row" ]; then
+                IFS=$'\t' read -r _ conv_devino conv_present conv_type \
+                    conv_mode conv_owner conv_link conv_sha <<< "$conv_row"
+                if [ "$conv_present" = 1 ] && [ "$conv_type" = file ] \
+                    && { [ -z "$conv_devino" ] || [ "$conv_devino" = "-" ]; }; then
+                    # A PRESENT regular file sampled by us MUST carry its inode:
+                    # an unbound record cannot prove which file we witnessed.
+                    rc=1
+                else
+                    # Absent/link samples have no inode to bind; every other
+                    # field is still compared exactly by _pam_txn_version_equal.
+                    converged="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+                        "$conv_devino" "$conv_present" "$conv_type" \
+                        "$conv_mode" "$conv_owner" "$conv_link" "$conv_sha")"
+                fi
+            fi
         fi
-        if [ "$live" = "$snapshot" ]; then
+        if _pam_txn_version_equal "$live" "$snapshot"; then
             _PAM_TXN_CLASS[$base]=skip
-        elif [ "$live" = "$planned" ] || { [ -n "$o_sha" ] && [ "$live" = "$observed" ]; } \
-            || { [ -n "$converged" ] && [ "$live" = "$converged" ]; }; then
+            version="$snapshot"
+        elif [ -n "$published" ] && _pam_txn_version_equal "$live" "$published"; then
             _PAM_TXN_CLASS[$base]=restore
+            version="$published"
+        elif [ -n "$observed" ] && _pam_txn_version_equal "$live" "$observed"; then
+            _PAM_TXN_CLASS[$base]=restore
+            version="$observed"
+        elif [ -n "$converged" ] && _pam_txn_version_equal "$live" "$converged"; then
+            _PAM_TXN_CLASS[$base]=restore
+            version="$live"
         elif [ "$allow_removals" -eq 1 ] \
             && _pam_txn_post_tool_removal_only target "$base"; then
             # The handler's own --package disabled a profile: removals only.
             _PAM_TXN_CLASS[$base]=restore
+            version="$live"
         else
             _PAM_TXN_CLASS[$base]=conflict
-            log_error "PAM operation rollback conflict: $path matches neither the pre-operation snapshot nor a transaction-owned post-mutation value ($live)."
+            version="-"
+            log_error "PAM operation rollback conflict: $path matches neither the pre-operation snapshot nor a transaction-owned post-mutation version record ($live)."
             rc=1
         fi
+        _PAM_TXN_VERSION[$base]="$(_pam_txn_publish_version_from_record "$version")"
     done <<< "$fields"
 
     # Selection: pre-op value, post-convergence value, or anything else. A
@@ -4788,7 +5358,13 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         _PAM_SEL_SIDECAR="$dir/selection"
         sel_snap="$(_pam_selection_from_sidecar 2> /dev/null)" || sel_snap="UNREADABLE"
         seen_snap="$(_pam_selection_seen_from_sidecar 2> /dev/null)" || seen_snap="-"
-        if [ "$(grep -c '^# cros-enablement: selection-seen=' "$dir/selection" 2> /dev/null || true)" -eq 0 ]; then
+        _pam_txn_copy_record selection "$cur_tmp"
+        read_rc=$?
+        if [ "$read_rc" -eq 1 ]; then
+            rc=1
+            seen_snap="-"
+        elif [ "$read_rc" -eq 0 ] \
+            && [ "$(grep -c '^# cros-enablement: selection-seen=' "$cur_tmp" || true)" -eq 0 ]; then
             seen_snap="-"
         fi
         if [ "$seen_snap" = "-" ]; then
@@ -4802,10 +5378,21 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         elif [ "$allow_removals" -eq 1 ] \
             && _pam_txn_post_tool_removal_only selection; then
             _PAM_TXN_CLASS[selection]=restore
-        elif [ -f "$dir/converged/selection" ]; then
-            sel_conv="$(sed '/^#/d' "$dir/converged/selection" | tail -n 1)"
-            seen_conv="$(sed -n 's/^# cros-enablement: selection-seen=\(true\|false\)$/\1/p' \
-                "$dir/converged/selection" | tail -n 1)"
+        elif [ "$author" = proven ]; then
+            _pam_txn_copy_record converged/selection "$cur_tmp"
+            read_rc=$?
+            if [ "$read_rc" -eq 1 ]; then
+                rc=1
+                sel_conv="UNREADABLE"
+                seen_conv="-"
+            elif [ "$read_rc" -eq 2 ]; then
+                sel_conv="UNREADABLE"
+                seen_conv="-"
+            else
+                sel_conv="$(sed '/^#/d' "$cur_tmp" | tail -n 1)"
+                seen_conv="$(sed -n 's/^# cros-enablement: selection-seen=\(true\|false\)$/\1/p' \
+                    "$cur_tmp" | tail -n 1)"
+            fi
             [ -n "$seen_conv" ] || seen_conv="-"
             if [ "$sel_live" = "$sel_conv" ] && [ "$seen_live" = "$seen_conv" ]; then
                 _PAM_TXN_CLASS[selection]=restore
@@ -4826,7 +5413,7 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
     # post-convergence copy our own tool produced. Anything else is external.
     if _pam_txn_saved_matches_snapshot "$dir"; then
         _PAM_TXN_CLASS[saved]=skip
-    elif [ -f "$dir/converged/saved.sha" ] \
+    elif [ "$author" = proven ] && _pam_fs_probe f "$dir/converged/saved.sha" \
         && _pam_txn_saved_matches_snapshot "$dir/converged"; then
         _PAM_TXN_CLASS[saved]=restore
     elif [ "$allow_removals" -eq 1 ] \
@@ -4837,6 +5424,7 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         log_error "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set."
         rc=1
     fi
+    rm -f -- "$rec_tmp" "$cur_tmp"
     return "$rc"
 }
 
@@ -4867,16 +5455,17 @@ _pam_txn_saved_matches_snapshot() { # $1=txn dir (or txn/converged)
 _pam_txn_saved_matches_dir() { # $1=dir containing saved/, savedir.entries, saved.sha and saved.meta
     local d="$1" f base sha list rc=0
     local meta_present="-" meta_mode="-" meta_owner="-" row live_mode live_owner
-    [ -f "$d/saved.sha" ] || return 1
-    [ -f "$d/savedir.entries" ] || return 1
-    [ -f "$d/saved.meta" ] || return 1
+    local meta_record="" sha_record=""
+    meta_record="$(_pam_txn_read_content "$d/saved.meta")" || return 1
+    sha_record="$(_pam_txn_read_content "$d/saved.sha")" || return 1
+    _pam_fs_probe f "$d/savedir.entries" || return 1
     while IFS=$'\t' read -r row; do
         case "$row" in
             \#\ cros-enablement:\ savedir-present=*) meta_present="${row#*=}" ;;
             \#\ cros-enablement:\ savedir-mode=*) meta_mode="${row#*=}" ;;
             \#\ cros-enablement:\ savedir-owner=*) meta_owner="${row#*=}" ;;
         esac
-    done < "$d/saved.meta"
+    done <<< "$meta_record"
     case "$meta_present" in
         0 | 1) ;;
         *) return 1 ;;
@@ -4913,13 +5502,14 @@ _pam_txn_saved_matches_dir() { # $1=dir containing saved/, savedir.entries, save
     }
     while IFS= read -r -d '' f; do
         base="${f##*/}"
-        sha="$(grep -F "$base"$'\t' "$d/saved.sha" | cut -f2)"
+        sha="$(printf '%s\n' "$sha_record" | grep -F "$base"$'\t' | cut -f2)"
         [ -n "$sha" ] || {
             rc=1
             continue
         }
         [ "$(_pam_txn_sha "$f")" = "$sha" ] || rc=1
-        row="$(awk -F '\t' -v b="$base" '$1 == b { print $2 "\t" $3; exit }' "$d/saved.meta")"
+        row="$(printf '%s\n' "$meta_record" \
+            | awk -F '\t' -v b="$base" '$1 == b { print $2 "\t" $3; exit }')"
         IFS=$'\t' read -r meta_mode meta_owner <<< "$row"
         case "$meta_mode" in
             [0-7]*)
@@ -4940,7 +5530,7 @@ _pam_txn_saved_matches_dir() { # $1=dir containing saved/, savedir.entries, save
     while IFS=$'\t' read -r base sha; do
         [ -n "$base" ] || continue
         [ -f "$_PAM_SAVED_DIR/$base" ] || rc=1
-    done < "$d/saved.sha"
+    done <<< "$sha_record"
     return "$rc"
 }
 
@@ -4974,10 +5564,10 @@ _pam_txn_saved_bytes_state() { # $1=txn dir
 # set is still empty instead of rejecting an empty snapshot (finding #3).
 _pam_txn_saved_empty_matches_live() {
     local snap live rc=0
-    [ -f "$_PAM_TXN_DIR/savedir.entries" ] || return 1
+    _pam_fs_probe f "$_PAM_TXN_DIR/savedir.entries" || return 1
     snap="$(_pam_tmp_file)" || return 1
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
-    if ! sudo cat -- "$_PAM_TXN_DIR/savedir.entries" > "$snap" 2> /dev/null; then
+    if ! _pam_txn_read savedir.entries > "$snap" 2> /dev/null; then
         rm -f -- "$snap"
         return 1
     fi
@@ -4999,9 +5589,9 @@ _pam_txn_saved_empty_matches_live() {
 # the savedir DIRECTORY metadata check cannot see it, so the handler must
 # re-read the transaction's per-file saved.meta here before releasing the txn.
 _pam_txn_verify_saved_file_metadata() {
-    local base mode owner live_mode live_owner rc=0
-    [ -f "$_PAM_TXN_DIR/saved.meta" ] || {
-        log_error "Final saved profile metadata verification failed: the transaction has no saved.meta."
+    local base mode owner live_mode live_owner rc=0 meta_record=""
+    meta_record="$(_pam_txn_read_content saved.meta)" || {
+        log_error "Final saved profile metadata verification failed: the transaction's saved.meta is unreadable."
         return 1
     }
     while IFS=$'\t' read -r base mode owner; do
@@ -5041,7 +5631,7 @@ _pam_txn_verify_saved_file_metadata() {
             log_error "Final saved profile metadata verification failed for '$base': expected mode=$mode owner=$owner, got mode=$live_mode owner=$live_owner."
             rc=1
         fi
-    done < <(grep -v '^#' "$_PAM_TXN_DIR/saved.meta")
+    done < <(printf '%s\n' "$meta_record" | grep -v '^#')
     return "$rc"
 }
 
@@ -5175,7 +5765,18 @@ _pam_rollback_operation_txn() {
             [ "$class" = skip ] || need_apply=1
         done
         if [ "$need_apply" -eq 1 ]; then
-            _pam_restore_common_state_from_snapshot 1 || rc=1
+            # R23-04 test-only interleaving: drift that lands AFTER the final
+            # classification but BEFORE restore must be rejected by the
+            # publisher's final re-read. force=1 never bypasses that gate.
+            if [ -n "${CROS_ENABLEMENT_PAM_RESTORE_HOOK:-}" ] \
+                && [ -f "$CROS_ENABLEMENT_PAM_RESTORE_HOOK" ] \
+                && ! sudo bash "$CROS_ENABLEMENT_PAM_RESTORE_HOOK"; then
+                log_error "PAM operation rollback: the classified-to-restore drift probe failed; refusing to restore."
+                rc=1
+            fi
+            if [ "$rc" -eq 0 ]; then
+                _pam_restore_common_state_from_snapshot 1 || rc=1
+            fi
         fi
     fi
 
@@ -5511,7 +6112,7 @@ PY
 _pam_strip_fp_lines() {
     local file="$1" scope="$2" tag="$3" label="$4" noop_sed="${5:-0}"
     local records="" original="" expected="" actual="" live_snap="" live_records=""
-    local kind start count rc=0 is_link=0 strip_devino=""
+    local kind start count rc=0 is_link=0 strip_devino="" pre_probe=""
     local model_work="" model_pre="" model_post="" planned_records="" canonical=""
     local -a sed_args=() sed_expr=()
     _PAM_STRIP_HAD_FP=0
@@ -5598,6 +6199,15 @@ _pam_strip_fp_lines() {
         rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
         return 1
     fi
+    # Metadata authority for the post-mutation ownership fallback: probed
+    # before sed, so an external chmod/chown in the mutation window cannot be
+    # relabelled as our write. (Uses no `stat -c %d:%i`, so it never trips the
+    # T2 byte-drift seam.)
+    pre_probe="$(_pam_probe_common_target "$file")" || {
+        log_error "Could not probe $label before stripping; refusing to mutate it."
+        rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
+        return 1
+    }
     rc=0
     _pam_parse_file "$file" "$live_records" "$scope" "$tag" \
         "$([ "$scope" = sudo ] && printf '%s' "$_PAM_FP_SUDO_LINE")" || rc=$?
@@ -5658,10 +6268,19 @@ _pam_strip_fp_lines() {
         rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
         return 1
     fi
-    # Record the exact bytes WE wrote before any verification: a failed strip
-    # (e.g. an injected extra deletion) is transaction-owned, not an external
-    # edit, and must still be classified as "restore" by the handler.
-    _pam_txn_observe "$tag" "$file" || log_warn "Could not record the post-strip bytes of $label in the operation transaction."
+    # R23-04: bind ownership to CALLER-OWNED expected bytes plus the live
+    # dev:ino at the moment of the write, never to a later arbitrary re-read.
+    # A corrupted sed (extra DELETIONS) is still our write and stays owned, but
+    # only when the live bytes are a deletion-only subsequence of the expected
+    # bytes and metadata is unchanged; any added/changed line marks the write
+    # FAILED instead of claiming arbitrary live bytes as ours.
+    if sudo cmp -s -- "$expected" "$file"; then
+        _pam_txn_observe_between "$tag" "$expected" "$file" \
+            || log_warn "Could not record the post-strip expected bytes of $label in the operation transaction."
+    else
+        _pam_txn_observe "$tag" "$expected" "$file" "$pre_probe" \
+            || log_warn "Could not record a deletion-only post-strip ownership record for $label in the operation transaction."
+    fi
     rc=0
     _pam_parse_file "$file" "$records" "$scope" "$tag" \
         "$([ "$scope" = sudo ] && printf '%s' "$_PAM_FP_SUDO_LINE")" || rc=$?
@@ -6015,21 +6634,22 @@ _pam_sudo_plan_and_verify() {
             rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
             return 1
         fi
-        if ! _pam_atomic_publish_proven_bytes "$planned" "$file" "$plan_version"; then
+        if ! _pam_atomic_publish_proven_bytes "$planned" "$file" "$plan_version" "" "" sudo; then
             log_error "Could not publish the proven sudo plan to $file; the operation rollback handler will restore this invocation's pre-mutation state."
             rm -rf -- "$work"
             rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
             return 1
         fi
-        # Observation for the txn's three-state drift classifier only. This is
-        # NEVER a recovery write (no inode-bound _pam_restore_bytes here).
-        _pam_txn_observe sudo "$file" || log_warn "Could not record the published sudo bytes in the operation transaction."
+        # R23-04: the publisher itself recorded published.version from its
+        # post-mv read-back (live dev:ino + staged sha). NEVER re-observe live
+        # here: that would copy a concurrent administrator's bytes into the
+        # txn as "our write" if a later verification happens to fail.
     fi
     # Live bytes must be byte-identical to the proven plan (T2).
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
     if ! sudo cat -- "$file" > "$live_records" 2> /dev/null || ! cmp -s "$planned" "$live_records"; then
         log_error "Live sudo PAM bytes differ from the proven plan for $file; the operation rollback handler will restore this invocation's pre-mutation state."
-        _pam_txn_observe sudo "$file" || :
+        _pam_txn_note_failed_write sudo || :
         rm -rf -- "$work"
         rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
         return 1
@@ -6055,7 +6675,7 @@ _pam_sudo_plan_and_verify() {
         || ! _pam_model_prove "$local_pre" "$live_manifest" "$file (live sudo)" "$canonical" \
         || ! _pam_verify_sudo_no_fp "$file"; then
         log_error "Post-mutation sudo PAM verification failed for $file; the operation rollback handler will restore this invocation's pre-mutation state."
-        _pam_txn_observe sudo "$file" || :
+        _pam_txn_note_failed_write sudo || :
         rm -rf -- "$work"
         rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
         return 1

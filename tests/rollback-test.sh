@@ -9740,6 +9740,9 @@ done
 if [ "${STUB_PAM_REINJECT_FP:-0}" = "1" ] && [ -f "$_dir/common-auth" ]; then
     printf '%s\n' 'auth sufficient pam_fprintd.so' >> "$_dir/common-auth"
 fi
+# R23-04: NO nonce, marker or any other tool cooperation. Authorship is a
+# PRODUCT-OWNED witness: lib/pam.sh samples the post-tool state itself. The
+# stub deliberately exports nothing and writes no proof file.
 exit 0
 EOF
 
@@ -17394,15 +17397,26 @@ test_pam_132_external_edit_during_handler_tool_call() {
     pam_write_selection "$s" 'unix, fprintd'
     external='auth required pam_external_race.so'
     pam_fault_sed_fail_nth "$s" 2 ''
-    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig"
-    cat > "$s/stub/pam-auth-update" << EOF
+    # R23-04: the product now witnesses convergence by sampling the state
+    # immediately after ITS OWN tool call. An edit injected INSIDE that call is
+    # indistinguishable from tool output without tool cooperation (documented
+    # limitation), so the deterministic race seam is placed after the product
+    # sample and before the handler's re-classification. ALL assertions below
+    # are unchanged: the edit must survive, the txn must be kept and the
+    # handler must report the post-tool conflict.
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
 #!/usr/bin/env bash
-"$s/stub/pam-auth-update.orig" "\$@"
-printf '%s\\n' '$external' >> "\$CROS_ENABLEMENT_PAM_DIR/common-password"
-cp "\$CROS_ENABLEMENT_PAM_DIR/common-password" "$s/race.copy"
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+printf '%s\\n' '$external' >> "$s/pam/common-password"
+cp -- "$s/pam/common-password" "$s/race.copy"
+exit 0
 EOF
-    chmod +x "$s/stub/pam-auth-update"
-    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+    chmod +x "$s/converge-hook.sh"
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
         run_pam_install "$s" debian
     assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
         "PAM-132: strip failure with a handler-tool race is rc != 0"
@@ -18245,6 +18259,462 @@ test_pam_154_absent_create_symlink_dir_commit_race_fails_closed() {
         "PAM-154: the conflict was logged"
 }
 
+# --- re-review #23 finding #4 (R23-04): transaction ownership / final gate ---
+# Every helper below is an INDEPENDENT observer or fault injector: none calls
+# lib/pam.sh's own classification, so an ownership record merely re-describing
+# product state cannot make these tests pass.
+
+# An administrator edit at a chosen seam. $2=hook, $3=armed marker,
+# $4=invocation log, $5=comment embedded in the appended PAM line.
+pam_write_drift_hook() { # $1=sandbox $2=hook $3=armed $4=log $5=comment
+    cat > "$2" << EOF
+#!/usr/bin/env bash
+[ -f "$3" ] || exit 0
+rm -f -- "$3"
+printf '%s\n' "\$1" >> "$4"
+printf '%s\\n' "auth required pam_deny.so # $5" >> "\$1"
+exit 0
+EOF
+    chmod +x "$2"
+}
+
+# PAM-155 (T3): drift AFTER staging/chmod/chown but BEFORE the final re-read.
+# The publisher must do ZERO live writes, clean its stage and let the handler
+# classify the editor's bytes as a conflict. Removing the second re-read lets
+# mv overwrite the editor and kills this test.
+test_pam_155_stage_ready_to_commit_drift_zero_writes() {
+    local s before after hooklog log
+    s="$(setup_pam_sandbox commit-stage-drift)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    before="$(file_hex "$s/pam/sudo")"
+    : > "$s/hook.log"
+    : > "$s/drift.armed"
+    pam_write_drift_hook "$s" "$s/commit-hook.sh" "$s/drift.armed" \
+        "$s/hook.log" 'stage to commit admin edit'
+
+    CROS_ENABLEMENT_PAM_COMMIT_HOOK="$s/commit-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-155: stage-ready-to-commit drift fails closed"
+    hooklog="$(cat "$s/hook.log" 2> /dev/null || echo '')"
+    assert_contains "$s/pam/sudo" "$hooklog" \
+        "PAM-155: the commit seam really fired on the sudo file"
+    after="$(file_hex "$s/pam/sudo")"
+    assert_neq "$before" "$after" \
+        "PAM-155: the editor's bytes remain (no stale plan overwrite)"
+    assert_contains "stage to commit admin edit" "$(cat "$s/pam/sudo")" \
+        "PAM-155: the admin edit is still present byte-for-byte"
+    assert_eq "1" "$(wc -l < "$s/publish.log")" \
+        "PAM-155: publication was attempted but not committed"
+    assert_eq "0" "$(find "$s/pam" -maxdepth 1 -name '.cros-pam-publish.*' | wc -l)" \
+        "PAM-155: the stage was cleaned on the final re-read conflict"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-155: txn retained for manual recovery"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "between staging and the final re-read" "$log" \
+        "PAM-155: the final re-read named the drift explicitly"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-155: the handler classified the editor's bytes as a conflict"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-155: no false success claim"
+}
+
+# PAM-156 (T4): an administrator edits the sudo file AFTER our successful
+# publish and its own read-back, with mode/owner unchanged. The subsequent
+# verification failure must use published.version (staged sha + live dev:ino),
+# NOT a fresh copy of arbitrary live bytes, so the edit becomes a conflict.
+test_pam_156_post_publish_admin_edit_is_not_owned() {
+    local s log txn mode_before owner_before pub_sha admin_sha
+    s="$(setup_pam_sandbox post-publish-admin-edit)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    mode_before="$(stat -c '%a' "$s/pam/sudo")"
+    owner_before="$(stat -c '%u:%g' "$s/pam/sudo")"
+    : > "$s/hook.log"
+    : > "$s/drift.armed"
+    cat > "$s/post-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/drift.armed" ] || exit 0
+rm -f -- "$s/drift.armed"
+cp -- "\$1" "$s/published.copy"
+printf '%s\n' "\$1" >> "$s/hook.log"
+printf '%s\\n' 'auth required pam_deny.so # post publish admin edit' >> "\$1"
+exit 0
+EOF
+    chmod +x "$s/post-hook.sh"
+
+    CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK="$s/post-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-156: post-publish admin edit fails closed"
+    assert_contains "$s/pam/sudo" "$(cat "$s/hook.log" 2> /dev/null || echo '')" \
+        "PAM-156: the post-publish seam really fired"
+    assert_contains "post publish admin edit" "$(cat "$s/pam/sudo")" \
+        "PAM-156: the admin edit survived (not reverted by rollback)"
+    assert_eq "$mode_before" "$(stat -c '%a' "$s/pam/sudo")" \
+        "PAM-156: the edit kept the same mode as our write"
+    assert_eq "$owner_before" "$(stat -c '%u:%g' "$s/pam/sudo")" \
+        "PAM-156: the edit kept the same owner as our write"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-156: txn retained on the ownership conflict"
+    txn="$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print | head -n 1)"
+    pub_sha="$(sha256sum -- "$s/published.copy" | awk '{print $1}')"
+    assert_eq "$pub_sha" "$(grep -F sudo$'\t' "$txn/published.version" | tail -n 1 | cut -f8)" \
+        "PAM-156: published.version holds the staged sha, not the admin bytes"
+    admin_sha="$(sha256sum -- "$s/pam/sudo" | awk '{print $1}')"
+    assert_neq "$pub_sha" "$admin_sha" \
+        "PAM-156: the admin bytes are genuinely different from our write"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Live sudo PAM bytes differ from the proven plan" "$log" \
+        "PAM-156: the readback failure was named"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-156: the failure path classified the edit as a conflict"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-156: no false success claim"
+}
+
+# PAM-157 (T5): drift landing AFTER classification but BEFORE restore. The
+# handler's force=1 restore must consume _PAM_TXN_VERSION recorded at
+# classification, never a fresh live probe, so the editor's bytes survive.
+test_pam_157_classified_version_not_reprobed_on_force_restore() {
+    local s before halves hooklog log
+    s="$(setup_pam_sandbox classified-to-restore-drift)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    before="$(file_hex "$s/pam/common-auth")"
+    # Publish the first-wins halves with a CLEAN tool so the conflict below
+    # cannot be blamed on a missing snapshot (same shape as PAM-151).
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-157: the clean first install succeeded"
+    halves="$(pam_all_halves_hex "$s")"
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.log"
+    : > "$s/drift.armed"
+    cat > "$s/restore-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/drift.armed" ] || exit 0
+rm -f -- "$s/drift.armed"
+printf '%s\n' "\$CROS_ENABLEMENT_PAM_DIR/common-auth" >> "$s/hook.log"
+printf '%s\\n' 'auth required pam_deny.so # classified to restore admin edit' \
+    >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+exit 0
+EOF
+    chmod +x "$s/restore-hook.sh"
+
+    CROS_ENABLEMENT_PAM_RESTORE_HOOK="$s/restore-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-157: post-classification drift fails closed even with force"
+    hooklog="$(cat "$s/hook.log" 2> /dev/null || echo '')"
+    assert_contains "$s/pam/common-auth" "$hooklog" \
+        "PAM-157: the classified-to-restore seam really fired"
+    assert_contains "classified to restore admin edit" "$(cat "$s/pam/common-auth")" \
+        "PAM-157: the admin edit was not overwritten by force restore"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-157: txn retained for manual recovery"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-157: first-wins snapshots are untouched"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "changed since its plan was proven" "$log" \
+        "PAM-157: the classified version drove the publisher's drift gate"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-157: no false success claim"
+}
+
+# R23-04 product-owned convergence witness. The seam below is a TEST-ONLY
+# fault injector: lib/pam.sh calls it after EVERY tool outcome with
+# $1=txn dir, $2=sampled common-auth, $3=outcome. Production never sets it.
+# No test asks the tool to echo anything: env_reset-proof by construction.
+pam_converged_version_field() { # $1=file $2=base $3=field(1-based after base)
+    awk -F '\t' -v b="$2" -v n="$3" '$1 == b { print $(n + 1); exit }' "$1"
+}
+
+# PAM-158 (T6): after the PRODUCT's own sample, an administrator edits
+# common-auth IN PLACE (same dev:ino, different sha). Author stays proven (the
+# sample really was ours) but the live state no longer matches the sampled full
+# version record, so it must be a conflict with the txn retained.
+test_pam_158_post_sample_in_place_edit_conflicts() {
+    local s log sample_sha live_sha sample_ino live_ino
+    s="$(setup_pam_sandbox post-sample-in-place)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+cp -- "\$1/converged.version" "$s/sampled.version"
+printf '%s\\n' 'auth required pam_deny.so # post sample in-place admin edit' >> "\$2"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-158: post-sample edit fails closed"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-158: txn retained on the version mismatch"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-158: the product sampled its own successful tool call"
+    sample_sha="$(pam_converged_version_field "$s/sampled.version" common-auth 7)"
+    live_sha="$(sha256sum -- "$s/pam/common-auth" | awk '{print $1}')"
+    assert_neq "$sample_sha" "$live_sha" \
+        "PAM-158: the live bytes really differ from the sampled bytes"
+    sample_ino="$(pam_converged_version_field "$s/sampled.version" common-auth 1)"
+    live_ino="$(sudo python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print("%d:%d" % (s.st_dev,s.st_ino))' "$s/pam/common-auth")"
+    assert_eq "$sample_ino" "$live_ino" \
+        "PAM-158: the edit was in place (same dev:ino, sha changed)"
+    assert_contains "post sample in-place admin edit" "$(cat "$s/pam/common-auth")" \
+        "PAM-158: the administrator's edit survived"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-158: the stale converged version was classified as a conflict"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-158: no false success claim"
+}
+
+# PAM-159 (GREEN): a legitimate convergence rollback with ZERO tool
+# cooperation. The tool sees no nonce variable, no nonce file and writes no
+# marker; only the product's own sample establishes authorship. Removing the
+# witness (or going back to a nonce echo) makes this test fail.
+test_pam_159_green_no_tool_cooperation_rollback() {
+    local s halves log author_fields
+    s="$(setup_pam_sandbox no-tool-cooperation)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    # Publish the first-wins halves with a clean tool, then fault a SECOND
+    # install so the rollback is driven by the product-owned witness alone.
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-159: the clean first install succeeded"
+    halves="$(pam_all_halves_hex "$s")"
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+cp -- "\$1/converged.version" "$s/sampled.version"
+# Independent proof that no nonce capability ever reached the tool.
+printf '%s\n' "\$(env | grep -c 'CROS_ENABLEMENT_PAM_TOOL_AUTHOR' || true)" > "$s/nonce.count"
+if [ -e "\$1/tool.nonce" ] || [ -e "\$1/tool.author" ]; then
+    printf '%s\n' 'nonce file present' >> "$s/hook.log"
+fi
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-159: the T3 failure still failed the install"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-159: the product proved convergence without tool cooperation"
+    assert_eq "0" "$(cat "$s/nonce.count" 2> /dev/null || echo MISSING)" \
+        "PAM-159: no nonce variable was exported to the tool"
+    assert_not_contains "nonce file present" "$(cat "$s/hook.log" 2> /dev/null || echo '')" \
+        "PAM-159: no nonce/marker file existed in the txn"
+    assert_eq "0" "$(grep -c 'CROS_ENABLEMENT_PAM_TOOL_AUTHOR' "$REPO_ROOT/lib/pam.sh" || true)" \
+        "PAM-159: the product source contains no tool-author capability"
+    author_fields="$(head -n 1 "$s/sampled.version" | awk -F '\t' '{print NF}')"
+    assert_eq "8" "$author_fields" \
+        "PAM-159: the sampled version is a full 8-field record (base + 7 fields)"
+    assert_contains "PAM operation rollback complete" "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
+        "PAM-159: the legitimate convergence-based rollback succeeded"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-159: the successful rollback consumed its transaction"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-159: first-wins snapshots were untouched"
+}
+
+# PAM-160: an administrator REPLACES common-auth with byte-identical content
+# after the product sample. Every field except dev:ino still matches; strict
+# dev:ino binding must make this a conflict. A mutation treating dev:ino as a
+# wildcard accepts it and fails this test.
+test_pam_160_post_sample_inode_replacement_conflicts() {
+    local s log sample_sha live_sha sample_ino live_ino
+    s="$(setup_pam_sandbox post-sample-replace)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.version" "$s/sampled.version"
+cp -p -- "\$2" "$s/replacement" || exit 1
+mv -f -- "$s/replacement" "\$2"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-160: post-sample inode replacement fails closed"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-160: txn retained on the inode mismatch"
+    sample_sha="$(pam_converged_version_field "$s/sampled.version" common-auth 7)"
+    live_sha="$(sha256sum -- "$s/pam/common-auth" | awk '{print $1}')"
+    assert_eq "$sample_sha" "$live_sha" \
+        "PAM-160: bytes are byte-identical to the product sample"
+    sample_ino="$(pam_converged_version_field "$s/sampled.version" common-auth 1)"
+    live_ino="$(sudo python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print("%d:%d" % (s.st_dev,s.st_ino))' "$s/pam/common-auth")"
+    assert_neq "$sample_ino" "$live_ino" \
+        "PAM-160: the file really has a different dev:ino"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-160: strict dev:ino binding rejected the replacement"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-160: no false success claim"
+}
+
+# PAM-161: a proven sample whose status is later downgraded to unproven grants
+# NO convergence ownership even when live bytes/dev:ino still match it. A
+# classifier that treats all convergence as proven accepts it and fails here.
+test_pam_161_unproven_status_rejects_matching_version() {
+    local s log txn sample_sha live_sha sample_ino live_ino
+    s="$(setup_pam_sandbox unproven-status)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.version" "$s/sampled.version"
+printf '%s\n' 'unproven' > "\$1/converged.author"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-161: unproven convergence fails closed"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-161: txn retained on unproven evidence"
+    txn="$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print | head -n 1)"
+    assert_eq "unproven" "$(cat "$txn/converged.author" 2> /dev/null || echo MISSING)" \
+        "PAM-161: the status record is independently unproven"
+    sample_sha="$(pam_converged_version_field "$s/sampled.version" common-auth 7)"
+    live_sha="$(sha256sum -- "$s/pam/common-auth" | awk '{print $1}')"
+    assert_eq "$sample_sha" "$live_sha" \
+        "PAM-161: live bytes still match the sampled version"
+    sample_ino="$(pam_converged_version_field "$s/sampled.version" common-auth 1)"
+    live_ino="$(sudo python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print("%d:%d" % (s.st_dev,s.st_ino))' "$s/pam/common-auth")"
+    assert_eq "$sample_ino" "$live_ino" \
+        "PAM-161: live dev:ino still matches the sampled version"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-161: unproven evidence was not used to justify a restore"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-161: no false success claim"
+}
+
+# PAM-162: a FAILING tool call must NEVER become proven, and no sample is taken
+# on that path. A mutation that marks all convergence proven fails here even
+# without any version mismatch.
+test_pam_162_failed_tool_never_proven() {
+    local s
+    s="$(setup_pam_sandbox failed-tool-unproven)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig" "\$@"
+exit 7
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ "\$3" = failed ] || exit 0
+cp -- "\$1/converged.author" "$s/failed.author"
+if [ -e "\$1/converged.version" ]; then
+    printf '%s\n' 'sample exists after failed tool' >> "$s/hook.log"
+fi
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "unproven" "$(cat "$s/failed.author" 2> /dev/null || echo MISSING)" \
+        "PAM-162: a failed tool leaves authorship unproven"
+    assert_not_contains "sample exists after failed tool" \
+        "$(cat "$s/hook.log" 2> /dev/null || echo '')" \
+        "PAM-162: no convergence sample is taken after a failed tool"
+}
+
+# PAM-163: a sed fault that ADDS a line is NOT a pure deletion of the expected
+# bytes. The fallback must mark the write failed instead of claiming arbitrary
+# post-sed live bytes as transaction-owned; rollback then conflicts and keeps
+# both the injected line and the txn. A mutation restoring the old unrestricted
+# `_pam_txn_observe "$tag" "$file"` fallback fails this test.
+test_pam_163_corrupt_sed_added_line_not_owned() {
+    local s log
+    s="$(setup_pam_sandbox sed-added-line)"
+    pam_write_full_stack "$s"
+    cat > "$s/stub/sed" << 'EOF'
+#!/usr/bin/env bash
+_m=0
+for _a in "$@"; do [ "$_a" = "-i" ] && _m=1; done
+_last="${!#}"
+/usr/bin/sed "$@" || exit $?
+if [ "$_m" = "1" ] && [ "$_last" = "${CROS_ENABLEMENT_PAM_DIR:-}/common-auth" ]; then
+    printf '%s\n' 'auth required pam_deny.so # sed injected added line' >> "$_last"
+fi
+EOF
+    chmod +x "$s/stub/sed"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-163: an added line from a broken sed fails closed"
+    assert_contains "sed injected added line" "$(cat "$s/pam/common-auth")" \
+        "PAM-163: the injected line survived (never reverted as our write)"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-163: txn retained on the ownership conflict"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "not a pure deletion" "$log" \
+        "PAM-163: the fallback named the rejected added bytes"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-163: the failed write was not classified as owned"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-163: no false success claim"
+}
+
 # --- re-review #23 finding #1 (R23-01): symlink alias identity + END jump -----
 # A managed root's jump is harmless in the root itself but becomes UNSAFE when
 # the same bytes are included from a caller with a prefix rule.  This fixture
@@ -18522,6 +18992,15 @@ test_pam_151_absent_original_file_restored_exactly
 test_pam_152_absent_create_stage_reread_fails_closed
 test_pam_153_absent_create_commit_race_fails_closed
 test_pam_154_absent_create_symlink_dir_commit_race_fails_closed
+test_pam_155_stage_ready_to_commit_drift_zero_writes
+test_pam_156_post_publish_admin_edit_is_not_owned
+test_pam_157_classified_version_not_reprobed_on_force_restore
+test_pam_158_post_sample_in_place_edit_conflicts
+test_pam_159_green_no_tool_cooperation_rollback
+test_pam_160_post_sample_inode_replacement_conflicts
+test_pam_161_unproven_status_rejects_matching_version
+test_pam_162_failed_tool_never_proven
+test_pam_163_corrupt_sed_added_line_not_owned
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
