@@ -14283,8 +14283,8 @@ test_pam_79_t2_catches_corrupt_sed() {
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "Non-fingerprint PAM bytes changed" "$log" \
         "PAM-79: T2 byte-compare named the reason"
-    assert_contains "original bytes restored" "$log" \
-        "PAM-79: safe restore is logged"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-79: safe restore through the operation handler is logged"
 }
 
 # PAM-80 (P2/T2): a change between parse and snapshot must fail closed BEFORE
@@ -14347,10 +14347,10 @@ EOF
     # tool's edit) is now the authority: force recovery must put the original
     # common-auth bytes back, re-compare + re-scan, and keep the snapshot.
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-81: failed transaction force-restored the original common-auth bytes"
-    assert_contains "force-restoring common" "$log" \
-        "PAM-81: forced recovery was attempted"
-    assert_contains "Failed PAM transaction recovered" "$log" \
+        "PAM-81: failed transaction was rolled back to the original common-auth bytes"
+    assert_contains "PAM operation rollback" "$log" \
+        "PAM-81: the per-invocation operation rollback was attempted"
+    assert_contains "PAM operation rollback complete" "$log" \
         "PAM-81: forced recovery re-verified bytes and re-scanned"
     [ -f "$s/manifest/pam-selection" ] && ok \
         || fail "PAM-81: snapshots retained for manual recovery"
@@ -14613,8 +14613,12 @@ test_pam_88_convergence_jump_drift_fails_closed() {
 #!/usr/bin/env bash
 "$s/stub/pam-auth-update.orig" "\$@"
 # The tool adds an innocent-looking rule BEFORE the jump source: success=1
-# now skips pam_deny instead of reaching pam_permit.
-/usr/bin/sed -i '2i auth required pam_admin_shift.so' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+# now skips pam_deny instead of reaching pam_permit. The handler legitimately
+# calls --package a second time; inject only once so tool.modified preserves
+# the FIRST edit as independent evidence.
+if ! grep -qF 'pam_admin_shift.so' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"; then
+    /usr/bin/sed -i '2i auth required pam_admin_shift.so' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+fi
 cp "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$s/tool.modified"
 EOF
     chmod +x "$s/stub/pam-auth-update"
@@ -14628,12 +14632,12 @@ EOF
     assert_contains "auth:pam_deny.so" "$tool_landing" \
         "PAM-88: the tool really shifted the landing (tool copy)"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-88: failed transaction force-restored the original common-auth bytes"
+        "PAM-88: failed transaction was rolled back to the original common-auth bytes"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "jump endpoint changed" "$log" \
         "PAM-88: stale jump endpoint is named as the reason"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-88: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-88: operation rollback succeeded"
     [ -f "$s/manifest/pam-selection" ] && ok \
         || fail "PAM-88: snapshots retained for manual recovery"
 }
@@ -14689,12 +14693,12 @@ EOF
         "$(grep -F 'pam_echo.so' "$s/tool.modified" | head -n 1)" \
         "PAM-89: pam_echo survived, so only the order changed"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-89: failed transaction force-restored the original common-auth bytes"
+        "PAM-89: failed transaction was rolled back to the original common-auth bytes"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "non-fp rule order changed" "$log" \
         "PAM-89: the order failure is named explicitly"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-89: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-89: operation rollback succeeded"
     [ -f "$s/manifest/pam-selection" ] && ok \
         || fail "PAM-89: snapshots retained for manual recovery"
 }
@@ -15468,12 +15472,12 @@ EOF
     assert_contains "pam_unix.so nodelay" "$(cat "$s/tool.modified" 2> /dev/null || echo '')" \
         "PAM-99: the tool really rewrote the rule arguments"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-99: failed transaction force-restored the original bytes"
+        "PAM-99: failed transaction was rolled back to the original bytes"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "changed during convergence" "$log" \
         "PAM-99: the argsfp change is named as a T3 failure"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-99: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-99: operation rollback succeeded"
 }
 
 # PAM-100 (re-review #19 Phase C P1 fix): a bracketed MODULE argument's inner
@@ -15518,10 +15522,10 @@ EOF
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "changed during convergence" "$log" \
         "PAM-100: the module-argument change is named as a T3 failure"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-100: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-100: operation rollback succeeded"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-100: failed transaction force-restored the original bytes"
+        "PAM-100: failed transaction was rolled back to the original bytes"
     # Independent proof: the two argv are NOT argsfp-equivalent.
     before_fp="$(python3 "$_PAM_ORACLE" argsfp "$s/original.common-auth" 2> /dev/null \
         | awk -F '\t' '$2 ~ /success/ { print $4 }')"
@@ -15554,7 +15558,11 @@ test_pam_101_zero_addition_after_jump() {
     cat > "$s/stub/pam-auth-update" << EOF
 #!/usr/bin/env bash
 "$s/stub/pam-auth-update.orig" "\$@"
-printf 'auth optional pam_admin_add.so extra\n' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+# A real --package is idempotent: inject only once, so the handler's second
+# tool call cannot look like a NEW external edit after re-classification.
+if ! grep -qF 'pam_admin_add.so' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"; then
+    printf 'auth optional pam_admin_add.so extra\n' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+fi
 cp "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$s/tool.modified"
 EOF
     chmod +x "$s/stub/pam-auth-update"
@@ -15565,12 +15573,12 @@ EOF
     assert_contains "pam_admin_add.so" "$(cat "$s/tool.modified" 2> /dev/null || echo '')" \
         "PAM-101/addition: the tool really appended a new rule"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-101/addition: failed transaction force-restored the original bytes"
+        "PAM-101/addition: failed transaction was rolled back to the original bytes"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "unexpected convergence addition" "$log" \
         "PAM-101/addition: the zero-addition reason is explicit"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-101/addition: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-101/addition: operation rollback succeeded"
     [ -f "$s/manifest/pam-selection" ] && ok \
         || fail "PAM-101/addition: snapshot retained for uninstall"
 }
@@ -15675,7 +15683,11 @@ test_pam_addition_allowlist_literal_match() {
     cat > "$s/stub/pam-auth-update" << EOF
 #!/usr/bin/env bash
 "$s/stub/pam-auth-update.orig" "\$@"
-printf 'auth optional pam_admin_add.so extra\n' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+# A real --package is idempotent: inject only once, so the handler's second
+# tool call cannot look like a NEW external edit after re-classification.
+if ! grep -qF 'pam_admin_add.so' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"; then
+    printf 'auth optional pam_admin_add.so extra\n' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+fi
 cp "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$s/tool.modified"
 EOF
     chmod +x "$s/stub/pam-auth-update"
@@ -15780,8 +15792,8 @@ EOF
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "changed during convergence" "$log" \
         "PAM-105/level9: the deep descriptor change is named as a T3 failure"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-105/level9: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-105/level9: operation rollback succeeded"
     [ -f "$s/manifest/pam-selection" ] && ok \
         || fail "PAM-105/level9: snapshot retained for uninstall"
 
@@ -15915,14 +15927,14 @@ EOF
     assert_contains "pam_unix.so nullok noecho" "$(cat "$s/tool.modified" 2> /dev/null || echo '')" \
         "PAM-107/argsfp: the tool really performed the near-miss rewrite"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-107/argsfp: the failed transaction force-restored the original bytes"
+        "PAM-107/argsfp: the failed transaction was rolled back to the original bytes"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "changed during convergence" "$log" \
         "PAM-107/argsfp: the generic T3 failure is named"
     assert_not_contains "known convergence arg rewrite" "$log" \
         "PAM-107/argsfp: the allowlist audit line was NOT emitted"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-107/argsfp: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-107/argsfp: operation rollback succeeded"
 
     # The exact descriptor from the model (same one the CI log shows), with
     # literal substitutions that keep the overall shape but change one keyed
@@ -16236,12 +16248,12 @@ EOF
     assert_contains "$(printf 'nullok\tuse_first_pass')" "$(cat "$s/tool.modified" 2> /dev/null || echo '')" \
         "PAM-112: the tool really rewrote the TAB-separated argv"
     assert_eq "$(file_hex "$s/original.common-auth")" "$(file_hex "$s/pam/common-auth")" \
-        "PAM-112: failed transaction force-restored the original bytes"
+        "PAM-112: failed transaction was rolled back to the original bytes"
     log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
     assert_contains "changed during convergence" "$log" \
         "PAM-112: the argsfp change is named as a T3 failure"
-    assert_contains "Failed PAM transaction recovered" "$log" \
-        "PAM-112: forced recovery succeeded"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-112: operation rollback succeeded"
     a_fp="$(pam_v2_record_fields "$s/original.common-auth" common | awk -F '|' '{print $3}')"
     b_fp="$(pam_v2_record_fields "$s/tool.modified" common | awk -F '|' '{print $3}')"
     assert_neq "$a_fp" "$b_fp" \
@@ -16923,6 +16935,666 @@ EOF
         "PAM-126: no false per-group refusal for a jump-free hidden caller"
 }
 
+# --- re-review #20 finding #4: per-invocation operation transaction -----------
+# Independent evidence helpers: none of these call lib/pam.sh's snapshot or
+# rollback code, so a "successful" handler that merely re-describes its own
+# state cannot make these tests pass.
+pam_txn_count() { # $1=sandbox
+    find "$1/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print 2> /dev/null | wc -l
+}
+
+# Invoke the operation handler directly in a fresh shell (no txn variable
+# survives from the installer process) to prove idempotence.
+run_pam_handler() { # $1=sandbox
+    local sandbox="$1"
+    export CROS_ENABLEMENT_PAM_SUDO_PATH="$sandbox/pam/sudo"
+    export CROS_ENABLEMENT_PAM_DIR="$sandbox/pam"
+    export CROS_ENABLEMENT_PAM_SAVED_DIR="$sandbox/savedir"
+    export CROS_ENABLEMENT_PAM_SELECTION_FILE="$sandbox/manifest/pam-selection"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:/usr/bin:/bin"
+        export STUB_DEBCONF_PROFILES="$2/debconf/profiles"
+        export STUB_DEBCONF_SEEN="$2/debconf/seen"
+        export STUB_TOOL_LOG="$2/tool.log" STUB_SED_LOG="$2/sed.log"
+        source "$1/lib/pam.sh"
+        _pam_rollback_operation_txn "test idempotence"
+        printf "%s\n" "$?" > "$2/direct.rc"
+    '
+}
+
+# A second managed common file with an active fp rule, so a strip failure on
+# the second mutation leaves one already-stripped file and one untouched file.
+pam_add_second_common_fp() { # $1=sandbox
+    printf 'Module: fprintd\n[success=end default=ignore]\tpam_fprintd.so\n' \
+        >> "$1/savedir/session"
+    printf 'session sufficient pam_fprintd.so\n' >> "$1/pam/common-session"
+}
+
+# Replace the mutation-counting sed stub with one that fails on mutation $2.
+# $3 is optional shell code injected at the failure point (external drift).
+pam_fault_sed_fail_nth() { # $1=sandbox $2=n $3=extra
+    local extra="${3:-}"
+    cat > "$1/stub/sed" << EOF
+#!/usr/bin/env bash
+_m=0
+for _a in "\$@"; do [ "\$_a" = "-i" ] && _m=1; done
+if [ "\$_m" = "1" ]; then
+    printf '%s\n' "\$*" >> "\$STUB_SED_LOG"
+    _n=\$(wc -l < "\$STUB_SED_LOG")
+    if [ "\$_n" = "$2" ]; then
+        $extra
+        exit 41
+    fi
+fi
+exec /usr/bin/sed "\$@"
+EOF
+    chmod +x "$1/stub/sed"
+}
+
+# T3 fault: the real convergence stub runs first, then an injected edit breaks
+# a preserved non-fp rule. The failed transaction must roll back to THIS
+# invocation's pre-mutation state, not just to the first-wins snapshot.
+pam_inject_t3_failure_tool() { # $1=sandbox
+    cp -a "$1/stub/pam-auth-update" "$1/stub/pam-auth-update.orig"
+    cat > "$1/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$1/stub/pam-auth-update.orig" "\$@"
+/usr/bin/sed -i '/pam_permit\.so/d' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+cp "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$1/tool.modified"
+EOF
+    chmod +x "$1/stub/pam-auth-update"
+}
+
+# PAM-127 (finding #4): install -> administrator edit -> FAILING reinstall.
+# The handler must restore to just before the SECOND install, not to before the
+# first one, and the uninstall first-wins snapshot must survive unchanged.
+test_pam_127_reinstall_failure_keeps_admin_edits() {
+    local s before first_wins_before admin_sel admin_common admin_saved log
+    s="$(setup_pam_sandbox txn-admin-reinstall)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    before="$(pam_stack_fingerprint "$s")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-127: first install rc 0"
+    first_wins_before="$(pam_all_halves_hex "$s")"
+
+    # Admin edits AFTER the first install are the state this reinstall must
+    # preserve on failure. Each value is read back independently below.
+    printf 'unix, fprintd, cache\n' > "$s/debconf/profiles"
+    printf 'true\n' > "$s/debconf/seen"
+    printf '# administrator saved-profile edit\n' >> "$s/savedir/auth"
+    printf '# administrator common edit\n' >> "$s/pam/common-password"
+    admin_sel="$(pam_selection "$s")"
+    admin_common="$(file_hex "$s/pam/common-password")"
+    admin_saved="$(file_hex "$s/savedir/auth")"
+    pam_inject_t3_failure_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-127: second install fails closed on the injected T3 change"
+    assert_eq "0" "$(grep -cF 'pam_permit.so' "$s/tool.modified" 2> /dev/null || true)" \
+        "PAM-127: the injected tool edit really removed the landing"
+    assert_eq "$admin_sel" "$(pam_selection "$s")" \
+        "PAM-127: live debconf raw value is the admin edit, not the first snapshot"
+    assert_eq "true" "$(pam_selection_seen "$s")" \
+        "PAM-127: live debconf seen flag is the admin edit"
+    assert_eq "$admin_common" "$(file_hex "$s/pam/common-password")" \
+        "PAM-127: a common file untouched by this invocation keeps admin bytes"
+    assert_eq "$admin_saved" "$(file_hex "$s/savedir/auth")" \
+        "PAM-127: saved profile bytes restored from THIS invocation"
+    assert_eq "$first_wins_before" "$(pam_all_halves_hex "$s")" \
+        "PAM-127: first-wins uninstall snapshots were not reset"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-127: a successful operation rollback consumed only the txn"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-127: the operation rollback handler completed"
+    assert_not_contains "force-restoring common" "$log" \
+        "PAM-127: no first-wins forced restore overwrote admin edits"
+    # Remove the deliberately faulty tool BEFORE uninstall; otherwise it would
+    # keep editing every later --package call and invalidate the round trip.
+    mv -f "$s/stub/pam-auth-update.orig" "$s/stub/pam-auth-update"
+
+    # Final uninstall must still use the ORIGINAL first-wins snapshot.
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" debian
+    assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-127: uninstall still succeeds after the failed reinstall"
+    assert_eq "$before" "$(pam_stack_fingerprint "$s")" \
+        "PAM-127: uninstall restored the ORIGINAL first-wins state"
+    assert_eq "false" "$(pam_selection_seen "$s")" \
+        "PAM-127: uninstall restored the original seen flag"
+}
+
+# PAM-128 (finding #4): a strip failure on the SECOND common file must not
+# leave a partial stack, and the handler must run exactly once.
+test_pam_128_second_common_strip_failure() {
+    local s before log sed_lines
+    s="$(setup_pam_sandbox txn-second-common-failure)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    before="$(pam_common_state "$s")"
+    pam_fault_sed_fail_nth "$s" 2 ''
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-128: second common strip failure makes install non-zero"
+    sed_lines="$(wc -l < "$s/sed.log")"
+    assert_eq "2" "$sed_lines" \
+        "PAM-128: the fault stub really failed on the second mutation"
+    assert_eq "$before" "$(pam_common_state "$s")" \
+        "PAM-128: no partial common-*/sudo state survived"
+    assert_not_contains "PAM profile convergence verified" \
+        "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
+        "PAM-128: install convergence never ran (the only --package is the handler's)"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-128: txn cleared after a successful operation rollback"
+    [ -f "$s/manifest/pam-selection" ] && ok \
+        || fail "PAM-128: first-wins sidecar retained"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_eq "1" "$(grep -cF 'PAM operation rollback complete' "$s/log.txt" 2> /dev/null || true)" \
+        "PAM-128: the handler ran exactly once"
+    assert_contains "PAM operation rollback class: common-auth=restore" "$log" \
+        "PAM-128: the already-stripped file was classified transaction-owned"
+    assert_contains "PAM operation rollback class: common-session=skip" "$log" \
+        "PAM-128: the never-written file was classified untouched"
+}
+
+# PAM-129 (finding #4): convergence changes debconf selection AND saved
+# profile bytes before the T3 failure. Entry-set equality alone is not enough.
+test_pam_129_convergence_selection_and_saved_bytes() {
+    local s before sel_before seen_before saved_before log
+    s="$(setup_pam_sandbox txn-convergence-state)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    before="$(pam_stack_fingerprint "$s")"
+    sel_before="$(pam_selection "$s")"
+    saved_before="$(file_hex "$s/savedir/auth")"
+    pam_inject_t3_failure_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-129: convergence-time edit fails the T3 postcondition"
+    assert_eq "2" "$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)" \
+        "PAM-129: install convergence and handler convergence both ran (independent tool log)"
+    assert_eq "0" "$(grep -cF 'pam_permit.so' "$s/tool.modified" 2> /dev/null || true)" \
+        "PAM-129: the tool's own copy proves it changed common-auth"
+    assert_eq "$sel_before" "$(pam_selection "$s")" \
+        "PAM-129: debconf raw value restored to pre-op (not just entry set)"
+    assert_eq "false" "$(pam_selection_seen "$s")" \
+        "PAM-129: the seen flag restored to pre-op after --package marked it"
+    assert_eq "$saved_before" "$(file_hex "$s/savedir/auth")" \
+        "PAM-129: saved profile BYTES restored, not only the entry set"
+    assert_eq "$before" "$(pam_stack_fingerprint "$s")" \
+        "PAM-129: full PAM state equals the pre-operation fingerprint"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-129: txn consumed only after full verification"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback class: saved=restore" "$log" \
+        "PAM-129: savedir drift was classified as transaction-owned"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-129: handler verified and completed"
+    mv -f "$s/stub/pam-auth-update.orig" "$s/stub/pam-auth-update"
+
+    # Idempotence: a second handler call in a fresh shell is a safe no-op.
+    run_pam_handler "$s"
+    assert_eq "0" "$(cat "$s/direct.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-129: repeating the handler after success is rc 0"
+    assert_eq "$before" "$(pam_stack_fingerprint "$s")" \
+        "PAM-129: repeating the handler changes no bytes"
+    assert_contains "no active transaction" "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
+        "PAM-129: second handler call reports no active txn"
+}
+
+# PAM-130 (finding #4): three-state drift semantics. A live value equal to
+# NEITHER the pre-op snapshot NOR any transaction-owned post-mutation value is
+# an external concurrent edit: preserve it, keep both snapshots, log conflict.
+test_pam_130_external_drift_conflict_is_preserved() {
+    local s log external
+    s="$(setup_pam_sandbox txn-external-drift-run)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    external='auth required pam_external_concurrent.so'
+    pam_fault_sed_fail_nth "$s" 2 \
+        "printf '%s\\n' '$external' >> \"\$CROS_ENABLEMENT_PAM_DIR/common-session-noninteractive\""
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-130: strip failure with concurrent drift is rc != 0"
+    assert_contains "$external" \
+        "$(cat "$s/pam/common-session-noninteractive" 2> /dev/null || echo '')" \
+        "PAM-130: the external edit was NOT overwritten"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-130: txn preserved for manual recovery on conflict"
+    [ -f "$s/manifest/pam-selection" ] && ok \
+        || fail "PAM-130: first-wins sidecar preserved on conflict"
+    assert_eq "0" "$(grep -c 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)" \
+        "PAM-130: no external tool call before the conflict was resolved"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict" "$log" \
+        "PAM-130: conflict is explicit"
+    assert_contains "manual recovery" "$log" \
+        "PAM-130: manual recovery is required and named"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-130: no false success claim on drift"
+}
+
+# --- re-review #20 second re-review, findings #1-#5 --------------------------
+# Prepare a PATH with every normal command EXCEPT debconf tools, so a non-Debian
+# install really runs with no debconf-communicate/show/set-selections at all.
+pam_prepare_no_debconf_path() { # $1=sandbox
+    local s="$1" d f b
+    mkdir -p "$s/nodebconf"
+    for d in /usr/bin /bin; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            b="${f##*/}"
+            case "$b" in debconf-*) continue ;; esac
+            [ -e "$s/nodebconf/$b" ] || ln -s "$f" "$s/nodebconf/$b"
+        done
+    done
+    rm -f "$s/stub/debconf-communicate" "$s/stub/debconf-show" \
+        "$s/stub/debconf-set-selections"
+}
+
+# PAM-131 (finding #1): Fedora/Arch/SUSE do not manage the debconf libpam-runtime
+# key. With NO debconf tools and NO key, install must still succeed and install
+# the sudo-only fp rule; the txn records debconf=none instead of failing.
+test_pam_131_non_debian_install_without_debconf() {
+    local s log sudo_file
+    s="$(setup_pam_sandbox txn-no-debconf-arch)"
+    printf '# sudo PAM - Arch style\nauth include system-auth\nauth required pam_env.so\n' \
+        > "$s/pam/sudo"
+    sudo_file="$s/pam/sudo"
+    pam_prepare_no_debconf_path "$s"
+    rm -f "$s/debconf/profiles" "$s/debconf/seen"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$sudo_file" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        CROS_ENABLEMENT_PAM_SAVED_DIR="$s/savedir" \
+        CROS_ENABLEMENT_PAM_SELECTION_FILE="$s/manifest/pam-selection" \
+        run_sandboxed "$s" '
+        export PATH="$2/stub:$2/nodebconf"
+        export STUB_SED_LOG="$2/sed.log" STUB_TOOL_LOG="$2/tool.log"
+        export STUB_DEBCONF_PROFILES="$2/debconf/profiles"
+        export STUB_DEBCONF_SEEN="$2/debconf/seen"
+        if command -v debconf-communicate > /dev/null 2>&1 \
+            || command -v debconf-show > /dev/null 2>&1; then
+            echo "FATAL: a debconf tool is unexpectedly visible" >&2
+            printf "99\n" > "$2/install.rc"
+            exit 99
+        fi
+        source "$1/lib/pam.sh"
+        DISTRO_FAMILY=arch DISTRO_ID=arch
+        configure_pam_fingerprint
+        printf "%s\n" "$?" > "$2/install.rc"
+    '
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-131: non-Debian install succeeds without debconf tools or key"
+    assert_eq "1" "$(grep -cFx -- 'auth sufficient pam_fprintd.so max-tries=1 timeout=10' \
+        "$sudo_file" 2> /dev/null || true)" \
+        "PAM-131: canonical sudo-only fp rule installed"
+    assert_eq "1" "$(grep -cFx -- 'auth include system-auth' "$sudo_file" 2> /dev/null || true)" \
+        "PAM-131: the original system-auth anchor survived"
+    assert_eq "0" "$(grep -c 'debconf' "$s/tool.log" 2> /dev/null || true)" \
+        "PAM-131: no debconf tool was called (independent tool log)"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-131: txn released after the successful install"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "No debconf state in this operation transaction" "$log" \
+        "PAM-131: the no-debconf transaction state is explicit"
+}
+
+# PAM-132 (finding #2): an edit injected by the handler's own external tool call
+# is external drift. Re-classification must catch it BEFORE the force restore,
+# preserving live bytes and both snapshots, with no success claim.
+test_pam_132_external_edit_during_handler_tool_call() {
+    local s log external
+    s="$(setup_pam_sandbox txn-handler-tool-race)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    external='auth required pam_external_race.so'
+    pam_fault_sed_fail_nth "$s" 2 ''
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig" "\$@"
+printf '%s\\n' '$external' >> "\$CROS_ENABLEMENT_PAM_DIR/common-password"
+cp "\$CROS_ENABLEMENT_PAM_DIR/common-password" "$s/race.copy"
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-132: strip failure with a handler-tool race is rc != 0"
+    assert_eq "1" "$(grep -cF "$external" "$s/pam/common-password" 2> /dev/null || true)" \
+        "PAM-132: the external edit survived in LIVE state"
+    assert_eq "1" "$(grep -cF "$external" "$s/race.copy" 2> /dev/null || true)" \
+        "PAM-132: the independent tool copy proves the edit was injected"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-132: txn kept for manual recovery on conflict"
+    [ -f "$s/manifest/pam-selection" ] && ok \
+        || fail "PAM-132: first-wins snapshot preserved"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "conflict detected after the external tool call" "$log" \
+        "PAM-132: the post-tool re-classification conflict is explicit"
+    assert_contains "no forced restore was attempted" "$log" \
+        "PAM-132: no force restore was attempted"
+    assert_contains "manual recovery" "$log" \
+        "PAM-132: manual recovery is required"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-132: no false success claim"
+}
+
+# PAM-133 (finding #3): a legitimate absent/empty savedir must take the
+# no-saved-bytes verification path; an empty snapshot is not a failure there.
+test_pam_133_empty_or_absent_savedir_rollback() {
+    local case_name s log before
+    for case_name in empty absent; do
+        s="$(setup_pam_sandbox "txn-no-saved-$case_name")"
+        pam_write_full_stack "$s"
+        pam_add_second_common_fp "$s"
+        pam_write_selection "$s" 'unix, fprintd'
+        if [ "$case_name" = empty ]; then
+            rm -f "$s/savedir"/*
+        else
+            rm -rf "$s/savedir"
+        fi
+        before="$(pam_common_state "$s")"
+        pam_fault_sed_fail_nth "$s" 2 ''
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" debian
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "PAM-133/$case_name: second strip failure makes install non-zero"
+        assert_eq "$before" "$(pam_common_state "$s")" \
+            "PAM-133/$case_name: common-*/sudo fully rolled back"
+        assert_eq "0" "$(pam_txn_count "$s")" \
+            "PAM-133/$case_name: txn consumed after verification"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "PAM operation rollback complete" "$log" \
+            "PAM-133/$case_name: handler completed"
+        assert_not_contains "refusing to accept an empty saved snapshot" "$log" \
+            "PAM-133/$case_name: empty saved bytes are not an error"
+        assert_not_contains "CRITICAL" "$log" \
+            "PAM-133/$case_name: no fail-closed verification failure"
+    done
+}
+
+# Inject a savedir mode/owner edit during the HANDLER's external tool call.
+pam_inject_saved_metadata_drift_tool() { # $1=sandbox $2=dir_mode|file_mode|file_owner
+    local s="$1" kind="$2"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig2"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig2" "\$@"
+# Inject ONLY during the handler's --package (the second call): a drift seen
+# during install convergence would be recorded as transaction-owned.
+_n=0
+[ -f "$s/metadata-drift.count" ] && _n=\$(wc -l < "$s/metadata-drift.count")
+printf 'x\n' >> "$s/metadata-drift.count"
+if [ "\$_n" -ge 1 ]; then
+    case '$kind' in
+        dir_mode) chmod 0700 "\$CROS_ENABLEMENT_PAM_SAVED_DIR" ;;
+        file_mode) chmod 0600 "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth" ;;
+        file_owner) chown 1000:1000 "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth" ;;
+    esac
+fi
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+}
+
+# PAM-134 (finding #4): savedir directory and per-file mode/owner are managed
+# state. A chmod/chown appearing during the handler tool call must be a conflict
+# with the metadata preserved, not silently reverted by the force restore.
+test_pam_134_savedir_metadata_drift_is_conflict() {
+    local case_name s log expected
+    for case_name in dir_mode file_mode file_owner; do
+        s="$(setup_pam_sandbox "txn-saved-meta-$case_name")"
+        pam_write_full_stack "$s"
+        pam_write_selection "$s" 'unix, fprintd'
+        pam_inject_t3_failure_tool "$s"
+        pam_inject_saved_metadata_drift_tool "$s" "$case_name"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" debian
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "PAM-134/$case_name: failed install is rc != 0"
+        case "$case_name" in
+            dir_mode)
+                expected=700
+                actual="$(stat -c '%a' "$s/savedir")"
+                ;;
+            file_mode)
+                expected=600
+                actual="$(stat -c '%a' "$s/savedir/auth")"
+                ;;
+            file_owner)
+                expected=1000:1000
+                actual="$(stat -c '%u:%g' "$s/savedir/auth")"
+                ;;
+        esac
+        assert_eq "$expected" "$actual" \
+            "PAM-134/$case_name: external metadata change is preserved"
+        assert_eq "1" "$(pam_txn_count "$s")" \
+            "PAM-134/$case_name: txn preserved on conflict"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "live saved profiles match neither" "$log" \
+            "PAM-134/$case_name: savedir metadata drift classified as conflict"
+        assert_contains "manual recovery" "$log" \
+            "PAM-134/$case_name: manual recovery is required"
+        assert_not_contains "PAM operation rollback complete" "$log" \
+            "PAM-134/$case_name: no false success claim"
+    done
+}
+
+# PAM-135 (finding #5): reorder the debconf raw value AFTER the final
+# re-classification but BEFORE the raw-value check (during the common restore's
+# mv). A set-equivalent reorder must still fail the byte-exact final check.
+pam_inject_reorder_on_common_restore() { # $1=sandbox
+    local s="$1"
+    cat > "$s/stub/mv" << EOF
+#!/usr/bin/env bash
+if [ ! -e "$s/mv.fired" ]; then
+    for _a in "\$@"; do
+        case "\$_a" in
+            *.cros-common-restore.*)
+                printf '%s\\n' 'fprintd, unix' > "\$STUB_DEBCONF_PROFILES"
+                : > "$s/mv.fired"
+                ;;
+        esac
+    done
+fi
+exec /bin/mv "\$@"
+EOF
+    chmod +x "$s/stub/mv"
+}
+
+test_pam_135_raw_debconf_reorder_is_conflict() {
+    local s log
+    s="$(setup_pam_sandbox txn-raw-reorder)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_inject_t3_failure_tool "$s"
+    pam_inject_reorder_on_common_restore "$s"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-135: reordered raw value fails the handler's final verification"
+    assert_eq "fprintd, unix" "$(pam_selection "$s")" \
+        "PAM-135: the reorder really appeared before the final check"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-135: txn preserved when raw verification fails"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM raw debconf value verification failed" "$log" \
+        "PAM-135: byte-exact mismatch is named"
+    assert_contains "manual recovery" "$log" \
+        "PAM-135: manual recovery is required"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-135: set-equivalent reorder is NOT reported as restored"
+}
+
+# --- Stage 4 second pass: seen flag, saved comments, late per-file metadata ---
+# Inject an FSET of the debconf seen flag during the handler's ONLY --package
+# call. The strip failure above means install convergence never runs, so this
+# wrapper is independent evidence of WHERE the drift happened.
+pam_inject_seen_drift_tool() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig3"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig3" "\$@"
+printf 'false\n' > "\$STUB_DEBCONF_SEEN"
+printf 'seen drift injected\n' > "$s/seen-drift.marker"
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+}
+
+# PAM-136 (P1): the post-tool removal-only check must NOT credit a tool with an
+# external seen-flag change. Live seen=false must survive, the txn must stay and
+# no success may be claimed.
+test_pam_136_seen_flag_drift_during_handler_tool_is_conflict() {
+    local s log tool_calls
+    s="$(setup_pam_sandbox txn-seen-race)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" true
+    pam_fault_sed_fail_nth "$s" 2 ''
+    pam_inject_seen_drift_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-136: strip failure with a seen-flag race is rc != 0"
+    tool_calls="$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)"
+    assert_eq "1" "$tool_calls" \
+        "PAM-136: the injected drift happened during the handler's only tool call"
+    [ -f "$s/seen-drift.marker" ] && ok \
+        || fail "PAM-136: the independent injection marker was written"
+    assert_eq "false" "$(pam_selection_seen "$s")" \
+        "PAM-136: the live seen=false was NOT overwritten by the txn's true"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-136: txn kept for manual recovery on conflict"
+    [ -f "$s/manifest/pam-selection" ] && ok \
+        || fail "PAM-136: first-wins snapshot preserved"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "conflict detected after the external tool call" "$log" \
+        "PAM-136: the post-tool conflict is explicit"
+    assert_contains "no forced restore was attempted" "$log" \
+        "PAM-136: no force restore was attempted"
+    assert_contains "manual recovery" "$log" \
+        "PAM-136: manual recovery is required"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-136: no false success claim after the seen change"
+}
+
+# Append a comment to a saved profile during the handler's ONLY tool call.
+pam_inject_saved_comment_drift_tool() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig4"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig4" "\$@"
+printf '%s\n' '# external concurrent comment' >> "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth"
+printf 'comment drift injected\n' > "$s/comment-drift.marker"
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+}
+
+# PAM-137 (P3): an added saved-profile comment is external content even though
+# it is not a profile value. The post-tool subset check must see it; the txn
+# restore must not overwrite it.
+test_pam_137_saved_comment_during_handler_tool_is_conflict() {
+    local s log tool_calls
+    s="$(setup_pam_sandbox txn-saved-comment-race)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_fault_sed_fail_nth "$s" 2 ''
+    pam_inject_saved_comment_drift_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-137: strip failure with a saved-comment race is rc != 0"
+    tool_calls="$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)"
+    assert_eq "1" "$tool_calls" \
+        "PAM-137: the comment appeared during the handler's only tool call"
+    [ -f "$s/comment-drift.marker" ] && ok \
+        || fail "PAM-137: the independent injection marker was written"
+    assert_eq "1" "$(grep -cF '# external concurrent comment' "$s/savedir/auth" 2> /dev/null || true)" \
+        "PAM-137: the external comment survived in LIVE saved bytes"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-137: txn kept for manual recovery on conflict"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "conflict detected after the external tool call" "$log" \
+        "PAM-137: the post-tool saved conflict is explicit"
+    assert_contains "no forced restore was attempted" "$log" \
+        "PAM-137: no force restore overwrote the comment"
+    assert_contains "manual recovery" "$log" \
+        "PAM-137: manual recovery is required"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-137: no false success claim after the added comment"
+}
+
+# Change a saved file's mode AFTER the handler's last classification, using
+# the common-restore rename seam (a second mutation could land after that
+# point in a real host too). Bytes and directory metadata stay unchanged here.
+pam_inject_late_saved_chmod() { # $1=sandbox
+    local s="$1"
+    cat > "$s/stub/mv" << EOF
+#!/usr/bin/env bash
+if [ ! -e "$s/metadata-late.marker" ]; then
+    for _a in "\$@"; do
+        case "\$_a" in
+            *.cros-common-restore.*)
+                chmod 0600 "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth"
+                printf 'late metadata drift injected\n' > "$s/metadata-late.marker"
+                ;;
+        esac
+    done
+fi
+exec /bin/mv "\$@"
+EOF
+    chmod +x "$s/stub/mv"
+}
+
+# PAM-138 (P3): final verification must re-check per-file mode/owner, not just
+# bytes plus savedir DIRECTORY metadata, before releasing the txn.
+test_pam_138_late_saved_file_metadata_is_conflict() {
+    local s log
+    s="$(setup_pam_sandbox txn-late-saved-meta)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_fault_sed_fail_nth "$s" 2 ''
+    pam_inject_late_saved_chmod "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-138: strip failure with late metadata drift is rc != 0"
+    [ -f "$s/metadata-late.marker" ] && ok \
+        || fail "PAM-138: the independent common-restore injection fired"
+    assert_eq "600" "$(stat -c '%a' "$s/savedir/auth" 2> /dev/null || echo MISSING)" \
+        "PAM-138: the external chmod survived (not silently reverted)"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-138: txn kept when final metadata verification fails"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Final saved profile metadata verification failed" "$log" \
+        "PAM-138: the late per-file metadata mismatch is named"
+    assert_contains "manual recovery" "$log" \
+        "PAM-138: manual recovery is required"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-138: no false success claim on late metadata drift"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -16936,6 +17608,18 @@ test_pam_123_symlink_service_outside_pam_dir_fails_closed
 test_pam_124_ubuntu_desktop_profile_installable
 test_pam_125_hidden_reverse_caller_jump_fails_closed
 test_pam_126_hidden_reverse_caller_no_jump_installs
+test_pam_127_reinstall_failure_keeps_admin_edits
+test_pam_128_second_common_strip_failure
+test_pam_129_convergence_selection_and_saved_bytes
+test_pam_130_external_drift_conflict_is_preserved
+test_pam_131_non_debian_install_without_debconf
+test_pam_132_external_edit_during_handler_tool_call
+test_pam_133_empty_or_absent_savedir_rollback
+test_pam_134_savedir_metadata_drift_is_conflict
+test_pam_135_raw_debconf_reorder_is_conflict
+test_pam_136_seen_flag_drift_during_handler_tool_is_conflict
+test_pam_137_saved_comment_during_handler_tool_is_conflict
+test_pam_138_late_saved_file_metadata_is_conflict
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

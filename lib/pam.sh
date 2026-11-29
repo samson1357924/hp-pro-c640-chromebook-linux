@@ -135,6 +135,19 @@ _PAM_COMMON_PUBLISHED=0
 # do not "simplify" this by relying on the parser to reset it (command
 # substitution runs in a subshell).
 _PAM_COMMON_ENTRIES_LEGACY=0
+# Re-review #20 finding #4: the three first-wins halves above belong to
+# UNINSTALL and are never re-snapshot/re-consumed by an install. Every install
+# additionally gets ONE private transaction directory, created under the
+# manifest directory (never a fixed /tmp path) BEFORE any managed-state write.
+# It captures the pre-invocation state of debconf (raw value + seen), the saved
+# profile directory (metadata + entry set + every file's bytes/sha) and all six
+# managed common-*/sudo targets (bytes, metadata, dev:ino and the planned
+# bytes). A failed operation rolls back to THIS state, not to the first-wins
+# snapshot, so a later administrator edit is never silently discarded.
+_PAM_TXN_DIR=""
+# Per-target drift classification written by _pam_txn_classify(): skip,
+# restore or conflict. Kept global so the handler can apply per-file decisions.
+declare -A _PAM_TXN_CLASS=()
 
 # --- ONE PAM-aware rule parser for scan / strip / verify --------------------
 # Re-review #17 finding #1 (and Phase A): Linux-PAM has NO quoting syntax. The
@@ -2634,6 +2647,14 @@ _pam_selection_equal() {
     [ -n "$e" ] && [ "$e" = "$a" ]
 }
 
+# Re-review #20 finding #5: the operation txn records the EXACT debconf raw
+# value. A reordered (but set-equivalent) value is a drift, not a restored
+# value: _pam_selection_equal's canonicalisation belongs to the legacy
+# uninstall path only, never to a handler that promised byte-exact restore.
+_pam_selection_equal_exact() {
+    [ "$1" = "$2" ]
+}
+
 _pam_restore_savedir_metadata() {
     # Restore the LIVE savedir's own mode/owner/presence from .common. Called
     # both before copying saved files back and again after all external tool
@@ -2683,8 +2704,20 @@ _pam_restore_savedir_metadata() {
 }
 
 _pam_restore_saved_dir_snapshot() {
-    local f base rc=0 list
+    local f base rc=0 list meta="" row row_mode row_owner
     [ -d "$_PAM_SAVED_SNAPSHOT_DIR" ] || return 0
+    # An operation txn records each saved file's ORIGINAL mode/owner alongside
+    # its bytes (the copies themselves are chmod 0644 for read-back). Restore
+    # them too, so a later classification never mistakes our own metadata
+    # change for an administrator's edit. Legacy .saved has no meta: skip.
+    if _pam_fs_probe f "$_PAM_SAVED_SNAPSHOT_DIR/saved.meta"; then
+        meta="$(_pam_tmp_file)" || return 1
+        # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+        if ! sudo cat -- "$_PAM_SAVED_SNAPSHOT_DIR/saved.meta" > "$meta" 2> /dev/null; then
+            rm -f -- "$meta"
+            return 1
+        fi
+    fi
     # Restore the directory's ORIGINAL mode/owner before writing into it; the
     # old unconditional `install -d -m 755` silently destroyed a root:0700
     # savedir (finding #3). Legacy snapshots have no .common: keep the old
@@ -2714,9 +2747,40 @@ _pam_restore_saved_dir_snapshot() {
             || ! sudo cmp -s -- "$f" "$_PAM_SAVED_DIR/$base"; then
             log_error "Could not restore saved PAM profile '$base' byte-for-byte from its snapshot."
             rc=1
+            continue
+        fi
+        if [ -n "$meta" ]; then
+            row="$(awk -F '\t' -v b="$base" '$1 == b { print $2 "\t" $3; exit }' "$meta")"
+            IFS=$'\t' read -r row_mode row_owner <<< "$row"
+            case "$row_mode" in
+                [0-7]*)
+                    case "$row_owner" in
+                        *:*)
+                            if ! sudo chown "$row_owner" -- "$_PAM_SAVED_DIR/$base" \
+                                || ! sudo chmod "$row_mode" -- "$_PAM_SAVED_DIR/$base"; then
+                                log_error "Could not restore the original mode/owner of saved PAM profile '$base'."
+                                rc=1
+                            fi
+                            ;;
+                        *)
+                            log_error "Invalid saved profile owner in the transaction metadata for '$base'."
+                            rc=1
+                            ;;
+                    esac
+                    ;;
+                '')
+                    log_error "Saved PAM profile '$base' has no mode/owner row in the transaction metadata."
+                    rc=1
+                    ;;
+                *)
+                    log_error "Invalid saved profile mode in the transaction metadata for '$base'."
+                    rc=1
+                    ;;
+            esac
         fi
     done < "$list"
     rm -f -- "$list"
+    [ -n "$meta" ] && rm -f -- "$meta"
     return "$rc"
 }
 
@@ -3134,29 +3198,1408 @@ _pam_verify_common_targets_against_snapshot() {
     return 0
 }
 
-# Phase C/#3: recover a FAILED install transaction that may already have
-# mutated the live PAM configuration. The first-wins .common snapshot is the
-# ONLY authority: force-restore common-*/sudo, then independently re-compare
-# bytes/metadata and re-run the same fail-closed rule scan used by preflight
-# and postcondition. The snapshot is deliberately NOT consumed here -- it is
-# still the uninstall's only authority for the original debconf selection and
-# saved profiles. Any failure leaves the live files in whatever state the
-# restore reached and is logged as CRITICAL manual recovery.
+# --- per-invocation operation transaction (re-review #20 finding #4) --------
+# The first-wins halves above stay IMMUTABLE for uninstall. This transaction is
+# a separate, private directory created under MANIFEST_DIR with sudo mktemp -d.
+# Its `state` file deliberately uses the SAME strict format as .common/state,
+# so the already-proven snapshot readers/verifiers can be pointed at it by the
+# rollback handler without duplicating their byte/metadata/entry-set checks.
+# Extra evidence (dev:ino, planned bytes, observed bytes, raw debconf selection,
+# post-convergence state) lives in sibling files, never in `state`, so adding a
+# field cannot weaken the strict .common parser.
+_pam_txn_release() {
+    if [ -n "$_PAM_TXN_DIR" ]; then
+        sudo rm -rf -- "$_PAM_TXN_DIR" 2> /dev/null \
+            || log_error "Could not remove the PAM operation transaction directory $_PAM_TXN_DIR."
+        _PAM_TXN_DIR=""
+    fi
+    _PAM_TXN_CLASS=()
+    return 0
+}
+
+_pam_txn_sha() {
+    sudo sha256sum -- "$1" 2> /dev/null | awk '{print $1}'
+}
+
+# dev:ino evidence for a txn target. Python os.stat is used instead of
+# `stat -c %d:%i` on purpose: the strip drift-guard test seam hooks that exact
+# stat invocation, and a transaction snapshot must never itself create a drift.
+_pam_txn_devino() {
+    sudo python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print("%d:%d" % (st.st_dev, st.st_ino))' "$1"
+}
+
+# V2 records are compared by IDENTITY, not by physical line number: planning
+# removes lines, so a re-parse of the planned bytes is renumbered while the
+# model's post records keep the pre-op numbering. Dropping only field 4 keeps
+# type/control/path/filetag/hexargs/fp/canon/argsfp under strict comparison.
+_pam_txn_records_identity() {
+    awk -F '\t' '$1 == "V2" {
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $6, $7, $8, $9, $10
+    }' "$1"
+}
+
+# $1=caller-owned source, $2=path inside the txn dir, $3=mode (default 644,
+# matching the first-wins selection sidecar so a non-root caller with
+# passwordless sudo can read its own transaction back). The files and dirs stay
+# ROOT-OWNED, so this adds read visibility, never write authority.
+_pam_txn_install() {
+    sudo install -m "${3:-644}" -- "$1" "$_PAM_TXN_DIR/$2"
+}
+
+# Re-review #20 finding #1: Fedora/Arch/SUSE never use debconf's
+# libpam-runtime key (and usually lack the tools). The transaction records
+# `none` there instead of making a raw selection read a hard gate; Debian
+# keeps the complete raw-value+seen snapshot. A txn with no marker (created
+# before this fix) is treated as Debian, i.e. fail closed.
+_pam_txn_debconf_mode() {
+    local mode="-"
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    if _pam_fs_probe f "$_PAM_TXN_DIR/debconf.mode"; then
+        mode="$(sudo cat -- "$_PAM_TXN_DIR/debconf.mode" 2> /dev/null)" || return 1
+    fi
+    case "$mode" in
+        full | none)
+            printf '%s\n' "$mode"
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Append one "base<TAB>sha" row to a txn record. The read/modify/write happens
+# in a caller-owned buffer because a non-root installer cannot write directly
+# into the root-owned transaction directory.
+_pam_txn_add_sha_row() { # $1=record $2=base $3=sha
+    local record="$1" base="$2" sha="$3" tmp
+    tmp="$(_pam_tmp_file)" || return 1
+    : > "$tmp" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    if [ -f "$_PAM_TXN_DIR/$record" ]; then
+        grep -vF "$base"$'\t' "$_PAM_TXN_DIR/$record" > "$tmp" 2> /dev/null || :
+    fi
+    printf '%s\t%s\n' "$base" "$sha" >> "$tmp" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    if ! _pam_txn_install "$tmp" "$record"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+    return 0
+}
+
+# Capture the exact bytes a managed target has AFTER one of our own writes.
+# This is still a three-state drift test in the handler: a live value belongs
+# to the transaction iff it equals the pre-op snapshot, the pre-proven planned
+# bytes, or the bytes WE just wrote (an injected/broken write may be neither).
+# An unrelated external edit matches none of the three and is never overwritten.
+_pam_txn_observe() { # $1=base $2=live file
+    local base="$1" file="$2" tmp sha
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    [ -f "$_PAM_TXN_DIR/state" ] || return 0
+    if ! _pam_fs_probe f "$file"; then
+        sudo rm -f -- "$_PAM_TXN_DIR/observed/$base" 2> /dev/null
+        _pam_txn_add_sha_row observed.sha "$base" "-"
+        return 0
+    fi
+    tmp="$(_pam_tmp_file)" || return 1
+    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+    if ! sudo cat -- "$file" > "$tmp" 2> /dev/null; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    sha="$(sha256sum -- "$tmp" | awk '{print $1}')"
+    if ! _pam_txn_install "$tmp" "observed/$base"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+    _pam_txn_add_sha_row observed.sha "$base" "$sha"
+    return 0
+}
+
+# Copy the live debconf selection and saved profile directory into the txn as
+# the SECOND transaction-owned state (after our own --package call). This lets
+# the handler distinguish "our convergence changed it" from a concurrent edit
+# without pre-computing what a distro tool will derive on the live host.
+_pam_txn_record_convergence() {
+    local dir="$_PAM_TXN_DIR/converged" tmp="" sel_rc=0 seen="" seen_line=""
+    local saved_present=0 mode="-" owner="-" entries="" cls="absent" count=0 sha="-"
+    local base f list rc=0 sha_tmp="" meta_tmp="" path present type link probe=""
+    local debconf_mode="" sel_sha="-" f_mode="" f_owner=""
+    [ -n "$dir" ] || return 1
+    debconf_mode="$(_pam_txn_debconf_mode)" || return 1
+    if ! sudo install -d -m 755 -- "$dir/saved"; then
+        return 1
+    fi
+    tmp="$(_pam_tmp_file)" || return 1
+    if [ "$debconf_mode" = "full" ]; then
+        sel="$(_pam_read_selection)" || sel_rc=$?
+        if [ "$sel_rc" -ne 0 ]; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        if command -v debconf-communicate > /dev/null 2>&1; then
+            if ! seen="$(_pam_read_selection_seen)"; then
+                log_error "Could not record the debconf seen flag after PAM convergence."
+                rm -f -- "$tmp"
+                return 1
+            fi
+            seen_line="# cros-enablement: selection-seen=$seen"
+        fi
+        {
+            printf '%s\n' "$_PAM_SEL_MAGIC"
+            [ -z "$seen_line" ] || printf '%s\n' "$seen_line"
+            printf '%s\n' '# cros-enablement: saved-snapshot=complete'
+            printf '%s\n' "$sel"
+        } > "$tmp"
+        if ! _pam_txn_install "$tmp" "converged/selection" 644; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        sel_sha="$(_pam_txn_sha "$dir/selection")"
+    fi
+    rm -f -- "$tmp"
+    if _pam_fs_probe d "$_PAM_SAVED_DIR"; then
+        saved_present=1
+        mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR")" || rc=1
+        owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR")" || rc=1
+        entries="$(_pam_enumerate_saved_entries "$_PAM_SAVED_DIR" 1)" || rc=1
+    else
+        entries="$(_pam_tmp_file)" || rc=1
+        : > "$entries" 2> /dev/null || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        return 1
+    fi
+    count="$(_pam_count_nul_records "$entries")"
+    if [ "$count" -gt 0 ]; then cls=nonempty; else cls=empty; fi
+    if [ "$saved_present" -eq 0 ]; then cls=absent; fi
+    sha="$(sha256sum -- "$entries" | awk '{print $1}')"
+    if ! _pam_txn_install "$entries" "converged/savedir.entries"; then
+        rm -f -- "$entries"
+        return 1
+    fi
+    rm -f -- "$entries"
+    sha_tmp="$(_pam_tmp_file)" || return 1
+    meta_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$sha_tmp"
+        return 1
+    }
+    : > "$sha_tmp" || {
+        rm -f -- "$sha_tmp" "$meta_tmp"
+        return 1
+    }
+    : > "$meta_tmp" || {
+        rm -f -- "$sha_tmp" "$meta_tmp"
+        return 1
+    }
+    list=""
+    if [ "$saved_present" -eq 1 ]; then
+        list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || {
+            rm -f -- "$sha_tmp" "$meta_tmp"
+            return 1
+        }
+    else
+        list="$(_pam_tmp_file)" || {
+            rm -f -- "$sha_tmp" "$meta_tmp"
+            return 1
+        }
+        : > "$list" || {
+            rm -f -- "$sha_tmp" "$meta_tmp" "$list"
+            return 1
+        }
+    fi
+    {
+        printf '# cros-enablement: savedir-present=%s\n' "$saved_present"
+        printf '# cros-enablement: savedir-mode=%s\n' "$mode"
+        printf '# cros-enablement: savedir-owner=%s\n' "$owner"
+    } >> "$meta_tmp"
+    while IFS= read -r -d '' f; do
+        base="${f##*/}"
+        if ! sudo cp -a -- "$f" "$dir/saved/$base" \
+            || ! sudo cmp -s -- "$f" "$dir/saved/$base" \
+            || ! sudo chmod 0644 -- "$dir/saved/$base"; then
+            rc=1
+            continue
+        fi
+        printf '%s\t%s\n' "$base" "$(_pam_txn_sha "$dir/saved/$base")" >> "$sha_tmp"
+        f_mode="$(sudo stat -c '%a' -- "$f")" || rc=1
+        f_owner="$(sudo stat -c '%u:%g' -- "$f")" || rc=1
+        printf '%s\t%s\t%s\n' "$base" "$f_mode" "$f_owner" >> "$meta_tmp"
+    done < "$list"
+    rm -f -- "$list"
+    if [ "$rc" -ne 0 ] || ! _pam_txn_install "$sha_tmp" "converged/saved.sha" \
+        || ! _pam_txn_install "$meta_tmp" "converged/saved.meta"; then
+        rm -f -- "$sha_tmp" "$meta_tmp"
+        return 1
+    fi
+    rm -f -- "$sha_tmp" "$meta_tmp"
+    tmp="$(_pam_tmp_file)" || return 1
+    {
+        printf '# cros-enablement: savedir-present=%s\n' "$saved_present"
+        printf '# cros-enablement: savedir-mode=%s\n' "$mode"
+        printf '# cros-enablement: savedir-owner=%s\n' "$owner"
+        printf '# cros-enablement: savedir-entries=%s:%s:%s\n' "$cls" "$count" "$sha"
+        printf '# converged-selection-sha=%s\n' "$sel_sha"
+        printf '# converged-entries-sha=%s\n' "$sha"
+    } > "$tmp"
+    if ! _pam_txn_install "$tmp" "converged.meta"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+
+    # Our own --package call can also rewrite common-*/sudo (and a test tool
+    # can inject a rule there). Record the exact post-convergence target state
+    # so T3 failures after convergence are classified as transaction-owned,
+    # not as an external concurrent edit.
+    if ! sudo install -d -m 755 -- "$dir/converged/files"; then
+        return 1
+    fi
+    tmp="$(_pam_tmp_file)" || return 1
+    : > "$tmp" || {
+        rm -f -- "$tmp"
+        return 1
+    }
+    for base in "${_PAM_COMMON_BASES[@]}" sudo; do
+        if [ "$base" = sudo ]; then
+            path="$_PAM_SUDO_PATH"
+        else
+            path="$_PAM_DIR/$base"
+        fi
+        probe="$(_pam_probe_common_target "$path")" || {
+            rm -f -- "$tmp"
+            return 1
+        }
+        IFS=$'\t' read -r present type mode owner link sha <<< "$probe"
+        if [ "$type" = "file" ]; then
+            if ! sudo cp -a -- "$path" "$dir/converged/files/$base" \
+                || ! sudo chmod 0644 -- "$dir/converged/files/$base" \
+                || [ "$(_pam_txn_sha "$dir/converged/files/$base")" != "$sha" ]; then
+                log_error "Could not record the post-convergence state of $path."
+                rm -f -- "$tmp"
+                return 1
+            fi
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$base" "$present" "$type" "$mode" "$owner" "$link" "$sha" >> "$tmp"
+    done
+    if ! _pam_txn_install "$tmp" "converged.targets"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+    return 0
+}
+
+# Replace a target's planned bytes with a plan completed after txn begin (the
+# non-Debian sudo path plans locally, after its own distro anchor dispatch).
+_pam_txn_set_planned() { # $1=base $2=caller-owned planned file
+    local base="$1" src="$2" sha
+    [ -n "$_PAM_TXN_DIR" ] || return 0
+    sha="$(sha256sum -- "$src" | awk '{print $1}')"
+    _pam_txn_install "$src" "planned/$base" || return 1
+    _pam_txn_add_sha_row planned.sha "$base" "$sha" || return 1
+    return 0
+}
+
+# Snapshot EVERYTHING the operation may touch. This runs after the global
+# preflight (which already proved the whole plan in temp buffers) and before
+# the first managed-state write. Any failure here unwinds the txn and leaves
+# zero managed-state writes.
+_pam_txn_begin() {
+    local dir="" base path tmp="" entries_list="" saved_list="" f
+    local saved_present=0 saved_mode="-" saved_owner="-"
+    local entries_class="absent" entries_count=0 entries_sha="-"
+    local sel="" sel_rc=0 seen="" seen_line="" debconf_mode=full
+    local probe present type mode owner link sha devino planned_sha="-"
+    local planned_tmp="" rec_tmp="" saved_sha_tmp="" saved_meta_tmp="" devino_tmp="" sha_tmp=""
+    local f_mode="" f_owner="" txn_base="" rc=0
+    local -a sed_expr=()
+
+    [ -z "$_PAM_TXN_DIR" ] || {
+        log_error "A PAM operation transaction is already active; refusing to overwrite it."
+        return 1
+    }
+    # The sidecar lives in the same root-controlled manifest directory as the
+    # install manifest; deriving the txn parent from it keeps non-root/test
+    # seams in their own sandbox instead of falling back to a fixed /tmp path.
+    txn_base="${_PAM_SEL_SIDECAR%/*}"
+    [ "$txn_base" = "$_PAM_SEL_SIDECAR" ] && txn_base="$MANIFEST_DIR"
+    [ -n "$txn_base" ] || txn_base="$MANIFEST_DIR"
+    dir="$(sudo mktemp -d "${txn_base%/}/.pam-txn.XXXXXX")" || {
+        log_error "Could not create the per-invocation PAM transaction directory under $txn_base."
+        return 1
+    }
+    _PAM_TXN_DIR="$dir"
+    if ! sudo chmod 0755 -- "$dir" \
+        || ! sudo install -d -m 755 -- "$dir/files" "$dir/planned" "$dir/observed" \
+            "$dir/saved" "$dir/converged"; then
+        log_error "Could not initialise the PAM operation transaction directories."
+        _pam_txn_release
+        return 1
+    fi
+
+    # Debconf is a Debian-only managed state. Fedora/Arch/SUSE call sites do
+    # not use the libpam-runtime key and often lack the tools: a raw value read
+    # must never gate their sudo operation (re-review #20 finding #1).
+    case "${DISTRO_FAMILY:-}" in
+        debian) debconf_mode=full ;;
+        *) debconf_mode=none ;;
+    esac
+    tmp="$(_pam_tmp_file)" || {
+        _pam_txn_release
+        return 1
+    }
+    printf '%s\n' "$debconf_mode" > "$tmp" || {
+        rm -f -- "$tmp"
+        _pam_txn_release
+        return 1
+    }
+    if ! _pam_txn_install "$tmp" "debconf.mode" 644; then
+        log_error "Could not record the debconf mode in the operation transaction."
+        rm -f -- "$tmp"
+        _pam_txn_release
+        return 1
+    fi
+    if [ "$debconf_mode" = "full" ]; then
+        sel="$(_pam_read_selection)" || sel_rc=$?
+        if [ "$sel_rc" -ne 0 ]; then
+            log_error "Could not snapshot the debconf selection for the operation transaction."
+            rm -f -- "$tmp"
+            _pam_txn_release
+            return 1
+        fi
+        if command -v debconf-communicate > /dev/null 2>&1; then
+            if ! seen="$(_pam_read_selection_seen)"; then
+                log_error "Could not snapshot the debconf seen flag for the operation transaction."
+                rm -f -- "$tmp"
+                _pam_txn_release
+                return 1
+            fi
+            seen_line="# cros-enablement: selection-seen=$seen"
+        fi
+        {
+            printf '%s\n' "$_PAM_SEL_MAGIC"
+            [ -z "$seen_line" ] || printf '%s\n' "$seen_line"
+            printf '%s\n' "# cros-enablement: saved-snapshot=complete"
+            printf '%s\n' "$sel"
+        } > "$tmp"
+        if ! _pam_txn_install "$tmp" "selection" 644; then
+            log_error "Could not store the debconf selection in the operation transaction."
+            rm -f -- "$tmp"
+            _pam_txn_release
+            return 1
+        fi
+    else
+        log_info "No debconf state in this operation transaction (non-Debian family '${DISTRO_FAMILY:-unset}'); sudo/savedir rollback is unaffected."
+    fi
+    rm -f -- "$tmp"
+
+    if _pam_fs_probe d "$_PAM_SAVED_DIR"; then
+        saved_present=1
+        saved_mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR")" || rc=1
+        saved_owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR")" || rc=1
+        entries_list="$(_pam_enumerate_saved_entries "$_PAM_SAVED_DIR" 1)" || rc=1
+    else
+        entries_list="$(_pam_tmp_file)" || rc=1
+        : > "$entries_list" 2> /dev/null || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        log_error "Could not snapshot the saved PAM profile directory metadata/entry set."
+        rm -f -- "$entries_list"
+        _pam_txn_release
+        return 1
+    fi
+    entries_count="$(_pam_count_nul_records "$entries_list")"
+    entries_sha="$(sha256sum -- "$entries_list" | awk '{print $1}')"
+    if [ "$saved_present" -eq 0 ]; then
+        entries_class="absent"
+        # Strict .common parser requires absent:0:- (no checksum of an empty
+        # synthetic buffer, which would look like a real entry-set manifest).
+        entries_sha="-"
+    elif [ "$entries_count" -eq 0 ]; then
+        entries_class="empty"
+    else
+        entries_class="nonempty"
+    fi
+    if ! _pam_txn_install "$entries_list" "savedir.entries"; then
+        rm -f -- "$entries_list"
+        _pam_txn_release
+        return 1
+    fi
+    if [ "$saved_present" -eq 1 ]; then
+        saved_list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || {
+            rm -f -- "$entries_list"
+            _pam_txn_release
+            return 1
+        }
+    else
+        # An absent savedir is a legal, fully represented state: an empty NUL
+        # record buffer, never a failed find that aborts the whole operation.
+        saved_list="$(_pam_tmp_file)" || {
+            rm -f -- "$entries_list"
+            _pam_txn_release
+            return 1
+        }
+        : > "$saved_list" || {
+            rm -f -- "$entries_list" "$saved_list"
+            _pam_txn_release
+            return 1
+        }
+    fi
+    saved_sha_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$entries_list" "$saved_list"
+        _pam_txn_release
+        return 1
+    }
+    saved_meta_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$entries_list" "$saved_list" "$saved_sha_tmp"
+        _pam_txn_release
+        return 1
+    }
+    : > "$saved_sha_tmp" || rc=1
+    : > "$saved_meta_tmp" || rc=1
+    printf '# cros-enablement: savedir-present=%s\n' "$saved_present" >> "$saved_meta_tmp"
+    printf '# cros-enablement: savedir-mode=%s\n' "$saved_mode" >> "$saved_meta_tmp"
+    printf '# cros-enablement: savedir-owner=%s\n' "$saved_owner" >> "$saved_meta_tmp"
+    while IFS= read -r -d '' f; do
+        base="${f##*/}"
+        if ! sudo cp -a -- "$f" "$dir/saved/$base" \
+            || ! sudo cmp -s -- "$f" "$dir/saved/$base" \
+            || ! sudo chmod 0644 -- "$dir/saved/$base"; then
+            log_error "Could not snapshot saved PAM profile '$base' into the operation transaction."
+            rc=1
+            continue
+        fi
+        printf '%s\t%s\n' "$base" "$(_pam_txn_sha "$dir/saved/$base")" >> "$saved_sha_tmp"
+        f_mode="$(sudo stat -c '%a' -- "$f")" || rc=1
+        f_owner="$(sudo stat -c '%u:%g' -- "$f")" || rc=1
+        printf '%s\t%s\t%s\n' "$base" "$f_mode" "$f_owner" >> "$saved_meta_tmp"
+    done < "$saved_list"
+    if [ "$saved_present" -eq 1 ] && [ "$entries_count" -gt 0 ] \
+        && [ "$(wc -l < "$saved_sha_tmp")" -ne "$entries_count" ]; then
+        log_error "Saved PAM profile snapshot is incomplete (entry set disagrees with copied files)."
+        rc=1
+    fi
+    rm -f -- "$entries_list" "$saved_list"
+    if [ "$rc" -ne 0 ] || ! _pam_txn_install "$saved_sha_tmp" "saved.sha" \
+        || ! _pam_txn_install "$saved_meta_tmp" "saved.meta"; then
+        rm -f -- "$saved_sha_tmp" "$saved_meta_tmp"
+        _pam_txn_release
+        return 1
+    fi
+    rm -f -- "$saved_sha_tmp" "$saved_meta_tmp"
+
+    tmp="$(_pam_tmp_file)" || {
+        _pam_txn_release
+        return 1
+    }
+    planned_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$tmp"
+        _pam_txn_release
+        return 1
+    }
+    rec_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$tmp" "$planned_tmp"
+        _pam_txn_release
+        return 1
+    }
+    devino_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$tmp" "$planned_tmp" "$rec_tmp"
+        _pam_txn_release
+        return 1
+    }
+    sha_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$tmp" "$planned_tmp" "$rec_tmp" "$devino_tmp"
+        _pam_txn_release
+        return 1
+    }
+    : > "$tmp" || rc=1
+    : > "$devino_tmp" || rc=1
+    : > "$sha_tmp" || rc=1
+    _pam_txn_install "$sha_tmp" "planned.sha" || rc=1
+    printf '%s\n' "$_PAM_COMMON_MAGIC" >> "$tmp"
+    printf '# cros-enablement: savedir-path=%s\n' "$_PAM_SAVED_DIR" >> "$tmp"
+    printf '# cros-enablement: savedir-present=%s\n' "$saved_present" >> "$tmp"
+    printf '# cros-enablement: savedir-mode=%s\n' "$saved_mode" >> "$tmp"
+    printf '# cros-enablement: savedir-owner=%s\n' "$saved_owner" >> "$tmp"
+    printf '# cros-enablement: savedir-entries=%s:%s:%s\n' \
+        "$entries_class" "$entries_count" "$entries_sha" >> "$tmp"
+
+    for base in "${_PAM_COMMON_BASES[@]}" sudo; do
+        if [ "$base" = sudo ]; then
+            path="$_PAM_SUDO_PATH"
+        else
+            path="$_PAM_DIR/$base"
+        fi
+        probe="$(_pam_probe_common_target "$path")" || {
+            rc=1
+            continue
+        }
+        IFS=$'\t' read -r present type mode owner link sha <<< "$probe"
+        case "$type" in
+            unsupported)
+                log_error "Unsupported PAM target $path in the operation transaction (directory or special file)."
+                rc=1
+                continue
+                ;;
+            file)
+                if ! sudo cp -a -- "$path" "$dir/files/$base" \
+                    || ! sudo cmp -s -- "$path" "$dir/files/$base" \
+                    || ! sudo chmod 0644 -- "$dir/files/$base"; then
+                    log_error "Could not snapshot $path for the operation transaction."
+                    rc=1
+                    continue
+                fi
+                devino="$(_pam_txn_devino "$path")" || {
+                    rc=1
+                    continue
+                }
+                planned_sha="$(_pam_txn_sha "$dir/files/$base")"
+                if [ "$base" = sudo ] && [ -n "$_PAM_GRAPH_WORK" ] \
+                    && [ -f "$_PAM_GRAPH_WORK/sudo.planned" ]; then
+                    # The staged sudo plan includes the canonical INSERT as well
+                    # as any strip; deriving it from R records alone would drop
+                    # the inserted line and produce a false plan mismatch.
+                    cp -- "$_PAM_GRAPH_WORK/sudo.planned" "$planned_tmp" || {
+                        rc=1
+                        continue
+                    }
+                    if ! _pam_parse_file "$planned_tmp" "$rec_tmp" sudo sudo "$_PAM_FP_SUDO_LINE" \
+                        || ! cmp -s <(_pam_txn_records_identity "$rec_tmp") \
+                            <(_pam_txn_records_identity "$_PAM_GRAPH_WORK/post.rec.sudo"); then
+                        log_error "Planned sudo bytes disagree with the pre-mutation model plan."
+                        rc=1
+                        continue
+                    fi
+                    if ! _pam_txn_install "$planned_tmp" "planned/$base"; then
+                        rc=1
+                        continue
+                    fi
+                    planned_sha="$(sha256sum -- "$planned_tmp" | awk '{print $1}')"
+                elif [ -n "$_PAM_GRAPH_WORK" ] \
+                    && [ -f "$_PAM_GRAPH_WORK/pre.rec.$base" ] \
+                    && [ -f "$_PAM_GRAPH_WORK/post.rec.$base" ]; then
+                    sed_expr=()
+                    while IFS=$'\t' read -r kind start count_sed _ _; do
+                        [ "$kind" = "R" ] || continue
+                        if [ "$count_sed" = "1" ]; then
+                            sed_expr+=(-e "${start}d")
+                        else
+                            sed_expr+=(-e "${start},$((start + count_sed - 1))d")
+                        fi
+                    done < "$_PAM_GRAPH_WORK/pre.rec.$base"
+                    if [ "${#sed_expr[@]}" -gt 0 ]; then
+                        sed "${sed_expr[@]}" "$dir/files/$base" > "$planned_tmp" || {
+                            rc=1
+                            continue
+                        }
+                    else
+                        cp -- "$dir/files/$base" "$planned_tmp" || {
+                            rc=1
+                            continue
+                        }
+                    fi
+                    if ! _pam_parse_file "$planned_tmp" "$rec_tmp" common "$base" \
+                        || ! cmp -s <(_pam_txn_records_identity "$rec_tmp") \
+                            <(_pam_txn_records_identity "$_PAM_GRAPH_WORK/post.rec.$base"); then
+                        log_error "Planned bytes for $path disagree with the pre-mutation model plan."
+                        rc=1
+                        continue
+                    fi
+                    if ! _pam_txn_install "$planned_tmp" "planned/$base"; then
+                        rc=1
+                        continue
+                    fi
+                    planned_sha="$(sha256sum -- "$planned_tmp" | awk '{print $1}')"
+                else
+                    cp -- "$dir/files/$base" "$planned_tmp" || {
+                        rc=1
+                        continue
+                    }
+                    if ! _pam_txn_install "$planned_tmp" "planned/$base"; then
+                        rc=1
+                        continue
+                    fi
+                fi
+                ;;
+            link | absent)
+                devino="-"
+                planned_sha="-"
+                ;;
+        esac
+        printf '%s\t%s\n' "$base" "$devino" >> "$devino_tmp"
+        _pam_txn_add_sha_row planned.sha "$base" "$planned_sha" || rc=1
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$base" "$path" "$present" "$type" "$mode" "$owner" "$link" "$sha" >> "$tmp"
+    done
+    if [ "$rc" -ne 0 ] || ! _pam_txn_install "$devino_tmp" "devino" \
+        || ! _pam_txn_install "$tmp" "state"; then
+        log_error "Could not build a complete PAM operation transaction snapshot."
+        rm -f -- "$tmp" "$planned_tmp" "$rec_tmp" "$devino_tmp" "$sha_tmp"
+        _pam_txn_release
+        return 1
+    fi
+    rm -f -- "$tmp" "$planned_tmp" "$rec_tmp" "$devino_tmp" "$sha_tmp"
+    if ! _pam_txn_validate; then
+        log_error "The new PAM operation transaction failed its read-back; refusing to mutate."
+        _pam_txn_release
+        return 1
+    fi
+    log_info "PAM operation transaction captured at $_PAM_TXN_DIR (debconf=$debconf_mode, saved profiles and all six common-*/sudo targets)."
+    return 0
+}
+
+# Validate the txn IN ITS OWN right: strict .common state, every copied byte,
+# every planned/observed/dev:ino record and the raw debconf selection sidecar.
+_pam_txn_validate() {
+    local dir="$_PAM_TXN_DIR" fields="" base path sha="" rows=0
+    local saved_sel="$_PAM_SEL_SIDECAR" debconf_mode=""
+    local rc=0
+    [ -n "$dir" ] || return 1
+    debconf_mode="$(_pam_txn_debconf_mode)" || {
+        log_error "PAM operation transaction has an invalid debconf mode marker; failing closed."
+        return 1
+    }
+    if ! _pam_fs_probe d "$dir" || ! _pam_common_snapshot_readable "$dir"; then
+        log_error "PAM operation transaction state is missing or incomplete; failing closed."
+        return 1
+    fi
+    fields="$(_pam_common_snapshot_fields "$dir")" || return 1
+    while IFS=$'\t' read -r base path _; do
+        case "$base" in \#*) continue ;; esac
+        rows=$((rows + 1))
+        [ -f "$dir/devino" ] || {
+            rc=1
+            continue
+        }
+        grep -qF "$base"$'\t' "$dir/devino" || rc=1
+        [ -f "$dir/planned.sha" ] || {
+            rc=1
+            continue
+        }
+        sha="$(grep -F "$base"$'\t' "$dir/planned.sha" | cut -f2)"
+        case "$sha" in
+            '' | -) ;;
+            *)
+                [ "$(_pam_txn_sha "$dir/planned/$base")" = "$sha" ] || rc=1
+                ;;
+        esac
+    done <<< "$fields"
+    [ "$rows" -eq $((${#_PAM_COMMON_BASES[@]} + 1)) ] || rc=1
+    # The debconf sidecar copy must parse under the SAME strict reader as the
+    # uninstall snapshot. Temporarily redirect the global only in this shell.
+    if [ "$debconf_mode" = "full" ]; then
+        _PAM_SEL_SIDECAR="$dir/selection"
+        if ! _pam_verify_sidecar_content; then
+            log_error "PAM operation transaction has an unreadable/corrupt debconf selection record."
+            rc=1
+        fi
+        _PAM_SEL_SIDECAR="$saved_sel"
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    # Every saved profile copy must match its recorded sha (independent of the
+    # .common entry-set check performed by _pam_common_snapshot_readable).
+    [ -f "$dir/saved.sha" ] || rc=1
+    [ -f "$dir/saved.meta" ] || rc=1
+    if [ -f "$dir/saved.sha" ]; then
+        while IFS=$'\t' read -r base sha; do
+            [ -n "$base" ] || continue
+            [ "$(_pam_txn_sha "$dir/saved/$base")" = "$sha" ] || rc=1
+        done < "$dir/saved.sha"
+    fi
+    return "$rc"
+}
+
+# Classify LIVE state against the txn. rc 0 = every managed item is either
+# untouched (skip) or a transaction-owned post-mutation value (restore);
+# rc 1 = at least one item matches neither => external concurrent edit.
+# Only used by the handler's POST-tool re-classification. A real --package may
+# legitimately DISABLE a profile (remove lines/tokens) when it runs on restored
+# pre-op state after an early failure that never recorded convergence. Such a
+# removal is transaction-owned; an external editor ADDS values or changes
+# metadata, which stays a conflict. $1=selection|saved|target, $2=target base.
+_pam_txn_post_tool_removal_only() {
+    local kind="$1" base="${2:-}" pre="" live="" row="" mode="" owner="" present=""
+    local a="" b="" f="" list="" live_mode="" live_owner="" rc=0 sort_u=1
+    local path="" type="" link="" sha="" probe="" lp="" lt="" lm="" lo="" ll=""
+    local pre_seen="" live_seen=""
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    case "$kind" in
+        selection)
+            pre="$(sed '/^#/d' "$_PAM_TXN_DIR/selection" 2> /dev/null | tail -n 1)" || return 1
+            live="$(_pam_read_selection 2> /dev/null)" || return 1
+            # The seen flag is NOT tool-removable either: an FSET during the
+            # handler's tool call is an administrator edit, even when the raw
+            # value only LOST tokens. A legacy txn with no seen record has no
+            # oracle, so it stays value-only (same rule as _pam_txn_classify).
+            if grep -q '^# cros-enablement: selection-seen=' \
+                "$_PAM_TXN_DIR/selection" 2> /dev/null; then
+                pre_seen="$(sed -n 's/^# cros-enablement: selection-seen=\(true\|false\)$/\1/p' \
+                    "$_PAM_TXN_DIR/selection" 2> /dev/null | tail -n 1)"
+                case "$pre_seen" in
+                    true | false) ;;
+                    *) return 1 ;;
+                esac
+                live_seen="$(_pam_read_selection_seen 2> /dev/null)" || return 1
+                [ "$live_seen" = "$pre_seen" ] || return 1
+            fi
+            awk -v p="$pre" -v l="$live" 'BEGIN {
+                n = split(p, pa, ","); for (i = 1; i <= n; i++) {
+                    gsub(/^[ \t]+|[ \t]+$/, "", pa[i]); ok[pa[i]] = 1
+                }
+                m = split(l, la, ","); for (i = 1; i <= m; i++) {
+                    gsub(/^[ \t]+|[ \t]+$/, "", la[i])
+                    if (la[i] != "" && !(la[i] in ok)) exit 1
+                }
+                exit 0
+            }'
+            return $?
+            ;;
+        saved)
+            # ANY added line is external drift, including a comment the tool
+            # would never generate. Compare every line (not just non-comment,
+            # non-blank lines) as a multiset: only a pure subset of the recorded
+            # lines may be credited to the tool's own profile removal.
+            # Line order is deliberately not significant here: pam-auth-update
+            # regenerates profiles from the enabled profile set and may reorder
+            # existing lines. The final restore still writes the exact recorded
+            # bytes and verifies them byte-for-byte, so this concession only
+            # decides whether an edit is ours or external.
+            sort_u=0
+            # Metadata is never tool-removable: chmod/chown during the tool
+            # call is an administrator edit (re-review #20 finding #4).
+            [ -f "$_PAM_TXN_DIR/saved.meta" ] || return 1
+            present="$(sed -n 's/^# cros-enablement: savedir-present=//p' \
+                "$_PAM_TXN_DIR/saved.meta" | tail -n 1)"
+            mode="$(sed -n 's/^# cros-enablement: savedir-mode=//p' \
+                "$_PAM_TXN_DIR/saved.meta" | tail -n 1)"
+            owner="$(sed -n 's/^# cros-enablement: savedir-owner=//p' \
+                "$_PAM_TXN_DIR/saved.meta" | tail -n 1)"
+            case "$present" in
+                0)
+                    if _pam_fs_probe d "$_PAM_SAVED_DIR" && ! _pam_fs_probe l "$_PAM_SAVED_DIR"; then
+                        return 1
+                    fi
+                    return 0
+                    ;;
+                1)
+                    live_mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR")" || return 1
+                    live_owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR")" || return 1
+                    [ "$live_mode" = "$mode" ] && [ "$live_owner" = "$owner" ] || return 1
+                    ;;
+                *) return 1 ;;
+            esac
+            a="$(_pam_tmp_file)" || return 1
+            b="$(_pam_tmp_file)" || {
+                rm -f -- "$a"
+                return 1
+            }
+            : > "$a" || rc=1
+            : > "$b" || rc=1
+            list="$(_pam_enumerate_saved_files "$_PAM_TXN_DIR/saved")" || rc=1
+            if [ "$rc" -eq 0 ]; then
+                while IFS= read -r -d '' f; do
+                    awk '{ print }' "$f" >> "$a" || rc=1
+                done < "$list"
+                rm -f -- "$list"
+            fi
+            list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || rc=1
+            if [ "$rc" -eq 0 ]; then
+                while IFS= read -r -d '' f; do
+                    awk '{ print }' "$f" >> "$b" || rc=1
+                done < "$list"
+                rm -f -- "$list"
+            fi
+            # Per-file mode/owner must be unchanged (no external chown/chmod).
+            while IFS=$'\t' read -r f mode owner; do
+                [ -n "$f" ] || continue
+                live_mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR/$f")" || rc=1
+                live_owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR/$f")" || rc=1
+                [ "$live_mode" = "$mode" ] && [ "$live_owner" = "$owner" ] || rc=1
+            done < <(grep -v '^#' "$_PAM_TXN_DIR/saved.meta")
+            ;;
+        target)
+            row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' \
+                "$_PAM_TXN_DIR/state" 2> /dev/null)"
+            [ -n "$row" ] || return 1
+            IFS=$'\t' read -r _ path present type mode owner link sha <<< "$row"
+            probe="$(_pam_probe_common_target "$path")" || return 1
+            IFS=$'\t' read -r lp lt lm lo ll _ <<< "$probe"
+            if [ "$lp" != "$present" ] || [ "$lt" != "$type" ] || [ "$lm" != "$mode" ] \
+                || [ "$lo" != "$owner" ] || [ "$ll" != "$link" ]; then
+                return 1
+            fi
+            [ "$type" = file ] || return 0
+            a="$(_pam_tmp_file)" || return 1
+            b="$(_pam_tmp_file)" || {
+                rm -f -- "$a"
+                return 1
+            }
+            awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' \
+                "$_PAM_TXN_DIR/files/$base" > "$a" || rc=1
+            awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' "$path" > "$b" || rc=1
+            ;;
+        *) return 1 ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        rm -f -- "$a" "$b"
+        return 1
+    fi
+    if [ "$sort_u" -eq 1 ]; then
+        LC_ALL=C sort -u -- "$a" > "$a.sorted" || return 1
+        LC_ALL=C sort -u -- "$b" > "$b.sorted" || return 1
+    else
+        LC_ALL=C sort -- "$a" > "$a.sorted" || return 1
+        LC_ALL=C sort -- "$b" > "$b.sorted" || return 1
+    fi
+    if LC_ALL=C comm -23 "$b.sorted" "$a.sorted" | grep -q .; then
+        rm -f -- "$a" "$b" "$a.sorted" "$b.sorted"
+        return 1
+    fi
+    rm -f -- "$a" "$b" "$a.sorted" "$b.sorted"
+    return 0
+}
+
+_pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool only)
+    local allow_removals="${1:-0}"
+    local dir="$_PAM_TXN_DIR" fields="" base path
+    local live="" snapshot="" planned="" observed="" converged="" p_sha="" o_sha="" sha=""
+    local sel_live="" seen_live="" sel_snap="" seen_snap="" sel_conv="" seen_conv=""
+    local conv_row="" conv_present="" conv_type="" conv_mode="" conv_owner="" conv_link="" conv_sha=""
+    local rc=0 debconf_mode=""
+    local saved_sel="$_PAM_SEL_SIDECAR"
+
+    _PAM_TXN_CLASS=()
+    debconf_mode="$(_pam_txn_debconf_mode)" || return 1
+    fields="$(_pam_common_snapshot_fields "$dir")" || return 1
+    while IFS=$'\t' read -r base path present type mode owner link sha; do
+        case "$base" in \#*) continue ;; esac
+        live="$(_pam_probe_common_target "$path")" || {
+            _PAM_TXN_CLASS[$base]=conflict
+            rc=1
+            continue
+        }
+        snapshot="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$present" "$type" "$mode" "$owner" "$link" "$sha")"
+        p_sha="$(grep -F "$base"$'\t' "$dir/planned.sha" | cut -f2)"
+        planned="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$present" "$type" "$mode" "$owner" "$link" "$p_sha")"
+        o_sha="$(grep -F "$base"$'\t' "$dir/observed.sha" 2> /dev/null | tail -n 1 | cut -f2)"
+        observed="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$present" "$type" "$mode" "$owner" "$link" "${o_sha:--}")"
+        conv_row=""
+        if [ -f "$dir/converged.targets" ]; then
+            conv_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$dir/converged.targets")"
+        fi
+        converged=""
+        if [ -n "$conv_row" ]; then
+            IFS=$'\t' read -r _ conv_present conv_type conv_mode conv_owner conv_link conv_sha <<< "$conv_row"
+            converged="$(printf '%s\t%s\t%s\t%s\t%s\t%s' \
+                "$conv_present" "$conv_type" "$conv_mode" "$conv_owner" "$conv_link" "$conv_sha")"
+        fi
+        if [ "$live" = "$snapshot" ]; then
+            _PAM_TXN_CLASS[$base]=skip
+        elif [ "$live" = "$planned" ] || { [ -n "$o_sha" ] && [ "$live" = "$observed" ]; } \
+            || { [ -n "$converged" ] && [ "$live" = "$converged" ]; }; then
+            _PAM_TXN_CLASS[$base]=restore
+        elif [ "$allow_removals" -eq 1 ] \
+            && _pam_txn_post_tool_removal_only target "$base"; then
+            # The handler's own --package disabled a profile: removals only.
+            _PAM_TXN_CLASS[$base]=restore
+        else
+            _PAM_TXN_CLASS[$base]=conflict
+            log_error "PAM operation rollback conflict: $path matches neither the pre-operation snapshot nor a transaction-owned post-mutation value ($live)."
+            rc=1
+        fi
+    done <<< "$fields"
+
+    # Selection: pre-op value, post-convergence value, or anything else. A
+    # non-Debian txn recorded NO debconf state at all: there is no oracle, so
+    # an absent key/tool must never become a spurious conflict (finding #1).
+    if [ "$debconf_mode" = "none" ]; then
+        _PAM_TXN_CLASS[selection]=skip
+    else
+        sel_live="$(_pam_read_selection 2> /dev/null)" || sel_live="UNREADABLE"
+        seen_live="$(_pam_read_selection_seen 2> /dev/null)" || seen_live="-"
+        _PAM_SEL_SIDECAR="$dir/selection"
+        sel_snap="$(_pam_selection_from_sidecar 2> /dev/null)" || sel_snap="UNREADABLE"
+        seen_snap="$(_pam_selection_seen_from_sidecar 2> /dev/null)" || seen_snap="-"
+        if [ "$(grep -c '^# cros-enablement: selection-seen=' "$dir/selection" 2> /dev/null || true)" -eq 0 ]; then
+            seen_snap="-"
+        fi
+        if [ "$seen_snap" = "-" ]; then
+            # Legacy host without debconf-communicate: the txn has NO seen record,
+            # so only the raw value can be a drift oracle (never a false conflict
+            # caused by a flag the product could never have snapshotted).
+            seen_live="-"
+        fi
+        if [ "$sel_live" = "$sel_snap" ] && [ "$seen_live" = "$seen_snap" ]; then
+            _PAM_TXN_CLASS[selection]=skip
+        elif [ "$allow_removals" -eq 1 ] \
+            && _pam_txn_post_tool_removal_only selection; then
+            _PAM_TXN_CLASS[selection]=restore
+        elif [ -f "$dir/converged/selection" ]; then
+            sel_conv="$(sed '/^#/d' "$dir/converged/selection" | tail -n 1)"
+            seen_conv="$(sed -n 's/^# cros-enablement: selection-seen=\(true\|false\)$/\1/p' \
+                "$dir/converged/selection" | tail -n 1)"
+            [ -n "$seen_conv" ] || seen_conv="-"
+            if [ "$sel_live" = "$sel_conv" ] && [ "$seen_live" = "$seen_conv" ]; then
+                _PAM_TXN_CLASS[selection]=restore
+            else
+                _PAM_TXN_CLASS[selection]=conflict
+                log_error "PAM operation rollback conflict: the live debconf selection/seen flag matches neither the pre-op nor the post-convergence transaction state."
+                rc=1
+            fi
+        else
+            _PAM_TXN_CLASS[selection]=conflict
+            log_error "PAM operation rollback conflict: the live debconf selection changed outside this transaction."
+            rc=1
+        fi
+        _PAM_SEL_SIDECAR="$saved_sel"
+    fi
+
+    # Savedir: compare QUIETLY against the pre-op copy first, then the
+    # post-convergence copy our own tool produced. Anything else is external.
+    if _pam_txn_saved_matches_snapshot "$dir"; then
+        _PAM_TXN_CLASS[saved]=skip
+    elif [ -f "$dir/converged/saved.sha" ] \
+        && _pam_txn_saved_matches_snapshot "$dir/converged"; then
+        _PAM_TXN_CLASS[saved]=restore
+    elif [ "$allow_removals" -eq 1 ] \
+        && _pam_txn_post_tool_removal_only saved; then
+        _PAM_TXN_CLASS[saved]=restore
+    else
+        _PAM_TXN_CLASS[saved]=conflict
+        log_error "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set."
+        rc=1
+    fi
+    return "$rc"
+}
+
+# Quiet, independent comparison of the LIVE savedir against one transaction
+# copy. Used by classification only: an expected post-convergence difference is
+# not an ERROR and must not be logged as a conflict before the third state is
+# even considered.
+_pam_txn_saved_matches_snapshot() { # $1=txn dir (or txn/converged)
+    local d="$1" snap="" live="" rc=0
+    snap="$(_pam_tmp_file)" || return 1
+    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+    if ! sudo cat -- "$d/savedir.entries" > "$snap" 2> /dev/null; then
+        rm -f -- "$snap"
+        return 1
+    fi
+    live="$(_pam_enumerate_saved_entries "$_PAM_SAVED_DIR" 1)" || {
+        rm -f -- "$snap"
+        return 1
+    }
+    if ! cmp -s -- "$snap" "$live"; then rc=1; fi
+    rm -f -- "$snap" "$live"
+    [ "$rc" -eq 0 ] || return 1
+    _pam_txn_saved_matches_dir "$d"
+}
+
+# Compare live savedir with a recorded transaction-owned copy (used for the
+# post-convergence state, which is captured after our own tool call).
+_pam_txn_saved_matches_dir() { # $1=dir containing saved/, savedir.entries, saved.sha and saved.meta
+    local d="$1" f base sha list rc=0
+    local meta_present="-" meta_mode="-" meta_owner="-" row live_mode live_owner
+    [ -f "$d/saved.sha" ] || return 1
+    [ -f "$d/savedir.entries" ] || return 1
+    [ -f "$d/saved.meta" ] || return 1
+    while IFS=$'\t' read -r row; do
+        case "$row" in
+            \#\ cros-enablement:\ savedir-present=*) meta_present="${row#*=}" ;;
+            \#\ cros-enablement:\ savedir-mode=*) meta_mode="${row#*=}" ;;
+            \#\ cros-enablement:\ savedir-owner=*) meta_owner="${row#*=}" ;;
+        esac
+    done < "$d/saved.meta"
+    case "$meta_present" in
+        0 | 1) ;;
+        *) return 1 ;;
+    esac
+    # The savedir DIRECTORY is managed state too: an administrator chmod/chown
+    # must be a conflict, never silently reverted (re-review #20 finding #4).
+    if [ "$meta_present" = "0" ]; then
+        [ "$meta_mode" = "-" ] && [ "$meta_owner" = "-" ] || return 1
+        if _pam_fs_probe d "$_PAM_SAVED_DIR" && ! _pam_fs_probe l "$_PAM_SAVED_DIR"; then
+            rc=1
+        fi
+    else
+        case "$meta_mode" in
+            [0-7]*) ;;
+            *) return 1 ;;
+        esac
+        case "$meta_owner" in
+            *:*) ;;
+            *) return 1 ;;
+        esac
+        if ! _pam_fs_probe d "$_PAM_SAVED_DIR" || _pam_fs_probe l "$_PAM_SAVED_DIR"; then
+            rc=1
+        else
+            live_mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR")" || return 1
+            live_owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR")" || return 1
+            [ "$live_mode" = "$meta_mode" ] && [ "$live_owner" = "$meta_owner" ] || rc=1
+        fi
+    fi
+    # The converged copy may legitimately carry tool-owned metadata: it is
+    # compared against ITS OWN recorded values above, never against pre-op.
+    list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || {
+        [ "$meta_present" = "0" ] && return "$rc"
+        return 1
+    }
+    while IFS= read -r -d '' f; do
+        base="${f##*/}"
+        sha="$(grep -F "$base"$'\t' "$d/saved.sha" | cut -f2)"
+        [ -n "$sha" ] || {
+            rc=1
+            continue
+        }
+        [ "$(_pam_txn_sha "$f")" = "$sha" ] || rc=1
+        row="$(awk -F '\t' -v b="$base" '$1 == b { print $2 "\t" $3; exit }' "$d/saved.meta")"
+        IFS=$'\t' read -r meta_mode meta_owner <<< "$row"
+        case "$meta_mode" in
+            [0-7]*)
+                case "$meta_owner" in
+                    *:*)
+                        live_mode="$(sudo stat -c '%a' -- "$f")" || return 1
+                        live_owner="$(sudo stat -c '%u:%g' -- "$f")" || return 1
+                        [ "$live_mode" = "$meta_mode" ] && [ "$live_owner" = "$meta_owner" ] || rc=1
+                        ;;
+                    *) rc=1 ;;
+                esac
+                ;;
+            *) rc=1 ;;
+        esac
+    done < "$list"
+    rm -f -- "$list"
+    # The recorded entry set must cover exactly the live set (no extra files).
+    while IFS=$'\t' read -r base sha; do
+        [ -n "$base" ] || continue
+        [ -f "$_PAM_SAVED_DIR/$base" ] || rc=1
+    done < "$d/saved.sha"
+    return "$rc"
+}
+
+# rc 0 = the txn recorded NO saved bytes (absent:0 or empty:0); rc 1 = it
+# recorded a non-empty byte set; rc 2 = invalid/unreadable (fail closed).
+_pam_txn_saved_bytes_state() { # $1=txn dir
+    local dir="$1" fields line cls count sha
+    fields="$(_pam_common_snapshot_fields "$dir")" || return 2
+    line="$(printf '%s\n' "$fields" | sed -n 's/^# cros-enablement: savedir-entries=//p')"
+    [ -n "$line" ] || return 2
+    IFS=: read -r cls count sha <<< "$line"
+    case "$cls" in
+        absent)
+            [ "$count" = "0" ] && [ "$sha" = "-" ] || return 2
+            return 0
+            ;;
+        empty)
+            [ "$count" = "0" ] || return 2
+            return 0
+            ;;
+        nonempty)
+            [ "$count" -gt 0 ] || return 2
+            return 1
+            ;;
+        *) return 2 ;;
+    esac
+}
+
+# The no-saved-bytes counterpart of _pam_saved_snapshot_matches_live: the
+# pre-op entry set was absent/empty, so final verification must prove the LIVE
+# set is still empty instead of rejecting an empty snapshot (finding #3).
+_pam_txn_saved_empty_matches_live() {
+    local snap live rc=0
+    [ -f "$_PAM_TXN_DIR/savedir.entries" ] || return 1
+    snap="$(_pam_tmp_file)" || return 1
+    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+    if ! sudo cat -- "$_PAM_TXN_DIR/savedir.entries" > "$snap" 2> /dev/null; then
+        rm -f -- "$snap"
+        return 1
+    fi
+    live="$(_pam_enumerate_saved_entries "$_PAM_SAVED_DIR" 1)" || {
+        rm -f -- "$snap"
+        return 1
+    }
+    if ! cmp -s -- "$snap" "$live"; then
+        log_error "Final savedir entry-set verification failed: the transaction recorded no saved profiles but live has entries."
+        rc=1
+    fi
+    rm -f -- "$snap" "$live"
+    return "$rc"
+}
+
+# Final verification of EVERY saved profile's mode/owner. Classification
+# checks these earlier, but a mutation can still arrive after the last
+# classification (e.g. during the common-*/sudo restore). Byte comparison and
+# the savedir DIRECTORY metadata check cannot see it, so the handler must
+# re-read the transaction's per-file saved.meta here before releasing the txn.
+_pam_txn_verify_saved_file_metadata() {
+    local base mode owner live_mode live_owner rc=0
+    [ -f "$_PAM_TXN_DIR/saved.meta" ] || {
+        log_error "Final saved profile metadata verification failed: the transaction has no saved.meta."
+        return 1
+    }
+    while IFS=$'\t' read -r base mode owner; do
+        case "$base" in
+            '' | \#*) continue ;;
+        esac
+        case "$mode" in
+            [0-7]*) ;;
+            *)
+                log_error "Final saved profile metadata verification failed: invalid mode '$mode' for '$base'."
+                rc=1
+                continue
+                ;;
+        esac
+        case "$owner" in
+            *:*) ;;
+            *)
+                log_error "Final saved profile metadata verification failed: invalid owner '$owner' for '$base'."
+                rc=1
+                continue
+                ;;
+        esac
+        if ! _pam_fs_probe f "$_PAM_SAVED_DIR/$base"; then
+            log_error "Final saved profile metadata verification failed: '$base' is missing from $_PAM_SAVED_DIR."
+            rc=1
+            continue
+        fi
+        live_mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR/$base")" || {
+            rc=1
+            continue
+        }
+        live_owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR/$base")" || {
+            rc=1
+            continue
+        }
+        if [ "$live_mode" != "$mode" ] || [ "$live_owner" != "$owner" ]; then
+            log_error "Final saved profile metadata verification failed for '$base': expected mode=$mode owner=$owner, got mode=$live_mode owner=$live_owner."
+            rc=1
+        fi
+    done < <(grep -v '^#' "$_PAM_TXN_DIR/saved.meta")
+    return "$rc"
+}
+
+# Write the raw debconf value and (when recorded) the seen flag from the CURRENT
+# _PAM_SEL_SIDECAR (the txn copy while the handler runs). Called both before and
+# after --package: the tool legitimately rewrites the selection, so only a
+# post-tool reassertion can satisfy the final value+seen verification.
+_pam_txn_write_selection_from_record() {
+    local sel="" seen="" restore_seen=0
+    sel="$(_pam_selection_from_sidecar)" || return 1
+    if [ "$(grep -c '^# cros-enablement: selection-seen=' "$_PAM_SEL_SIDECAR" 2> /dev/null || true)" -gt 0 ]; then
+        seen="$(_pam_selection_seen_from_sidecar)" || return 1
+        restore_seen=1
+    fi
+    if command -v debconf-set-selections > /dev/null 2>&1; then
+        printf 'libpam-runtime libpam-runtime/profiles multiselect %s\n' "$sel" \
+            | sudo debconf-set-selections || return 1
+    else
+        log_warn "debconf-set-selections is unavailable during operation rollback; verifying the live selection instead."
+    fi
+    if [ "$restore_seen" -eq 1 ]; then
+        _pam_set_selection_seen "$seen" || return 1
+    fi
+    return 0
+}
+
+# THE single entry point for every post-mutation failure. It validates the
+# txn, refuses to overwrite external drift, restores in the proven order and
+# clears ONLY the txn on success. The first-wins uninstall snapshot is never
+# consumed, re-snapshotted or overwritten here.
+_pam_rollback_operation_txn() {
+    local reason="${1:-unspecified failure}" rc=0 verify_rc=0 sel="" seen="" restore_seen=0
+    local verify_seen=0
+    local saved_common="$_PAM_COMMON_SNAPSHOT_DIR" saved_saved="$_PAM_SAVED_SNAPSHOT_DIR"
+    local saved_sel="$_PAM_SEL_SIDECAR" saved_legacy="${_PAM_VERIFY_LEGACY:-0}"
+    local base class="" need_apply=0 current="" current_seen=""
+    local debconf_mode="" conflict_after_tool=0 saved_state_rc=0
+    if [ -z "$_PAM_TXN_DIR" ]; then
+        log_info "PAM operation rollback: no active transaction ($reason); nothing to undo."
+        return 0
+    fi
+    log_warn "PAM operation rollback ($reason): restoring this invocation's pre-mutation state; the uninstall snapshot is retained."
+    if ! _pam_txn_validate; then
+        log_error "CRITICAL: PAM operation transaction is invalid; no rollback writes were attempted and manual recovery is required."
+        return 1
+    fi
+    debconf_mode="$(_pam_txn_debconf_mode)" || {
+        log_error "CRITICAL: could not read the transaction's debconf mode; manual recovery is required."
+        return 1
+    }
+    _PAM_VERIFY_LEGACY=0
+    _PAM_COMMON_ENTRIES_LEGACY=0
+    if ! _pam_txn_classify; then
+        log_error "CRITICAL: PAM operation rollback conflict requiring manual recovery; live state and both snapshots were preserved (txn at $_PAM_TXN_DIR)."
+        return 1
+    fi
+    for base in "${_PAM_COMMON_BASES[@]}" sudo selection saved; do
+        log_info "PAM operation rollback class: $base=${_PAM_TXN_CLASS[$base]:-restore}"
+    done
+    # Redirect the proven snapshot helpers to the txn copies for the rest of
+    # this handler; restore every global before returning.
+    _PAM_COMMON_SNAPSHOT_DIR="$_PAM_TXN_DIR"
+    _PAM_SAVED_SNAPSHOT_DIR="$_PAM_TXN_DIR/saved"
+    if [ "$debconf_mode" = "full" ]; then
+        _PAM_SEL_SIDECAR="$_PAM_TXN_DIR/selection"
+    fi
+    _PAM_VERIFY_LEGACY=0
+    _PAM_COMMON_ENTRIES_LEGACY=0
+
+    # 1. debconf raw value and seen flag. Non-Debian transactions recorded no
+    # debconf state, so there is nothing to write or verify there.
+    if [ "$debconf_mode" = "full" ]; then
+        sel="$(_pam_selection_from_sidecar)" || rc=1
+        if [ "$(grep -c '^# cros-enablement: selection-seen=' "$_PAM_SEL_SIDECAR" 2> /dev/null || true)" -gt 0 ]; then
+            seen="$(_pam_selection_seen_from_sidecar)" || rc=1
+            restore_seen=1
+            verify_seen=1
+        fi
+        if [ "$rc" -eq 0 ]; then
+            _pam_txn_write_selection_from_record || rc=1
+        fi
+    fi
+
+    # 2. saved profile bytes and directory metadata, from the txn copies.
+    if [ "$rc" -eq 0 ] && [ "${_PAM_TXN_CLASS[saved]:-restore}" != skip ]; then
+        _pam_restore_saved_dir_snapshot || rc=1
+    fi
+
+    # 3. Let the external tool converge with the restored selection. A failed
+    # tool stays a warning as long as the final verification proves the state.
+    if [ "$rc" -eq 0 ]; then
+        _pam_converge_profiles || log_warn "PAM convergence tool failed during operation rollback; the final state is verified below."
+        # Re-review #20 finding #2: the initial classification is NOT valid
+        # after an external tool call. Re-classify BEFORE any further write:
+        # a value that appeared during the tool call is external drift and
+        # must never be force-restored. On conflict we leave live state and
+        # BOTH snapshots intact (the txn is kept for manual recovery).
+        if ! _pam_txn_classify 1; then
+            log_error "CRITICAL: PAM operation rollback conflict detected after the external tool call; no forced restore was attempted, live state and both snapshots were preserved (txn at $_PAM_TXN_DIR)."
+            conflict_after_tool=1
+            rc=1
+        fi
+        if [ "$rc" -eq 0 ]; then
+            # The tool re-derives the selection from the (still un-restored)
+            # common-* files and may rewrite saved profiles too. Reassert both
+            # transaction copies AFTER the tool so the final verification is
+            # an independent proof, not an assumption that --package was a no-op.
+            if [ "$debconf_mode" = "full" ]; then
+                _pam_txn_write_selection_from_record || rc=1
+            fi
+            # Always re-apply: even a "no-op" --package can canonicalise saved
+            # profile bytes, so a pre-tool skip is NOT a post-tool guarantee.
+            if [ "$rc" -eq 0 ]; then
+                _pam_restore_saved_dir_snapshot || rc=1
+            fi
+            if [ "$rc" -eq 0 ] && ! _pam_txn_classify; then
+                log_error "CRITICAL: PAM operation rollback conflict after re-applying the transaction-owned state; live state and both snapshots were preserved (txn at $_PAM_TXN_DIR)."
+                conflict_after_tool=1
+                rc=1
+            fi
+        fi
+    fi
+
+    # 4. Re-apply common-*/sudo bytes AFTER the tool. The helper is idempotent;
+    # skipped targets are already byte-identical to the pre-op snapshot, so a
+    # single pass re-establishes all six managed targets without discarding
+    # anything outside the classified transaction-owned values.
+    if [ "$rc" -eq 0 ]; then
+        for base in "${_PAM_COMMON_BASES[@]}" sudo; do
+            class="${_PAM_TXN_CLASS[$base]:-restore}"
+            [ "$class" = skip ] || need_apply=1
+        done
+        if [ "$need_apply" -eq 1 ]; then
+            _pam_restore_common_state_from_snapshot 1 || rc=1
+        fi
+    fi
+
+    # 5. Full verification: common-*/sudo bytes+metadata+entry set, EVERY saved
+    # file's sha256 AND mode/owner, and the debconf raw value+seen flag. An
+    # absent/empty saved byte set takes the no-saved-bytes path (finding #3);
+    # a recorded raw debconf value is compared BYTE-EXACT, not as a
+    # canonicalised set (finding #5).
+    if [ "$rc" -eq 0 ]; then
+        _pam_verify_common_targets_against_snapshot || verify_rc=$?
+        [ "$verify_rc" -eq 0 ] || rc=1
+        if _pam_txn_saved_bytes_state "$_PAM_TXN_DIR"; then
+            saved_state_rc=0
+        else
+            saved_state_rc=$?
+        fi
+        case "$saved_state_rc" in
+            0) _pam_txn_saved_empty_matches_live || rc=1 ;;
+            1) _pam_saved_snapshot_matches_live || rc=1 ;;
+            *)
+                log_error "Final savedir verification failed: the transaction's saved-byte state is invalid."
+                rc=1
+                ;;
+        esac
+        # Bytes and directory metadata alone cannot prove per-file mode/owner;
+        # re-read the txn's saved.meta AFTER every tool/restore call.
+        _pam_txn_verify_saved_file_metadata || rc=1
+        if [ "$debconf_mode" = "full" ]; then
+            current="$(_pam_read_selection 2> /dev/null)" || rc=1
+            if ! _pam_selection_equal_exact "$sel" "$current"; then
+                log_error "PAM raw debconf value verification failed: restored bytes differ from the transaction's pre-op raw value."
+                rc=1
+            fi
+            if [ "$restore_seen" -eq 1 ]; then
+                current_seen="$(_pam_read_selection_seen 2> /dev/null)" || current_seen="UNREADABLE"
+                [ "$current_seen" = "$seen" ] || rc=1
+            fi
+        fi
+    fi
+
+    _PAM_COMMON_SNAPSHOT_DIR="$saved_common"
+    _PAM_SAVED_SNAPSHOT_DIR="$saved_saved"
+    _PAM_SEL_SIDECAR="$saved_sel"
+    _PAM_VERIFY_LEGACY="$saved_legacy"
+    if [ "$rc" -ne 0 ]; then
+        if [ "$conflict_after_tool" -eq 1 ]; then
+            log_error "CRITICAL: PAM operation rollback aborted on external drift after the tool call; manual recovery is required."
+        else
+            log_error "CRITICAL: PAM operation rollback restore/verification failed; the uninstall snapshot is still intact but manual recovery is required."
+        fi
+        return 1
+    fi
+    # Only the per-invocation txn is consumed. Kept on conflict above.
+    _pam_txn_release
+    if [ "$debconf_mode" = "full" ]; then
+        if [ "$verify_seen" -eq 1 ]; then
+            log_success "PAM operation rollback complete ($reason): debconf value/seen, saved profiles and common-*/sudo were restored and byte-verified; uninstall snapshot kept."
+        else
+            log_success "PAM operation rollback complete ($reason): debconf value (seen verification unavailable for this snapshot), saved profiles and common-*/sudo were restored and byte-verified; uninstall snapshot kept."
+        fi
+    else
+        log_success "PAM operation rollback complete ($reason): saved profiles and common-*/sudo were restored and byte-verified (no debconf state in this transaction); uninstall snapshot kept."
+    fi
+    return 0
+}
+
+# Compatibility wrapper for callers outside the install body (uninstall /
+# external recovery). Installs MUST use _pam_rollback_operation_txn directly:
+# this wrapper never resets or consumes the first-wins uninstall snapshots and
+# delegates to the per-invocation txn when one is active.
 _pam_recover_failed_pam_transaction() {
     local verify_rc=0 scan_rc=0
+    if [ -n "$_PAM_TXN_DIR" ]; then
+        _pam_rollback_operation_txn "compatibility wrapper"
+        return $?
+    fi
     if ! _pam_fs_probe d "$_PAM_COMMON_SNAPSHOT_DIR" \
         || ! _pam_common_snapshot_readable "$_PAM_COMMON_SNAPSHOT_DIR"; then
-        log_error "CRITICAL: the PAM common/sudo snapshot is missing or incomplete; the failed transaction could not be recovered; manual recovery required."
+        log_error "CRITICAL: neither an operation transaction nor the common/sudo snapshot is available; manual recovery required."
         return 1
     fi
-    log_warn "PAM transaction failed after mutation; force-restoring common-*/sudo from the first-wins snapshot (snapshot is retained, not consumed)."
-    if ! _pam_restore_common_state_from_snapshot 1; then
-        log_error "CRITICAL: forced common/sudo restore from $_PAM_COMMON_SNAPSHOT_DIR failed; manual recovery required."
-        return 1
-    fi
+    log_warn "PAM compatibility recovery: no active operation transaction; verifying the retained first-wins common-*/sudo snapshot without overwriting it."
     _pam_verify_common_targets_against_snapshot || verify_rc=$?
     if [ "$verify_rc" -ne 0 ]; then
-        log_error "CRITICAL: post-recovery byte/metadata comparison against $_PAM_COMMON_SNAPSHOT_DIR failed (rc $verify_rc); manual recovery required."
+        log_error "CRITICAL: the retained common/sudo snapshot does not match live state (rc $verify_rc); manual recovery required."
         return 1
     fi
     _pam_common_fp_scan || scan_rc=$?
@@ -3164,7 +4607,7 @@ _pam_recover_failed_pam_transaction() {
         log_error "CRITICAL: post-recovery PAM rule scan failed (rc $scan_rc); manual recovery required."
         return 1
     fi
-    log_info "Failed PAM transaction recovered: common-*/sudo re-restored from the snapshot, byte-compared and re-scanned; snapshot kept for uninstall."
+    log_info "PAM compatibility recovery verified the retained first-wins state; snapshot kept for uninstall."
     return 0
 }
 
@@ -3407,7 +4850,7 @@ PY
 _pam_strip_fp_lines() {
     local file="$1" scope="$2" tag="$3" label="$4" noop_sed="${5:-0}"
     local records="" original="" expected="" actual="" live_snap="" live_records=""
-    local inode="" kind start count rc=0 is_link=0
+    local kind start count rc=0 is_link=0 strip_devino=""
     local model_work="" model_pre="" model_post="" planned_records="" canonical=""
     local -a sed_args=() sed_expr=()
     _PAM_STRIP_HAD_FP=0
@@ -3428,9 +4871,17 @@ _pam_strip_fp_lines() {
         rm -f -- "$records" "$original"
         return 1
     fi
-    inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-    [ -n "$inode" ] || {
-        log_error "Could not stat $label before stripping; refusing to continue."
+    # Keep the historical `stat -c %d:%i` probe after the snapshot: the T2
+    # fault-injection seam mutates the live file at exactly this point, and the
+    # byte-compare below must reject that drift. The txn's own dev:ino evidence
+    # uses os.stat so snapshotting itself NEVER triggers the seam.
+    strip_devino="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || {
+        log_error "Could not stat $label after snapshotting; refusing to continue."
+        rm -f -- "$records" "$original"
+        return 1
+    }
+    [ -n "$strip_devino" ] || {
+        log_error "Could not stat $label after snapshotting; refusing to continue."
         rm -f -- "$records" "$original"
         return 1
     }
@@ -3541,45 +4992,34 @@ _pam_strip_fp_lines() {
         return 1
     fi
     if ! sudo sed "${sed_args[@]}" "$file"; then
-        log_error "Could not strip fingerprint modules from $label; original backup stays tracked for rollback"
+        log_error "Could not strip fingerprint modules from $label; the operation rollback handler will restore this invocation's pre-mutation state."
         rm -rf -- "$model_work"
         rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
         return 1
     fi
-    # sed -i publishes a NEW inode; re-capture it so the O_NOFOLLOW restore
-    # stays bound to the file sed actually wrote.
-    inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-    [ -n "$inode" ] || {
-        log_error "Could not re-stat $label after stripping; refusing to continue."
-        rm -rf -- "$model_work"
-        rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
-        return 1
-    }
+    # Record the exact bytes WE wrote before any verification: a failed strip
+    # (e.g. an injected extra deletion) is transaction-owned, not an external
+    # edit, and must still be classified as "restore" by the handler.
+    _pam_txn_observe "$tag" "$file" || log_warn "Could not record the post-strip bytes of $label in the operation transaction."
     rc=0
     _pam_parse_file "$file" "$records" "$scope" "$tag" \
         "$([ "$scope" = sudo ] && printf '%s' "$_PAM_FP_SUDO_LINE")" || rc=$?
     if [ "$rc" -ne 0 ] || _pam_records_have_fp "$records"; then
-        log_error "Post-strip parse of $label is uncertain or still has an active fingerprint module; original bytes restored."
-        _pam_restore_bytes "$file" "$original" "$inode" \
-            || log_error "Could not restore the original bytes of $label; rollback backup is still tracked."
+        log_error "Post-strip parse of $label is uncertain or still has an active fingerprint module; the operation rollback handler restores this invocation's pre-mutation bytes."
         rm -rf -- "$model_work"
         rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
         return 1
     fi
     if ! _pam_model_manifest "$model_work" "$model_post" "$records|$tag" \
         || ! _pam_model_prove "$model_pre" "$model_post" "$label (live)"; then
-        log_error "Post-strip PAM stack model verification failed for $label; original bytes restored."
-        _pam_restore_bytes "$file" "$original" "$inode" \
-            || log_error "Could not restore the original bytes of $label; rollback backup is still tracked."
+        log_error "Post-strip PAM stack model verification failed for $label; the operation rollback handler restores this invocation's pre-mutation bytes."
         rm -rf -- "$model_work"
         rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
         return 1
     fi
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
     if ! sudo cat -- "$file" > "$actual" 2> /dev/null || ! cmp -s "$expected" "$actual"; then
-        log_error "Non-fingerprint PAM bytes changed while stripping $label; original bytes restored."
-        _pam_restore_bytes "$file" "$original" "$inode" \
-            || log_error "Could not restore the original bytes of $label; rollback backup is still tracked."
+        log_error "Non-fingerprint PAM bytes changed while stripping $label; the operation rollback handler restores this invocation's pre-mutation bytes."
         rm -rf -- "$model_work"
         rm -f -- "$records" "$original" "$expected" "$actual" "$live_snap" "$live_records"
         return 1
@@ -3665,7 +5105,7 @@ _pam_sudo_plan_and_verify() {
     local file="$_PAM_SUDO_PATH" canonical="$_PAM_FP_SUDO_LINE"
     local original="" stripped="" planned="" records="" live_records="" planned_records=""
     local work="" pre_manifest="" post_manifest="" live_manifest="" local_pre=""
-    local rc=0 inode="" count=0 has_fp=0 needs_mutation=1 kind start count_sed
+    local rc=0 count=0 has_fp=0 needs_mutation=1 kind start count_sed
     local preplanned=0
     local -a sed_args=() sed_expr=()
 
@@ -3746,13 +5186,6 @@ _pam_sudo_plan_and_verify() {
             rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
             return 1
         fi
-        inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-        if [ -z "$inode" ]; then
-            log_error "Could not stat $file before the sudo transformation; failing closed."
-            rm -rf -- "$work"
-            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-            return 1
-        fi
         _pam_parse_file "$original" "$records" sudo sudo "$canonical" || rc=$?
         if [ "$rc" -ne 0 ]; then
             log_error "Uncertain PAM rule syntax in $file (unreadable or uncertain); refusing to modify it."
@@ -3804,7 +5237,10 @@ _pam_sudo_plan_and_verify() {
                 return 1
             }
         else
-            if ! grep -qE "$anchor" "$original"; then
+            # The anchor is a sed BRE address (callers pass `[[:space:]]\+`),
+            # so the probe MUST use BRE too: grep -E would read `\+` as a
+            # literal '+' and reject every non-Debian system-auth stack.
+            if ! grep -q -- "$anchor" "$original"; then
                 log_error "Refusing to modify $file: the sudo '$label' anchor is missing (fail closed)."
                 rm -rf -- "$work"
                 rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
@@ -3836,6 +5272,20 @@ _pam_sudo_plan_and_verify() {
 
     # The preplanned path re-proves the SAME pre-mutation manifests; the local
     # path still builds them here.  No common-* file is consulted in either.
+    # The local path must also PARSE the planned bytes into records: the
+    # preplanned path copies its records from the Debian global proof, but a
+    # non-Debian caller has no such file and the model manifest would otherwise
+    # point at a nonexistent record (the old non-Debian fail-closed surprise).
+    if [ "$preplanned" -eq 0 ]; then
+        rc=0
+        _pam_parse_file "$planned" "$planned_records" sudo sudo "$canonical" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            log_error "Could not parse the planned sudo PAM file for the model proof."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
+    fi
     if [ "$preplanned" -eq 0 ] \
         && { ! _pam_model_manifest "$work" "$pre_manifest" "$records|sudo" \
             || ! _pam_model_manifest "$work" "$post_manifest" "$planned_records|sudo"; }; then
@@ -3854,16 +5304,6 @@ _pam_sudo_plan_and_verify() {
         rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
         return 1
     fi
-    if [ "$preplanned" -eq 1 ]; then
-        inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-        [ -n "$inode" ] || {
-            log_error "Could not stat $file before publishing the proven sudo plan; failing closed."
-            rm -rf -- "$work"
-            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
-            return 1
-        }
-    fi
-
     if ! _pam_verify_sudo_no_fp "$planned" || [ "$(grep -cFx -- "$canonical" "$planned")" != "1" ]; then
         log_error "The planned sudo PAM file does not verify."
         rm -rf -- "$work"
@@ -3880,9 +5320,17 @@ _pam_sudo_plan_and_verify() {
             rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
             return 1
         }
+        # A non-Debian caller plans locally; publish that proven plan into the
+        # txn BEFORE the first live sed (the Debian plan was staged at begin).
+        if [ "$preplanned" -eq 0 ] && ! _pam_txn_set_planned sudo "$planned"; then
+            log_error "Could not record the proven sudo plan in the operation transaction; refusing to modify $file."
+            rm -rf -- "$work"
+            rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
+            return 1
+        fi
         if [ "${#sed_args[@]}" -gt 1 ]; then
             if ! sudo sed "${sed_args[@]}" "$file"; then
-                log_error "Could not strip stale fingerprint rules from $file."
+                log_error "Could not strip stale fingerprint rules from $file; the operation rollback handler will restore this invocation's pre-mutation state."
                 rm -rf -- "$work"
                 rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
                 return 1
@@ -3895,24 +5343,26 @@ _pam_sudo_plan_and_verify() {
                 return 1
             }
         fi
+        # The two-sed path deliberately has an intermediate state (finding #5
+        # fixes it later): record OUR intermediate bytes so the rollback drift
+        # test can distinguish them from an external editor.
+        _pam_txn_observe sudo "$file" || log_warn "Could not record the post-strip sudo bytes in the operation transaction."
         if [ "$count" -ne 1 ] || [ "$has_fp" -ne 0 ]; then
             sudo sed -i "0,/$anchor/s//$canonical\n&/" "$file" || {
-                log_error "Could not insert the canonical sudo rule into $file."
-                _pam_restore_bytes "$file" "$original" "$inode" \
-                    || log_error "Could not restore $file after a failed sudo insert."
+                log_error "Could not insert the canonical sudo rule into $file; the operation rollback handler will restore this invocation's pre-mutation state."
+                _pam_txn_observe sudo "$file" || :
                 rm -rf -- "$work"
                 rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
                 return 1
             }
         fi
+        _pam_txn_observe sudo "$file" || log_warn "Could not record the final sudo bytes in the operation transaction."
     fi
     # Live bytes must be byte-identical to the proven plan (T2).
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
     if ! sudo cat -- "$file" > "$live_records" 2> /dev/null || ! cmp -s "$planned" "$live_records"; then
-        log_error "Live sudo PAM bytes differ from the proven plan for $file; restoring original bytes."
-        inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-        _pam_restore_bytes "$file" "$original" "$inode" \
-            || log_error "Could not restore $file after sudo verification failure."
+        log_error "Live sudo PAM bytes differ from the proven plan for $file; the operation rollback handler will restore this invocation's pre-mutation state."
+        _pam_txn_observe sudo "$file" || :
         rm -rf -- "$work"
         rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
         return 1
@@ -3937,10 +5387,8 @@ _pam_sudo_plan_and_verify() {
     if [ "$rc" -ne 0 ] \
         || ! _pam_model_prove "$local_pre" "$live_manifest" "$file (live sudo)" "$canonical" \
         || ! _pam_verify_sudo_no_fp "$file"; then
-        log_error "Post-mutation sudo PAM verification failed for $file; restoring original bytes."
-        inode="$(sudo stat -c '%d:%i' -- "$file" 2> /dev/null)" || inode=""
-        _pam_restore_bytes "$file" "$original" "$inode" \
-            || log_error "Could not restore $file after sudo verification failure."
+        log_error "Post-mutation sudo PAM verification failed for $file; the operation rollback handler will restore this invocation's pre-mutation state."
+        _pam_txn_observe sudo "$file" || :
         rm -rf -- "$work"
         rm -f -- "$original" "$stripped" "$planned" "$records" "$live_records"
         return 1
@@ -4039,7 +5487,15 @@ _configure_pam_fingerprint_body() {
                 _pam_graph_work_release
                 return 1
             }
+            # The per-invocation transaction is created AFTER the global proof
+            # and the immutable first-wins publication, but before ANY managed
+            # mutation (backup records, sed, tool call or sudo publish).
+            _pam_txn_begin || {
+                _pam_graph_work_release
+                return 1
+            }
             _pam_backup_common_files || {
+                _pam_txn_release
                 _pam_graph_work_release
                 return 1
             }
@@ -4048,6 +5504,7 @@ _configure_pam_fingerprint_body() {
                 # race) without ever using `--remove`, which deletes the
                 # debconf profile selection outright.
                 _pam_strip_fprintd_from_common_files || {
+                    _pam_rollback_operation_txn "common-* strip failure"
                     _pam_graph_work_release
                     return 1
                 }
@@ -4064,6 +5521,14 @@ _configure_pam_fingerprint_body() {
             # THIS call actually succeeded (re-review #17 finding #1).
             converge_rc=0
             _pam_converge_profiles || converge_rc=$?
+            # Record the transaction-owned post-convergence debconf/savedir
+            # state immediately, before sudo/T3 can fail. The rollback drift
+            # test then needs no guess about what the distro tool derives.
+            if ! _pam_txn_record_convergence; then
+                _pam_rollback_operation_txn "could not record PAM convergence state"
+                _pam_graph_work_release
+                return 1
+            fi
             if [ "$converge_rc" -eq 0 ]; then
                 log_info "PAM profile convergence verified (rc 0)."
             else
@@ -4078,10 +5543,11 @@ _configure_pam_fingerprint_body() {
             # any live sed. Anchor loss and provably unsafe stack changes now
             # fail closed instead of warning while claiming success.
             if ! _pam_sudo_plan_and_verify '^@include common-auth$' '@include common-auth'; then
-                # Phase C/#3: a failed sudo verify may have already mutated the
-                # live file. Force the snapshot back BEFORE returning failure;
-                # never consume it. The snapshot is the sole authority.
-                _pam_recover_failed_pam_transaction
+                # A failed sudo verify may already have mutated the live file
+                # (including the historical two-sed intermediate state). The
+                # per-invocation txn is the authority; the first-wins snapshot
+                # stays untouched for uninstall.
+                _pam_rollback_operation_txn "sudo plan/publish failure"
                 _pam_graph_work_release
                 return 1
             fi
@@ -4090,13 +5556,15 @@ _configure_pam_fingerprint_body() {
             # returned 0. On failure do NOT consume any snapshot half and make
             # the install return non-zero.
             if ! _pam_verify_installed_no_fprintd; then
-                # Phase C/#3: T3 failed AFTER convergence and after the direct
-                # strip, so the live common-*/sudo state may be partially
-                # mutated. Recover from the snapshot, then report the failure.
-                _pam_recover_failed_pam_transaction
+                # T3 failed AFTER convergence and after the direct strip, so
+                # common-*, debconf, saved profiles and sudo may all be
+                # mutated. One handler restores exactly this invocation's
+                # pre-mutation state and keeps the uninstall snapshot.
+                _pam_rollback_operation_txn "installed-state postcondition (T3) failure"
                 _pam_graph_work_release
                 return 1
             fi
+            _pam_txn_release
             _pam_graph_work_release
             ;;
         fedora)
@@ -4106,14 +5574,20 @@ _configure_pam_fingerprint_body() {
             # fprintd#214). Keep pam_fprintd OUT of system-auth and enable it
             # ONLY for sudo. /etc/pam.d/sudo is not managed by authselect, so
             # this survives `authselect apply-changes`.
+            _pam_txn_begin || return 1
             if command -v authselect > /dev/null 2>&1; then
                 log_info "Reverting any with-fingerprint profile to avoid the GDM unlock claim race..."
                 sudo authselect disable-feature with-fingerprint 2> /dev/null || true
                 sudo authselect apply-changes 2> /dev/null || true
             fi
-            _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return $?
+            if ! _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth'; then
+                _pam_rollback_operation_txn "sudo plan/publish failure"
+                return 1
+            fi
+            _pam_txn_release
             ;;
         suse)
+            _pam_txn_begin || return 1
             # Do NOT use `pam-config -a --fprintd` — it injects pam_fprintd into
             # common-auth/system-auth which gdm-password includes, causing the
             # GDM unlock claim race (GNOME/gdm#1071). Enable ONLY for sudo.
@@ -4121,14 +5595,23 @@ _configure_pam_fingerprint_body() {
                 log_info "Removing fprintd from common-auth/system-auth to avoid GDM claim race..."
                 sudo pam-config -d --fprintd 2> /dev/null || true
             fi
-            _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return $?
+            if ! _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth'; then
+                _pam_rollback_operation_txn "sudo plan/publish failure"
+                return 1
+            fi
+            _pam_txn_release
             ;;
         arch)
+            _pam_txn_begin || return 1
             # Do NOT add pam_fprintd to /etc/pam.d/system-auth: gdm-password
             # includes system-auth and would race the dedicated
             # gdm-fingerprint PAM worker for the single fprintd device Claim
             # on unlock (GNOME/gdm#1071). Enable fingerprint for sudo only.
-            _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return $?
+            if ! _pam_sudo_plan_and_verify '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth'; then
+                _pam_rollback_operation_txn "sudo plan/publish failure"
+                return 1
+            fi
+            _pam_txn_release
             ;;
         nixos)
             log_info "For NixOS, set 'services.fprintd.enable = true;' with the crfpmoc-enabled libfprint override and 'security.pam.services.sudo.fprintAuth = true;' (see docs/distros/nixos.md)."
