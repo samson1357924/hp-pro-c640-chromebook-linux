@@ -14827,11 +14827,18 @@ test_pam_90_sudo_canonical_stale_fp_fails_closed
 
 # PAM-91 (P3): END -> END is NOT a landing change. A stack whose numeric jump
 # already lands on END both before and after fp removal must still install rc 0
-# (P1 must not over-correct into rejecting a safe no-op).
+# (P1 must not over-correct into rejecting a safe no-op). R23-01 deliberately
+# refuses a COMPUTED END that crosses an unresolved include: the old fixture's
+# `@include common-account` (absent in this sandbox) made the proof unprovable.
+# Keep the END->END intent with a fully resolved sudo stack instead.
 test_pam_91_end_to_end_landing_accepted() {
     local s
     s="$(setup_pam_sandbox end-to-end-landing)"
     pam_write_initial_files "$s" none none
+    cat > "$s/pam/sudo" << 'EOF'
+# sudo PAM - no fingerprint line
+@include common-auth
+EOF
     cat > "$s/pam/common-auth" << 'EOF'
 auth [success=1 default=ignore] pam_unix.so nullok
 auth sufficient pam_fprintd.so
@@ -18016,6 +18023,242 @@ EOF
         "PAM-145: the global proof rejected the corrupted plan before mutation"
 }
 
+# --- re-review #23 finding #1 (R23-01): symlink alias identity + END jump -----
+# A managed root's jump is harmless in the root itself but becomes UNSAFE when
+# the same bytes are included from a caller with a prefix rule.  This fixture
+# makes that direction observable: common-auth alone is SAFE; alias-auth reads
+# the same bytes; a caller that @includes alias-auth changes its landing when
+# the fp rule is stripped. Used by PAM-146 and PAM-148/chain.
+_pam_alias_risky_stack() {
+    pam_write_full_stack "$1"
+    # success=2 lands on END in common-auth AND in sudo both before and after
+    # the fp strip (both stacks are SAFE), but a caller that includes the alias
+    # with two suffix rules lands on caller-deny before and caller-permit after.
+    # Only modelling the alias/caller makes that change visible.
+    cat > "$1/pam/common-auth" << 'EOF'
+auth [success=2 default=ignore] pam_unix.so nullok
+auth sufficient pam_fprintd.so
+auth required pam_permit.so tail
+EOF
+}
+
+# PAM-146: an alias of common-auth that is itself included by an upstream
+# service must put BOTH the alias and that caller in the affected set, and the
+# alias's planned records must reflect the root's fp removal. Mutation: skip
+# the alias identity map (or copy pre.rec -> post.rec for the alias) -> the
+# caller is unmodelled, install rc 0 and this case fails.
+test_pam_146_alias_to_managed_root_with_caller_fails_closed() {
+    local s before log
+    s="$(setup_pam_sandbox alias-root-caller)"
+    _pam_alias_risky_stack "$s"
+    ln -sfn common-auth "$s/pam/alias-auth"
+    cat > "$s/pam/gdm-password" << 'EOF'
+@include alias-auth
+auth required pam_deny.so caller-deny
+auth required pam_permit.so caller-permit
+EOF
+    [ -L "$s/pam/alias-auth" ] && ok || fail "PAM-146: fixture alias must be a symlink"
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-146: caller of an alias of a modified root fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-146: managed root bytes unchanged (zero mutation)"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-146: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-146: no sed mutation"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "PAM-146: no external tool call"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "per-management-group stack" "$log" \
+        "PAM-146: the batched proof covers the alias caller"
+}
+
+# PAM-147: an alias of a managed root with NO upstream caller is a success
+# control. It must remain a symlink, read the stripped root bytes and be named
+# in the frozen affected header (aliases are not blanket-refused). Mutation:
+# treating an alias as an unauthorised custom fp source -> install rc != 0.
+test_pam_147_alias_only_success_control() {
+    local s log raw
+    s="$(setup_pam_sandbox alias-only-control)"
+    pam_write_full_stack "$s"
+    ln -sfn common-auth "$s/pam/alias-auth"
+    pam_write_proof_capture_wrapper "$s"
+    CROS_ENABLEMENT_PAM_MODEL_HELPER="$s/proof-wrapper.py" \
+        PAM_PROOF_CAPTURE="$s/proof.calls" PAM_REAL_HELPER="$REPO_ROOT/lib/pam_stack_model.py" \
+        PAM_SIDECAR_CHECK="$s/manifest/pam-selection" PAM_SED_CHECK="$s/sed.log" \
+        PAM_BATCH_PRE="$s/batch.pre" PAM_BATCH_POST="$s/batch.post" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-147: alias-only host still installs"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$s/pam/common-auth")" \
+        "PAM-147: managed root's fp rule was still stripped"
+    [ -L "$s/pam/alias-auth" ] && ok || fail "PAM-147: alias stayed a symlink"
+    assert_eq "$(cat "$s/pam/common-auth")" "$(cat "$s/pam/alias-auth")" \
+        "PAM-147: alias reads the atomically replaced root bytes"
+    raw="$(cat "$s/batch.pre" 2> /dev/null || echo MISSING)"
+    assert_eq "1" "$(grep -F '# pam-model-affected' "$s/batch.pre" 2> /dev/null \
+        | grep -cF 'alias-auth' || true)" \
+        "PAM-147: the frozen affected header declares the alias"
+    # An alias relation must never be turned into a synthetic PAM include edge.
+    assert_eq "0" "$(grep -c $'I\t' "$s/batch.pre" 2> /dev/null || true)" \
+        "PAM-147: no include record was fabricated for the alias"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_not_contains "unauthorised custom included service" "$log" \
+        "PAM-147: an alias of a managed root is not an unauthorised service"
+}
+
+# PAM-148: symlink chains are one identity; loops, escapes and hard links are
+# fail-closed before any mutation. Mutation: resolve only one symlink hop
+# (chain subcase installs) or drop the dev:ino check (hard-link subcase
+# installs) -> this case fails.
+test_pam_148_alias_chain_and_unsafe_alias_cases() {
+    local s before log
+    # (1) two-hop chain: both aliases are identities of common-auth; a caller
+    # of either alias must join the affected set.
+    s="$(setup_pam_sandbox alias-chain)"
+    _pam_alias_risky_stack "$s"
+    ln -sfn common-auth "$s/pam/alias2"
+    ln -sfn alias2 "$s/pam/alias1"
+    cat > "$s/pam/gdm-password" << 'EOF'
+@include alias1
+auth required pam_deny.so caller-deny
+auth required pam_permit.so caller-permit
+EOF
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-148/chain: a caller of a two-hop alias fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-148/chain: root bytes unchanged"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-148/chain: no snapshot published"
+
+    # (2) symlink loop: readlink -m gets ELOOP, so the graph cannot be proven.
+    s="$(setup_pam_sandbox alias-loop)"
+    _pam_alias_risky_stack "$s"
+    ln -sfn alias-b "$s/pam/alias-a"
+    ln -sfn alias-a "$s/pam/alias-b"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-148/loop: a symlink cycle fails closed"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-148/loop: no snapshot published"
+
+    # (3) alias escaping the PAM directory cannot be given a root identity.
+    s="$(setup_pam_sandbox alias-escape)"
+    _pam_alias_risky_stack "$s"
+    printf 'auth required pam_permit.so outside\n' > "$s/outside"
+    ln -sfn "$s/outside" "$s/pam/alias-out"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-148/escape: an escaping alias fails closed"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-148/escape: no snapshot published"
+
+    # (4) a hard link to a managed root shares its inode, not its realpath.
+    s="$(setup_pam_sandbox alias-hardlink)"
+    _pam_alias_risky_stack "$s"
+    ln -- "$s/pam/common-auth" "$s/pam/hard-auth"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-148/hardlink: an inode alias of a managed root fails closed"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-148/hardlink: no snapshot published"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "hard link" "$log" \
+        "PAM-148/hardlink: the ambiguity is named explicitly"
+}
+
+# PAM-149: the model returned END before checking for an unresolved include
+# boundary, so `success=4` over an opaque include looked provable. Mutation:
+# restore the END early return before the boundary check -> install rc 0.
+test_pam_149_jump_to_end_over_unresolved_include_fails_closed() {
+    local s before log
+    s="$(setup_pam_sandbox jump-end-unresolved)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/common-auth" << 'EOF'
+auth [success=4 default=ignore] pam_unix.so src
+@include missing-fragment
+auth sufficient pam_fprintd.so
+auth required pam_permit.so tail1
+auth required pam_deny.so tail2
+EOF
+    before="$(file_hex "$s/pam/common-auth")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-149: numeric jump to computed END over unresolved include fails closed"
+    assert_eq "$before" "$(file_hex "$s/pam/common-auth")" \
+        "PAM-149: root bytes unchanged (zero mutation)"
+    assert_eq "0" "$(pam_record_count "$s")" "PAM-149: no snapshot published"
+    assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+        "PAM-149: no sed mutation"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "unresolved include boundary" "$log" \
+        "PAM-149: the refusal names the unprovable boundary"
+
+    # Control A: a substack is ONE opaque handler in the parent stack, so a
+    # jump over it has a stable landing and must remain installable.
+    s="$(setup_pam_sandbox jump-end-substack-control)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/common-auth" << 'EOF'
+auth [success=4 default=ignore] pam_unix.so src
+auth substack missing-fragment
+auth sufficient pam_fprintd.so
+auth required pam_permit.so tail1
+auth required pam_deny.so tail2
+EOF
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-149/substack: a jump over a single opaque substack still installs"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$s/pam/common-auth")" \
+        "PAM-149/substack: the fp rule was still stripped"
+
+    # Control B: a jump to END through fully expanded rules is still provable.
+    s="$(setup_pam_sandbox jump-end-legal-control)"
+    pam_write_full_stack "$s"
+    cat > "$s/pam/common-auth" << 'EOF'
+auth [success=3 default=ignore] pam_unix.so src
+auth sufficient pam_fprintd.so
+auth required pam_permit.so tail1
+auth required pam_deny.so tail2
+EOF
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-149/legal-END: a fully expanded jump to END still installs"
+    assert_eq "0" "$(grep -cF 'pam_fprintd.so' "$s/pam/common-auth")" \
+        "PAM-149/legal-END: the fp rule was still stripped"
+}
+
+# PAM-150: independent REAL libpam proof of the same END gap. The service has
+# only [src, @include] in the shortened model, but libpam expands the include
+# to three handlers: success=1 lands on the fake fp module (7) before and on
+# pam_permit (0) afterwards. Environment failure (rc 2) is a hard failure.
+test_pam_150_real_libpam_jump_end_unresolved_include() {
+    local s out rc=0
+    s="$(setup_pam_sandbox jump-end-libpam)"
+    out="$(
+        python3 "$_PAM_LIBPAM_ORACLE" compare \
+            --include opaque="$_PAM_LIBPAM_FIXTURES/pam_jump_end_include_before.conf" \
+            --include-after opaque="$_PAM_LIBPAM_FIXTURES/pam_jump_end_include_after.conf" \
+            "$_PAM_LIBPAM_FIXTURES/pam_jump_end.conf" \
+            "$_PAM_LIBPAM_FIXTURES/pam_jump_end.conf" 2>&1
+    )" || rc=$?
+    printf '%s\n' "$out" > "$s/libpam.out"
+    assert_eq "1" "$rc" \
+        "PAM-150: real libpam reports UNSAFE (rc 2 is a hard environment failure)"
+    assert_contains "before rc=7" "$out" "PAM-150: libpam's before decision is 7"
+    assert_contains "after  rc=0" "$out" "PAM-150: libpam's after decision is 0"
+    assert_contains "UNSAFE" "$out" "PAM-150: libpam classifies the END jump UNSAFE"
+    assert_not_contains "ENVIRONMENT FAILURE" "$out" \
+        "PAM-150: the oracle really ran against libpam"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -18048,6 +18291,11 @@ test_pam_142_commit_before_drift_zero_writes
 test_pam_143_four_distro_publish_recovery_is_consistent
 test_pam_144_publish_metadata_without_acl_tools
 test_pam_145_corrupt_plan_stage_fails_closed
+test_pam_146_alias_to_managed_root_with_caller_fails_closed
+test_pam_147_alias_only_success_control
+test_pam_148_alias_chain_and_unsafe_alias_cases
+test_pam_149_jump_to_end_over_unresolved_include_fails_closed
+test_pam_150_real_libpam_jump_end_unresolved_include
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

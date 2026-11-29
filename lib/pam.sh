@@ -1014,6 +1014,167 @@ _pam_graph_file_for_tag() {
     esac
 }
 
+# --- re-review #23 finding #1: symlink alias -> managed root identity --------
+# A symlink service entry whose normalized realpath IS a managed root is not an
+# independent service: an atomic replace of that root changes what the alias
+# reads.  The identity lives in a SEPARATE map ($work/aliases:
+# ``aliasTag<TAB>managedTag``); it is NEVER written to $work/edges and NEVER
+# expanded as a PAM include.  The alias keeps its own filetag and its own
+# records; only those records must be re-planned like the root's records.
+#
+# Fail closed on ANY ambiguity BEFORE the first mutation: duplicate realpaths
+# among managed roots, unresolved/ELOOP symlinks, escapes from the PAM dir,
+# hard links (same dev:ino as a root), aliases to sudo, byte differences and
+# parsed-record differences.  The alias file itself is never rewritten.
+
+# $1=work, $2=alias tag, $3=managed root tag
+_pam_graph_alias_matches_root() {
+    local work="$1" tag="$2" root="$3"
+    local path rootpath alias_rec="$work/alias.check.$2" root_rec="$work/alias.root.$2"
+    path="$_PAM_DIR/$tag"
+    rootpath="$(_pam_graph_file_for_tag "$root")"
+    sudo cmp -s -- "$path" "$rootpath" || {
+        log_error "PAM alias '$tag' bytes differ from managed root '$root'; refusing to plan it as an alias; failing closed."
+        return 1
+    }
+    # Parse the alias with the ROOT's filetag: identical bytes must then yield
+    # byte-identical records.  This is the fail-closed parsed-record check; the
+    # alias's own records (with its own filetag) stay in $work/parsed.$tag.
+    _pam_parse_file "$path" "$alias_rec" common "$root" || {
+        log_error "Could not parse PAM alias '$tag' under the managed root identity; failing closed."
+        return 1
+    }
+    _pam_parse_file "$rootpath" "$root_rec" common "$root" || {
+        log_error "Could not parse managed PAM root '$root' for alias validation; failing closed."
+        return 1
+    }
+    cmp -s -- "$alias_rec" "$root_rec" || {
+        log_error "PAM alias '$tag' parsed records differ from managed root '$root'; failing closed."
+        return 1
+    }
+    return 0
+}
+
+# $1=work; writes $work/aliases (alias<TAB>managedTag), sort -u
+_pam_graph_aliases() {
+    local work="$1" name kind path real rootpath rootreal roots_dir tag devino
+    local -A root_by_real=()
+    local -A root_devino=()
+    : > "$work/aliases" || return 1
+    roots_dir="$(cd -- "$_PAM_DIR" && pwd -P)" || {
+        log_error "Could not resolve the PAM directory while building the alias identity map; failing closed."
+        return 1
+    }
+    for tag in "${_PAM_COMMON_BASES[@]}" sudo; do
+        rootpath="$(_pam_graph_file_for_tag "$tag")"
+        [ -e "$rootpath" ] || [ -L "$rootpath" ] || continue
+        # A dangling root symlink has no active module and keeps its historical
+        # backup/restore policy (PAM-52/44): there is no identity to alias.
+        [ -e "$rootpath" ] || continue
+        real="$(readlink -m -- "$rootpath" 2> /dev/null)" || real=""
+        [ -n "$real" ] || {
+            log_error "Could not resolve managed PAM root '$tag'; failing closed."
+            return 1
+        }
+        if [ -n "${root_by_real["$real"]:-}" ]; then
+            log_error "Managed PAM roots '${root_by_real["$real"]}' and '$tag' resolve to the same path '$real'; alias identity is ambiguous; failing closed."
+            return 1
+        fi
+        root_by_real["$real"]="$tag"
+        devino="$(sudo stat -L -c '%d %i' -- "$rootpath" 2> /dev/null)" || {
+            log_error "Could not stat managed PAM root '$tag'; failing closed."
+            return 1
+        }
+        [ -n "$devino" ] || {
+            log_error "Empty dev:inode for managed PAM root '$tag'; failing closed."
+            return 1
+        }
+        root_devino["$tag"]="$devino"
+    done
+    # A regular file sharing an inode with a managed root cannot be represented
+    # by a realpath alias: an in-place write would reach both names.  Refuse it.
+    while IFS=$'\t' read -r name kind; do
+        [ -n "$name" ] && [ "$kind" = "f" ] || continue
+        path="$_PAM_DIR/$name"
+        devino="$(sudo stat -L -c '%d %i' -- "$path" 2> /dev/null)" || continue
+        [ -n "$devino" ] || continue
+        for tag in "${!root_devino[@]}"; do
+            [ "$name" = "$tag" ] && continue
+            if [ "$devino" = "${root_devino["$tag"]}" ]; then
+                log_error "PAM service '$name' is a hard link to managed root '$tag'; refusing to model its identity; failing closed."
+                return 1
+            fi
+        done
+    done < "$work/entries"
+    while IFS=$'\t' read -r name kind; do
+        [ -n "$name" ] && [ "$kind" = "l" ] || continue
+        _pam_graph_is_managed_tag "$name" && continue
+        path="$_PAM_DIR/$name"
+        [ -e "$path" ] || continue # dangling links are refused by _pam_graph_entry_ok
+        resolved="$(readlink -m -- "$path" 2> /dev/null)" || resolved=""
+        [ -n "$resolved" ] || {
+            log_error "Could not resolve PAM service symlink '$name' (loop or unreadable target); failing closed."
+            return 1
+        }
+        case "$resolved" in
+            "$roots_dir"/*) ;;
+            *)
+                log_error "PAM alias '$name' resolves outside the PAM directory; failing closed."
+                return 1
+                ;;
+        esac
+        tag="${root_by_real["$resolved"]:-}"
+        [ -n "$tag" ] || continue
+        if [ "$tag" = sudo ]; then
+            log_error "PAM alias '$name' resolves to the managed sudo target; refusing to alias the canonical insertion; failing closed."
+            return 1
+        fi
+        _pam_graph_alias_matches_root "$work" "$name" "$tag" || return 1
+        printf '%s\t%s\n' "$name" "$tag" >> "$work/aliases" || return 1
+    done < "$work/entries"
+    sort -u -o "$work/aliases" -- "$work/aliases" || return 1
+    return 0
+}
+
+# Re-derive the FROZEN alias identity against LIVE files during verification.
+# The preflight map is authoritative: a moved/broken/replaced alias must fail
+# closed instead of silently dropping out of the proven affected set.
+# $1=work, $2=frozen aliases file
+_pam_graph_verify_aliases() {
+    local work="$1" frozen="$2" tag root path rootpath real rootreal roots_dir
+    : > "$work/aliases" || return 1
+    [ -f "$frozen" ] || return 0
+    roots_dir="$(cd -- "$_PAM_DIR" && pwd -P)" || {
+        log_error "Could not resolve the PAM directory while verifying aliases; failing closed."
+        return 1
+    }
+    while IFS=$'\t' read -r tag root; do
+        [ -n "$tag" ] && [ -n "$root" ] || continue
+        path="$_PAM_DIR/$tag"
+        rootpath="$(_pam_graph_file_for_tag "$root")"
+        sudo test -L "$path" 2> /dev/null || {
+            log_error "Frozen PAM alias '$tag' is no longer a symlink; failing closed."
+            return 1
+        }
+        real="$(readlink -m -- "$path" 2> /dev/null)" || real=""
+        rootreal="$(readlink -m -- "$rootpath" 2> /dev/null)" || rootreal=""
+        [ -n "$real" ] && [ "$real" = "$rootreal" ] || {
+            log_error "Frozen PAM alias '$tag' no longer resolves to managed root '$root'; failing closed."
+            return 1
+        }
+        case "$real" in
+            "$roots_dir"/*) ;;
+            *)
+                log_error "Frozen PAM alias '$tag' escapes the PAM directory; failing closed."
+                return 1
+                ;;
+        esac
+        _pam_graph_alias_matches_root "$work" "$tag" "$root" || return 1
+        printf '%s\t%s\n' "$tag" "$root" >> "$work/aliases" || return 1
+    done < "$frozen"
+    return 0
+}
+
 # Parse ONE service entry into the graph. The tag is the directory entry name,
 # so a symlink alias gets its OWN records (and therefore its own affected-set
 # membership and fp verdict) instead of being treated as an opaque boundary.
@@ -1088,18 +1249,31 @@ _pam_graph_collect() { # $1=work
         [ "$added" -eq 0 ] && break
     done
     sort -u -o "$work/edges" -- "$work/edges" || return 1
+    # Fail-closed identity map BEFORE any mutation. Alias relations are kept
+    # separate from the include-edge file and never expanded as includes.
+    _pam_graph_aliases "$work" || return 1
     return 0
 }
 
-_pam_graph_roots() { # $1=work; roots = common-* plus the sudo target
-    local work="$1" base
+_pam_graph_roots() { # $1=work; roots = common-*, sudo and symlink aliases of them
+    local work="$1" base tag
     : > "$work/roots" || return 1
     for base in "${_PAM_COMMON_BASES[@]}"; do
         [ -e "$_PAM_DIR/$base" ] || [ -L "$_PAM_DIR/$base" ] || continue
         printf '%s\n' "$base" >> "$work/roots" || return 1
     done
-    [ -e "$_PAM_SUDO_PATH" ] || [ -L "$_PAM_SUDO_PATH" ] || return 0
-    printf 'sudo\n' >> "$work/roots" || return 1
+    if [ -e "$_PAM_SUDO_PATH" ] || [ -L "$_PAM_SUDO_PATH" ]; then
+        printf 'sudo\n' >> "$work/roots" || return 1
+    fi
+    # An alias IS the managed root's bytes under another name, so it is a root
+    # for the closure too: callers that include the alias must join the
+    # affected set (the existing reverse closure then still applies).
+    [ -f "$work/aliases" ] || return 0
+    while IFS=$'\t' read -r tag _root; do
+        [ -n "$tag" ] || continue
+        [ -e "$_PAM_DIR/$tag" ] || [ -L "$_PAM_DIR/$tag" ] || continue
+        printf '%s\n' "$tag" >> "$work/roots" || return 1
+    done < "$work/aliases"
     return 0
 }
 
@@ -1293,9 +1467,23 @@ _pam_graph_prepare() { # $1=work $2=anchor $3=canonical
             return 1
         }
     done
+    # R23-01: an alias reads the managed root's bytes, so the planned removal
+    # MUST be propagated to its records too.  _pam_model_plan keeps the alias's
+    # own filetag; the alias symlink itself is never written.
+    while IFS=$'\t' read -r tag _root; do
+        [ -n "$tag" ] || continue
+        [ -f "$work/pre.rec.$tag" ] || continue
+        [ -f "$work/post.rec.$tag" ] && continue
+        _pam_model_plan "$work/pre.rec.$tag" > "$work/post.rec.$tag" 2> "$work/plan.err" || {
+            log_error "Could not plan the fingerprint removal from PAM alias $tag: $(tr '\n' ' ' < "$work/plan.err")"
+            return 1
+        }
+    done < "$work/aliases"
     if [ -f "$work/pre.rec.sudo" ]; then
         _pam_graph_plan_sudo "$work" "$anchor" "$canonical" "$_PAM_SUDO_PATH" || return 1
     fi
+    # Ordinary reverse callers keep their OWN rules: only the alias's bytes
+    # follow the managed root, so only aliases get a re-planned post record.
     while IFS= read -r tag; do
         [ -f "$work/post.rec.$tag" ] || cp -- "$work/pre.rec.$tag" "$work/post.rec.$tag" || return 1
     done < "$work/affected"
@@ -1331,7 +1519,7 @@ _pam_graph_prepare() { # $1=work $2=anchor $3=canonical
         log_error "Could not prove fingerprint-module presence across the managed PAM closure: $(tr '\n' ' ' < "$work/fp.err")"
         return 1
     fi
-    _pam_fp_presence_decision "$work/fp.descriptors" || return 1
+    _pam_fp_presence_decision "$work/fp.descriptors" "$work/aliases" || return 1
 
     if ! _pam_model_descriptors "$work/pre.manifest" "$work/descriptors.raw" --nonfp; then
         log_error "Unsupported PAM stack topology in the affected service closure; refusing to modify PAM configuration."
@@ -1392,8 +1580,8 @@ _pam_model_scan_common() { # $1=work dir, $2=manifest, $3=descriptors output
 # absence.  An fp rule in a custom file that a managed root INCLUDES is not
 # ours to edit: refuse the whole claim instead of silently leaving it in place.
 # A reverse caller's own profile is deliberately outside this manifest.
-_pam_fp_presence_decision() { # $1=fp descriptors file
-    local descriptors="$1" p service rest base is_common
+_pam_fp_presence_decision() { # $1=fp descriptors file, $2=alias identity map
+    local descriptors="$1" aliases="${2:-}" p service rest base alias _root is_common
     _PAM_COMMON_FP_FOUND=0
     while IFS=$'\t' read -r p service rest; do
         [ "$p" = "P" ] || continue
@@ -1402,6 +1590,17 @@ _pam_fp_presence_decision() { # $1=fp descriptors file
         for base in "${_PAM_COMMON_BASES[@]}"; do
             [ "$service" = "$base" ] && is_common=1
         done
+        # An alias of a managed root IS that root's bytes under another name;
+        # its fp rule is ours to strip. It is not an unauthorised custom
+        # included service (PAM-121 aliases to UNMANAGED files still are).
+        if [ "$is_common" -eq 0 ] && [ -n "$aliases" ] && [ -f "$aliases" ]; then
+            while IFS=$'\t' read -r alias _root; do
+                [ "$service" = "$alias" ] && {
+                    is_common=1
+                    break
+                }
+            done < "$aliases"
+        fi
         if [ "$is_common" -eq 1 ]; then
             _PAM_COMMON_FP_FOUND=1
         else
@@ -1443,6 +1642,20 @@ _pam_common_fp_scan() { # $1=preflight|verify (default verify), $2=work for pref
             log_error "Could not read the affected-service manifest header: $(tr '\n' ' ' < "$fresh/affected.err")"
             rm -rf -- "$fresh"
             return 1
+        fi
+        # R23-01: reuse the FROZEN alias identities, but re-derive them against
+        # LIVE files. A changed alias must fail closed, never silently leave
+        # the affected set that the preflight manifest declared.
+        if [ -f "$_PAM_GRAPH_WORK/aliases" ]; then
+            if ! _pam_graph_verify_aliases "$fresh" "$_PAM_GRAPH_WORK/aliases"; then
+                rm -rf -- "$fresh"
+                return 1
+            fi
+        else
+            : > "$fresh/aliases" || {
+                rm -rf -- "$fresh"
+                return 1
+            }
         fi
     else
         _pam_graph_collect "$fresh" || {
@@ -1521,7 +1734,7 @@ _pam_common_fp_scan() { # $1=preflight|verify (default verify), $2=work for pref
         rm -rf -- "$fresh"
         return 1
     fi
-    if ! _pam_fp_presence_decision "$fresh/fp.descriptors"; then
+    if ! _pam_fp_presence_decision "$fresh/fp.descriptors" "$fresh/aliases"; then
         rm -rf -- "$fresh"
         return 1
     fi

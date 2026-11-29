@@ -609,8 +609,6 @@ def _number_handler_index(
     if n == 0:
         return "ignore"
     target = src_index + n + 1
-    if target >= len(handlers):
-        return "END"
     # An UNRESOLVED include is a frame whose handler count we do not know, so
     # a jump across it has an unprovable landing. A substack is different:
     # libpam counts the whole substack as ONE handler in the parent's group
@@ -619,9 +617,19 @@ def _number_handler_index(
     # proved separately because that child is itself a manifest service.
     # Only require the full landing proof where the child we could not model
     # can actually move the landing.
-    for handler in handlers[src_index + 1 : target + 1]:
+    #
+    # R23-01: this check MUST precede the END early return. A computed target
+    # past the shortened handler list is NOT proof of libpam's END: the real
+    # stack may contain arbitrarily many handlers inside an unresolved include
+    # that this model sees as one boundary. Only the ``include:`` prefix is
+    # refused; a fully expanded stack with no unresolved boundary still has a
+    # provable END, and a ``substack:`` boundary stays one opaque handler.
+    end = min(target, len(handlers) - 1)
+    for handler in handlers[src_index + 1 : end + 1]:
         if handler.rule.kind == "boundary" and handler.rule.path.startswith("include:"):
             raise Unsupported("numeric jump crosses an unresolved include boundary")
+    if target >= len(handlers):
+        return "END"
     return handlers[target].rule.instance_id
 
 
