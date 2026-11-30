@@ -129,10 +129,10 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 通過、0 失敗** | `fa9dc97` push 前本機；stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **514 通過、0 失敗** | `fa9dc97` push 前本機；stub |
-| `tests/rollback-test.sh` | **3126 通過、0 失敗** | root；`d2613d4` push 前本機，到 `fa9dc97` 未變 |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 通過、0 失敗** | `fa9dc97` push 前本機；stub |
+| `tests/rollback-test.sh` | **3138 通過、0 失敗** | root；`d2613d4` push 前本機，到 `fa9dc97` 未變 |
 
-**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**。rollback 3126/0 來自 root-only
+**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**。rollback 3138/0 來自 root-only
 transaction stage 在 byte-identical、可 traversal 的副本上的執行（在家目錄看到的三次失敗是
 環境因素——home 為 `0750`——在該副本上不存在）；真實 PAM helper + libpam oracle 的 CI job
 在 review 基準通過，ownership stage 也有真實 libpam self-test 通過。本輪最終 push SHA 的
@@ -530,7 +530,10 @@ restore **仍待執行**：真實 S3 是 merge blocker、不是 push blocker。
 獨立 re-review 的基準為 `81be5ff`，結論是 **REQUEST CHANGES，4 × P1 + 3 × P2**
 （R23-01 至 R23-06 為產品 findings，R23-07 為 CI finding）。其後六個 fix stage
 （`f261687`、`2f45740`、`f02ec30`、`e44b0ad`、`d2613d4`、`fa9dc97`）各自經過
-implementer → 兩位獨立 reviewer → fixer loop → commit。先前已結案項目維持結案，而
+implementer → 兩位獨立 reviewer → fixer loop → commit。最後的安全性提交 `7592c1a`
+再修補三項 final-review 缺口：converged-target 讀取失敗的 fail-closed 路徑（PAM-167），
+以及兩個被減弱的 hook mutation detector（publisher O_NOFOLLOW 的 9ab-publish、
+python3 precheck 的 P8）。先前已結案項目維持結案，而
 **CI 全綠本身不足以作為合併依據**：`6f6c9a2` 是 7/7，但四項 P1 blocker 仍成立，
 真實 HP c640 S3 驗收也仍待完成。本輪只有最終 push SHA 自己的 CI 是驗收依據。
 
@@ -553,7 +556,7 @@ implementer → 兩位獨立 reviewer → fixer loop → commit。先前已結�
   呼叫點在 FAIL 時於 mutation 前終止。test-only failpoint 使用前綴
   `C640_KBD_POINTER_READ_TEST_*`，非測試模式完全 inert；P0–P8 涵蓋 oversize、
   FIFO、directory、precheck→open swap、infinite-read counter 與 python3 失敗。
-  hook suite 450 → 514，daemon 維持 1027。
+  hook suite 450 → 520，daemon 維持 1027。
 * **R23-03 [P1] — `f02ec30`，原檔缺失時的 compare-and-create 還原。** 新增
   expected-absent version sentinel 與 `_pam_atomic_create_absent_proven_bytes`：
   在同目錄暫存 snapshot bytes、最後再讀一次 absence，然後用 **不加** `-f` 的
@@ -586,7 +589,7 @@ implementer → 兩位獨立 reviewer → fixer loop → commit。先前已結�
   root:0600 的 txn saved 副本）已關閉，live savedir 讀取也改走 sudo；保留供
   manual recovery 的 conflict txn 仍是私有的。PAM-164～PAM-166 涵蓋私有權限、
   non-root observer 與 non-root saved removal-only 重新分類；PAM-19／PAM-55 與
-  Stage 1–4 不變。rollback 3051 → 3116 → 3126（byte-identical 可 traversal 副本）。
+  Stage 1–4 不變。rollback 3051 → 3116 → 3138（byte-identical 可 traversal 副本）。
 * **R23-06 [P2] — `fa9dc97`，generation-bound cycle-begin fence。**
   `CYCLE_BEGIN_FILE` 改為 `<epoch> <owner_token>`（裸 epoch 仍屬 legacy）；
   freshness skew gate 只在 owner 為空或等於 handoff token 時套用，foreign owner
@@ -595,7 +598,7 @@ implementer → 兩位獨立 reviewer → fixer loop → commit。先前已結�
   會等待 frozen 的 user daemon。pre/post/fence/late/anchor gate 讓最後 barrier
   validation 之後的窗口變得確定；D24–D24e 涵蓋 pointer 與 legacy generation、
   same-owner／foreign-owner fence 與 kept=1 anchor，atomic publish helper 內少數
-  syscall 的殘餘窗口亦已揭露。daemon 1027 → 1084，hook 維持 514。
+  syscall 的殘餘窗口亦已揭露。daemon 1027 → 1084，hook 維持 520。
 * **R23-07 [P2／CI] — `6f6c9a2`，Markdown lint。** `docs/verification.md:152`
   的 MD013 失敗（長度 181 對上限 120）已靠拆行修正；lint gate 未降低，
   也沒有更動產品程式碼。`6f6c9a2` 的 CI 為 7/7，詳見下方出處。
@@ -603,7 +606,7 @@ implementer → 兩位獨立 reviewer → fixer loop → commit。先前已結�
 每個 stage 都經過 implementer → 兩位獨立 reviewer → fixer loop → commit。每項 finding
 都有可證偽的負面測試與 mutation（退回修復必須讓它們失敗）；沒有任何既有斷言只為
 CI 綠燈而被放寬。push 前本機總數為 daemon **1084 通過／0 失敗**、hook
-**514 通過／0 失敗**、rollback **3126 通過／0 失敗**，全部都是本文件同步 commit
+**520 通過／0 失敗**、rollback **3138 通過／0 失敗**，全部都是本文件同步 commit
 與 push 之前在各 stage HEAD 上的本機執行。
 
 **CI 出處（如實記載）：**基準 `81be5ff` 只有 **6／7 workflows 成功**。
@@ -621,8 +624,8 @@ OK、PAM-77 以 rc 1、bytes 不變、無 sidecar 拒絕自訂 stack、baseline 
 
 **本輪本機測試時間軸（非 CI）：**rollback 2905 → 2943（alias/END）→ 2971 與
 2983（absent-restore，中繼與最終）→ 3018 與 3051（ownership，中繼與最終）→
-3116 與 3126（root-only txn，中繼與最終，到 fence stage 未變）；daemon
-1027 → 1084（pointer 與 fence stages）；hook 450 → 514（pointer stage）。
+3116 與 3138（root-only txn，中繼與最終，到 fence stage 未變）；daemon
+1027 → 1084（pointer 與 fence stages）；hook 450 → 520（pointer stage）。
 真實 PAM helper CI job 在基準通過，ownership stage 也有真實 libpam self-test
 通過；本輪最終 push SHA 的 CI 數字尚未產生。
 
@@ -1019,7 +1022,7 @@ cat /sys/power/mem_sleep
   2026-11-29/30（第二十三次 re-review — 本次 fork：基準 `81be5ff` 回覆 REQUEST
   CHANGES，4 P1 + 3 P2；六個 fix commit `f261687`、`2f45740`、`f02ec30`、
   `e44b0ad`、`d2613d4`、`fa9dc97` 加上本文件同步 commit；push 前本機總數
-  daemon 1084/0、hook 514/0、rollback 3126/0 — rollback 數字來自 root-only
+  daemon 1084/0、hook 520/0、rollback 3138/0 — rollback 數字來自 root-only
   txn stage，另有基準的真實 PAM helper CI 通過 — 而 `81be5ff` 的 CI 為 6/7
   （MD013 job `141273082993`、`docs/verification.md:152`、181 > 120），`6f6c9a2`
   在拆行與 network-timeout job 重跑後為 7/7；**只有最終 push SHA 自己的 CI

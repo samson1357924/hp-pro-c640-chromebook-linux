@@ -138,11 +138,11 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 passed, 0 failed** | local at `fa9dc97`; stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **514 passed, 0 failed** | local at `fa9dc97`; stub |
-| `tests/rollback-test.sh` | **3126 passed, 0 failed** | root; local at `d2613d4`, unchanged through `fa9dc97` |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 passed, 0 failed** | local at `fa9dc97`; stub |
+| `tests/rollback-test.sh` | **3138 passed, 0 failed** | root; local at `d2613d4`, unchanged through `fa9dc97` |
 
 **Provenance:** the three numbers above are **local pre-push runs, not CI results**. The rollback
-3126/0 comes from the root-only transaction stage in a byte-identical traverseable copy (three
+3138/0 comes from the root-only transaction stage in a byte-identical traverseable copy (three
 failures seen in a home directory were environmental — home is `0750` — and absent in that copy);
 the real PAM helper + libpam oracle CI job passed at the review baseline, and a real libpam
 self-test passed at the ownership stage. No CI numbers exist yet for this round's final pushed
@@ -619,6 +619,9 @@ The independent re-review baseline was `81be5ff` and returned **REQUEST CHANGES 
 4 × P1 + 3 × P2** (R23-01 through R23-06 product findings plus the R23-07 CI finding).
 Six fix stages followed (`f261687`, `2f45740`, `f02ec30`, `e44b0ad`, `d2613d4`,
 `fa9dc97`), each through implementer → two independent reviewers → fixer loop → commit.
+A final hardening commit `7592c1a` then closed three final-review gaps: the converged-target
+read-failure fail-closed path (PAM-167) and two weakened hook mutation detectors
+(9ab-publish for publisher O_NOFOLLOW, and P8 for the python3 precheck).
 Earlier closed items stay closed, and **a green CI alone does not justify merge**:
 `6f6c9a2` was 7/7 yet four P1 blockers still stood, and real HP c640 S3 acceptance is
 outstanding. Only the final pushed SHA's own CI is acceptance evidence for this round.
@@ -643,7 +646,7 @@ outstanding. Only the final pushed SHA's own CI is acceptance evidence for this 
   three root pre/post call sites abort before mutation on FAIL. Test-only failpoints use
   the distinct `C640_KBD_POINTER_READ_TEST_*` prefix and are inert outside test mode;
   P0–P8 cover oversize, FIFO, directory, precheck→open swap, an infinite-read counter and
-  Python3 failure. Hook suite 450 → 514, daemon unchanged at 1027.
+  Python3 failure. Hook suite 450 → 520, daemon unchanged at 1027.
 * **R23-03 [P1] — `f02ec30`, compare-and-create restore for a missing original.** A new
   expected-absent version sentinel plus `_pam_atomic_create_absent_proven_bytes` stage the
   snapshot bytes in the same directory, re-read final absence, then publish with
@@ -681,7 +684,7 @@ outstanding. Only the final pushed SHA's own CI is acceptance evidence for this 
   read was converted to sudo as well; a retained conflict txn stays private. PAM-164–
   PAM-166 cover private permissions, a non-root observer and non-root saved removal-only
   reclassification; PAM-19/PAM-55 and Stages 1–4 are unchanged. Rollback
-  3051 → 3116 → 3126 in a byte-identical traverseable copy.
+  3051 → 3116 → 3138 in a byte-identical traverseable copy.
 * **R23-06 [P2] — `fa9dc97`, generation-bound cycle-begin fence.** `CYCLE_BEGIN_FILE` is
   `<epoch> <owner_token>` (a bare epoch remains legacy); the freshness skew gate applies
   only when the owner is empty or equals the handoff token, so a foreign owner is skipped.
@@ -691,7 +694,7 @@ outstanding. Only the final pushed SHA's own CI is acceptance evidence for this 
   the window after final barrier validation deterministic; D24–D24e cover pointer and
   legacy generations, same-owner and foreign-owner fences and a kept=1 anchor, with the
   few-syscall residual inside the atomic publish helper disclosed. Daemon 1027 → 1084,
-  hook 514 unchanged.
+  hook 520 unchanged.
 * **R23-07 [P2 / CI] — `6f6c9a2`, Markdown lint.** The MD013 failure at
   `docs/verification.md:152` (length 181 against 120) was fixed by wrapping the long CI
   provenance lines; the lint gate was not lowered and no product code changed. CI at
@@ -700,8 +703,8 @@ outstanding. Only the final pushed SHA's own CI is acceptance evidence for this 
 Every stage went through implementer → two independent reviewers → fixer loops → commit.
 Each finding has falsifiable negative tests and mutations (reverting the fix kills them);
 no existing assertion was relaxed to make CI green. The local pre-push totals are
-daemon **1084 passed / 0 failed**, hook **514 passed / 0 failed** and rollback
-**3126 passed / 0 failed** (all local runs on stage HEADs before this docs commit
+daemon **1084 passed / 0 failed**, hook **520 passed / 0 failed** and rollback
+**3138 passed / 0 failed** (all local runs on stage HEADs before this docs commit
 and push).
 
 **CI provenance (honest):** at baseline `81be5ff` only **6 of 7 workflows succeeded**. The
@@ -720,9 +723,9 @@ local stub/root pass is carried over.
 
 **Local test timeline for this round (not CI):** rollback 2905 → 2943 (alias/END) →
 2971 and 2983 (absent-restore, intermediate and final) → 3018 and 3051 (ownership,
-intermediate and final) → 3116 and 3126 (root-only txn, intermediate and final,
+intermediate and final) → 3116 and 3138 (root-only txn, intermediate and final,
 unchanged through the fence stage); daemon 1027 → 1084 (pointer and fence stages);
-hook 450 → 514 (pointer stage). The real PAM helper CI job passed at the baseline and a
+hook 450 → 520 (pointer stage). The real PAM helper CI job passed at the baseline and a
 real libpam self-test passed at the ownership stage; CI numbers for the final pushed SHA
 of this round are not yet available.
 
@@ -1179,7 +1182,7 @@ cat /sys/power/mem_sleep
   2026-11-29/30 (twenty-third re-review — this fork: baseline `81be5ff` returned
   REQUEST CHANGES with 4 P1 + 3 P2; six fix commits `f261687`, `2f45740`, `f02ec30`,
   `e44b0ad`, `d2613d4`, `fa9dc97` plus this documentation sync commit; local pre-push
-  totals daemon 1084/0, hook 514/0, rollback 3126/0 — the rollback total from the
+  totals daemon 1084/0, hook 520/0, rollback 3138/0 — the rollback total from the
   root-only txn stage, alongside the real PAM helper CI pass at the baseline — while
   CI at `81be5ff` was 6/7 (MD013 job `141273082993`, `docs/verification.md:152`,
   181 > 120) and `6f6c9a2` was 7/7 after the line wrap and network-timeout job
