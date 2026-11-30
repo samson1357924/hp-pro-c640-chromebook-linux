@@ -594,6 +594,23 @@ chmod +x "$STUB_DIR/gdbus" "$STUB_DIR/sudo" "$STUB_DIR/ectool" "$STUB_DIR/loginc
     "$STUB_DIR/mv" "$STUB_DIR/cp" "$STUB_DIR/stat" \
     "$STUB_DIR/python3" "$STUB_DIR/id"
 
+# A failing python3 STUB is not enough to exercise the hook's interpreter
+# precheck: `command -v python3` still finds the stub and the reader fails with
+# "reader error".  Build a PATH with every stub EXCEPT python3 plus the system
+# tools the hook uses, so `command -v python3` genuinely fails and the product
+# must emit its own "python3 unavailable" fail-closed WARN.
+NO_PY_BIN="$TMP_DIR/no-python-bin"
+mkdir -p "$NO_PY_BIN"
+for _stub in gdbus sudo ectool loginctl chmod chown mktemp mv cp stat id; do
+    ln -s "$STUB_DIR/$_stub" "$NO_PY_BIN/$_stub"
+done
+for _tool in cat mkdir rm awk grep sed date wc head env sh; do
+    _tool_src="$(command -v "$_tool" 2> /dev/null || true)"
+    if [ -n "$_tool_src" ]; then
+        ln -s "$_tool_src" "$NO_PY_BIN/$_tool"
+    fi
+done
+
 # 0. Fixture schema self-check: the stub itself must emit the REAL loginctl
 #    session schema (User=<numeric uid>, never UID=).  Without this guard a
 #    future edit could silently move the stub and the hook to the same wrong
@@ -637,6 +654,8 @@ HOOK_TEST_MODE=""
 # Wall-clock bound for EVERY hook invocation (seconds, 0 = no timeout).  The
 # liveness cases lower it to prove the root verifier cannot block resume.
 HOOK_TIMEOUT_S=0
+# Per-case PATH override: empty means "$STUB_DIR:$PATH"; P8 sets NO_PY_BIN.
+HOOK_PATH_OVERRIDE=""
 HOOK_OUTSIDE="$TMP_DIR/boundary-victim"
 STUB_GNOME_ACTIVE=false
 STUB_FDO_ACTIVE=false
@@ -723,12 +742,13 @@ reset_case() {
     HOOK_VERIFY_CLOEXEC_FILE=""
     HOOK_TEST_MODE=""
     HOOK_TIMEOUT_S=0
+    HOOK_PATH_OVERRIDE=""
     HOOK_OUTSIDE="$TMP_DIR/boundary-victim"
 }
 
 run_hook() {
     local -a env_args=(
-        "PATH=$STUB_DIR:$PATH"
+        "PATH=${HOOK_PATH_OVERRIDE:-$STUB_DIR:$PATH}"
         "STUB_GDBUS_LOG=$GDBUS_LOG"
         "STUB_ECTOOL_LOG=$ECTOOL_LOG"
         "STUB_SUDO_LOG=$SUDO_LOG"
@@ -836,6 +856,28 @@ _probe_session_uid() {
         . "$HOOK"
         _session_uid
     ) 2>> "$HOOK_ERR"
+}
+
+# Source the hook read-only and call ONLY its fd publisher, bypassing the
+# pointer reader entirely.  This is the only way to exercise the publisher's
+# own directory O_NOFOLLOW guard: in the full hook the bounded reader rejects
+# a symlinked handoff directory first.  stdout carries the OK record (asserted
+# via PUBLISH_OUT) and stderr carries the "cannot publish ..." WARN.  Passing
+# an empty uid makes _runtime_dir_ok check only existence, so the dirfd open
+# is the sole guard, exactly as with a C640_KBD_HANDOFF_DIR override.
+_publish_probe() {
+    local probe_dir="$1" probe_out="$2"
+    (
+        export PATH="$STUB_DIR:$PATH"
+        export C640_KBD_SLEEP_SOURCE_ONLY=1
+        export C640_KBD_SLEEP_SYSFS="$FAKE_SYSFS"
+        export C640_KBD_SLEEP_STATE_DIR="$STATE_DIR"
+        export C640_KBD_RUN_USER_ROOT="$RUN_USER_ROOT"
+        export STUB_PYTHON_FAIL=0
+        # shellcheck source=../systemd/c640-kbd-backlight-sleep.sh
+        . "$HOOK"
+        _publish_handoff "$probe_dir/publish-probe.suspend" "7 published" "" ""
+    ) > "$probe_out" 2>> "$HOOK_ERR"
 }
 
 if [ ! -f "$HOOK" ]; then
@@ -1613,9 +1655,10 @@ run_hook post suspend
 assert_absent "python3 missing: no resume handoff" "$RESUME_FILE"
 assert_log_matches "python3 missing: post also warns" "$HOOK_ERR" 'python3 unavailable'
 
-# 9ab. Explicit HANDOFF_DIR override deliberately skips uid/gid checks, so the
-# dirfd O_NOFOLLOW is the ONLY guard against a symlinked handoff directory.
-# Removing it makes the helper follow the link and publish into the target.
+# 9ab. Explicit HANDOFF_DIR override deliberately skips uid/gid checks.  In the
+# full hook the bounded pointer reader is the first guard against a symlinked
+# handoff directory; the publisher's own dirfd guard is covered by 9ab-publish
+# below.  Either guard must leave the symlink target untouched.
 reset_case
 _link_dir="$TMP_DIR/handoff-link"
 _target_dir="$TMP_DIR/real-handoff"
@@ -1628,13 +1671,42 @@ assert_absent "dir symlink: no handoff at override path" "$_link_dir/c640-kbd-ba
 assert_absent "dir symlink: no handoff in target dir" "$_target_dir/c640-kbd-backlight.suspend"
 assert_no_handoff_publish "dir symlink: no OK record"
 assert_snapshot_same "dir symlink: target dir unchanged" "$_target_dir" "$_target_before"
-# The bounded pointer reader now rejects the symlinked directory BEFORE the
-# publisher runs, so either fail-closed WARN is valid: the mutation assertions
-# above are the real contract (nothing published into the target).
-assert_log_matches "dir symlink: fail-closed WARN" "$HOOK_ERR" \
-    'generation pointer read failed \(fail-closed\)|cannot publish .*\.suspend'
+# The bounded pointer reader rejects the symlinked directory BEFORE the
+# publisher runs, so this WARN must be the reader's fd-open failure, not the
+# publisher's.  The publisher's own dirfd O_NOFOLLOW guard is exercised
+# separately below (case 9ab-publish), where the reader cannot pre-empt it.
+assert_log_matches "dir symlink: pointer reader fail-closed WARN" "$HOOK_ERR" \
+    'generation pointer read failed \(fail-closed\): .*\(IO-'
 assert_file "dir symlink: root state still saved" "$STATE_DIR/state" "7"
 rm -rf "$_link_dir" "$_target_dir"
+
+# 9ab-publish. Exercise the publisher's directory O_NOFOLLOW directly: the
+# pointer reader is bypassed by calling _publish_handoff through the probe
+# helper, so it cannot be the guard.  Removing O_NOFOLLOW at sleep.sh:640 makes
+# the helper open the symlinked directory, publish into the target and emit an
+# OK record, killing the assertions below.
+reset_case
+_pub_link="$TMP_DIR/publish-dir-link"
+_pub_target="$TMP_DIR/publish-dir-target"
+mkdir -p "$_pub_target"
+ln -s "$_pub_target" "$_pub_link"
+_pub_target_before="$(snapshot_dir "$_pub_target")"
+: > "$HOOK_ERR"
+if _publish_probe "$_pub_link" "$PUBLISH_OUT"; then
+    bad "publisher dir symlink: probe must fail closed"
+else
+    ok "publisher dir symlink: probe failed closed"
+fi
+assert_absent "publisher dir symlink: no handoff written to target" \
+    "$_pub_target/publish-probe.suspend"
+assert_no_handoff_publish "publisher dir symlink: no OK record"
+assert_snapshot_same "publisher dir symlink: target dir unchanged" \
+    "$_pub_target" "$_pub_target_before"
+# Only the publisher's pinned-dirfd open can emit this WARN for a symlinked
+# directory; the reader's "generation pointer read failed" cannot appear here.
+assert_log_matches "publisher dir symlink: WARN from publisher dirfd check" \
+    "$HOOK_ERR" 'cannot publish .*\.suspend: publish failed: .*(Not a directory|Too many levels of symbolic links)'
+rm -rf "$_pub_link" "$_pub_target"
 
 # 9ac. FAILPOINT `post-swap`: the published entry is replaced immediately
 # after rename.  The post-verify inode/owner/mode check must catch it and
@@ -2403,15 +2475,23 @@ assert_eq "P7b: cloexec check keeps two OK records" "2" \
     "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
 
 # P8. python3 unavailable is a FAIL, not a legacy downgrade.  Both pre and post
-# stop before mutating the handoff set, and no fixed-name file appears.
+# stop before mutating the handoff set, and no fixed-name file appears.  Use a
+# PATH with NO python3 at all: the failing stub alone is still discoverable by
+# `command -v` and would exercise only the reader's python failure, not the
+# explicit interpreter precheck whose removal must be detectable here.
 reset_case
 printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
 P8_BEFORE="$(snapshot_dir "$HANDOFF_DIR")"
 STUB_PYTHON_FAIL=1
+HOOK_PATH_OVERRIDE="$NO_PY_BIN"
 : > "$HOOK_ERR"
 run_hook pre suspend
 assert_log_matches "P8: pre reader fails closed without python3" "$HOOK_ERR" "$POINTER_FAIL_RE"
-assert_log_matches "P8: python3 reason recorded" "$HOOK_ERR" 'python3 unavailable'
+# The stub's own stderr also says "python3 unavailable", so a bare reason
+# match would pass even if the hook's precheck were removed.  Require BOTH the
+# pointer-read fail-closed marker and the reason on ONE product WARN line.
+assert_log_matches "P8: product WARN records python3 reason" "$HOOK_ERR" \
+    'generation pointer read failed \(fail-closed\): .*\(python3 unavailable\)'
 assert_eq "P8: handoff dir unchanged" "$P8_BEFORE" "$(snapshot_dir "$HANDOFF_DIR")"
 assert_no_handoff_publish "P8: pre emitted no publish record"
 assert_absent "P8: no root marker" "$CYCLE_FILE"
@@ -2421,9 +2501,12 @@ prime_cycle 7 "$C640_TEST_TOKEN" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
 printf '%s\n' "$C640_TEST_TOKEN" > "$HANDOFF_POINTER_FILE"
 P8_POST_BEFORE="$(snapshot_dir "$HANDOFF_DIR")"
 STUB_PYTHON_FAIL=1
+HOOK_PATH_OVERRIDE="$NO_PY_BIN"
 : > "$HOOK_ERR"
 run_hook post suspend
 assert_log_matches "P8: post reader fails closed without python3" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "P8: post product WARN records python3 reason" "$HOOK_ERR" \
+    'generation pointer read failed \(fail-closed\): .*\(python3 unavailable\)'
 assert_eq "P8: post handoff dir unchanged" "$P8_POST_BEFORE" "$(snapshot_dir "$HANDOFF_DIR")"
 assert_no_handoff_publish "P8: post emitted no publish record"
 

@@ -19240,6 +19240,113 @@ EOF
         "PAM-166: live saved profile bytes restored exactly"
 }
 
+# --- final review P2: unreadable converged.targets at restore time ----------
+# The restore helper reads the per-operation converged.targets record through
+# sudo. Once the marker exists, ONLY `sudo cat` of that record fails; every
+# other sudo call (including the classification reads before the marker) still
+# delegates to the stock sandbox stub. The fault log is an independent oracle
+# that the injected read failure really happened at restore time.
+pam_fail_converged_targets_read() { # $1=sb $2=marker $3=fault log $4=target $5=rm log
+    local s="$1"
+    cp -a "$s/stub/sudo" "$s/stub/sudo.orig"
+    cat > "$s/stub/sudo" << EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = rm ]; then
+    for _a in "\$@"; do
+        [ "\$_a" = "$4" ] && printf '%s\n' "\$*" >> "$5"
+    done
+fi
+if [ -f "$2" ]; then
+    _fault=0
+    for _a in "\$@"; do
+        case "\$_a" in
+            converged.targets | */converged.targets)
+                [ "\${1:-}" = cat ] && _fault=1
+                ;;
+        esac
+    done
+    if [ "\$_fault" -eq 1 ]; then
+        printf '%s\n' "\$*" >> "$3"
+        exit 1
+    fi
+fi
+exec "$s/stub/sudo.orig" "\$@"
+EOF
+    chmod +x "$s/stub/sudo"
+}
+
+# Restore-seam competitor: recreate the tool-deleted original with the shared
+# competitor hook, then arm the read fault. The marker is armed AFTER the
+# recreation so the injection itself cannot be faulted.
+pam_arm_converged_read_fault_after_competitor() { # $1=sb $2=hook $3=competitor hook $4=marker $5=log
+    cat > "$2" << EOF
+#!/usr/bin/env bash
+bash "$3" "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+printf 'restore competitor armed\n' >> "$5"
+: > "$4"
+exit 0
+EOF
+    chmod +x "$2"
+}
+
+# PAM-167: a tool deletes an originally existing common-auth during
+# convergence, so the txn's converged.targets records an ABSENT target. A
+# competitor recreates that file after classification, at the restore seam,
+# and makes converged.targets unreadable there. The unreadable record must NOT
+# be treated as "no converged row": falling through to the publish branch
+# would overwrite the competitor with the snapshot and consume the txn.
+test_pam_167_unreadable_converged_targets_fails_closed() {
+    local s halves competitor log pub_before sed_before
+    s="$(setup_pam_sandbox converged-targets-read-fail)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    # First install publishes the first-wins halves with a clean tool.
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-167: the clean first install succeeded"
+    halves="$(pam_all_halves_hex "$s")"
+    pub_before="$(wc -l < "$s/publish.log")"
+    sed_before="$(grep -cF -- "$s/pam/common-auth" "$s/sed.log" 2> /dev/null || true)"
+    # The wrapper runs the real convergence stub first, then deletes the
+    # originally existing common-auth: converged.targets says "absent".
+    pam_inject_t3_delete_tool "$s"
+    pam_write_absent_competitor_hook "$s" "$s/competitor-hook.sh" "$s/competitor-hook.log"
+    pam_fail_converged_targets_read "$s" "$s/converged-read.armed" "$s/read-fault.log" \
+        "$s/pam/common-auth" "$s/rm.log"
+    pam_arm_converged_read_fault_after_competitor "$s" "$s/restore-hook.sh" \
+        "$s/competitor-hook.sh" "$s/converged-read.armed" "$s/restore-hook.log"
+
+    CROS_ENABLEMENT_PAM_RESTORE_HOOK="$s/restore-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    competitor="competitor recreated $s/pam/common-auth"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-167: the unreadable converged record fails the install closed"
+    assert_eq "1" "$(wc -l < "$s/restore-hook.log" 2> /dev/null || echo 0)" \
+        "PAM-167: the classified-to-restore seam really fired"
+    assert_contains "converged.targets" "$(cat "$s/read-fault.log" 2> /dev/null || echo '')" \
+        "PAM-167: the converged.targets read fault really fired at restore"
+    assert_eq "$competitor" "$(cat "$s/pam/common-auth" 2> /dev/null || echo MISSING)" \
+        "PAM-167: the competitor's bytes survived (no stale-plan overwrite)"
+    assert_eq "$pub_before" "$(wc -l < "$s/publish.log" 2> /dev/null || echo MISSING)" \
+        "PAM-167: no restore publication was attempted on the read failure"
+    assert_eq "$sed_before" "$(grep -cF -- "$s/pam/common-auth" "$s/sed.log" 2> /dev/null || true)" \
+        "PAM-167: no live sed mutation of the competitor's file"
+    assert_eq "" "$(cat "$s/rm.log" 2> /dev/null || echo '')" \
+        "PAM-167: no sudo rm was aimed at the competitor's file"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-167: the txn is retained for manual recovery"
+    assert_eq "$halves" "$(pam_all_halves_hex "$s")" \
+        "PAM-167: the first-wins snapshots are untouched"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Could not read the transaction's converged target record for $s/pam/common-auth; failing closed." "$log" \
+        "PAM-167: the read failure is named explicitly for the target"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-167: no false success claim after the read failure"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -19293,6 +19400,7 @@ test_pam_163_corrupt_sed_added_line_not_owned
 test_pam_164_txn_private_on_conflict_and_sudo_reader
 test_pam_165_nonroot_installer_private_txn
 test_pam_166_nonroot_saved_removal_only_with_private_txn
+test_pam_167_unreadable_converged_targets_fails_closed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

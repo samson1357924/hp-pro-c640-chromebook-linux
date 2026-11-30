@@ -3278,7 +3278,10 @@ _pam_restore_common_state_from_snapshot() {
                     "$conv_tmp")"
             else
                 log_error "Could not read the transaction's converged target record for $path; failing closed."
+                # Do not fall through to the rm/publish branches with an empty
+                # conv_row: the drift guards must not be skipped on a read error.
                 rc=1
+                continue
             fi
             rm -f -- "$conv_tmp"
             if [ -n "$conv_row" ]; then
