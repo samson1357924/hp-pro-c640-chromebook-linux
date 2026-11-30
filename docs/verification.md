@@ -138,11 +138,11 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 passed, 0 failed** | local at `fa9dc97`; stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 passed, 0 failed** | local at `fa9dc97`; stub |
-| `tests/rollback-test.sh` | **3138 passed, 0 failed** | root; local at `d2613d4`, unchanged through `fa9dc97` |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 passed, 0 failed** | local at `7592c1a`; stub |
+| `tests/rollback-test.sh` | **3138 passed, 0 failed** | root; local at `7592c1a`, byte-identical traverseable copy |
 
 **Provenance:** the three numbers above are **local pre-push runs, not CI results**. The rollback
-3138/0 comes from the root-only transaction stage in a byte-identical traverseable copy (three
+3138/0 includes PAM-167 from the final hardening stage `7592c1a` and was run in a byte-identical traversable copy (three
 failures seen in a home directory were environmental — home is `0750` — and absent in that copy);
 the real PAM helper + libpam oracle CI job passed at the review baseline, and a real libpam
 self-test passed at the ownership stage. No CI numbers exist yet for this round's final pushed
@@ -723,9 +723,9 @@ local stub/root pass is carried over.
 
 **Local test timeline for this round (not CI):** rollback 2905 → 2943 (alias/END) →
 2971 and 2983 (absent-restore, intermediate and final) → 3018 and 3051 (ownership,
-intermediate and final) → 3116 and 3138 (root-only txn, intermediate and final,
-unchanged through the fence stage); daemon 1027 → 1084 (pointer and fence stages);
-hook 450 → 520 (pointer stage). The real PAM helper CI job passed at the baseline and a
+intermediate and final) → 3116 (root-only txn) → 3126 (fence stage) → 3138
+(final hardening stage with PAM-167); daemon 1027 → 1084 (pointer and fence stages);
+hook 450 → 514 (pointer stage) → 520 (final hardening stage). The real PAM helper CI job passed at the baseline and a
 real libpam self-test passed at the ownership stage; CI numbers for the final pushed SHA
 of this round are not yet available.
 

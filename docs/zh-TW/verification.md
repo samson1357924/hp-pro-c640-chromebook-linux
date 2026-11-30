@@ -129,11 +129,12 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 通過、0 失敗** | `fa9dc97` push 前本機；stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 通過、0 失敗** | `fa9dc97` push 前本機；stub |
-| `tests/rollback-test.sh` | **3138 通過、0 失敗** | root；`d2613d4` push 前本機，到 `fa9dc97` 未變 |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 通過、0 失敗** | `7592c1a` push 前本機；stub |
+| `tests/rollback-test.sh` | **3138 通過、0 失敗** | root；`7592c1a` push 前本機，byte-identical 可 traversal 副本 |
 
-**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**。rollback 3138/0 來自 root-only
-transaction stage 在 byte-identical、可 traversal 的副本上的執行（在家目錄看到的三次失敗是
+**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**。rollback 3138/0 含 final
+hardening stage `7592c1a` 的 PAM-167，在 byte-identical、可 traversal 的副本上執行
+（在家目錄看到的三次失敗是
 環境因素——home 為 `0750`——在該副本上不存在）；真實 PAM helper + libpam oracle 的 CI job
 在 review 基準通過，ownership stage 也有真實 libpam self-test 通過。本輪最終 push SHA 的
 CI 數字尚未產生：**只有最終 push 出去的 SHA 自己的 CI 是驗收依據**。下方 2026-11-27 的
@@ -624,8 +625,9 @@ OK、PAM-77 以 rc 1、bytes 不變、無 sidecar 拒絕自訂 stack、baseline 
 
 **本輪本機測試時間軸（非 CI）：**rollback 2905 → 2943（alias/END）→ 2971 與
 2983（absent-restore，中繼與最終）→ 3018 與 3051（ownership，中繼與最終）→
-3116 與 3138（root-only txn，中繼與最終，到 fence stage 未變）；daemon
-1027 → 1084（pointer 與 fence stages）；hook 450 → 520（pointer stage）。
+3116（root-only txn）→ 3126（fence stage）→ 3138（含 PAM-167 的 final
+hardening stage）；daemon 1027 → 1084（pointer 與 fence stages）；
+hook 450 → 514（pointer stage）→ 520（final hardening stage）。
 真實 PAM helper CI job 在基準通過，ownership stage 也有真實 libpam self-test
 通過；本輪最終 push SHA 的 CI 數字尚未產生。
 
