@@ -1900,7 +1900,7 @@ _adopt_suspend_handoff_locked() {
         log "suspend handoff adoption deferred: restore in progress (staged value pending)"
         return 2
     fi
-    local raw val val_raw committed existing tmp lu src age token tok_epoch begin_raw adopted resume_raw
+    local raw val val_raw committed existing tmp lu src age token tok_epoch begin_raw begin_owner adopted resume_raw
     # Strict per-cycle wire format: "<token> <value> published".  The legacy
     # bare-integer handoff is REJECTED: without a token there is nothing to
     # cross-check against a resume flag or an already-adopted cycle.
@@ -1998,22 +1998,35 @@ _adopt_suspend_handoff_locked() {
     # older than begin-skew belongs to a previous cycle.  `>=` (via -lt here)
     # tolerates pre running slightly before the login1 signal; a clock jump
     # only makes this gate more conservative (fail closed).
+    # Stage 6 (R23-06): the fence is "<epoch> <owner_token>" when a generation
+    # published it; a bare epoch is the legacy record.  A wall-clock epoch from
+    # a DIFFERENT generation must never make this token look stale -- that was
+    # the frozen-cleanup / late-fence race.  Only a legacy fence (no owner) or
+    # a fence owned by THIS token may apply the wall-clock skew rejection.
     if [ ! -f "$CYCLE_BEGIN_FILE" ]; then
         log_warn "cycle-begin file $CYCLE_BEGIN_FILE missing; suspend handoff not adopted"
         return "$RC_FAIL"
     fi
     begin_raw="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo "")"
     begin_raw="${begin_raw%$'\n'}"
-    # Same 1-10 digit bound as the token epoch: an oversized begin value wraps
-    # in 10#$begin_raw (2^64 -> 0), which would make every stale token pass the
-    # freshness check below.  Invalid/overflowing values fail closed.
-    if [[ ! "$begin_raw" =~ ^[0-9]{1,10}$ ]]; then
+    begin_owner=""
+    if [[ "$begin_raw" =~ ^([0-9]{1,10})[[:blank:]]([0-9]+-[0-9]+-[0-9a-f]{6,12})$ ]]; then
+        begin_owner="${BASH_REMATCH[2]}"
+        begin_raw="${BASH_REMATCH[1]}"
+    elif [[ ! "$begin_raw" =~ ^[0-9]{1,10}$ ]]; then
+        # Same 1-10 digit bound as the token epoch: an oversized begin value
+        # wraps in 10#$begin_raw (2^64 -> 0), which would make every stale
+        # token pass the freshness check.  Invalid values fail closed.
         log_warn "cycle-begin file $CYCLE_BEGIN_FILE invalid ('$begin_raw'); suspend handoff not adopted"
         return "$RC_FAIL"
     fi
-    if ((10#$tok_epoch < 10#$begin_raw - C640_KBD_CYCLE_BEGIN_SKEW)); then
-        log_warn "suspend handoff token epoch $tok_epoch is stale (cycle-begin $begin_raw, skew $C640_KBD_CYCLE_BEGIN_SKEW); daemon state left unchanged"
-        return "$RC_FAIL"
+    if [ -z "$begin_owner" ] || [ "$begin_owner" = "$token" ]; then
+        if ((10#$tok_epoch < 10#$begin_raw - C640_KBD_CYCLE_BEGIN_SKEW)); then
+            log_warn "suspend handoff token epoch $tok_epoch is stale (cycle-begin $begin_raw, skew $C640_KBD_CYCLE_BEGIN_SKEW); daemon state left unchanged"
+            return "$RC_FAIL"
+        fi
+    else
+        log "cycle-begin owner $begin_owner belongs to another generation; wall-clock skew gate skipped for token $token"
     fi
 
     # Replay barrier: once this token has been adopted, a later copy of the
@@ -2988,12 +3001,71 @@ _cleanup_barrier_still_valid() {
     return 0
 }
 
+# Publish the cycle fence.  With no generation owner this is the legacy bare
+# epoch record; with a token owner it is "<epoch> <owner_token>", binding the
+# wall clock to the generation that published it.  The relaxed freshness gate
+# (_adopt_suspend_handoff_locked) only skips skew for a FOREIGN owner, so an
+# old cleanup cannot make a new token look stale.
+_publish_cycle_begin() {
+    local epoch="$1" owner="${2:-}" record="$1"
+    if [ -n "$owner" ]; then
+        [[ "$owner" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]] || return 1
+        record="$epoch $owner"
+    fi
+    _atomic_publish_text "$record" "$CYCLE_BEGIN_FILE"
+}
+
+# A fence write is only allowed while the generation that decided it is still
+# the published one.  An EMPTY token means legacy mode (no pointer owner): no
+# generation can advance underneath us, but a pointer appearing in the window
+# still invalidates the bare-epoch fence.  The legacy caller must therefore
+# re-check immediately before publishing, after the wall-clock read.
+_generation_still_current() {
+    local token="$1"
+    _resolve_handoff_paths
+    if [ -z "$token" ]; then
+        [ "$HANDOFF_MODE" = "legacy" ] || return 1
+        return 0
+    fi
+    [ "$HANDOFF_MODE" = "pointer" ] || return 1
+    [ "$HANDOFF_TOKEN" = "$token" ] || return 1
+    return 0
+}
+
 # Deterministic interleaving gate.  Only active with BOTH C640_KBD_TEST_MODE=1
-# and an explicit gate file; production never waits here.  The gate is placed
-# between the barrier publication and the re-validation, so a test can publish
-# a complete new pair exactly in the window the finding describes.
+# and an explicit gate file; production never waits here.  Phases:
+#   pre   - after barrier publication, before the final re-validation (D18/20/21)
+#   post  - after the final re-validation and rm, before the generation guard
+#   fence - after the generation guard, before the late epoch is read (D24)
+#   late  - after the late epoch is read, before the legacy fence re-check (D24d)
+#   anchor- after the kept=1 guard, before the causal epoch is anchored (D24e)
+# Each phase has its own started/release pair, so a test can publish a complete
+# new pair in the exact window the finding describes.
 _cleanup_test_gate() {
-    local gate="${C640_KBD_CLEANUP_TEST_GATE:-}" started="${C640_KBD_CLEANUP_TEST_STARTED:-}" n=0
+    local phase="${1:-pre}" gate="" started="" n=0
+    case "$phase" in
+        pre)
+            gate="${C640_KBD_CLEANUP_TEST_GATE:-}"
+            started="${C640_KBD_CLEANUP_TEST_STARTED:-}"
+            ;;
+        post)
+            gate="${C640_KBD_CLEANUP_TEST_GATE_POST:-}"
+            started="${C640_KBD_CLEANUP_TEST_STARTED_POST:-}"
+            ;;
+        fence)
+            gate="${C640_KBD_CLEANUP_TEST_GATE_FENCE:-}"
+            started="${C640_KBD_CLEANUP_TEST_STARTED_FENCE:-}"
+            ;;
+        late)
+            gate="${C640_KBD_CLEANUP_TEST_GATE_LATE:-}"
+            started="${C640_KBD_CLEANUP_TEST_STARTED_LATE:-}"
+            ;;
+        anchor)
+            gate="${C640_KBD_CLEANUP_TEST_GATE_ANCHOR:-}"
+            started="${C640_KBD_CLEANUP_TEST_STARTED_ANCHOR:-}"
+            ;;
+        *) return 0 ;;
+    esac
     [ -n "$gate" ] || return 0
     if [ "${C640_KBD_TEST_MODE:-}" != 1 ]; then
         log_warn "cleanup test hooks ignored (C640_KBD_TEST_MODE is not 1)"
@@ -3015,7 +3087,7 @@ _cleanup_test_gate() {
 # ownership, so the residual cleanup leaves the pair for the next hook pre.
 _prepare_for_sleep_true_cleanup() {
     _resolve_handoff_paths
-    local tok_epoch="" begin_raw="" kept=0 now_epoch=""
+    local tok_epoch="" begin_raw="" kept=0 now_epoch="" fence_token=""
     if [ -f "$CYCLE_BEGIN_FILE" ]; then
         begin_raw="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo "")"
         begin_raw="${begin_raw%$'\n'}"
@@ -3037,9 +3109,22 @@ _prepare_for_sleep_true_cleanup() {
     fi
     if [ "$kept" -eq 1 ]; then
         # Keep BOTH files: the resume flag is the commit proof, so a delayed
-        # signal must never split a committed cycle.
-        if ! _atomic_publish_text "$tok_epoch" "$CYCLE_BEGIN_FILE"; then
-            log_warn "prepare-for-sleep: cannot anchor cycle-begin to token $tok_epoch; resume will fail closed"
+        # signal must never split a committed cycle.  This epoch is ALREADY
+        # causal (it IS the token epoch, not a wall clock), so it stays a bare
+        # record for compatibility; still re-check generation ownership so a
+        # pointer flip cannot let an old cycle re-anchor a newer one.
+        if ! _generation_still_current "$HANDOFF_TOKEN"; then
+            log_warn "prepare-for-sleep: generation advanced before cycle-begin anchor; existing fence kept"
+        else
+            # The commit proof is causal, but the publication is not atomic
+            # with the guard: a new pair may appear before this write.  A test
+            # gate makes that window deterministic (no production lock).
+            _cleanup_test_gate anchor
+            if ! _generation_still_current "$HANDOFF_TOKEN"; then
+                log_warn "prepare-for-sleep: generation advanced before cycle-begin anchor; existing fence kept"
+            elif ! _publish_cycle_begin "$tok_epoch"; then
+                log_warn "prepare-for-sleep: cannot anchor cycle-begin to token $tok_epoch; resume will fail closed"
+            fi
         fi
         if [ -f "$HANDOFF_SUSPEND_PATH" ] && [ -f "$HANDOFF_RESUME_PATH" ]; then
             log "keeping committed cycle handoff"
@@ -3053,11 +3138,12 @@ _prepare_for_sleep_true_cleanup() {
     if [ "$HANDOFF_MODE" != "pointer" ]; then
         # Still report an inert test knob here, but never wait for it in
         # legacy mode: there is no generation to own the cleanup.
-        _cleanup_test_gate
+        _cleanup_test_gate pre
         log "prepare-for-sleep: legacy handoff has no generation owner; handoffs left for next hook pre"
     else
         local old_token="$HANDOFF_TOKEN" old_suspend="$HANDOFF_SUSPEND_PATH"
         local old_resume="$HANDOFF_RESUME_PATH" cls s_hash r_hash a_hash nonce
+        fence_token="$old_token"
         _pair_validity_class || true
         cls="$_PAIR_CLASS"
         s_hash="$(_pair_file_hash "$old_suspend")"
@@ -3072,7 +3158,7 @@ _prepare_for_sleep_true_cleanup() {
         if ! _publish_cleanup_barrier "$old_token $s_hash $r_hash $cls $a_hash $nonce"; then
             return 0
         fi
-        _cleanup_test_gate
+        _cleanup_test_gate pre
         if ! _cleanup_barrier_still_valid "$old_token" "$old_suspend" "$old_resume" \
             "$s_hash" "$r_hash" "$cls" "$a_hash" "$nonce"; then
             log_warn "prepare-for-sleep: cleanup barrier invalidated; no handoff removed and no fence published"
@@ -3084,12 +3170,29 @@ _prepare_for_sleep_true_cleanup() {
             log_warn "prepare-for-sleep: stale handoff could not be cleared; this cycle will fail closed"
             return 0
         fi
+        # Post-validation gate: the barrier is settled and our unique files
+        # are gone, but no fence has been published yet.  A test may flip the
+        # pointer here; the generation guard below must then refuse the fence.
+        _cleanup_test_gate post
     fi
 
     # 3. Monotonic wall-clock fence: a rolled-back `date +%s` must never lower
     #    an existing begin and thereby admit an old cycle.  If `date` fails,
     #    the existing begin is the only trustworthy epoch; with no usable
     #    begin at all there is nothing safe to publish, so keep the old fence.
+    #    R23-06: never let a stale operation advance this global marker after
+    #    the generation that decided it has been replaced.  No blocking lock
+    #    is taken here: a frozen user daemon must not stall this hook path.
+    if ! _generation_still_current "$fence_token"; then
+        log_warn "prepare-for-sleep: generation advanced before cycle-begin fence; existing fence kept"
+        return 0
+    fi
+    # Publication gate: in pointer mode the fence is bound to the OLD owner,
+    # so a new token with a different owner skips the wall-clock skew gate.
+    # In legacy mode there is no owner, so a pointer appearing in this window
+    # must be caught by the second check below -- a bare late epoch would
+    # otherwise reject a complete new pair as stale (frozen-cleanup race).
+    _cleanup_test_gate fence
     now_epoch="$(date +%s 2> /dev/null || printf '%s' "${begin_raw:-0}")"
     if [[ ! "$now_epoch" =~ ^[0-9]{1,10}$ ]] || [ "$((10#$now_epoch))" -eq 0 ]; then
         log_warn "prepare-for-sleep: clock unavailable and no valid cycle-begin; existing fence kept"
@@ -3098,7 +3201,28 @@ _prepare_for_sleep_true_cleanup() {
     if [ -n "$begin_raw" ] && ((10#$now_epoch < 10#$begin_raw)); then
         now_epoch="$begin_raw"
     fi
-    if ! _atomic_publish_text "$now_epoch" "$CYCLE_BEGIN_FILE"; then
+    if [ -z "$fence_token" ]; then
+        # Legacy: the first guard only proved that no pointer existed BEFORE
+        # `date +%s` ran.  Re-resolve the generation now; a pointer may have
+        # appeared while the clock was read.  No lock is taken: a frozen user
+        # daemon must never stall this hook path.
+        _cleanup_test_gate late
+        # Any pointer entry -- even a half-published or malformed one -- means
+        # a generation is being published now; this legacy operation no longer
+        # owns the fence.
+        if [ -e "$HANDOFF_POINTER_FILE" ] || [ -L "$HANDOFF_POINTER_FILE" ] \
+            || ! _generation_still_current "$fence_token"; then
+            log_warn "prepare-for-sleep: generation advanced before legacy cycle-begin fence; existing fence kept"
+            return 0
+        fi
+    fi
+    # Residual window: the guard above ends at this call, while _atomic_publish_text
+    # still performs mktemp, write and mv. A pointer published inside that few-syscall
+    # window could still produce a bare late fence in legacy mode. Closing it would
+    # need an atomic check-and-write or a blocking lock, and a frozen user daemon must
+    # never be waited on here, so this is documented rather than claimed as closed.
+    # Pointer mode is unaffected because the fence carries the old generation owner.
+    if ! _publish_cycle_begin "$now_epoch" "$fence_token"; then
         log_warn "prepare-for-sleep: cannot publish cycle-begin; resume will fail closed"
     fi
 }

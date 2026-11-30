@@ -743,7 +743,11 @@ reset_case() {
     export STUB_DATE_FAIL=0
     # Stage 6 failpoints are test-mode only; reset so no case inherits a gate.
     export C640_KBD_TEST_MODE=0 C640_KBD_CLEANUP_TEST_GATE='' \
-        C640_KBD_CLEANUP_TEST_STARTED=''
+        C640_KBD_CLEANUP_TEST_STARTED='' \
+        C640_KBD_CLEANUP_TEST_GATE_POST='' C640_KBD_CLEANUP_TEST_STARTED_POST='' \
+        C640_KBD_CLEANUP_TEST_GATE_FENCE='' C640_KBD_CLEANUP_TEST_STARTED_FENCE='' \
+        C640_KBD_CLEANUP_TEST_GATE_LATE='' C640_KBD_CLEANUP_TEST_STARTED_LATE='' \
+        C640_KBD_CLEANUP_TEST_GATE_ANCHOR='' C640_KBD_CLEANUP_TEST_STARTED_ANCHOR=''
     export TMPDIR="$ORIG_TMPDIR"
     # Phase D: G3-27 leaves a DIRECTORY at the epoch path, so rm -rf (not just
     # rm -f) is required before seeding a valid numeric token.  Forgetting the
@@ -5142,6 +5146,8 @@ run_fn monitor_login1
 assert_absent "D9 (true): stale suspend handoff cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.suspend"
 assert_absent "D9 (true): stale resume flag cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.resume"
 _begin="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '')"
+# R23-06: a generation-owned fence is "<epoch> <owner>"; compare the epoch.
+_begin="${_begin%%[[:space:]]*}"
 if [[ "$_begin" =~ ^[0-9]+$ ]] && [ "$_begin" -gt 1763800000 ]; then
     ok "D9 (true): cycle-begin refreshed to the new sleep epoch"
 else
@@ -5359,6 +5365,8 @@ wait_for_absent "$HANDOFF_DIR/$C640_OLD_TOKEN.suspend" || bad "D13: stale suspen
 wait_for_absent "$HANDOFF_DIR/$C640_OLD_TOKEN.resume" || bad "D13: stale resume flag not cleared"
 ok "D13: provably stale handoffs cleared"
 _begin="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '')"
+# R23-06: a generation-owned fence is "<epoch> <owner>"; compare the epoch.
+_begin="${_begin%%[[:space:]]*}"
 if [[ "$_begin" =~ ^[0-9]+$ ]] && [ "$_begin" -gt 1763800000 ]; then
     ok "D13: cycle-begin refreshed to the new sleep epoch"
 else
@@ -5531,7 +5539,10 @@ arm_pointer "$C640_OLD_TOKEN"
 export STUB_DATE_FAIL=1
 run_fn _prepare_for_sleep_true_cleanup
 export STUB_DATE_FAIL=0
-assert_file "D17: existing cycle-begin kept on date failure" "$CYCLE_BEGIN_FILE" "1763800123"
+# R23-06: the fallback epoch is kept, now bound to the old generation owner.
+_fence="$(/bin/cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '')"
+assert_eq "D17: existing cycle-begin epoch kept on date failure" "1763800123" "${_fence%%[[:space:]]*}"
+assert_eq "D17: fallback fence bound to the old generation" "$C640_OLD_TOKEN" "${_fence#* }"
 assert_absent "D17: stale suspend handoff cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.suspend"
 assert_absent "D17: stale resume flag cleared" "$HANDOFF_DIR/$C640_OLD_TOKEN.resume"
 if grep -Fq -- "$CYCLE_BEGIN_FILE" "$GEN_FAULT_LOG"; then
@@ -5775,6 +5786,215 @@ run_fn _prepare_for_sleep_true_cleanup
 assert_absent "D23b: gated wait never started" "$TMP_DIR/d23b-started"
 assert_log_matches "D23b: test hook ignored warning" "$DAEMON_ERR" 'cleanup test hooks ignored \(C640_KBD_TEST_MODE is not 1\)'
 assert_present "D23b: legacy handoff still present" "$HANDOFF_SUSPEND_FILE"
+
+# --- Stage 6 (23rd re-review R23-06): generation-bound cycle fence ----------
+
+# Root publication of a COMPLETE new cycle: unique suspend (fixed pre epoch
+# 1763800200), a 4-column flag whose authoritative committed value is 6, and
+# the pointer flipped LAST.  Fixed-name mirrors are seeded so a regression to
+# fixed-path rm/fence becomes observable.
+publish_new_cycle_pair() {
+    printf '%s 7 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+    printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$(date +%s)" > "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+    printf '%s 7 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+    printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$(date +%s)" > "$HANDOFF_RESUME_FILE"
+    printf '%s\n' "$C640_NEW_TOKEN" > "$HANDOFF_POINTER_FILE"
+}
+
+seed_old_cycle_for_race() {
+    reset_case
+    write_state 5
+    printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+    printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+    write_resume_token "$C640_FOREIGN_TOKEN" suspend
+    arm_pointer "$C640_TEST_TOKEN"
+}
+
+# D24 phase 1. The new pair appears AFTER the final barrier validation and
+# AFTER rm, but BEFORE the generation guard.  The guard must refuse to write
+# the wall-clock fence; the new generation must survive and false adopts 6.
+# Mutation detectors: removing the guard or making it always true publishes a
+# wall-clock fence here (fence/log assertions fail).
+seed_old_cycle_for_race
+D24_STARTED="$TMP_DIR/d24-started"
+D24_RELEASE="$TMP_DIR/d24-release"
+rm -f "$D24_STARTED" "$D24_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED_POST="$D24_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE_POST="$D24_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D24_PID=$!
+if ! wait_for_file "$D24_STARTED"; then
+    bad "D24 (post-validation gate): cleanup gate was not reached"
+fi
+publish_new_cycle_pair
+: > "$D24_RELEASE"
+wait "$D24_PID" 2> /dev/null || true
+assert_file "D24 (guard): fence not advanced by the old generation" "$CYCLE_BEGIN_FILE" "1763800100"
+assert_log_matches "D24 (guard): generation advance logged" "$DAEMON_ERR" 'generation advanced before cycle-begin fence'
+assert_absent "D24 (guard): old unique suspend removed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_file "D24 (guard): new unique suspend intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 7 published"
+assert_present "D24 (guard): new unique flag intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+assert_file "D24 (guard): pointer names the new token" "$HANDOFF_POINTER_FILE" "$C640_NEW_TOKEN"
+assert_file "D24 (guard): fixed-name new pair intact" "$HANDOFF_SUSPEND_FILE" "$C640_NEW_TOKEN 7 published"
+run_false_signal
+assert_file "D24 (guard, false): committed value 6 restored" "$RAW_FILE" "6"
+assert_eq "D24 (guard, false): exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "D24 (guard, false): adopted-cycle records the new token" "$ADOPTED_CYCLE_FILE" "$C640_NEW_TOKEN"
+assert_absent "D24 (guard, false): new unique suspend consumed once" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+assert_log_matches "D24 (guard, false): committed field authoritative" "$DAEMON_ERR" 'using committed value 6'
+
+# D24 phase 2. The new pair appears AFTER the generation guard but BEFORE the
+# late thaw epoch is read and the fence publish.  The old cleanup writes
+# "<late epoch> <OLD token>"; because the fence owner differs from the new
+# token, the wall-clock skew gate must be skipped and false must adopt 6 even
+# though 1763800200 is far older than the late epoch minus skew=5.
+# Mutation detectors: ignoring the owner binding, or writing the wall-clock
+# epoch with the NEW owner, re-enables the skew gate and restores stale 5/42.
+seed_old_cycle_for_race
+D24_FENCE_STARTED="$TMP_DIR/d24-fence-started"
+D24_FENCE_RELEASE="$TMP_DIR/d24-fence-release"
+rm -f "$D24_FENCE_STARTED" "$D24_FENCE_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED_FENCE="$D24_FENCE_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE_FENCE="$D24_FENCE_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D24_FENCE_PID=$!
+if ! wait_for_file "$D24_FENCE_STARTED"; then
+    bad "D24 (fence gate): cleanup gate was not reached"
+fi
+publish_new_cycle_pair
+: > "$D24_FENCE_RELEASE"
+wait "$D24_FENCE_PID" 2> /dev/null || true
+D24_FENCE="$(/bin/cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo '')"
+D24_EPOCH="${D24_FENCE%%[[:space:]]*}"
+D24_OWNER="${D24_FENCE#* }"
+assert_eq "D24 (fence): owner is the OLD generation" "$C640_TEST_TOKEN" "$D24_OWNER"
+if [[ "$D24_EPOCH" =~ ^[0-9]+$ ]] && [ "$D24_EPOCH" -gt "$((1763800200 + C640_KBD_CYCLE_BEGIN_SKEW))" ]; then
+    ok "D24 (fence): late thaw epoch exceeds the skew window"
+else
+    bad "D24 (fence): late thaw epoch exceeds the skew window ('$D24_EPOCH')"
+fi
+assert_absent "D24 (fence): old unique suspend removed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_file "D24 (fence): new unique suspend intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 7 published"
+assert_present "D24 (fence): new unique flag intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+assert_file "D24 (fence): pointer names the new token" "$HANDOFF_POINTER_FILE" "$C640_NEW_TOKEN"
+assert_file "D24 (fence): fixed-name new pair intact" "$HANDOFF_SUSPEND_FILE" "$C640_NEW_TOKEN 7 published"
+run_false_signal
+assert_log_matches "D24 (fence, false): foreign-owner skew gate skipped" "$DAEMON_ERR" 'owner .* belongs to another generation'
+assert_file "D24 (fence, false): committed value 6 restored" "$RAW_FILE" "6"
+assert_eq "D24 (fence, false): exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "D24 (fence, false): adopted-cycle records the new token" "$ADOPTED_CYCLE_FILE" "$C640_NEW_TOKEN"
+assert_absent "D24 (fence, false): new unique suspend consumed once" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+assert_log_matches "D24 (fence, false): committed field authoritative" "$DAEMON_ERR" 'using committed value 6'
+
+# D24d (R23-06 P2). Legacy mode has NO generation owner: the first guard only
+# proves that no pointer existed yet.  This gate sits AFTER that guard and the
+# late wall-clock read, but BEFORE the legacy fence is published.  A complete
+# new pair published at the gate must suppress the bare late epoch entirely;
+# otherwise the new token is rejected by the legacy skew gate and false
+# restores the stale local value instead of the new committed 6.
+# Mutation detector: removing the post-clock legacy guard publishes the late
+# bare fence, so the fence/log assertions and the false restore all fail.
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+write_resume_token "$C640_FOREIGN_TOKEN" suspend
+D24D_STARTED="$TMP_DIR/d24d-started"
+D24D_RELEASE="$TMP_DIR/d24d-release"
+rm -f "$D24D_STARTED" "$D24D_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED_LATE="$D24D_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE_LATE="$D24D_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D24D_PID=$!
+if ! wait_for_file "$D24D_STARTED"; then
+    bad "D24d (late gate): legacy cleanup gate was not reached"
+fi
+publish_new_cycle_pair
+: > "$D24D_RELEASE"
+wait "$D24D_PID" 2> /dev/null || true
+assert_file "D24d (legacy): no bare late fence published" "$CYCLE_BEGIN_FILE" "1763800100"
+assert_log_matches "D24d (legacy): generation advance logged" "$DAEMON_ERR" 'generation advanced before legacy cycle-begin fence'
+assert_file "D24d (legacy): new unique suspend intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 7 published"
+assert_present "D24d (legacy): new unique flag intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+assert_file "D24d (legacy): pointer names the new token" "$HANDOFF_POINTER_FILE" "$C640_NEW_TOKEN"
+assert_file "D24d (legacy): fixed-name new pair intact" "$HANDOFF_SUSPEND_FILE" "$C640_NEW_TOKEN 7 published"
+run_false_signal
+assert_file "D24d (legacy, false): committed value 6 restored" "$RAW_FILE" "6"
+assert_eq "D24d (legacy, false): exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "D24d (legacy, false): adopted-cycle records the new token" "$ADOPTED_CYCLE_FILE" "$C640_NEW_TOKEN"
+assert_absent "D24d (legacy, false): new unique suspend consumed once" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+assert_log_matches "D24d (legacy, false): committed field authoritative" "$DAEMON_ERR" 'using committed value 6'
+
+# D24e (R23-06 P3). kept=1 path: the commit proof is causal, but the anchor
+# write is not atomic with its generation guard.  A complete new pair is
+# published AFTER that guard and BEFORE the fence write.  The post-gate guard
+# must refuse to negate the new generation; the anchor stays a bare epoch so
+# D19's same-token skew behaviour is unchanged (no owner binding here).
+# Mutation detector: disabling the post-gate guard writes the old token epoch
+# over the fence and suppresses the warning; both assertions fail.
+reset_case
+write_state 5
+printf '1763800100\n' > "$CYCLE_BEGIN_FILE"
+printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+write_handoff_resume_committed 9 "$C640_OLD_TOKEN" suspend
+D24E_STARTED="$TMP_DIR/d24e-started"
+D24E_RELEASE="$TMP_DIR/d24e-release"
+rm -f "$D24E_STARTED" "$D24E_RELEASE"
+export C640_KBD_TEST_MODE=1 C640_KBD_CLEANUP_TEST_STARTED_ANCHOR="$D24E_STARTED" \
+    C640_KBD_CLEANUP_TEST_GATE_ANCHOR="$D24E_RELEASE"
+_prepare_for_sleep_true_cleanup 2> "$DAEMON_ERR" &
+D24E_PID=$!
+if ! wait_for_file "$D24E_STARTED"; then
+    bad "D24e (anchor gate): kept=1 cleanup gate was not reached"
+fi
+publish_new_cycle_pair
+: > "$D24E_RELEASE"
+wait "$D24E_PID" 2> /dev/null || true
+assert_file "D24e (anchor): old token epoch not negating the new generation" "$CYCLE_BEGIN_FILE" "1763800100"
+assert_log_matches "D24e (anchor): generation advance logged" "$DAEMON_ERR" 'generation advanced before cycle-begin anchor'
+assert_file "D24e (anchor): new unique suspend intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend" "$C640_NEW_TOKEN 7 published"
+assert_present "D24e (anchor): new unique flag intact" "$HANDOFF_DIR/$C640_NEW_TOKEN.resume"
+assert_file "D24e (anchor): pointer names the new token" "$HANDOFF_POINTER_FILE" "$C640_NEW_TOKEN"
+run_false_signal
+assert_file "D24e (anchor, false): committed value 6 restored" "$RAW_FILE" "6"
+assert_eq "D24e (anchor, false): exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "D24e (anchor, false): adopted-cycle records the new token" "$ADOPTED_CYCLE_FILE" "$C640_NEW_TOKEN"
+assert_absent "D24e (anchor, false): new unique suspend consumed once" "$HANDOFF_DIR/$C640_NEW_TOKEN.suspend"
+
+# D24b. Legacy control: a BARE wall-clock epoch fence still applies the skew
+# rejection to the fixed-pre token.  Without the owner field there is no
+# generation to exempt, so the handoff must be rejected and never adopted.
+reset_case
+write_state 5
+printf '9\n' > "$RAW_FILE"
+D24B_NOW="$(date +%s)"
+printf '%s\n' "$D24B_NOW" > "$CYCLE_BEGIN_FILE"
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$D24B_NOW" > "$HANDOFF_RESUME_FILE"
+run_false_signal
+assert_file "D24b (legacy fence): brightness unchanged" "$RAW_FILE" "9"
+assert_eq "D24b (legacy fence): zero Properties.Set" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_present "D24b (legacy fence): handoff retained" "$HANDOFF_SUSPEND_FILE"
+assert_present "D24b (legacy fence): flag retained" "$HANDOFF_RESUME_FILE"
+assert_absent "D24b (legacy fence): no adopted-cycle written" "$ADOPTED_CYCLE_FILE"
+assert_log_matches "D24b (legacy fence): stale token rejected" "$DAEMON_ERR" 'is stale'
+
+# D24c. Same-owner control: a fence bound to the HANDOFF's own token must
+# still apply the wall-clock skew rejection.  Without this branch a stale
+# same-generation token could be adopted after a clock jump.
+reset_case
+write_state 5
+printf '9\n' > "$RAW_FILE"
+D24C_NOW="$(date +%s)"
+printf '%s %s\n' "$D24C_NOW" "$C640_NEW_TOKEN" > "$CYCLE_BEGIN_FILE"
+printf '%s 6 published\n' "$C640_NEW_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '%s %s suspend 6\n' "$C640_NEW_TOKEN" "$D24C_NOW" > "$HANDOFF_RESUME_FILE"
+run_false_signal
+assert_file "D24c (same-owner fence): brightness unchanged" "$RAW_FILE" "9"
+assert_eq "D24c (same-owner fence): zero Properties.Set" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_present "D24c (same-owner fence): handoff retained" "$HANDOFF_SUSPEND_FILE"
+assert_absent "D24c (same-owner fence): no adopted-cycle written" "$ADOPTED_CYCLE_FILE"
+assert_log_matches "D24c (same-owner fence): stale token rejected" "$DAEMON_ERR" 'is stale'
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
