@@ -2103,7 +2103,7 @@ _pam_saved_snapshot_is_empty() {
 # readable files and (for a complete snapshot) byte-identical copies all agree.
 _pam_saved_snapshot_readable() {
     local f rc=0 list count
-    [ -d "$_PAM_SAVED_SNAPSHOT_DIR" ] || return 1
+    _pam_fs_probe d "$_PAM_SAVED_SNAPSHOT_DIR" || return 1
     list="$(_pam_enumerate_saved_files "$_PAM_SAVED_SNAPSHOT_DIR")" || return 1
     count="$(_pam_count_enumerated_files "$list")"
     if [ "$count" -eq 0 ]; then
@@ -2122,7 +2122,7 @@ _pam_saved_snapshot_readable() {
 # derive a selection we never snapshotted.
 _pam_saved_snapshot_matches_live() {
     local f base rc=0 list live_list count
-    [ -d "$_PAM_SAVED_SNAPSHOT_DIR" ] || return 1
+    _pam_fs_probe d "$_PAM_SAVED_SNAPSHOT_DIR" || return 1
     list="$(_pam_enumerate_saved_files "$_PAM_SAVED_SNAPSHOT_DIR")" || return 1
     live_list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || {
         rm -f -- "$list"
@@ -2205,26 +2205,37 @@ _pam_sidecar_fields() {
     return "$awk_rc"
 }
 
+# $1=1 verifies a CALLER-OWNED buffer materialised from the private txn via
+# _pam_txn_read: the world-readable gate applies only to the PUBLISHED sidecar
+# (uninstall may be non-root), never to a root-only txn record (R23-05).
 _pam_verify_sidecar_content() {
-    local fields line magic_n="" seen_n="" saved_n="" data_n="" other="" bad=""
+    local caller_buffer="${1:-0}" fields line
+    local magic_n="" seen_n="" saved_n="" data_n="" other="" bad=""
     local value="" seen="" saved="" mode
     # Always reset classification state: a previous failed verification must
     # never leave a stale "legacy" flag behind (review P3).
     _PAM_VERIFY_LEGACY=0
-    [ -f "$_PAM_SEL_SIDECAR" ] || {
-        log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is missing."
-        return 1
-    }
-    # The uninstaller may be a non-root caller with passwordless sudo: a
-    # root-only 0600 sidecar could never be read back by that caller.
-    [ -r "$_PAM_SEL_SIDECAR" ] && cat -- "$_PAM_SEL_SIDECAR" > /dev/null 2>&1 || {
-        log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is not readable by this caller."
-        return 1
-    }
-    mode="$(stat -c '%a' -- "$_PAM_SEL_SIDECAR" 2> /dev/null || echo 000)"
-    if ! (((8#$mode & 044) != 0)) 2> /dev/null; then
-        log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is not world-readable (mode $mode)."
-        return 1
+    if [ "$caller_buffer" -eq 1 ]; then
+        _pam_fs_probe f "$_PAM_SEL_SIDECAR" || {
+            log_error "PAM transaction selection buffer $_PAM_SEL_SIDECAR is missing."
+            return 1
+        }
+    else
+        [ -f "$_PAM_SEL_SIDECAR" ] || {
+            log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is missing."
+            return 1
+        }
+        # The uninstaller may be a non-root caller with passwordless sudo: a
+        # root-only 0600 sidecar could never be read back by that caller.
+        [ -r "$_PAM_SEL_SIDECAR" ] && cat -- "$_PAM_SEL_SIDECAR" > /dev/null 2>&1 || {
+            log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is not readable by this caller."
+            return 1
+        }
+        mode="$(stat -c '%a' -- "$_PAM_SEL_SIDECAR" 2> /dev/null || echo 000)"
+        if ! (((8#$mode & 044) != 0)) 2> /dev/null; then
+            log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is not world-readable (mode $mode)."
+            return 1
+        fi
     fi
     fields="$(_pam_sidecar_fields)" || {
         log_error "Could not read PAM selection sidecar $_PAM_SEL_SIDECAR back through sudo."
@@ -2299,7 +2310,7 @@ _pam_common_snapshot_fields() {
     _pam_fs_probe d "$dir" || return 1
     tmp="$(_pam_tmp_file)" || return 1
     # shellcheck disable=SC2024 # caller-owned buffer: sudo tee would make the read-back file root-owned
-    if ! sudo cat -- "$dir/state" > "$tmp" 2> /dev/null; then
+    if ! _pam_snapshot_read "$dir/state" > "$tmp" 2> /dev/null; then
         rm -f -- "$tmp"
         return 1
     fi
@@ -3001,16 +3012,24 @@ _pam_restore_savedir_metadata() {
 }
 
 _pam_restore_saved_dir_snapshot() {
-    local f base rc=0 list meta="" row row_mode row_owner
-    [ -d "$_PAM_SAVED_SNAPSHOT_DIR" ] || return 0
+    local f base rc=0 list meta="" meta_path="$_PAM_SAVED_SNAPSHOT_DIR/saved.meta"
+    local row row_mode row_owner
+    _pam_fs_probe d "$_PAM_SAVED_SNAPSHOT_DIR" || return 0
     # An operation txn records each saved file's ORIGINAL mode/owner alongside
-    # its bytes (the copies themselves are chmod 0644 for read-back). Restore
+    # its bytes (the copies are root:0600 and read via _pam_txn_read). Restore
     # them too, so a later classification never mistakes our own metadata
-    # change for an administrator's edit. Legacy .saved has no meta: skip.
-    if _pam_fs_probe f "$_PAM_SAVED_SNAPSHOT_DIR/saved.meta"; then
+    # change for an administrator's edit. In a txn the meta record lives at
+    # the txn ROOT, not beside the bytes in txn/saved (published .saved keeps
+    # the historical layout). R23-05 made this mandatory: a 0600 copy copied
+    # back without its original mode would look like administrator drift.
+    if [ -n "$_PAM_TXN_DIR" ] && [ "$_PAM_SAVED_SNAPSHOT_DIR" = "$_PAM_TXN_DIR/saved" ] \
+        && _pam_fs_probe f "$_PAM_TXN_DIR/saved.meta"; then
+        meta_path="$_PAM_TXN_DIR/saved.meta"
+    fi
+    if _pam_fs_probe f "$meta_path"; then
         meta="$(_pam_tmp_file)" || return 1
         # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
-        if ! sudo cat -- "$_PAM_SAVED_SNAPSHOT_DIR/saved.meta" > "$meta" 2> /dev/null; then
+        if ! _pam_snapshot_read "$meta_path" > "$meta" 2> /dev/null; then
             rm -f -- "$meta"
             return 1
         fi
@@ -3496,8 +3515,8 @@ _pam_verify_saved_entries_against_snapshot() {
     fi
     snap_buf="$(_pam_tmp_file)" || return 1
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
-    if ! sudo cat -- "$_PAM_COMMON_SNAPSHOT_DIR/savedir.entries" > "$snap_buf" 2> /dev/null; then
-        log_error "Could not read $_PAM_COMMON_SNAPSHOT_DIR/savedir.entries back through sudo."
+    if ! _pam_snapshot_read "$_PAM_COMMON_SNAPSHOT_DIR/savedir.entries" > "$snap_buf" 2> /dev/null; then
+        log_error "Could not read $_PAM_COMMON_SNAPSHOT_DIR/savedir.entries back through the sudo snapshot reader."
         rm -f -- "$snap_buf"
         return 1
     fi
@@ -3993,12 +4012,12 @@ _pam_txn_records_identity() {
     }' "$1"
 }
 
-# $1=caller-owned source, $2=path inside the txn dir, $3=mode (default 644,
-# matching the first-wins selection sidecar so a non-root caller with
-# passwordless sudo can read its own transaction back). The files and dirs stay
-# ROOT-OWNED, so this adds read visibility, never write authority.
+# $1=caller-owned source, $2=path inside the txn dir, $3=mode (default 600).
+# R23-05: the txn may hold bytes that were root-only (0700/0600) in the live
+# PAM dir or savedir. Keep EVERY record 0600 and root-owned; a non-root caller
+# reads back only through _pam_txn_read (sudo), never by opening the txn.
 _pam_txn_install() {
-    sudo install -m "${3:-644}" -- "$1" "$_PAM_TXN_DIR/$2"
+    sudo install -m "${3:-600}" -- "$1" "$_PAM_TXN_DIR/$2"
 }
 
 # R23-04: the ONLY reader for transaction records. A non-root installer must
@@ -4012,6 +4031,23 @@ _pam_txn_read() { # $1=txn-relative OR absolute path INSIDE the txn -> stdout
         /*) return 1 ;; # never read arbitrary host paths through this helper
         *) sudo cat -- "$_PAM_TXN_DIR/$1" ;;
     esac
+}
+
+# Snapshot readers are called with BOTH the private txn dir and the published
+# first-wins halves. Anything inside the active txn MUST go through _pam_txn_read
+# so a non-root caller never opens a root:0700 dir directly; published halves
+# keep their own privileged reader.
+_pam_snapshot_read() { # $1=absolute snapshot record path -> stdout
+    [ -n "$1" ] || return 1
+    if [ -n "$_PAM_TXN_DIR" ]; then
+        case "$1" in
+            "$_PAM_TXN_DIR"/*)
+                _pam_txn_read "$1"
+                return $?
+                ;;
+        esac
+    fi
+    sudo cat -- "$1"
 }
 
 # Command-substitution form with a REAL return code (a bare `sudo cat | sed`
@@ -4037,7 +4073,7 @@ _pam_txn_debconf_mode() {
     local mode="-"
     [ -n "$_PAM_TXN_DIR" ] || return 1
     if _pam_fs_probe f "$_PAM_TXN_DIR/debconf.mode"; then
-        mode="$(sudo cat -- "$_PAM_TXN_DIR/debconf.mode" 2> /dev/null)" || return 1
+        mode="$(_pam_txn_read debconf.mode 2> /dev/null)" || return 1
     fi
     case "$mode" in
         full | none)
@@ -4414,7 +4450,7 @@ _pam_txn_record_convergence() {
     local debconf_mode="" sel_sha="-" f_mode="" f_owner=""
     [ -n "$dir" ] || return 1
     debconf_mode="$(_pam_txn_debconf_mode)" || return 1
-    if ! sudo install -d -m 755 -- "$dir/saved"; then
+    if ! sudo install -d -m 700 -- "$dir/saved"; then
         return 1
     fi
     tmp="$(_pam_tmp_file)" || return 1
@@ -4438,7 +4474,7 @@ _pam_txn_record_convergence() {
             printf '%s\n' '# cros-enablement: saved-snapshot=complete'
             printf '%s\n' "$sel"
         } > "$tmp"
-        if ! _pam_txn_install "$tmp" "converged/selection" 644; then
+        if ! _pam_txn_install "$tmp" "converged/selection" 600; then
             rm -f -- "$tmp"
             return 1
         fi
@@ -4504,7 +4540,7 @@ _pam_txn_record_convergence() {
         base="${f##*/}"
         if ! sudo cp -a -- "$f" "$dir/saved/$base" \
             || ! sudo cmp -s -- "$f" "$dir/saved/$base" \
-            || ! sudo chmod 0644 -- "$dir/saved/$base"; then
+            || ! sudo chmod 0600 -- "$dir/saved/$base"; then
             rc=1
             continue
         fi
@@ -4539,7 +4575,11 @@ _pam_txn_record_convergence() {
     # can inject a rule there). Record the exact post-convergence target state
     # so T3 failures after convergence are classified as transaction-owned,
     # not as an external concurrent edit.
-    if ! sudo install -d -m 755 -- "$dir/converged/files"; then
+    # Create the parent explicitly: install -d with a nested target leaves any
+    # implicit parent at the caller's umask (0755 in CI), which would expose
+    # the converged byte copies despite the 0700 leaf.
+    if ! sudo install -d -m 700 -- "$dir/converged" \
+        || ! sudo install -d -m 700 -- "$dir/converged/files"; then
         return 1
     fi
     tmp="$(_pam_tmp_file)" || return 1
@@ -4560,7 +4600,7 @@ _pam_txn_record_convergence() {
         IFS=$'\t' read -r present type mode owner link sha <<< "$probe"
         if [ "$type" = "file" ]; then
             if ! sudo cp -a -- "$path" "$dir/converged/files/$base" \
-                || ! sudo chmod 0644 -- "$dir/converged/files/$base" \
+                || ! sudo chmod 0600 -- "$dir/converged/files/$base" \
                 || [ "$(_pam_txn_sha "$dir/converged/files/$base")" != "$sha" ]; then
                 log_error "Could not record the post-convergence state of $path."
                 rm -f -- "$tmp"
@@ -4618,8 +4658,12 @@ _pam_txn_begin() {
         return 1
     }
     _PAM_TXN_DIR="$dir"
-    if ! sudo chmod 0755 -- "$dir" \
-        || ! sudo install -d -m 755 -- "$dir/files" "$dir/planned" "$dir/observed" \
+    # R23-05: mktemp -d is already 0700; re-assert it explicitly so a future
+    # umask/CHANGE cannot widen the txn. Every child is root:0700 too: the
+    # manifest parent stays traversable only as far as non-root state files
+    # require, but nothing INSIDE the txn is world-readable or traversable.
+    if ! sudo chmod 0700 -- "$dir" \
+        || ! sudo install -d -m 700 -- "$dir/files" "$dir/planned" "$dir/observed" \
             "$dir/saved" "$dir/converged"; then
         log_error "Could not initialise the PAM operation transaction directories."
         _pam_txn_release
@@ -4649,7 +4693,7 @@ _pam_txn_begin() {
         _pam_txn_release
         return 1
     }
-    if ! _pam_txn_install "$tmp" "debconf.mode" 644; then
+    if ! _pam_txn_install "$tmp" "debconf.mode" 600; then
         log_error "Could not record the debconf mode in the operation transaction."
         rm -f -- "$tmp"
         _pam_txn_release
@@ -4678,7 +4722,7 @@ _pam_txn_begin() {
             printf '%s\n' "# cros-enablement: saved-snapshot=complete"
             printf '%s\n' "$sel"
         } > "$tmp"
-        if ! _pam_txn_install "$tmp" "selection" 644; then
+        if ! _pam_txn_install "$tmp" "selection" 600; then
             log_error "Could not store the debconf selection in the operation transaction."
             rm -f -- "$tmp"
             _pam_txn_release
@@ -4760,7 +4804,7 @@ _pam_txn_begin() {
         base="${f##*/}"
         if ! sudo cp -a -- "$f" "$dir/saved/$base" \
             || ! sudo cmp -s -- "$f" "$dir/saved/$base" \
-            || ! sudo chmod 0644 -- "$dir/saved/$base"; then
+            || ! sudo chmod 0600 -- "$dir/saved/$base"; then
             log_error "Could not snapshot saved PAM profile '$base' into the operation transaction."
             rc=1
             continue
@@ -4840,7 +4884,7 @@ _pam_txn_begin() {
             file)
                 if ! sudo cp -a -- "$path" "$dir/files/$base" \
                     || ! sudo cmp -s -- "$path" "$dir/files/$base" \
-                    || ! sudo chmod 0644 -- "$dir/files/$base"; then
+                    || ! sudo chmod 0600 -- "$dir/files/$base"; then
                     log_error "Could not snapshot $path for the operation transaction."
                     rc=1
                     continue
@@ -4850,6 +4894,16 @@ _pam_txn_begin() {
                     continue
                 }
                 planned_sha="$(_pam_txn_sha "$dir/files/$base")"
+                # R23-05: derive the plan from a CALLER-OWNED copy. The txn
+                # files are root:0600 inside a root:0700 directory, so a
+                # non-root installer cannot sed/cp them directly. rec_tmp is
+                # reused afterwards as the parse-output buffer, so bytes are
+                # copied EXACTLY (no command-substitution newline trimming).
+                if ! _pam_txn_copy_record "files/$base" "$rec_tmp"; then
+                    log_error "Could not read the transaction's $base snapshot for plan derivation."
+                    rc=1
+                    continue
+                fi
                 if [ "$base" = sudo ] && [ -n "$_PAM_GRAPH_WORK" ] \
                     && [ -f "$_PAM_GRAPH_WORK/sudo.planned" ]; then
                     # The staged sudo plan includes the canonical INSERT as well
@@ -4884,12 +4938,12 @@ _pam_txn_begin() {
                         fi
                     done < "$_PAM_GRAPH_WORK/pre.rec.$base"
                     if [ "${#sed_expr[@]}" -gt 0 ]; then
-                        sed "${sed_expr[@]}" "$dir/files/$base" > "$planned_tmp" || {
+                        sed "${sed_expr[@]}" "$rec_tmp" > "$planned_tmp" || {
                             rc=1
                             continue
                         }
                     else
-                        cp -- "$dir/files/$base" "$planned_tmp" || {
+                        cp -- "$rec_tmp" "$planned_tmp" || {
                             rc=1
                             continue
                         }
@@ -4907,7 +4961,7 @@ _pam_txn_begin() {
                     fi
                     planned_sha="$(sha256sum -- "$planned_tmp" | awk '{print $1}')"
                 else
-                    cp -- "$dir/files/$base" "$planned_tmp" || {
+                    cp -- "$rec_tmp" "$planned_tmp" || {
                         rc=1
                         continue
                     }
@@ -4950,7 +5004,7 @@ _pam_txn_validate() {
     local dir="$_PAM_TXN_DIR" fields="" base path sha="" rows=0
     local saved_sel="$_PAM_SEL_SIDECAR" debconf_mode=""
     local rc=0 dev_ok=0 plan_ok=0
-    local dev_tmp="" plan_tmp="" saved_tmp=""
+    local dev_tmp="" plan_tmp="" saved_tmp="" sel_tmp=""
     [ -n "$dir" ] || return 1
     debconf_mode="$(_pam_txn_debconf_mode)" || {
         log_error "PAM operation transaction has an invalid debconf mode marker; failing closed."
@@ -5000,17 +5054,30 @@ _pam_txn_validate() {
     done <<< "$fields"
     [ "$rows" -eq $((${#_PAM_COMMON_BASES[@]} + 1)) ] || rc=1
     # The debconf sidecar copy must parse under the SAME strict reader as the
-    # uninstall snapshot. Temporarily redirect the global only in this shell.
+    # uninstall snapshot. R23-05: the txn record is root:0600, so materialise it
+    # through the sudo-backed reader into a CALLER-OWNED buffer and verify that;
+    # never point the strict (uninstall-oriented, world-readable) reader at the
+    # private txn path itself.
     if [ "$debconf_mode" = "full" ]; then
-        _PAM_SEL_SIDECAR="$dir/selection"
-        if ! _pam_verify_sidecar_content; then
-            log_error "PAM operation transaction has an unreadable/corrupt debconf selection record."
+        sel_tmp="$(_pam_tmp_file)" || {
+            rm -f -- "$dev_tmp" "$plan_tmp" "$saved_tmp"
+            return 1
+        }
+        if ! _pam_txn_read selection > "$sel_tmp" 2> /dev/null; then
+            log_error "PAM operation transaction has an unreadable debconf selection record; failing closed."
             rc=1
+        else
+            _PAM_SEL_SIDECAR="$sel_tmp"
+            if ! _pam_verify_sidecar_content 1; then
+                log_error "PAM operation transaction has an unreadable/corrupt debconf selection record."
+                rc=1
+            fi
+            _PAM_SEL_SIDECAR="$saved_sel"
         fi
-        _PAM_SEL_SIDECAR="$saved_sel"
+        rm -f -- "$sel_tmp"
     fi
     [ "$rc" -eq 0 ] || {
-        rm -f -- "$dev_tmp" "$plan_tmp" "$saved_tmp"
+        rm -f -- "$dev_tmp" "$plan_tmp" "$saved_tmp" "$sel_tmp"
         return 1
     }
     # Every saved profile copy must match its recorded sha (independent of the
@@ -5041,7 +5108,7 @@ _pam_txn_validate() {
 # metadata, which stays a conflict. $1=selection|saved|target, $2=target base.
 _pam_txn_post_tool_removal_only() {
     local kind="$1" base="${2:-}" pre="" live="" row="" mode="" owner="" present=""
-    local a="" b="" f="" list="" live_mode="" live_owner="" rc=0 sort_u=1
+    local a="" b="" f="" list="" rec="" live_mode="" live_owner="" rc=0 sort_u=1
     local path="" type="" link="" sha="" probe="" lp="" lt="" lm="" lo="" ll=""
     local pre_seen="" live_seen="" sel_record="" meta_record="" state_record="" txn_bytes=""
     [ -n "$_PAM_TXN_DIR" ] || return 1
@@ -5116,22 +5183,50 @@ _pam_txn_post_tool_removal_only() {
                 rm -f -- "$a"
                 return 1
             }
+            rec="$(_pam_tmp_file)" || {
+                rm -f -- "$a" "$b"
+                return 1
+            }
             : > "$a" || rc=1
             : > "$b" || rc=1
+            # R23-05: the txn copies are root:0600 inside a root:0700 dir. Only
+            # _pam_txn_read may open them; copy the EXACT bytes into a
+            # caller-owned buffer first (no command substitution, so trailing
+            # newlines survive), then apply the unchanged line-multiset test.
             list="$(_pam_enumerate_saved_files "$_PAM_TXN_DIR/saved")" || rc=1
             if [ "$rc" -eq 0 ]; then
                 while IFS= read -r -d '' f; do
-                    awk '{ print }' "$f" >> "$a" || rc=1
+                    base="${f##*/}"
+                    if ! _pam_txn_copy_record "saved/$base" "$rec"; then
+                        rc=1
+                        break
+                    fi
+                    awk '{ print }' "$rec" >> "$a" || {
+                        rc=1
+                        break
+                    }
                 done < "$list"
                 rm -f -- "$list"
             fi
+            # The live profile can be root:0600 too: a non-root caller must
+            # never open it directly. Materialise it through sudo into our own
+            # buffer, then compare the SAME bytes as above.
             list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || rc=1
             if [ "$rc" -eq 0 ]; then
                 while IFS= read -r -d '' f; do
-                    awk '{ print }' "$f" >> "$b" || rc=1
+                    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+                    if ! sudo cat -- "$f" > "$rec" 2> /dev/null; then
+                        rc=1
+                        break
+                    fi
+                    awk '{ print }' "$rec" >> "$b" || {
+                        rc=1
+                        break
+                    }
                 done < "$list"
                 rm -f -- "$list"
             fi
+            rm -f -- "$rec"
             # Per-file mode/owner must be unchanged (no external chown/chmod).
             while IFS=$'\t' read -r f mode owner; do
                 [ -n "$f" ] || continue
@@ -5195,6 +5290,7 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
     local conv_present="" conv_type="" conv_mode="" conv_owner="" conv_link="" conv_sha=""
     local sel_live="" seen_live="" sel_snap="" seen_snap="" sel_conv="" seen_conv=""
     local rc=0 debconf_mode="" read_rc=0 rec_tmp="" cur_tmp=""
+    local sel_tmp="" sel_buf_ok=0
     local saved_sel="$_PAM_SEL_SIDECAR"
 
     _PAM_TXN_CLASS=()
@@ -5206,6 +5302,20 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         rm -f -- "$rec_tmp"
         return 1
     }
+    # R23-05: selection comparisons use a CALLER-OWNED copy of the root:0600
+    # txn record, never a direct read of the private txn path. A non-Debian txn
+    # has NO selection record at all: that is a legal state, not a read failure.
+    if [ "$debconf_mode" = "full" ]; then
+        sel_tmp="$(_pam_tmp_file)" || {
+            rm -f -- "$rec_tmp" "$cur_tmp"
+            return 1
+        }
+        if _pam_txn_read selection > "$sel_tmp" 2> /dev/null; then
+            sel_buf_ok=1
+        else
+            rc=1
+        fi
+    fi
     # Convergence output is owned ONLY when OUR OWN successful tool call was
     # followed by OUR OWN full version sample (converged.author=proven). No
     # nonce and no tool cooperation are involved. A proven status with an
@@ -5355,9 +5465,15 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
     else
         sel_live="$(_pam_read_selection 2> /dev/null)" || sel_live="UNREADABLE"
         seen_live="$(_pam_read_selection_seen 2> /dev/null)" || seen_live="-"
-        _PAM_SEL_SIDECAR="$dir/selection"
-        sel_snap="$(_pam_selection_from_sidecar 2> /dev/null)" || sel_snap="UNREADABLE"
-        seen_snap="$(_pam_selection_seen_from_sidecar 2> /dev/null)" || seen_snap="-"
+        if [ "$sel_buf_ok" -eq 1 ]; then
+            _PAM_SEL_SIDECAR="$sel_tmp"
+            sel_snap="$(_pam_selection_from_sidecar 2> /dev/null)" || sel_snap="UNREADABLE"
+            seen_snap="$(_pam_selection_seen_from_sidecar 2> /dev/null)" || seen_snap="-"
+            _PAM_SEL_SIDECAR="$saved_sel"
+        else
+            sel_snap="UNREADABLE"
+            seen_snap="-"
+        fi
         _pam_txn_copy_record selection "$cur_tmp"
         read_rc=$?
         if [ "$read_rc" -eq 1 ]; then
@@ -5424,7 +5540,7 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         log_error "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set."
         rc=1
     fi
-    rm -f -- "$rec_tmp" "$cur_tmp"
+    rm -f -- "$rec_tmp" "$cur_tmp" "$sel_tmp"
     return "$rc"
 }
 
@@ -5436,7 +5552,7 @@ _pam_txn_saved_matches_snapshot() { # $1=txn dir (or txn/converged)
     local d="$1" snap="" live="" rc=0
     snap="$(_pam_tmp_file)" || return 1
     # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
-    if ! sudo cat -- "$d/savedir.entries" > "$snap" 2> /dev/null; then
+    if ! _pam_txn_read "$d/savedir.entries" > "$snap" 2> /dev/null; then
         rm -f -- "$snap"
         return 1
     fi
@@ -5668,7 +5784,7 @@ _pam_rollback_operation_txn() {
     local saved_common="$_PAM_COMMON_SNAPSHOT_DIR" saved_saved="$_PAM_SAVED_SNAPSHOT_DIR"
     local saved_sel="$_PAM_SEL_SIDECAR" saved_legacy="${_PAM_VERIFY_LEGACY:-0}"
     local base class="" need_apply=0 current="" current_seen=""
-    local debconf_mode="" conflict_after_tool=0 saved_state_rc=0
+    local debconf_mode="" conflict_after_tool=0 saved_state_rc=0 sel_tmp=""
     if [ -z "$_PAM_TXN_DIR" ]; then
         log_info "PAM operation rollback: no active transaction ($reason); nothing to undo."
         return 0
@@ -5695,8 +5811,25 @@ _pam_rollback_operation_txn() {
     # this handler; restore every global before returning.
     _PAM_COMMON_SNAPSHOT_DIR="$_PAM_TXN_DIR"
     _PAM_SAVED_SNAPSHOT_DIR="$_PAM_TXN_DIR/saved"
+    # R23-05: the txn selection is root:0600 inside a root:0700 directory.
+    # Materialise it through the sudo-backed reader into a caller-owned buffer;
+    # every downstream reader then sees a normal file it owns, while a direct
+    # non-root open of the txn path would fail (and must fail).
     if [ "$debconf_mode" = "full" ]; then
-        _PAM_SEL_SIDECAR="$_PAM_TXN_DIR/selection"
+        sel_tmp="$(_pam_tmp_file)" || {
+            log_error "CRITICAL: could not buffer the transaction's debconf selection; manual recovery is required."
+            _PAM_COMMON_SNAPSHOT_DIR="$saved_common"
+            _PAM_SAVED_SNAPSHOT_DIR="$saved_saved"
+            return 1
+        }
+        if ! _pam_txn_read selection > "$sel_tmp" 2> /dev/null; then
+            log_error "CRITICAL: could not read the transaction's debconf selection through sudo; manual recovery is required."
+            rm -f -- "$sel_tmp"
+            _PAM_COMMON_SNAPSHOT_DIR="$saved_common"
+            _PAM_SAVED_SNAPSHOT_DIR="$saved_saved"
+            return 1
+        fi
+        _PAM_SEL_SIDECAR="$sel_tmp"
     fi
     _PAM_VERIFY_LEGACY=0
     _PAM_COMMON_ENTRIES_LEGACY=0
@@ -5821,6 +5954,9 @@ _pam_rollback_operation_txn() {
     _PAM_SAVED_SNAPSHOT_DIR="$saved_saved"
     _PAM_SEL_SIDECAR="$saved_sel"
     _PAM_VERIFY_LEGACY="$saved_legacy"
+    if [ -n "$sel_tmp" ]; then
+        rm -f -- "$sel_tmp"
+    fi
     if [ "$rc" -ne 0 ]; then
         if [ "$conflict_after_tool" -eq 1 ]; then
             log_error "CRITICAL: PAM operation rollback aborted on external drift after the tool call; manual recovery is required."

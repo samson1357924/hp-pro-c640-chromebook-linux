@@ -18951,6 +18951,295 @@ test_pam_150_real_libpam_jump_end_unresolved_include() {
         "PAM-150: the oracle really ran against libpam"
 }
 
+# --- R23-05: per-operation transaction confidentiality -----------------------
+pam_txn_dir() { # $1=sandbox -> the single retained txn dir
+    find "$1/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print 2> /dev/null | head -n 1
+}
+
+# Assert the WHOLE private txn is root:0700 / root:0600. Records are skipped
+# only when a scenario never created them, but the caller asserts the presence
+# of the core ones separately.
+pam_assert_txn_private() { # $1=txn dir $2=test tag
+    local d="$1" tag="$2" sub f
+    assert_eq "700:0:0" "$(stat -c '%a:%u:%g' -- "$d" 2> /dev/null || echo MISSING)" \
+        "$tag: txn dir is root:0700"
+    for sub in files planned observed saved converged converged/saved \
+        converged/converged converged/converged/files; do
+        if [ ! -d "$d/$sub" ]; then
+            fail "$tag: txn subdirectory $sub is missing"
+            continue
+        fi
+        assert_eq "700:0:0" "$(stat -c '%a:%u:%g' -- "$d/$sub" 2> /dev/null || echo MISSING)" \
+            "$tag: $sub is root:0700"
+    done
+    for f in state debconf.mode selection devino planned.sha saved.sha saved.meta \
+        savedir.entries converged.author converged.version converged.meta \
+        converged.targets converged/selection converged/saved.sha \
+        converged/saved.meta converged/savedir.entries published.version; do
+        [ -f "$d/$f" ] || continue
+        assert_eq "600:0:0" "$(stat -c '%a:%u:%g' -- "$d/$f" 2> /dev/null || echo MISSING)" \
+            "$tag: record $f is root:0600"
+    done
+    for f in files/common-auth files/sudo saved/auth \
+        converged/converged/files/common-auth converged/saved/auth; do
+        [ -f "$d/$f" ] || continue
+        assert_eq "600:0:0" "$(stat -c '%a:%u:%g' -- "$d/$f" 2> /dev/null || echo MISSING)" \
+            "$tag: byte copy $f is root:0600"
+    done
+}
+
+# A REAL uid-65534 probe. `direct` deliberately opens the txn path without
+# sudo (must fail); `helper` sources lib/pam.sh and uses the sudo-backed
+# _pam_txn_read_content (must succeed for the SAME uid).
+pam_write_txn_probe() { # $1=sandbox
+    cat > "$1/txn-probe.sh" << 'EOF'
+#!/usr/bin/env bash
+export PATH="$1/stub:/usr/bin:/bin"
+export PAM_NONROOT_SUID="$2"
+export CROS_ENABLEMENT_PAM_SUDO_PATH="$1/pam/sudo"
+export CROS_ENABLEMENT_PAM_DIR="$1/pam"
+export CROS_ENABLEMENT_PAM_SAVED_DIR="$1/savedir"
+export CROS_ENABLEMENT_PAM_SELECTION_FILE="$1/manifest/pam-selection"
+source "$3/lib/pam.sh"
+_PAM_TXN_DIR="$4"
+case "$5" in
+    identity) /usr/bin/id -u > "$1/userout/probe.uid" ;;
+    direct) cat -- "$_PAM_TXN_DIR/$6" > /dev/null 2>&1 ;;
+    helper)
+        got="$(_pam_txn_read_content "$6" 2> /dev/null)" || exit 3
+        [ "$got" = "$7" ] || exit 4
+        ;;
+    *) exit 99 ;;
+esac
+EOF
+    chmod +x "$1/txn-probe.sh"
+}
+
+pam_probe_run() { # $1=sandbox $2=txn $3=mode $4=record $5=expected
+    setpriv --reuid=65534 --regid=65534 --clear-groups \
+        bash "$1/txn-probe.sh" "$1" "$PAM_NONROOT_SUID" "$REPO_ROOT" \
+        "$2" "$3" "$4" "$5"
+}
+
+# PAM-164 (R23-05): a conflict-retained txn must stay private. The original
+# PAM/savedir copies can be 0600/0700 on the live host; keeping the txn
+# 0755/0644 would degrade that confidentiality and the conflict keeps the txn
+# indefinitely. uid 65534 must not read ANY record directly, but the SAME uid
+# can still compare records through _pam_txn_read_content (sudo cat -> buffer).
+test_pam_164_txn_private_on_conflict_and_sudo_reader() {
+    local s txn log rc state_expected sel_expected file_expected
+    s="$(setup_pam_sandbox txn-private-conflict)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    # Conflict AFTER convergence so the retained txn also contains the
+    # converged/saved and converged/converged/files byte copies.
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+printf '%s\\n' 'auth required pam_external_concurrent.so' >> "\$2"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-164: the injected post-tool drift still fails the install"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-164: conflict retained the txn for manual recovery"
+    txn="$(pam_txn_dir "$s")"
+    [ -n "$txn" ] && ok || fail "PAM-164: retained txn has a resolvable path"
+    [ -n "$txn" ] || return 0
+
+    # The copies really exist: a mutation that deletes them would make the
+    # mode loop below vacuously pass.
+    for f in state selection saved/auth files/common-auth converged.author \
+        converged/saved/auth converged/converged/files/common-auth \
+        published.version; do
+        [ -f "$txn/$f" ] && ok || fail "PAM-164: $f is present in the retained txn"
+    done
+    pam_assert_txn_private "$txn" "PAM-164"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-164: the retained txn is a real conflict, not a success"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-164: no false success claim on the retained txn"
+
+    state_expected="$(cat "$txn/state")"
+    sel_expected="$(cat "$txn/selection")"
+    file_expected="$(cat "$txn/files/common-auth")"
+    _pam_nonroot_prepare "$s"
+    pam_write_txn_probe "$s"
+    if pam_probe_run "$s" "$txn" identity "" ""; then rc=0; else rc=$?; fi
+    assert_eq "0" "$rc" "PAM-164: uid-65534 probe actually executed"
+    assert_eq "65534" "$(cat "$s/userout/probe.uid" 2> /dev/null || echo MISSING)" \
+        "PAM-164: the probe really runs as uid 65534"
+    for f in state selection saved/auth files/common-auth converged.author \
+        saved.sha devino; do
+        if pam_probe_run "$s" "$txn" direct "$f" ""; then rc=0; else rc=$?; fi
+        assert_neq "0" "$rc" "PAM-164: uid 65534 CANNOT directly read $f"
+    done
+    if pam_probe_run "$s" "$txn" helper state "$state_expected"; then rc=0; else rc=$?; fi
+    assert_eq "0" "$rc" "PAM-164: same uid compares state via the sudo-backed helper"
+    if pam_probe_run "$s" "$txn" helper selection "$sel_expected"; then rc=0; else rc=$?; fi
+    assert_eq "0" "$rc" "PAM-164: same uid compares selection via the sudo-backed helper"
+    if pam_probe_run "$s" "$txn" helper files/common-auth "$file_expected"; then rc=0; else rc=$?; fi
+    assert_eq "0" "$rc" "PAM-164: same uid compares byte copies via the sudo-backed helper"
+}
+
+# PAM-165 (R23-05): a REAL non-root sudo installer must still work with the
+# private txn. A root-only post-publish hook observes the txn WHILE IT EXISTS
+# (a successful install consumes it), then a fault-injected second install proves
+# the non-root rollback reads every txn record through the sudo helpers.
+test_pam_165_nonroot_installer_private_txn() {
+    local s modes rc log
+    s="$(setup_pam_sandbox txn-private-nonroot)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, systemd, fprintd'
+    _pam_nonroot_prepare "$s"
+    _pam_nonroot_script "$s" install
+
+    cat > "$s/txn-mode-hook.sh" << EOF
+#!/usr/bin/env bash
+txn="\$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print | head -n 1)"
+{
+    printf 'dir=%s\\n' "\$(stat -c '%a:%u:%g' -- "\$txn" 2> /dev/null)"
+    printf 'state=%s\\n' "\$(stat -c '%a:%u:%g' -- "\$txn/state" 2> /dev/null)"
+    printf 'selection=%s\\n' "\$(stat -c '%a:%u:%g' -- "\$txn/selection" 2> /dev/null)"
+    printf 'saved=%s\\n' "\$(stat -c '%a:%u:%g' -- "\$txn/saved/auth" 2> /dev/null)"
+    printf 'published=%s\\n' "\$(stat -c '%a:%u:%g' -- "\$txn/published.version" 2> /dev/null || echo absent)"
+} > "$s/userout/txn.modes"
+exit 0
+EOF
+    chmod +x "$s/txn-mode-hook.sh"
+
+    CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK="$s/txn-mode-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install_nonroot "$s" debian
+    assert_eq "0" "$(cat "$s/userout/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-165: clean non-root sudo install rc 0"
+    modes="$(cat "$s/userout/txn.modes" 2> /dev/null || echo MISSING)"
+    assert_contains "dir=700:0:0" "$modes" "PAM-165: live txn dir is root:0700"
+    assert_contains "state=600:0:0" "$modes" "PAM-165: live txn state is root:0600"
+    assert_contains "selection=600:0:0" "$modes" "PAM-165: live txn selection is root:0600"
+    assert_contains "saved=600:0:0" "$modes" "PAM-165: live saved byte copy is root:0600"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-165: the successful non-root install consumed its txn"
+
+    # A T3 failure that reaches the handler forces non-root rollback to read
+    # the private txn through the helpers (selection/state/saved/version
+    # records). The tool edits a root-owned file via the sudo stub, because the
+    # tool itself runs as the non-root caller.
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig2"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig2" "\$@"
+sudo /usr/bin/sed -i '/pam_permit\.so/d' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install_nonroot "$s" debian
+    assert_neq "0" "$(cat "$s/userout/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-165: the faulted non-root install still reports failure"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-165: non-root rollback completed using the sudo-backed readers"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-165: the successful non-root rollback consumed its txn"
+}
+
+# uid-1000 probe: a DIRECT open of the private txn copy must fail, while the
+# sudo-backed _pam_txn_copy_record produces the EXACT same bytes (cmp, so a
+# trailing newline cannot be trimmed away).
+pam_write_saved_bytes_probe() { # $1=sandbox
+    cat > "$1/saved-bytes-probe.sh" << 'EOF'
+#!/usr/bin/env bash
+export PATH="$1/stub:/usr/bin:/bin"
+export CROS_ENABLEMENT_PAM_SUDO_PATH="$1/pam/sudo"
+export CROS_ENABLEMENT_PAM_DIR="$1/pam"
+export CROS_ENABLEMENT_PAM_SAVED_DIR="$1/savedir"
+export CROS_ENABLEMENT_PAM_SELECTION_FILE="$1/manifest/pam-selection"
+source "$2/lib/pam.sh"
+_PAM_TXN_DIR="$3"
+rc=0
+if cat -- "$_PAM_TXN_DIR/saved/auth" > /dev/null 2>&1; then rc=1; fi
+_pam_txn_copy_record saved/auth "$1/userout/probe.saved" || rc=2
+cmp -s -- "$1/userout/probe.saved" "$1/userout/expected.saved" || rc=3
+printf '%s\n' "$rc" > "$1/userout/probe.rc"
+EOF
+    chmod +x "$1/saved-bytes-probe.sh"
+}
+
+# PAM-166 (R23-05 P1): a non-root installer whose OWN tool removes a line from
+# a root:0600 saved profile after the handler restored it must still complete
+# rollback. The post-tool saved removal-only comparison reads BOTH sides via
+# sudo-backed caller-owned buffers, never by opening a root-only file as the
+# caller. The uid-1000 probe also proves the helper's saved bytes are identical
+# to the txn copy while it still exists.
+test_pam_166_nonroot_saved_removal_only_with_private_txn() {
+    local s log saved_before probe_rc
+    s="$(setup_pam_sandbox txn-private-nonroot-saved-removal)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    saved_before="$(file_hex "$s/savedir/auth")"
+    # A direct non-root read of the live profile must fail too (Stage 5 host).
+    chmod 0600 -- "$s/savedir/auth"
+    # Early strip failure: install convergence never runs, so the handler's
+    # --package call below is the ONLY tool invocation in this transaction.
+    pam_fault_sed_fail_nth "$s" 2 ''
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig6"
+    pam_write_saved_bytes_probe "$s"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig6" "\$@"
+sudo /usr/bin/sed -i '/pam_deny\.so/d' "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth"
+cp -- "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth" "$s/saved-removed.copy"
+printf 'saved removal injected\n' > "$s/saved-removal.marker"
+# Root-only observer: the txn exists RIGHT NOW. Capture its exact saved bytes
+# and let uid 1000 prove the sudo-backed reader sees identical bytes.
+txn="\$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print | head -n 1)"
+[ -n "\$txn" ] || exit 0
+install -m 0644 -- "\$txn/saved/auth" "$s/userout/expected.saved" || exit 0
+setpriv --reuid=1000 --regid=1000 --clear-groups \
+    bash "$s/saved-bytes-probe.sh" "$s" "$REPO_ROOT" "\$txn" > /dev/null 2>&1 || :
+exit 0
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    _pam_nonroot_prepare "$s"
+    _pam_nonroot_script "$s" install
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install_nonroot "$s" debian
+    assert_neq "0" "$(cat "$s/userout/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-166: the injected strip failure still fails the install"
+    [ -f "$s/saved-removal.marker" ] && ok \
+        || fail "PAM-166: the saved removal really happened in the handler's tool call"
+    assert_not_contains "pam_deny.so" "$(cat "$s/saved-removed.copy" 2> /dev/null || echo '')" \
+        "PAM-166: the independent tool copy proves the saved line was removed"
+    probe_rc="$(cat "$s/userout/probe.rc" 2> /dev/null || echo MISSING)"
+    assert_eq "0" "$probe_rc" \
+        "PAM-166: uid 1000's sudo-backed saved-copy bytes are byte-identical (direct open failed)"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_eq "1" "$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)" \
+        "PAM-166: the saved removal happened during the handler's only tool call"
+    assert_contains "PAM operation rollback complete (common-* strip failure)" "$log" \
+        "PAM-166: the early strip-failure rollback completed after that removal"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-166: non-root rollback completed with both copies read through sudo"
+    assert_not_contains "CRITICAL: PAM operation rollback conflict detected after the external tool call" "$log" \
+        "PAM-166: no saved conflict abandoned the rollback"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-166: the successful non-root rollback consumed its txn"
+    assert_eq "$saved_before" "$(file_hex "$s/savedir/auth")" \
+        "PAM-166: live saved profile bytes restored exactly"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -19001,6 +19290,9 @@ test_pam_160_post_sample_inode_replacement_conflicts
 test_pam_161_unproven_status_rejects_matching_version
 test_pam_162_failed_tool_never_proven
 test_pam_163_corrupt_sed_added_line_not_owned
+test_pam_164_txn_private_on_conflict_and_sudo_reader
+test_pam_165_nonroot_installer_private_txn
+test_pam_166_nonroot_saved_removal_only_with_private_txn
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
