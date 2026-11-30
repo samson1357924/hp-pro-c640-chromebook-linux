@@ -133,6 +133,22 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
+#### Current status and unit-test totals (as of 2026-11-30 — twenty-third re-review, local pre-push)
+
+| Suite | Result | Scope |
+| :--- | :--- | :--- |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 passed, 0 failed** | local at `fa9dc97`; stub |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **514 passed, 0 failed** | local at `fa9dc97`; stub |
+| `tests/rollback-test.sh` | **3126 passed, 0 failed** | root; local at `d2613d4`, unchanged through `fa9dc97` |
+
+**Provenance:** the three numbers above are **local pre-push runs, not CI results**. The rollback
+3126/0 comes from the root-only transaction stage in a byte-identical traverseable copy (three
+failures seen in a home directory were environmental — home is `0750` — and absent in that copy);
+the real PAM helper + libpam oracle CI job passed at the review baseline, and a real libpam
+self-test passed at the ownership stage. No CI numbers exist yet for this round's final pushed
+SHA: **only the final pushed SHA's own CI is acceptance evidence**. The dated 2026-11-27 table
+below is historical and is intentionally not updated.
+
 #### Current status and unit-test totals (as of 2026-11-27)
 
 | Suite | Result | Scope |
@@ -597,6 +613,129 @@ not sufficient grounds to merge**. Real HP c640 suspend/resume, locked defer and
 unlocked restore for the nonblocking verifier and generation-owned cleanup are
 **still pending**: real S3 is a merge blocker, not a push blocker.
 
+#### Twenty-third re-review — hardening summary (2026-11-29 to 2026-11-30)
+
+The independent re-review baseline was `81be5ff` and returned **REQUEST CHANGES with
+4 × P1 + 3 × P2** (R23-01 through R23-06 product findings plus the R23-07 CI finding).
+Six fix stages followed (`f261687`, `2f45740`, `f02ec30`, `e44b0ad`, `d2613d4`,
+`fa9dc97`), each through implementer → two independent reviewers → fixer loop → commit.
+Earlier closed items stay closed, and **a green CI alone does not justify merge**:
+`6f6c9a2` was 7/7 yet four P1 blockers still stood, and real HP c640 S3 acceptance is
+outstanding. Only the final pushed SHA's own CI is acceptance evidence for this round.
+
+* **R23-01 [P1] — `f261687`, alias identity and unresolved-end rejection.** The PAM graph
+  now records symlink aliases to managed roots in a separate `$work/aliases` identity map
+  (normalised `readlink -m` realpaths). Alias edges stay out of the include-edge graph and
+  out of expansion; aliases join the affected roots, their planned records are recomputed
+  while the alias filetag is preserved, and fp-presence treats them as managed; verify
+  revalidates frozen aliases against live state. Non-unique realpaths, resolution failures
+  or ELOOP, escapes from the PAM dir, hard links, alias bytes differing from the managed
+  root, alias-to-sudo and record mismatches all fail closed before mutation. The model
+  also checks unresolved `include:` boundaries before the END early return: a fully
+  resolved END stays legal and `substack:` remains one opaque handler. PAM-146–PAM-150
+  and an independent libpam oracle (decision 7 → 0, UNSAFE) cover this.
+* **R23-02 [P1] — `2f45740`, bounded nonblocking pointer reader.** `_read_pointer_token`
+  is now three-state (`POINTER_STATUS` = ABSENT/OK/FAIL): a pinned directory fd with
+  `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, an entry fd with
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat`/`S_ISREG` before any read, a fixed
+  64-byte cap, a single trailing newline and a bounded bytes regex. Python3 failure or any
+  present-invalid input returns FAIL and never downgrades to the fixed legacy name; all
+  three root pre/post call sites abort before mutation on FAIL. Test-only failpoints use
+  the distinct `C640_KBD_POINTER_READ_TEST_*` prefix and are inert outside test mode;
+  P0–P8 cover oversize, FIFO, directory, precheck→open swap, an infinite-read counter and
+  Python3 failure. Hook suite 450 → 514, daemon unchanged at 1027.
+* **R23-03 [P1] — `f02ec30`, compare-and-create restore for a missing original.** A new
+  expected-absent version sentinel plus `_pam_atomic_create_absent_proven_bytes` stage the
+  snapshot bytes in the same directory, re-read final absence, then publish with
+  `sudo ln -T` **without** `-f`, so `link(2)` fails EEXIST for any pre-existing target
+  (including a symlink to a directory) and a competitor is never overwritten. Metadata is
+  read back and the stage file is removed on every path. Recreate is allowed only when the
+  snapshot type is `file`, convergence recorded `present=0` and the classifier said
+  `restore`; `force` cannot bypass drift checks, and an absent snapshot still uses
+  `rm -f` with converged-absent verification. ACL/SELinux labels cannot be restored for an
+  absent target. PAM-151–PAM-154 cover exact bytes/metadata, two staged competitor races
+  and the symlink-to-directory competitor. Rollback 2905 → 2943 → 2971 → 2983.
+* **R23-04 [P1] — `e44b0ad`, version-record ownership and a product-owned witness.** The
+  publisher does a second version re-read after staging, chmod/chown and just before the
+  rename, with zero writes on mismatch; `mv -T` is still not claimed as a linearizable
+  CAS, only a last-re-read plus fail-closed gate. Ownership comes from successful writes
+  only: `published.version` after read-back and `observed.version` bound by
+  `_pam_txn_observe_between` to caller-owned expected bytes, while failure paths use
+  `_pam_txn_note_failed_write`. Convergence output is accepted only with a product-owned
+  witness sampled immediately after our own successful tool call, stored as a full
+  8-column version with `dev:ino` and `author=proven`; an in-place edit or inode
+  replacement after that sample is a conflict. The classifier order is snapshot →
+  published → observed(successful) → converged(proven), and rollback uses the version
+  captured at classification time; `force` cannot bypass version drift. Sudo-backed txn
+  readers fail closed, and the corrupted-sed fallback accepts only a pure deletion
+  subsequence. PAM-155–PAM-163 include a green case needing no tool cooperation; the
+  few-syscall window between tool return and sampling is disclosed. Rollback
+  2983 → 3018 → 3051.
+* **R23-05 [P2] — `d2613d4`, root-only transaction snapshots.** The txn root and every
+  subdirectory are `0700` and every record and byte copy is `0600`, including state,
+  selection, `debconf.mode`, devino, saved, files, planned, observed, published and
+  converged. Non-root installers work through sudo-backed `_pam_txn_read`,
+  `_pam_txn_read_content`, `_pam_snapshot_read` and `_pam_txn_copy_record`, materialising
+  caller-owned buffers byte-exactly. A fixer-found P1 where the post-tool removal-only
+  path opened a root-owned `0600` txn saved copy directly was closed, and the live savedir
+  read was converted to sudo as well; a retained conflict txn stays private. PAM-164–
+  PAM-166 cover private permissions, a non-root observer and non-root saved removal-only
+  reclassification; PAM-19/PAM-55 and Stages 1–4 are unchanged. Rollback
+  3051 → 3116 → 3126 in a byte-identical traverseable copy.
+* **R23-06 [P2] — `fa9dc97`, generation-bound cycle-begin fence.** `CYCLE_BEGIN_FILE` is
+  `<epoch> <owner_token>` (a bare epoch remains legacy); the freshness skew gate applies
+  only when the owner is empty or equals the handoff token, so a foreign owner is skipped.
+  Every fence write first rechecks `_generation_still_current` and is abandoned when the
+  generation advanced; a second post-clock guard covers the legacy transition, and no
+  blocking lock can wait for a frozen user daemon. Pre/post/fence/late/anchor gates make
+  the window after final barrier validation deterministic; D24–D24e cover pointer and
+  legacy generations, same-owner and foreign-owner fences and a kept=1 anchor, with the
+  few-syscall residual inside the atomic publish helper disclosed. Daemon 1027 → 1084,
+  hook 514 unchanged.
+* **R23-07 [P2 / CI] — `6f6c9a2`, Markdown lint.** The MD013 failure at
+  `docs/verification.md:152` (length 181 against 120) was fixed by wrapping the long CI
+  provenance lines; the lint gate was not lowered and no product code changed. CI at
+  `6f6c9a2` is 7/7, see the provenance below.
+
+Every stage went through implementer → two independent reviewers → fixer loops → commit.
+Each finding has falsifiable negative tests and mutations (reverting the fix kills them);
+no existing assertion was relaxed to make CI green. The local pre-push totals are
+daemon **1084 passed / 0 failed**, hook **514 passed / 0 failed** and rollback
+**3126 passed / 0 failed** (all local runs on stage HEADs before this docs commit
+and push).
+
+**CI provenance (honest):** at baseline `81be5ff` only **6 of 7 workflows succeeded**. The
+Markdown Lint & Link Integrity job `141273082993` failed at 2026-11-29 07:47:19Z with
+`docs/verification.md:152:121 MD013/line-length [Expected: 120; Actual: 181]` and exit 1.
+The same SHA's Validate hwdb, udev & keyd job `141273082734` reported daemon 1027/0 and
+hook 450/0; Backup / Rollback `141273083200` reported 2905/0; the Real PAM helper +
+libpam oracle job `141273083010` saw `seen=true/false` round-trip OK, PAM-77 rejecting a
+custom stack with rc 1, identical bytes and no sidecar, baseline round-trip OK and the
+libpam self-test reproducing the original mixed-group decision 7 → 0; the distro matrix
+was green. After the line-wrap fix in `6f6c9a2` and rerunning the jobs that had failed
+only because `archive.ubuntu.com` timed out, `6f6c9a2` reached **7/7**. Those are facts
+about the review baseline and about `6f6c9a2`, which predates all six product stages:
+**only the final pushed SHA's own CI is acceptance evidence**; no old green result or
+local stub/root pass is carried over.
+
+**Local test timeline for this round (not CI):** rollback 2905 → 2943 (alias/END) →
+2971 and 2983 (absent-restore, intermediate and final) → 3018 and 3051 (ownership,
+intermediate and final) → 3116 and 3126 (root-only txn, intermediate and final,
+unchanged through the fence stage); daemon 1027 → 1084 (pointer and fence stages);
+hook 450 → 514 (pointer stage). The real PAM helper CI job passed at the baseline and a
+real libpam self-test passed at the ownership stage; CI numbers for the final pushed SHA
+of this round are not yet available.
+
+**Hardware status:** real HP c640 S3, locked resume defer and unlocked restore remain
+**pending for the current HEAD** and are a **merge blocker, not a push blocker**. The
+2026-11-22 result above is historical evidence from an older hook and cannot be promoted
+to this HEAD. Still unverified on hardware: the bounded nonblocking generation pointer
+reader, the generation-bound cycle-begin fence, the product-owned convergence witness,
+the root-only transaction snapshots, and the symlink alias identity proof with
+unresolved-end rejection. Scratch harnesses, fault injection and deterministic
+interleavings are local evidence only; no real suspend hang or real PAM authentication
+decision change was reproduced on the target machine.
+
 #### Sixth re-review fixes (2026-11-23, unit-tested)
 
 Commits: `2905a55`, `f7b1c1b`, `1c447bc`.
@@ -1036,7 +1175,21 @@ cat /sys/power/mem_sleep
   one-shot atomic sudo publication with a commit-before version gate, a
   nonblocking bounded root verifier, and pointer/per-cycle generation-owned
   cleanup; **no real S3, locked defer or unlocked restore on this round — merge
-  blocker, not push blocker**; 2026-11-22 remains historical for an older hook)
+  blocker, not push blocker**; 2026-11-22 remains historical for an older hook),
+  2026-11-29/30 (twenty-third re-review — this fork: baseline `81be5ff` returned
+  REQUEST CHANGES with 4 P1 + 3 P2; six fix commits `f261687`, `2f45740`, `f02ec30`,
+  `e44b0ad`, `d2613d4`, `fa9dc97` plus this documentation sync commit; local pre-push
+  totals daemon 1084/0, hook 514/0, rollback 3126/0 — the rollback total from the
+  root-only txn stage, alongside the real PAM helper CI pass at the baseline — while
+  CI at `81be5ff` was 6/7 (MD013 job `141273082993`, `docs/verification.md:152`,
+  181 > 120) and `6f6c9a2` was 7/7 after the line wrap and network-timeout job
+  reruns; **only the final pushed SHA's own CI is acceptance evidence**; alias
+  identity with unresolved-end rejection, a bounded nonblocking pointer reader,
+  compare-and-create restore for a missing original, a product-owned convergence
+  witness with version-record ownership, root-only txn snapshots and a
+  generation-bound cycle-begin fence; **no real S3, locked defer or unlocked
+  restore on this HEAD — merge blocker, not push blocker**; 2026-11-22 remains
+  historical for an older hook)
 * **OS / kernel**: Ubuntu 26.04 LTS; `7.0.0-38-generic` for the 2026-10-31
   keyboard/backlight session, `7.0.0-29-generic` for the 2026-08 evidence bundle
 * **Firmware**: MrChromebox `2606.1`

@@ -124,6 +124,21 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
+#### 現況與測試總數（截至 2026-11-30 — 第二十三次 re-review，push 前本機）
+
+| 測試套件 | 結果 | 範圍 |
+| :--- | :--- | :--- |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 通過、0 失敗** | `fa9dc97` push 前本機；stub |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **514 通過、0 失敗** | `fa9dc97` push 前本機；stub |
+| `tests/rollback-test.sh` | **3126 通過、0 失敗** | root；`d2613d4` push 前本機，到 `fa9dc97` 未變 |
+
+**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**。rollback 3126/0 來自 root-only
+transaction stage 在 byte-identical、可 traversal 的副本上的執行（在家目錄看到的三次失敗是
+環境因素——home 為 `0750`——在該副本上不存在）；真實 PAM helper + libpam oracle 的 CI job
+在 review 基準通過，ownership stage 也有真實 libpam self-test 通過。本輪最終 push SHA 的
+CI 數字尚未產生：**只有最終 push 出去的 SHA 自己的 CI 是驗收依據**。下方 2026-11-27 的
+表格屬歷史紀錄，刻意不更新。
+
 #### 現況與測試總數（截至 2026-11-27）
 
 | 測試套件 | 結果 | 範圍 |
@@ -510,6 +525,116 @@ review 過程中也發現並關閉了更多缺口。每項 finding 都有可證�
 generation-owned cleanup 的真實 HP c640 suspend/resume、locked defer 與 unlocked
 restore **仍待執行**：真實 S3 是 merge blocker、不是 push blocker。
 
+#### 第二十三次 re-review — 修復摘要（2026-11-29 至 2026-11-30）
+
+獨立 re-review 的基準為 `81be5ff`，結論是 **REQUEST CHANGES，4 × P1 + 3 × P2**
+（R23-01 至 R23-06 為產品 findings，R23-07 為 CI finding）。其後六個 fix stage
+（`f261687`、`2f45740`、`f02ec30`、`e44b0ad`、`d2613d4`、`fa9dc97`）各自經過
+implementer → 兩位獨立 reviewer → fixer loop → commit。先前已結案項目維持結案，而
+**CI 全綠本身不足以作為合併依據**：`6f6c9a2` 是 7/7，但四項 P1 blocker 仍成立，
+真實 HP c640 S3 驗收也仍待完成。本輪只有最終 push SHA 自己的 CI 是驗收依據。
+
+* **R23-01 [P1] — `f261687`，alias identity 與 unresolved-end 拒絕。** PAM graph 現在
+  以獨立的 `$work/aliases` identity map 記錄指向受管理 roots 的 symlink alias
+  （以 `readlink -m` 正規化 realpath）。alias 邊不進 include-edge graph、也不進
+  expansion；alias 加入 affected roots，其 planned records 重新計算但保留 alias
+  filetag，fp-presence 視其為 managed，verify 再對 live 狀態重新驗證 frozen aliases。
+  realpath 不唯一、解析失敗或 ELOOP、逃出 PAM dir、hard link、alias bytes 與
+  managed root 不同、alias→sudo 及 record 不符，全部在 mutation 前 fail closed。
+  模型也在 END 早退之前檢查 unresolved `include:` 邊界：完全展開的 END 仍合法，
+  `substack:` 仍視為一個不透明 handler。PAM-146～PAM-150 與獨立 libpam oracle
+  （decision 7 → 0、UNSAFE）涵蓋此項。
+* **R23-02 [P1] — `2f45740`，有界 nonblocking pointer reader。** `_read_pointer_token`
+  改為三態（`POINTER_STATUS` = ABSENT/OK/FAIL）：目錄 fd 用
+  `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`，entry fd 用
+  `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`，任何讀取前先 `fstat`/`S_ISREG`，
+  固定 64-byte 上限、單一尾換行 framed、bytes regex 有長度上限。python3 不可用或任何
+  present-invalid 輸入都回 FAIL，絕不降級到固定 legacy 名稱；三個 root pre/post
+  呼叫點在 FAIL 時於 mutation 前終止。test-only failpoint 使用前綴
+  `C640_KBD_POINTER_READ_TEST_*`，非測試模式完全 inert；P0–P8 涵蓋 oversize、
+  FIFO、directory、precheck→open swap、infinite-read counter 與 python3 失敗。
+  hook suite 450 → 514，daemon 維持 1027。
+* **R23-03 [P1] — `f02ec30`，原檔缺失時的 compare-and-create 還原。** 新增
+  expected-absent version sentinel 與 `_pam_atomic_create_absent_proven_bytes`：
+  在同目錄暫存 snapshot bytes、最後再讀一次 absence，然後用 **不加** `-f` 的
+  `sudo ln -T` 發布，因此任何已存在的 target（包括指向目錄的 symlink）都會讓
+  `link(2)` 以 EEXIST fail closed，競爭者永遠不會被覆寫。中繼資料會讀回驗證，
+  暫存檔在所有路徑都會移除。只有 snapshot type 為 `file`、convergence 記錄
+  `present=0` 且分類為 `restore` 時才允許重建；`force` 不能跳過 drift 檢查，
+  absent snapshot 仍走 `rm -f` 並驗證 converged-absent。absent target 無法還原
+  ACL／SELinux label。PAM-151～PAM-154 涵蓋精確 bytes／metadata、兩次暫存競爭者
+  競賽與 symlink-to-directory 競爭者。rollback 2905 → 2943 → 2971 → 2983。
+* **R23-04 [P1] — `e44b0ad`，version-record ownership 與產品自有 witness。**
+  publisher 在 staging、chmod/chown 之後、rename 之前做第二次 version re-read，
+  不符即零寫入；`mv -T` 仍不宣稱是 linearizable CAS，只是最後 re-read 加
+  fail-closed gate。ownership 只來自成功的寫入：`published.version` 來自 read-back，
+  `observed.version` 由 `_pam_txn_observe_between` 綁到 caller-owned expected bytes，
+  失敗路徑改用 `_pam_txn_note_failed_write`。convergence 輸出只有在我們自己的
+  tool 呼叫成功後立即取樣的產品自有 witness 才接受，存成含 `dev:ino` 與
+  `author=proven` 的完整 8 欄 version；該取樣後的原地編輯或 inode 替換都是
+  conflict。分類順序為 snapshot → published → observed(successful) →
+  converged(proven)，rollback 使用分類時捕獲的 version，`force` 不能跳過 version
+  drift。sudo-backed txn reader fail closed，損壞的 sed fallback 只接受純刪除
+  子序列。PAM-155～PAM-163 含不需 tool 配合的 green case；tool 回傳到取樣之間
+  少數 syscall 的窗口已如實揭露。rollback 2983 → 3018 → 3051。
+* **R23-05 [P2] — `d2613d4`，root-only transaction snapshots。** txn root 與每個
+  子目錄都是 `0700`，每份紀錄與 bytes 副本都是 `0600`，包含 state、selection、
+  `debconf.mode`、devino、saved、files、planned、observed、published 與 converged。
+  non-root installer 透過 sudo-backed `_pam_txn_read`、`_pam_txn_read_content`、
+  `_pam_snapshot_read` 與 `_pam_txn_copy_record` 運作，byte-exact 地產生
+  caller-owned buffer。fixer 找到的 P1（post-tool removal-only 路徑直接開啟
+  root:0600 的 txn saved 副本）已關閉，live savedir 讀取也改走 sudo；保留供
+  manual recovery 的 conflict txn 仍是私有的。PAM-164～PAM-166 涵蓋私有權限、
+  non-root observer 與 non-root saved removal-only 重新分類；PAM-19／PAM-55 與
+  Stage 1–4 不變。rollback 3051 → 3116 → 3126（byte-identical 可 traversal 副本）。
+* **R23-06 [P2] — `fa9dc97`，generation-bound cycle-begin fence。**
+  `CYCLE_BEGIN_FILE` 改為 `<epoch> <owner_token>`（裸 epoch 仍屬 legacy）；
+  freshness skew gate 只在 owner 為空或等於 handoff token 時套用，foreign owner
+  直接略過。每次寫 fence 前先 `_generation_still_current` 重驗，generation 已前進
+  就放棄寫入；legacy 轉換另有第二道 post-clock guard，且沒有任何 blocking lock
+  會等待 frozen 的 user daemon。pre/post/fence/late/anchor gate 讓最後 barrier
+  validation 之後的窗口變得確定；D24–D24e 涵蓋 pointer 與 legacy generation、
+  same-owner／foreign-owner fence 與 kept=1 anchor，atomic publish helper 內少數
+  syscall 的殘餘窗口亦已揭露。daemon 1027 → 1084，hook 維持 514。
+* **R23-07 [P2／CI] — `6f6c9a2`，Markdown lint。** `docs/verification.md:152`
+  的 MD013 失敗（長度 181 對上限 120）已靠拆行修正；lint gate 未降低，
+  也沒有更動產品程式碼。`6f6c9a2` 的 CI 為 7/7，詳見下方出處。
+
+每個 stage 都經過 implementer → 兩位獨立 reviewer → fixer loop → commit。每項 finding
+都有可證偽的負面測試與 mutation（退回修復必須讓它們失敗）；沒有任何既有斷言只為
+CI 綠燈而被放寬。push 前本機總數為 daemon **1084 通過／0 失敗**、hook
+**514 通過／0 失敗**、rollback **3126 通過／0 失敗**，全部都是本文件同步 commit
+與 push 之前在各 stage HEAD 上的本機執行。
+
+**CI 出處（如實記載）：**基準 `81be5ff` 只有 **6／7 workflows 成功**。
+Markdown Lint & Link Integrity job `141273082993` 在 2026-11-29 07:47:19Z 以
+`docs/verification.md:152:121 MD013/line-length [Expected: 120; Actual: 181]`
+失敗並回 exit 1。同一 SHA 的 Validate hwdb, udev & keyd job `141273082734` 回報
+daemon 1027/0、hook 450/0；Backup / Rollback `141273083200` 回報 2905/0；
+Real PAM helper + libpam oracle job `141273083010` 確認 `seen=true/false` round-trip
+OK、PAM-77 以 rc 1、bytes 不變、無 sidecar 拒絕自訂 stack、baseline round-trip OK，
+且 libpam self-test 重現原本混合群組決策 7 → 0；distro matrix 全綠。在 `6f6c9a2`
+的拆行修正以及重跑僅因 `archive.ubuntu.com` timeout 而失敗的 jobs 之後，
+`6f6c9a2` 達到 **7/7**。這些都是 review 基準與 `6f6c9a2` 的事實，而 `6f6c9a2`
+早於六個產品 stage：**只有最終 push 出去的 SHA 自己的 CI 是驗收依據**；
+不能沿用舊綠燈或本機 stub／root 通過。
+
+**本輪本機測試時間軸（非 CI）：**rollback 2905 → 2943（alias/END）→ 2971 與
+2983（absent-restore，中繼與最終）→ 3018 與 3051（ownership，中繼與最終）→
+3116 與 3126（root-only txn，中繼與最終，到 fence stage 未變）；daemon
+1027 → 1084（pointer 與 fence stages）；hook 450 → 514（pointer stage）。
+真實 PAM helper CI job 在基準通過，ownership stage 也有真實 libpam self-test
+通過；本輪最終 push SHA 的 CI 數字尚未產生。
+
+**硬體狀態：**真實 HP c640 S3、鎖定時延後還原與解鎖後還原對現行 HEAD 仍
+**待執行**，是 **merge blocker、不是 push blocker**。上方 2026-11-22 結果是較舊
+hook 的歷史證據，不能升級為現行 HEAD 的驗收。仍未在硬體驗證的項目：有界
+nonblocking generation pointer reader、generation-bound cycle-begin fence、
+產品自有 convergence witness、root-only transaction snapshots，以及含
+unresolved-end 拒絕的 symlink alias identity proof。scratch harness、故障注入與
+確定性 interleaving 都只是本機證據；目標機上沒有重現真實 suspend hang 或真實
+PAM 認證決策改變。
+
 #### 第六次 re-review 修復（2026-11-23，僅單元測試）
 
 Commits: `2905a55`, `f7b1c1b`, `1c447bc`.
@@ -890,7 +1015,20 @@ cat /sys/power/mem_sleep
   commit 前版本 gate 的一次性 atomic sudo publication、nonblocking bounded root
   verifier，以及 pointer／per-cycle generation-owned cleanup；**本輪沒有真實 S3、
   locked defer 或 unlocked restore — merge blocker、不是 push blocker**；2026-11-22
-  對較舊 hook 而言仍是歷史結果）
+  對較舊 hook 而言仍是歷史結果），
+  2026-11-29/30（第二十三次 re-review — 本次 fork：基準 `81be5ff` 回覆 REQUEST
+  CHANGES，4 P1 + 3 P2；六個 fix commit `f261687`、`2f45740`、`f02ec30`、
+  `e44b0ad`、`d2613d4`、`fa9dc97` 加上本文件同步 commit；push 前本機總數
+  daemon 1084/0、hook 514/0、rollback 3126/0 — rollback 數字來自 root-only
+  txn stage，另有基準的真實 PAM helper CI 通過 — 而 `81be5ff` 的 CI 為 6/7
+  （MD013 job `141273082993`、`docs/verification.md:152`、181 > 120），`6f6c9a2`
+  在拆行與 network-timeout job 重跑後為 7/7；**只有最終 push SHA 自己的 CI
+  是驗收依據**；alias identity 與 unresolved-end 拒絕、有界 nonblocking pointer
+  reader、原檔缺失的 compare-and-create 還原、產品自有 convergence witness
+  與 version-record ownership、root-only txn snapshots 及 generation-bound
+  cycle-begin fence；**現行 HEAD 沒有真實 S3、locked defer 或 unlocked
+  restore — merge blocker、不是 push blocker**；2026-11-22 對較舊 hook 而言
+  仍是歷史結果）
 * **OS / 核心**：Ubuntu 26.04 LTS；2026-10-31 鍵盤/背光 session 為 `7.0.0-38-generic`，2026-08 證據包為 `7.0.0-29-generic`
 * **韌體**：MrChromebox `2606.1`
 * **硬體**：HP Pro c640 Chromebook（`dratini`/`hatch`）
