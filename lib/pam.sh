@@ -4375,8 +4375,8 @@ _pam_txn_publish_version_from_record() { # $1=7-field record -> publisher's 5 fi
 # production. HONEST LIMIT: an editor landing between the tool's return and
 # this immediate sample is indistinguishable from tool output without tool
 # cooperation; that window is documented, not claimed to be closed.
-_pam_txn_set_author() { # $1=proven|unproven
-    local value="$1" tmp
+_pam_txn_set_author() { # $1=proven|unproven $2=record (default converged.author)
+    local value="$1" record="${2:-converged.author}" tmp
     [ -n "$_PAM_TXN_DIR" ] || return 0
     tmp="$(_pam_tmp_file)" || return 1
     printf '%s\n' "$value" > "$tmp" || {
@@ -4384,7 +4384,7 @@ _pam_txn_set_author() { # $1=proven|unproven
         return 1
     }
     # A status record, not a capability: 0600 like the other ownership records.
-    if ! _pam_txn_install "$tmp" "converged.author" 600; then
+    if ! _pam_txn_install "$tmp" "$record" 600; then
         rm -f -- "$tmp"
         return 1
     fi
@@ -4392,8 +4392,130 @@ _pam_txn_set_author() { # $1=proven|unproven
     return 0
 }
 
+# Read one author record into a caller-owned buffer and print proven|unproven.
+# A MISSING record is unproven (legacy txn); an UNREADABLE record is a hard
+# failure because an empty buffer must never look like a valid witness (R24-01).
+_pam_txn_author_from_record() { # $1=record $2=caller-owned buffer
+    local rc=0 value=""
+    _pam_txn_copy_record "$1" "$2" || rc=$?
+    case "$rc" in
+        0)
+            IFS=$'\r\n' read -r value < "$2" || value=""
+            [ "$value" = proven ] && value=proven || value=unproven
+            ;;
+        2) value=unproven ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$value"
+}
+
+# Render the live debconf selection + seen flag in the EXACT sidecar format
+# used by converged/selection. Called before proven is published (the window
+# probe) and again after the record step (the reread), so a byte-for-byte
+# difference proves an edit landed in the prove -> record window (R24-01).
+_pam_txn_selection_record() { # $1=caller-owned destination file
+    local dest="$1" mode="" sel="" seen="" seen_line="" sel_rc=0
+    mode="$(_pam_txn_debconf_mode)" || return 1
+    [ "$mode" = full ] || return 2
+    sel="$(_pam_read_selection)" || sel_rc=$?
+    [ "$sel_rc" -eq 0 ] || return 1
+    if command -v debconf-communicate > /dev/null 2>&1; then
+        seen="$(_pam_read_selection_seen)" || return 1
+        seen_line="# cros-enablement: selection-seen=$seen"
+    fi
+    {
+        printf '%s\n' "$_PAM_SEL_MAGIC"
+        [ -z "$seen_line" ] || printf '%s\n' "$seen_line"
+        printf '%s\n' '# cros-enablement: saved-snapshot=complete'
+        printf '%s\n' "$sel"
+    } > "$dest" || return 1
+}
+
+# Sample the live savedir metadata, entry set and per-file byte hashes into a
+# txn-relative descriptor directory. The probe descriptor and the recorded
+# converged descriptor use identical formats so _pam_txn_saved_matches_snapshot
+# can compare either one against live state (R24-01). Byte copies are NOT part
+# of the descriptor: saved.sha binds the live bytes by hash.
+_pam_txn_sample_saved_descriptor() { # $1=txn-relative destination directory
+    local dest="$1" saved_present=0 mode="-" owner="-" entries=""
+    local base f list rc=0 sha_tmp="" meta_tmp="" f_mode="" f_owner=""
+    [ -n "$_PAM_TXN_DIR" ] || return 1
+    if ! sudo install -d -m 700 -- "$_PAM_TXN_DIR/$dest"; then
+        return 1
+    fi
+    if _pam_fs_probe d "$_PAM_SAVED_DIR"; then
+        saved_present=1
+        mode="$(sudo stat -c '%a' -- "$_PAM_SAVED_DIR")" || rc=1
+        owner="$(sudo stat -c '%u:%g' -- "$_PAM_SAVED_DIR")" || rc=1
+        entries="$(_pam_enumerate_saved_entries "$_PAM_SAVED_DIR" 1)" || rc=1
+    else
+        entries="$(_pam_tmp_file)" || rc=1
+        : > "$entries" 2> /dev/null || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        rm -f -- "$entries"
+        return 1
+    fi
+    # The entry set is persisted verbatim as savedir.entries and compared
+    # byte-for-byte against live state, so no redundant entry-set hash is
+    # needed in the probe descriptor (R24-01).
+    if ! _pam_txn_install "$entries" "$dest/savedir.entries"; then
+        rm -f -- "$entries"
+        return 1
+    fi
+    rm -f -- "$entries"
+    sha_tmp="$(_pam_tmp_file)" || return 1
+    meta_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$sha_tmp"
+        return 1
+    }
+    : > "$sha_tmp" || {
+        rm -f -- "$sha_tmp" "$meta_tmp"
+        return 1
+    }
+    : > "$meta_tmp" || {
+        rm -f -- "$sha_tmp" "$meta_tmp"
+        return 1
+    }
+    if [ "$saved_present" -eq 1 ]; then
+        list="$(_pam_enumerate_saved_files "$_PAM_SAVED_DIR")" || {
+            rm -f -- "$sha_tmp" "$meta_tmp"
+            return 1
+        }
+    else
+        list="$(_pam_tmp_file)" || {
+            rm -f -- "$sha_tmp" "$meta_tmp"
+            return 1
+        }
+        : > "$list" || {
+            rm -f -- "$sha_tmp" "$meta_tmp" "$list"
+            return 1
+        }
+    fi
+    {
+        printf '# cros-enablement: savedir-present=%s\n' "$saved_present"
+        printf '# cros-enablement: savedir-mode=%s\n' "$mode"
+        printf '# cros-enablement: savedir-owner=%s\n' "$owner"
+    } >> "$meta_tmp"
+    while IFS= read -r -d '' f; do
+        base="${f##*/}"
+        printf '%s\t%s\n' "$base" "$(_pam_txn_sha "$f")" >> "$sha_tmp"
+        f_mode="$(sudo stat -c '%a' -- "$f")" || rc=1
+        f_owner="$(sudo stat -c '%u:%g' -- "$f")" || rc=1
+        printf '%s\t%s\t%s\n' "$base" "$f_mode" "$f_owner" >> "$meta_tmp"
+    done < "$list"
+    rm -f -- "$list"
+    if [ "$rc" -ne 0 ] || ! _pam_txn_install "$sha_tmp" "$dest/saved.sha" \
+        || ! _pam_txn_install "$meta_tmp" "$dest/saved.meta"; then
+        rm -f -- "$sha_tmp" "$meta_tmp"
+        return 1
+    fi
+    rm -f -- "$sha_tmp" "$meta_tmp"
+    return 0
+}
+
 _pam_txn_prove_convergence() {
-    local base="" path="" version="" tmp="" rc=0
+    local base="" path="" version="" tmp="" probe_tmp="" mode="" rc=0
     [ -n "$_PAM_TXN_DIR" ] || return 1
     tmp="$(_pam_tmp_file)" || {
         _pam_txn_set_author unproven || :
@@ -4426,6 +4548,36 @@ _pam_txn_prove_convergence() {
         return 1
     fi
     rm -f -- "$tmp"
+
+    # R24-01: the global proven status is published only AFTER every domain
+    # has a pre-window probe on disk. _pam_txn_record_convergence() rereads
+    # each domain and compares it with these probes; only then does it set that
+    # domain's own author witness. Classification gates every converged branch
+    # on BOTH the global author and its domain witness, so an edit landing in
+    # the prove -> record window can never be blessed as this txn's product.
+    mode="$(_pam_txn_debconf_mode)" || {
+        _pam_txn_set_author unproven || :
+        return 1
+    }
+    if [ "$mode" = full ]; then
+        probe_tmp="$(_pam_tmp_file)" || {
+            _pam_txn_set_author unproven || :
+            return 1
+        }
+        if ! _pam_txn_selection_record "$probe_tmp" \
+            || ! _pam_txn_install "$probe_tmp" "converged.probe.selection" 600; then
+            log_error "Could not probe the post-convergence debconf selection; convergence stays unproven."
+            rm -f -- "$probe_tmp"
+            _pam_txn_set_author unproven || :
+            return 1
+        fi
+        rm -f -- "$probe_tmp"
+    fi
+    if ! _pam_txn_sample_saved_descriptor converged.probe; then
+        log_error "Could not probe the post-convergence saved profiles; convergence stays unproven."
+        _pam_txn_set_author unproven || :
+        return 1
+    fi
     _pam_txn_set_author proven || return 1
     return 0
 }
@@ -4451,6 +4603,11 @@ _pam_txn_record_convergence() {
     local saved_present=0 mode="-" owner="-" entries="" cls="absent" count=0 sha="-"
     local base f list rc=0 sha_tmp="" meta_tmp="" path present type link probe=""
     local debconf_mode="" sel_sha="-" f_mode="" f_owner=""
+    local check_tmp="" probe_tmp="" reread_tmp="" author_tmp="" check_rc=0 probe_rc=0
+    local global_author=""
+    local sel_author=unproven saved_author=unproven targets_author=unproven
+    local ver_tmp="" tgt_tmp="" ver_rc=0 tgt_rc=0 window_rc=0
+    local ver_row="" tgt_row="" ver_fields="" tgt_fields="" live="" ver_devino=""
     [ -n "$dir" ] || return 1
     debconf_mode="$(_pam_txn_debconf_mode)" || return 1
     if ! sudo install -d -m 700 -- "$dir/saved"; then
@@ -4482,6 +4639,62 @@ _pam_txn_record_convergence() {
             return 1
         fi
         sel_sha="$(_pam_txn_sha "$dir/selection")"
+
+        # R24-01: the recorded selection is product-owned ONLY if it is
+        # byte-identical to the probe taken before proven was published AND to
+        # a fresh reread now. A change in the prove -> record window is external
+        # and must not inherit authorship from the global status.
+        check_tmp="$(_pam_tmp_file)" || {
+            rm -f -- "$tmp"
+            return 1
+        }
+        probe_tmp="$(_pam_tmp_file)" || {
+            rm -f -- "$tmp" "$check_tmp"
+            return 1
+        }
+        reread_tmp="$(_pam_tmp_file)" || {
+            rm -f -- "$tmp" "$check_tmp" "$probe_tmp"
+            return 1
+        }
+        author_tmp="$(_pam_tmp_file)" || {
+            rm -f -- "$tmp" "$check_tmp" "$probe_tmp" "$reread_tmp"
+            return 1
+        }
+        global_author="$(_pam_txn_author_from_record converged.author "$author_tmp")" || {
+            log_error "Could not read the global convergence author record; failing closed."
+            rm -f -- "$tmp" "$check_tmp" "$probe_tmp" "$reread_tmp" "$author_tmp"
+            return 1
+        }
+        check_rc=0
+        probe_rc=0
+        _pam_txn_copy_record converged/selection "$check_tmp" || check_rc=$?
+        _pam_txn_copy_record converged.probe.selection "$probe_tmp" || probe_rc=$?
+        if ! _pam_txn_selection_record "$reread_tmp"; then
+            probe_rc=1
+        fi
+        # A proven global status REQUIRES its pre-window probe to exist: this
+        # code publishes proven only after every probe is on disk. A missing
+        # probe there is an anomaly, not a legacy txn - never let it degrade
+        # silently into "unproven"; fail closed instead.
+        if [ "$probe_rc" -eq 2 ] && [ "$global_author" = proven ]; then
+            log_error "The post-convergence debconf probe is missing even though convergence was proven; failing closed."
+            rm -f -- "$tmp" "$check_tmp" "$probe_tmp" "$reread_tmp" "$author_tmp"
+            return 1
+        fi
+        if [ "$check_rc" -eq 1 ] || [ "$probe_rc" -eq 1 ]; then
+            rm -f -- "$tmp" "$check_tmp" "$probe_tmp" "$reread_tmp" "$author_tmp"
+            return 1
+        fi
+        if [ "$check_rc" -eq 0 ] && [ "$probe_rc" -eq 0 ] \
+            && cmp -s -- "$check_tmp" "$probe_tmp" \
+            && cmp -s -- "$check_tmp" "$reread_tmp"; then
+            sel_author=proven
+        fi
+        rm -f -- "$check_tmp" "$probe_tmp" "$reread_tmp" "$author_tmp"
+        if ! _pam_txn_set_author "$sel_author" "converged/selection.author"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
     fi
     rm -f -- "$tmp"
     if _pam_fs_probe d "$_PAM_SAVED_DIR"; then
@@ -4574,6 +4787,20 @@ _pam_txn_record_convergence() {
     fi
     rm -f -- "$tmp"
 
+    # R24-01: saved profiles are owned by this txn only when BOTH the probe
+    # taken before proven was published and this freshly recorded descriptor
+    # still match the live savedir. The second comparison is the reread half
+    # of the witness, so an edit during either window stays external.
+    saved_author=unproven
+    if _pam_fs_probe f "$_PAM_TXN_DIR/converged.probe/saved.meta" \
+        && _pam_txn_saved_matches_snapshot "$_PAM_TXN_DIR/converged.probe" \
+        && _pam_txn_saved_matches_snapshot "$dir"; then
+        saved_author=proven
+    fi
+    if ! _pam_txn_set_author "$saved_author" "converged/saved.author"; then
+        return 1
+    fi
+
     # Our own --package call can also rewrite common-*/sudo (and a test tool
     # can inject a rule there). Record the exact post-convergence target state
     # so T3 failures after convergence are classified as transaction-owned,
@@ -4618,6 +4845,68 @@ _pam_txn_record_convergence() {
         return 1
     fi
     rm -f -- "$tmp"
+
+    # R24-01: the target witness needs all three checks: the pre-window probe
+    # (converged.version), the record just written (converged.targets), and a
+    # fresh live reread. Strict dev:ino comparison is retained; any mismatch
+    # leaves the target domain unproven even though the global author is proven.
+    targets_author=unproven
+    ver_tmp="$(_pam_tmp_file)" || return 1
+    tgt_tmp="$(_pam_tmp_file)" || {
+        rm -f -- "$ver_tmp"
+        return 1
+    }
+    ver_rc=0
+    tgt_rc=0
+    _pam_txn_copy_record converged.version "$ver_tmp" || ver_rc=$?
+    _pam_txn_copy_record converged.targets "$tgt_tmp" || tgt_rc=$?
+    if [ "$ver_rc" -eq 1 ] || [ "$tgt_rc" -eq 1 ]; then
+        rm -f -- "$ver_tmp" "$tgt_tmp"
+        return 1
+    fi
+    if [ "$ver_rc" -eq 0 ] && [ "$tgt_rc" -eq 0 ]; then
+        window_rc=0
+        for base in "${_PAM_COMMON_BASES[@]}" sudo; do
+            if [ "$base" = sudo ]; then
+                path="$_PAM_SUDO_PATH"
+            else
+                path="$_PAM_DIR/$base"
+            fi
+            ver_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$ver_tmp")"
+            tgt_row="$(awk -F '\t' -v b="$base" '$1 == b { print; exit }' "$tgt_tmp")"
+            if [ -z "$ver_row" ] || [ -z "$tgt_row" ]; then
+                window_rc=1
+                break
+            fi
+            ver_fields="${ver_row#*$'\t'}"
+            tgt_fields="${tgt_row#*$'\t'}"
+            # converged.targets stores six fields (no dev:ino); bind it to the
+            # probe's inode so _pam_txn_version_equal can compare strictly.
+            ver_devino="${ver_fields%%$'\t'*}"
+            if [ -z "$ver_devino" ]; then
+                window_rc=1
+                break
+            fi
+            tgt_fields="$ver_devino"$'\t'"$tgt_fields"
+            if ! _pam_txn_version_equal "$ver_fields" "$tgt_fields"; then
+                window_rc=1
+                break
+            fi
+            live="$(_pam_txn_live_version "$path")" || {
+                window_rc=1
+                break
+            }
+            if ! _pam_txn_version_equal "$live" "$tgt_fields"; then
+                window_rc=1
+                break
+            fi
+        done
+        [ "$window_rc" -eq 0 ] && targets_author=proven
+    fi
+    rm -f -- "$ver_tmp" "$tgt_tmp"
+    if ! _pam_txn_set_author "$targets_author" "converged/targets.author"; then
+        return 1
+    fi
     return 0
 }
 
@@ -4643,7 +4932,7 @@ _pam_txn_begin() {
     local sel="" sel_rc=0 seen="" seen_line="" debconf_mode=full
     local probe present type mode owner link sha devino planned_sha="-"
     local planned_tmp="" rec_tmp="" saved_sha_tmp="" saved_meta_tmp="" devino_tmp="" sha_tmp=""
-    local f_mode="" f_owner="" txn_base="" rc=0
+    local f_mode="" f_owner="" txn_base="" rc=0 _author_record=""
     local -a sed_expr=()
 
     [ -z "$_PAM_TXN_DIR" ] || {
@@ -4679,6 +4968,15 @@ _pam_txn_begin() {
         _pam_txn_release
         return 1
     }
+    # R24-01: each domain starts with its OWN unproven witness. Only a full
+    # probe -> record -> reread cycle in the install path may promote one.
+    for _author_record in converged/targets.author converged/selection.author \
+        converged/saved.author; do
+        _pam_txn_set_author unproven "$_author_record" || {
+            _pam_txn_release
+            return 1
+        }
+    done
 
     # Debconf is a Debian-only managed state. Fedora/Arch/SUSE call sites do
     # not use the libpam-runtime key and often lack the tools: a raw value read
@@ -5294,6 +5592,7 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
     local sel_live="" seen_live="" sel_snap="" seen_snap="" sel_conv="" seen_conv=""
     local rc=0 debconf_mode="" read_rc=0 rec_tmp="" cur_tmp=""
     local sel_tmp="" sel_buf_ok=0
+    local targets_author="unproven" selection_author="unproven" saved_author="unproven"
     local saved_sel="$_PAM_SEL_SIDECAR"
 
     _PAM_TXN_CLASS=()
@@ -5320,22 +5619,28 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         fi
     fi
     # Convergence output is owned ONLY when OUR OWN successful tool call was
-    # followed by OUR OWN full version sample (converged.author=proven). No
-    # nonce and no tool cooperation are involved. A proven status with an
-    # unreadable/unbound version record is invalid evidence and fails closed.
-    _pam_txn_copy_record converged.author "$rec_tmp"
-    read_rc=$?
-    case "$read_rc" in
-        0)
-            IFS=$'\r\n' read -r author < "$rec_tmp" || author=""
-            [ "$author" = proven ] || author=unproven
-            ;;
-        2) author=unproven ;; # legacy/uninitialised txn: no convergence oracle
-        *)
-            author=unproven
+    # followed by OUR OWN sample (converged.author=proven) AND the domain in
+    # question completed its own probe -> reread -> compare cycle. No nonce and
+    # no tool cooperation are involved. A proven status with an unreadable or
+    # unbound record is invalid evidence and fails closed (R24-01).
+    author="$(_pam_txn_author_from_record converged.author "$rec_tmp")" || {
+        author=unproven
+        rc=1
+    }
+    targets_author="$(_pam_txn_author_from_record converged/targets.author "$rec_tmp")" || {
+        targets_author=unproven
+        rc=1
+    }
+    saved_author="$(_pam_txn_author_from_record converged/saved.author "$rec_tmp")" || {
+        saved_author=unproven
+        rc=1
+    }
+    if [ "$debconf_mode" = full ]; then
+        selection_author="$(_pam_txn_author_from_record converged/selection.author "$rec_tmp")" || {
+            selection_author=unproven
             rc=1
-            ;;
-    esac
+        }
+    fi
     while IFS=$'\t' read -r base path present type mode owner link sha; do
         case "$base" in \#*) continue ;; esac
         live="$(_pam_txn_live_version "$path")" || {
@@ -5406,11 +5711,13 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         # Priority 4: PROVEN product-owned convergence only. converged.version
         # is sampled by US immediately after our own successful tool call and
         # carries a real dev:ino: a replacement OR an in-place change after that
-        # sample is a conflict with the txn retained. An author=proven record
-        # that cannot be read or has an unbound dev:ino is invalid evidence.
+        # sample is a conflict with the txn retained. R24-01: the target-domain
+        # witness must also be proven, so an edit in the prove -> record window
+        # cannot inherit authorship from the global status. An author=proven
+        # record that cannot be read or has an unbound dev:ino is invalid.
         converged=""
         conv_row=""
-        if [ "$author" = proven ]; then
+        if [ "$author" = proven ] && [ "$targets_author" = proven ]; then
             _pam_txn_copy_record converged.version "$cur_tmp"
             read_rc=$?
             case "$read_rc" in
@@ -5497,7 +5804,7 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         elif [ "$allow_removals" -eq 1 ] \
             && _pam_txn_post_tool_removal_only selection; then
             _PAM_TXN_CLASS[selection]=restore
-        elif [ "$author" = proven ]; then
+        elif [ "$author" = proven ] && [ "$selection_author" = proven ]; then
             _pam_txn_copy_record converged/selection "$cur_tmp"
             read_rc=$?
             if [ "$read_rc" -eq 1 ]; then
@@ -5532,7 +5839,8 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
     # post-convergence copy our own tool produced. Anything else is external.
     if _pam_txn_saved_matches_snapshot "$dir"; then
         _PAM_TXN_CLASS[saved]=skip
-    elif [ "$author" = proven ] && _pam_fs_probe f "$dir/converged/saved.sha" \
+    elif [ "$author" = proven ] && [ "$saved_author" = proven ] \
+        && _pam_fs_probe f "$dir/converged/saved.sha" \
         && _pam_txn_saved_matches_snapshot "$dir/converged"; then
         _PAM_TXN_CLASS[saved]=restore
     elif [ "$allow_removals" -eq 1 ] \

@@ -18975,7 +18975,11 @@ pam_assert_txn_private() { # $1=txn dir $2=test tag
     for f in state debconf.mode selection devino planned.sha saved.sha saved.meta \
         savedir.entries converged.author converged.version converged.meta \
         converged.targets converged/selection converged/saved.sha \
-        converged/saved.meta converged/savedir.entries published.version; do
+        converged/saved.meta converged/savedir.entries published.version \
+        converged.probe.selection converged.probe/savedir.entries \
+        converged.probe/saved.sha converged.probe/saved.meta \
+        converged/targets.author converged/selection.author \
+        converged/saved.author; do
         [ -f "$d/$f" ] || continue
         assert_eq "600:0:0" "$(stat -c '%a:%u:%g' -- "$d/$f" 2> /dev/null || echo MISSING)" \
             "$tag: record $f is root:0600"
@@ -19059,6 +19063,9 @@ EOF
     # The copies really exist: a mutation that deletes them would make the
     # mode loop below vacuously pass.
     for f in state selection saved/auth files/common-auth converged.author \
+        converged.probe.selection converged.probe/savedir.entries \
+        converged.probe/saved.sha converged.probe/saved.meta \
+        converged/targets.author converged/selection.author converged/saved.author \
         converged/saved/auth converged/converged/files/common-auth \
         published.version; do
         [ -f "$txn/$f" ] && ok || fail "PAM-164: $f is present in the retained txn"
@@ -19347,6 +19354,392 @@ test_pam_167_unreadable_converged_targets_fails_closed() {
         "PAM-167: no false success claim after the read failure"
 }
 
+# R24-01 (P1): an external edit landing AFTER the product published
+# converged.author=proven but BEFORE _pam_txn_record_convergence() samples the
+# domain is NOT transaction-owned. The seam fires on $3=proven and mutates ONE
+# domain once; the later T3 failure forces rollback. Each domain has its own
+# probe -> reread -> compare witness, so the recorded value may be sampled but
+# is never blessed as ours.
+test_pam_168_selection_seen_drift_in_prove_record_window() {
+    local s log txn
+    s="$(setup_pam_sandbox r24-selection-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+printf '%s\n' 'unix, fprintd, admin-window' > "$s/debconf/profiles"
+printf '%s\n' 'true' > "$s/debconf/seen"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-168: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-168: the later T3 failure still failed the install"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-168: the seam still observed the global proven status"
+    assert_eq "unix, fprintd, admin-window" "$(pam_selection "$s")" \
+        "PAM-168: the external selection edit survived rollback"
+    assert_eq "true" "$(pam_selection_seen "$s")" \
+        "PAM-168: the external seen-flag edit survived rollback"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-168: the transaction was retained on conflict"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/selection.author" 2> /dev/null || echo MISSING)" \
+        "PAM-168: the selection domain is NOT marked as owning the external state"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-168: the CRITICAL external-drift conflict path was taken"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-168: the conflict was logged"
+    assert_contains "PAM operation rollback conflict: the live debconf selection changed outside this transaction." "$log" \
+        "PAM-168: the gate-only selection branch named the external drift"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-168: no false success claim"
+}
+
+# PAM-169: the same window, but the external actor appends a line to a saved
+# profile. The saved-profile domain must be unproven even though the later
+# record step sampled those very bytes.
+test_pam_169_saved_profile_drift_in_prove_record_window() {
+    local s log txn
+    s="$(setup_pam_sandbox r24-saved-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+printf '%s\n' '# R24-01 admin edit in the prove-record window' >> "$s/savedir/auth"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-169: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-169: the later T3 failure still failed the install"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-169: the seam still observed the global proven status"
+    assert_eq "1" "$(grep -cF '# R24-01 admin edit in the prove-record window' "$s/savedir/auth" 2> /dev/null || true)" \
+        "PAM-169: the appended saved-profile line survived rollback"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-169: the transaction was retained on conflict"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/saved.author" 2> /dev/null || echo MISSING)" \
+        "PAM-169: the saved-profile domain is NOT marked as owning the external state"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-169: the CRITICAL external-drift conflict path was taken"
+    assert_contains "rollback conflict" "$log" \
+        "PAM-169: the conflict was logged"
+    assert_contains "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set." "$log" \
+        "PAM-169: the gate-only saved branch named the external drift"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-169: no false success claim"
+}
+
+# PAM-170 (R24-01): a seen-flag-only flip false -> true in the prove -> record
+# window leaves the raw selection untouched, so only the domain witness can
+# reject it. The gate-only selection branch must classify it as external drift.
+test_pam_170_seen_only_drift_in_prove_record_window() {
+    local s log txn
+    s="$(setup_pam_sandbox r24-seen-only-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+printf '%s\\n' 'true' > "$s/debconf/seen"
+printf '%s\\n' 'seen-only drift injected' > "$s/seen-only.marker"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-170: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-170: the later T3 failure still failed the install"
+    [ -f "$s/seen-only.marker" ] && ok || fail "PAM-170: the seen-only injection really fired"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-170: the seam still observed the global proven status"
+    assert_eq "true" "$(pam_selection_seen "$s")" \
+        "PAM-170: the external seen-only edit survived rollback"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-170: the transaction was retained on conflict"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/selection.author" 2> /dev/null || echo MISSING)" \
+        "PAM-170: the selection domain is NOT marked as owning the edit"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: the live debconf selection changed outside this transaction." "$log" \
+        "PAM-170: the gate-only selection branch named the external drift"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-170: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-170: no false success claim"
+}
+
+# PAM-171 (R24-01): a per-file MODE change in the prove -> record window is
+# saved-domain drift even though the bytes are unchanged. The later record step
+# samples the new mode, but the pre-window probe still rejects authorship.
+test_pam_171_saved_file_mode_drift_in_prove_record_window() {
+    local s log txn mode_before caller_umask
+    # Pin the umask for THIS test only. The pam-auth-update stub converges saved
+    # profiles via `awk > tmp; mv`, so an ambient 077 would recreate auth at
+    # 0600 before the seam and neutralise the mode drift being probed here.
+    caller_umask="$(umask)"
+    umask 022
+    s="$(setup_pam_sandbox r24-saved-mode-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    # The drift must be deterministic regardless of the ambient umask: pin the
+    # saved profile to a known non-0600 baseline before sampling it.
+    chmod 0644 -- "$s/savedir/auth" || fail "PAM-171: baseline saved profile mode set"
+    mode_before="$(stat -c '%a' -- "$s/savedir/auth")"
+    assert_neq "600" "$mode_before" \
+        "PAM-171: the drift is a genuine mode change"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+chmod 0600 -- "$s/savedir/auth"
+printf '%s\\n' 'saved mode drift injected' > "$s/mode-drift.marker"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-171: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-171: the later T3 failure still failed the install"
+    [ -f "$s/mode-drift.marker" ] && ok || fail "PAM-171: the mode injection really fired"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-171: the seam still observed the global proven status"
+    assert_eq "600" "$(stat -c '%a' -- "$s/savedir/auth" 2> /dev/null || echo MISSING)" \
+        "PAM-171: the external mode survived rollback"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-171: the transaction was retained on conflict"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/saved.author" 2> /dev/null || echo MISSING)" \
+        "PAM-171: the saved domain is NOT marked as owning the edit"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set." "$log" \
+        "PAM-171: the gate-only saved branch named the external drift"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-171: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-171: no false success claim"
+    umask "$caller_umask"
+}
+
+# PAM-172 (R24-01): adding a savedir ENTRY in the prove -> record window is
+# external drift; the later record step sees the extra entry, but the probe
+# does not. The saved domain must stay unproven and the entry must survive.
+test_pam_172_saved_entry_added_in_prove_record_window() {
+    local s log txn
+    s="$(setup_pam_sandbox r24-saved-entry-add-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+printf '%s\\n' 'Module: admin-window' > "$s/savedir/zz-window-entry"
+printf '%s\\n' 'saved entry-add drift injected' > "$s/entry-add.marker"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-172: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-172: the later T3 failure still failed the install"
+    [ -f "$s/entry-add.marker" ] && ok || fail "PAM-172: the entry-add injection really fired"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-172: the seam still observed the global proven status"
+    [ -f "$s/savedir/zz-window-entry" ] && ok || fail "PAM-172: the added savedir entry survived rollback"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-172: the transaction was retained on conflict"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/saved.author" 2> /dev/null || echo MISSING)" \
+        "PAM-172: the saved domain is NOT marked as owning the edit"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set." "$log" \
+        "PAM-172: the gate-only saved branch named the external drift"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-172: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-172: no false success claim"
+}
+
+# PAM-173 (R24-01): removing a savedir ENTRY in the same window is drift too.
+test_pam_173_saved_entry_removed_in_prove_record_window() {
+    local s log txn
+    s="$(setup_pam_sandbox r24-saved-entry-remove-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+rm -f -- "$s/savedir/account"
+printf '%s\\n' 'saved entry-remove drift injected' > "$s/entry-remove.marker"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+
+    CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-173: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-173: the later T3 failure still failed the install"
+    [ -f "$s/entry-remove.marker" ] && ok || fail "PAM-173: the entry-remove injection really fired"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-173: the seam still observed the global proven status"
+    [ ! -e "$s/savedir/account" ] && ok || fail "PAM-173: the removed savedir entry was not recreated"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-173: the transaction was retained on conflict"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/saved.author" 2> /dev/null || echo MISSING)" \
+        "PAM-173: the saved domain is NOT marked as owning the edit"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set." "$log" \
+        "PAM-173: the gate-only saved branch named the external drift"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-173: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-173: no false success claim"
+}
+
+# PAM-174 (R24-01 target domain): the edit lands in the prove -> record window,
+# leaving converged.version stale so targets_author is unproven. A post-publish
+# hook then forges converged.version to the post-edit live version, neutralising
+# the version gate. Only the target-domain witness can still force a conflict.
+test_pam_174_target_version_rewrite_leaves_witness_only_detector() {
+    local s log txn live_sha version_sha
+    s="$(setup_pam_sandbox r24-target-window)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_inject_t3_failure_tool "$s"
+    : > "$s/hook.armed"
+    cat > "$s/converge-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/hook.armed" ] || exit 0
+rm -f -- "$s/hook.armed"
+[ "\$3" = proven ] || exit 0
+cp -- "\$1/converged.author" "$s/sampled.author"
+printf '%s\\n' 'auth required pam_external_window.so # R24-01 target window' >> "\$2"
+printf '%s\\n' 'target window edit injected' > "$s/target-drift.marker"
+exit 0
+EOF
+    chmod +x "$s/converge-hook.sh"
+    cat > "$s/version-rewriter.sh" <<'EOF'
+#!/usr/bin/env bash
+s="$1"
+txn="$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print 2>/dev/null | head -n 1)"
+[ -n "$txn" ] || exit 1
+path="$s/pam/common-auth"
+devino="$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print("%d:%d" % (st.st_dev, st.st_ino))' "$path")"
+sha="$(sha256sum -- "$path" | awk '{print $1}')"
+mode="$(stat -c '%a' -- "$path")"
+owner="$(stat -c '%u:%g' -- "$path")"
+awk -F '\t' -v OFS='\t' -v d="$devino" -v h="$sha" -v m="$mode" -v o="$owner" \
+    '$1 == "common-auth" { $2=d; $3="1"; $4="file"; $5=m; $6=o; $7="-"; $8=h } { print }' \
+    "$txn/converged.version" > "$txn/.version.rewrite.$$" || exit 1
+cat -- "$txn/.version.rewrite.$$" > "$txn/converged.version" || exit 1
+rm -f -- "$txn/.version.rewrite.$$"
+printf '%s\n' 'converged.version rewritten to post-edit live' >> "$s/version-rewrite.log"
+exit 0
+EOF
+    : > "$s/version-rewrite.log"
+    : > "$s/rewrite.armed"
+    cat > "$s/post-hook.sh" << EOF
+#!/usr/bin/env bash
+[ -f "$s/rewrite.armed" ] || exit 0
+rm -f -- "$s/rewrite.armed"
+bash "$s/version-rewriter.sh" "$s" || exit 1
+exit 0
+EOF
+    chmod +x "$s/post-hook.sh"
+
+    CROS_ENABLEMENT_PAM_POST_PUBLISH_HOOK="$s/post-hook.sh" \
+        CROS_ENABLEMENT_PAM_CONVERGE_HOOK="$s/converge-hook.sh" \
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    [ -f "$s/install.rc" ] && ok || fail "PAM-174: install.rc exists"
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-174: the later T3 failure still failed the install"
+    [ -f "$s/target-drift.marker" ] && ok || fail "PAM-174: the target injection really fired"
+    assert_eq "proven" "$(cat "$s/sampled.author" 2> /dev/null || echo MISSING)" \
+        "PAM-174: the seam still observed the global proven status"
+    assert_contains "converged.version rewritten to post-edit live" "$(cat "$s/version-rewrite.log" 2> /dev/null || echo '')" \
+        "PAM-174: converged.version was forged after the record step"
+    assert_contains "R24-01 target window" "$(cat "$s/pam/common-auth" 2> /dev/null || echo '')" \
+        "PAM-174: the external target edit survived rollback"
+    txn="$(pam_txn_dir "$s")"
+    assert_eq "unproven" "$(cat "$txn/converged/targets.author" 2> /dev/null || echo MISSING)" \
+        "PAM-174: the target domain is NOT marked as owning the edit"
+    version_sha="$(pam_converged_version_field "$txn/converged.version" common-auth 7)"
+    live_sha="$(sha256sum -- "$s/pam/common-auth" | awk '{print $1}')"
+    assert_eq "$live_sha" "$version_sha" \
+        "PAM-174: converged.version really matches the post-edit live bytes"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-174: the transaction was retained on conflict"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: $s/pam/common-auth matches neither" "$log" \
+        "PAM-174: only the target witness classified the edit as a conflict"
+    assert_contains "CRITICAL: PAM operation rollback conflict requiring manual recovery" "$log" \
+        "PAM-174: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-174: no false success claim"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -19401,6 +19794,13 @@ test_pam_164_txn_private_on_conflict_and_sudo_reader
 test_pam_165_nonroot_installer_private_txn
 test_pam_166_nonroot_saved_removal_only_with_private_txn
 test_pam_167_unreadable_converged_targets_fails_closed
+test_pam_168_selection_seen_drift_in_prove_record_window
+test_pam_169_saved_profile_drift_in_prove_record_window
+test_pam_170_seen_only_drift_in_prove_record_window
+test_pam_171_saved_file_mode_drift_in_prove_record_window
+test_pam_172_saved_entry_added_in_prove_record_window
+test_pam_173_saved_entry_removed_in_prove_record_window
+test_pam_174_target_version_rewrite_leaves_witness_only_detector
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
