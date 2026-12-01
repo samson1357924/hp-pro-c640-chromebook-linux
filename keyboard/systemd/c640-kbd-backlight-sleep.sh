@@ -544,14 +544,38 @@ _publish_handoff() {
                 ;;
         esac
     fi
+    # C-2 / KBD-EX1: every publish test knob is inert unless an explicit
+    # C640_KBD_TEST_MODE=1 is passed in.  A production process that merely
+    # inherits one of these variables can neither inject a failpoint, redirect
+    # a symlink target, rename/swap the handoff dir, nor append a root-owned
+    # marker anywhere; it only gets a WARN.  The test mode flag is passed as
+    # an explicit argument (not trusted from the python child's environment).
+    _pub_test_mode="${C640_KBD_TEST_MODE:-}"
+    if [ "$_pub_test_mode" != 1 ]; then
+        if [ -n "${C640_KBD_PUBLISH_TEST_FAILPOINT:-}" ] \
+            || [ -n "${C640_KBD_PUBLISH_TEST_OUTSIDE:-}" ] \
+            || [ -n "${C640_KBD_PUBLISH_TEST_MARKER_DIR:-}" ]; then
+            log_warn "publish test hooks ignored (C640_KBD_TEST_MODE is not 1)"
+        fi
+    fi
     if ! _out="$(python3 -c '
 import os, stat, sys
 
-dirpath, name, content, uid_s, gid_s = sys.argv[1:6]
+dirpath, name, content, uid_s, gid_s, test_mode = sys.argv[1:7]
 uid = int(uid_s) if uid_s else None
 gid = int(gid_s) if gid_s else None
-failpoint = os.environ.get("C640_KBD_PUBLISH_TEST_FAILPOINT", "")
-outside = os.environ.get("C640_KBD_PUBLISH_TEST_OUTSIDE", "/dev/null")
+# Every publish test knob has a distinct prefix and is inert unless the shell
+# passes an explicit C640_KBD_TEST_MODE=1.  An inherited env value alone
+# cannot inject a failpoint, retarget a symlink, swap the directory or write a
+# marker.
+if test_mode == "1":
+    failpoint = os.environ.get("C640_KBD_PUBLISH_TEST_FAILPOINT", "")
+    outside = os.environ.get("C640_KBD_PUBLISH_TEST_OUTSIDE", "/dev/null")
+    marker_dir = os.environ.get("C640_KBD_PUBLISH_TEST_MARKER_DIR", "")
+else:
+    failpoint = ""
+    outside = "/dev/null"
+    marker_dir = ""
 # The old printf writer always terminated handoff content with a trailing
 # newline (the daemon strips it on read); keep that wire format opaque here.
 data = (content + "\n").encode("utf-8")
@@ -589,15 +613,45 @@ def fake_owner(st, uid, gid):
 
 # The injection must sit at the syscall boundary, not on a line before it:
 # a mutation that deletes the fchmod/fchown call must become observable.
-marker_dir = os.environ.get("C640_KBD_PUBLISH_TEST_MARKER_DIR", "")
+# C-2 / KBD-EX1: the marker directory is constrained to a TEST-CONTROLLED
+# path: an existing real directory (never a symlink), not the filesystem
+# root, owned by the effective user; marker files inside it have FIXED names
+# and are opened O_NOFOLLOW|O_APPEND (a symlinked marker is never followed).
+def _test_marker_dir(raw):
+    if not raw:
+        return ""
+    try:
+        st = os.lstat(raw)
+    except OSError:
+        return ""
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return ""
+    real = os.path.realpath(raw)
+    if real == os.path.sep:
+        return ""
+    if st.st_uid != os.geteuid():
+        return ""
+    return real
+
+
+marker_dir = _test_marker_dir(marker_dir)
 
 
 def mark_syscall(name):
     if not marker_dir:
         return
+    # Fixed marker name inside the constrained dir; never follow symlinks;
+    # append only.  Any failure is silent (a marker is observability only).
     try:
-        with open(os.path.join(marker_dir, name), "a") as handle:
-            handle.write("called\n")
+        fd = os.open(
+            os.path.join(marker_dir, name),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            os.write(fd, b"called\n")
+        finally:
+            os.close(fd)
     except OSError:
         pass
 
@@ -767,7 +821,7 @@ finally:
         os.close(tfd)
     if dfd is not None:
         os.close(dfd)
-' "$_dir" "$_name" "$_content" "$_uid" "$_gid" 2>&1)"; then
+' "$_dir" "$_name" "$_content" "$_uid" "$_gid" "$_pub_test_mode" 2>&1)"; then
         log_warn "cannot publish $_file: $_out"
         return 1
     fi
@@ -803,7 +857,12 @@ _new_cycle_token() {
     if [ "${#_tr}" -lt 6 ] || [ "${#_tr}" -gt 12 ]; then
         return 1
     fi
-    printf '%s-%s-%s\n' "$_te" "$$" "$_tr"
+    _newtok="$_te-$$-$_tr"
+    # The minted token MUST match the identical bounded grammar enforced at
+    # every validation site (pointer reader, cycle marker, suspend pair) and
+    # by the daemon; fail closed rather than emit a token consumers reject.
+    printf '%s\n' "$_newtok" | grep -Eq "$_CYCLE_TOKEN_RE" || return 1
+    printf '%s\n' "$_newtok"
 }
 
 # The single canonical reason for every pointer-reader failure.  Existing WARN
@@ -824,6 +883,9 @@ _pointer_read_fail() {
 _read_pointer_token() {
     _pr_dir="$1"
     _pr_name="$2"
+    # Optional expected owner uid for the pinned directory (empty = override
+    # dir whose caller owns it; the python reader still enforces mode 0700).
+    _pr_uid="${3:-}"
     POINTER_STATUS="FAIL"
     POINTER_TOKEN=""
     if ! command -v python3 > /dev/null 2>&1; then
@@ -843,7 +905,14 @@ import re
 import stat
 import sys
 
-dirpath, name, test_mode = sys.argv[1:4]
+dirpath, name, test_mode, uid_s = sys.argv[1:5]
+# C-3 / XD-EX2: match _publish_handoff directory checks.  The pinned
+# directory must be a real directory (not a symlink, opened O_DIRECTORY|
+# O_NOFOLLOW) with mode 0700, and - when an expected owner uid is passed -
+# owned by that uid, before any pointer bytes are read.  Otherwise a local
+# user on an insecure/override dir could plant a pointer naming attacker-
+# named files that a root caller would then unlink.
+uid = int(uid_s) if uid_s else None
 # Every pointer-reader test knob has a distinct prefix and is inert unless the
 # shell passes an explicit C640_KBD_TEST_MODE=1.  An inherited env value alone
 # cannot change the verdict or write a marker.
@@ -940,22 +1009,36 @@ try:
         )
     except FileNotFoundError:
         emit("ABSENT")
-    if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+    dirst = os.fstat(dfd)
+    if not stat.S_ISDIR(dirst.st_mode):
         fail("dir-not-directory")
+    # C-3 / XD-EX2: same directory checks as _publish_handoff.  Mode 0700 is
+    # required for the pinned directory and, when an expected owner uid was
+    # passed, the directory must be owned by that uid - an insecure/override
+    # dir must never let a planted pointer name files a root caller unlinks.
+    if stat.S_IMODE(dirst.st_mode) != 0o700:
+        fail("dir-mode")
+    if uid is not None and dirst.st_uid != uid:
+        fail("dir-owner")
     # Test-only precheck -> open swaps.  The old shell -f/-L precheck would
     # already have passed at this boundary.  O_NOFOLLOW/O_NONBLOCK and the
     # fstat type gate, not a pathname check, must decide the verdict.
-    if failpoint in ("preopen-swap-fifo", "preopen-swap-symlink", "preopen-swap-dir"):
+    # C-4 / R24-04: for preopen-swap-symlink, create a HARDLINK preserving
+    # the original inode FIRST, THEN unlink the pathname, THEN replace it
+    # with a symlink (the correct analogue of _verify_suspend_fd); a common
+    # unlink before os.link would ENOENT and never reach os.open O_NOFOLLOW.
+    # The common unlink lives only in the fifo/dir branches.
+    if failpoint == "preopen-swap-fifo":
         os.unlink(name, dir_fd=dfd)
-        if failpoint == "preopen-swap-fifo":
-            os.mkfifo(name, 0o600, dir_fd=dfd)
-        elif failpoint == "preopen-swap-dir":
-            os.mkdir(name, 0o700, dir_fd=dfd)
-        else:
-            linkname = ".c640-kbd-pointer-link.%d.%s" % (os.getpid(), os.urandom(6).hex())
-            os.link(name, linkname, src_dir_fd=dfd, dst_dir_fd=dfd)
-            os.unlink(name, dir_fd=dfd)
-            os.symlink(linkname, name, dir_fd=dfd)
+        os.mkfifo(name, 0o600, dir_fd=dfd)
+    elif failpoint == "preopen-swap-symlink":
+        linkname = ".c640-kbd-pointer-link.%d.%s" % (os.getpid(), os.urandom(6).hex())
+        os.link(name, linkname, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.unlink(name, dir_fd=dfd)
+        os.symlink(linkname, name, dir_fd=dfd)
+    elif failpoint == "preopen-swap-dir":
+        os.unlink(name, dir_fd=dfd)
+        os.mkdir(name, 0o700, dir_fd=dfd)
     try:
         sfd = os.open(
             name,
@@ -998,7 +1081,7 @@ finally:
         os.close(sfd)
     if dfd is not None:
         os.close(dfd)
-' "$_pr_dir" "$_pr_name" "$_pr_test_mode")"; then
+' "$_pr_dir" "$_pr_name" "$_pr_test_mode" "$_pr_uid")"; then
         _detail="${_prout#FAIL }"
         [ "$_detail" != "$_prout" ] || _detail="reader error"
         _pointer_read_fail "$_pr_dir" "$_pr_name" "$_detail"
@@ -1070,16 +1153,32 @@ _invalidate_previous_cycle() {
         '' | *[!0-9]*) : ;;
         *)
             _old_dir="$RUN_USER_ROOT/$_old"
-            if ! _read_pointer_token "$_old_dir" "$HANDOFF_POINTER"; then
+            # C-3 / XD-EX2: validate the runtime dir (real dir, not symlink,
+            # mode 0700, owned by the pinned uid) BEFORE reading the
+            # user-writable pointer and BEFORE any rm.  A present-but-insecure
+            # dir fails closed; a genuinely absent dir has nothing to
+            # invalidate and is skipped.
+            if _runtime_dir_ok "$_old_dir" "$_old"; then
+                if ! _read_pointer_token "$_old_dir" "$HANDOFF_POINTER" "$_old"; then
+                    return 1
+                fi
+                _old_status="$POINTER_STATUS"
+                _old_token="$POINTER_TOKEN"
+            elif [ -e "$_old_dir" ] || [ -L "$_old_dir" ]; then
+                log_warn "previous cycle invalidation failed (fail-closed): $_old_dir missing/insecure for uid $_old"
                 return 1
             fi
-            _old_status="$POINTER_STATUS"
-            _old_token="$POINTER_TOKEN"
             ;;
     esac
     _override_status="ABSENT"
     _override_token=""
     if [ -n "$HANDOFF_DIR" ]; then
+        # C-3 / XD-EX2: same dir validation for the override dir before any
+        # pointer read and any rm; never trust an insecure/override dir.
+        if ! _runtime_dir_ok "$HANDOFF_DIR"; then
+            log_warn "handoff skipped (fail-closed): $HANDOFF_DIR missing/insecure for previous-cycle invalidation"
+            return 1
+        fi
         if ! _read_pointer_token "$HANDOFF_DIR" "$HANDOFF_POINTER"; then
             return 1
         fi
@@ -1452,7 +1551,7 @@ _verify_cycle_commit() {
     # and the suspend payload token checked by the fd verifier below.  Only an
     # ABSENT pointer keeps the fixed names for upgrade compatibility; a FAIL
     # stopped in the reader returns here and never reaches the fixed names.
-    if ! _read_pointer_token "$HANDOFF_DIR" "$HANDOFF_POINTER"; then
+    if ! _read_pointer_token "$HANDOFF_DIR" "$HANDOFF_POINTER" "$HANDOFF_OWNER"; then
         return 1
     fi
     case "$POINTER_STATUS" in

@@ -49,7 +49,7 @@ handoff_path() {
     if [ -f "$dir/c640-kbd-backlight.current" ]; then
         token="$(cat "$dir/c640-kbd-backlight.current" 2> /dev/null || echo '')"
         token="${token%$'\n'}"
-        if [[ "$token" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+        if [[ "$token" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$ ]]; then
             printf '%s/%s.%s\n' "$dir" "$token" "$kind"
             return 0
         fi
@@ -152,7 +152,7 @@ assert_no_bus_or_led_writes() {
 assert_resume_flag() {
     local label="$1" action="$2" file="${3:-$RESUME_FILE}" value="${4:-}" content
     content="$(cat "$file" 2> /dev/null || echo '<missing>')"
-    if [[ "$content" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}[[:space:]][0-9]+[[:space:]]"$action"[[:space:]]([0-9]{1,10})$ ]]; then
+    if [[ "$content" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}[[:space:]][0-9]+[[:space:]]"$action"[[:space:]]([0-9]{1,10})$ ]]; then
         if [ -z "$value" ] || [ "${BASH_REMATCH[1]}" = "$value" ]; then
             ok "$label"
             return 0
@@ -164,7 +164,7 @@ assert_resume_flag() {
 resume_token() {
     local file="${1:-$RESUME_FILE}" content
     content="$(cat "$file" 2> /dev/null || echo '')"
-    if [[ "$content" =~ ^([0-9]+-[0-9]+-[0-9a-f]{6,12})[[:space:]][0-9]+[[:space:]][A-Za-z]+[[:space:]][0-9]{1,10}$ ]]; then
+    if [[ "$content" =~ ^([0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12})[[:space:]][0-9]+[[:space:]][A-Za-z]+[[:space:]][0-9]{1,10}$ ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
     fi
 }
@@ -172,7 +172,7 @@ resume_token() {
 resume_committed() {
     local file="${1:-$RESUME_FILE}" content
     content="$(cat "$file" 2> /dev/null || echo '')"
-    if [[ "$content" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}[[:space:]][0-9]+[[:space:]][A-Za-z]+[[:space:]]([0-9]{1,10})$ ]]; then
+    if [[ "$content" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}[[:space:]][0-9]+[[:space:]][A-Za-z]+[[:space:]]([0-9]{1,10})$ ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
     fi
 }
@@ -183,7 +183,7 @@ resume_committed() {
 assert_suspend_handoff() {
     local label="$1" value="$2" file="${3:-$SUSPEND_FILE}" content token val
     content="$(cat "$file" 2> /dev/null || echo '<missing>')"
-    if [[ "$content" =~ ^([0-9]+-[0-9]+-[0-9a-f]{6,12})[[:space:]]([0-9]+)[[:space:]]published$ ]]; then
+    if [[ "$content" =~ ^([0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12})[[:space:]]([0-9]+)[[:space:]]published$ ]]; then
         token="${BASH_REMATCH[1]}"
         val="${BASH_REMATCH[2]}"
         if [ "$val" = "$value" ]; then
@@ -197,7 +197,7 @@ assert_suspend_handoff() {
 suspend_token() {
     local file="${1:-$SUSPEND_FILE}" content
     content="$(cat "$file" 2> /dev/null || echo '')"
-    if [[ "$content" =~ ^([0-9]+-[0-9]+-[0-9a-f]{6,12})[[:space:]][0-9]+[[:space:]]published$ ]]; then
+    if [[ "$content" =~ ^([0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12})[[:space:]][0-9]+[[:space:]]published$ ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
     fi
 }
@@ -1438,6 +1438,7 @@ assert_log_matches "symlink-to-dir: post fail-closed WARN" "$HOOK_ERR" 'unsafe d
 # dir stays empty: this is the fd-based equivalent of `mv -T` protection.
 reset_case
 HOOK_FAILPOINT='dir-swap'
+HOOK_TEST_MODE=1
 _replacement_before="$(snapshot_dir "$HANDOFF_DIR")"
 run_hook pre suspend
 # The pointer publish is intentionally aborted by the failpoint, so the unique
@@ -1483,6 +1484,7 @@ assert_no_handoff_temp "symlink-to-file: no temp left in handoff dir"
 # handoff dir entry set is byte/inode-identical to the pre-run snapshot.
 rm -f "$SUSPEND_FILE"
 HOOK_FAILPOINT=rename
+HOOK_TEST_MODE=1
 _handoff_before="$(snapshot_dir "$HANDOFF_DIR")"
 run_hook pre suspend
 assert_absent "symlink-to-file: failed rename publishes no handoff" "$SUSPEND_FILE"
@@ -1515,6 +1517,7 @@ assert_log_matches "real-dir: fail-closed WARN names unsafe entry" "$HOOK_ERR" '
 # mutation of the handoff directory entry set.
 reset_case
 HOOK_FAILPOINT=rename
+HOOK_TEST_MODE=1
 _handoff_before="$(snapshot_dir "$HANDOFF_DIR")"
 run_hook pre suspend
 assert_absent "rename fail: no suspend handoff published" "$SUSPEND_FILE"
@@ -1535,6 +1538,7 @@ reset_case
 HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=real
 HOOK_FAILPOINT=ownership
+HOOK_TEST_MODE=1
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 _dir_before="$(snapshot_dir "$_user_dir")"
 run_hook pre suspend
@@ -1570,6 +1574,7 @@ _outside="$TMP_DIR/boundary-outside"
 mkdir -p "$_outside"
 printf 'ORIGINAL\n' > "$_outside/victim"
 HOOK_FAILPOINT='temp-symlink'
+HOOK_TEST_MODE=1
 HOOK_OUTSIDE="$_outside/victim"
 _outside_before="$(snapshot_dir "$_outside")"
 run_hook pre suspend
@@ -1592,6 +1597,7 @@ assert_file "temp-symlink: root state still saved" "$STATE_DIR/state" "7"
 # rename; the foreign inode must not be cleaned up by the failing publisher.
 reset_case
 HOOK_FAILPOINT='temp-regular'
+HOOK_TEST_MODE=1
 run_hook pre suspend
 assert_absent "temp-regular: no handoff published" "$SUSPEND_FILE"
 assert_no_handoff_publish "temp-regular: no OK record"
@@ -1609,6 +1615,7 @@ assert_file "temp-regular: root state still saved" "$STATE_DIR/state" "7"
 # before rename.  The old code ignored a chmod failure and published anyway.
 reset_case
 HOOK_FAILPOINT=mode
+HOOK_TEST_MODE=1
 _handoff_before="$(snapshot_dir "$HANDOFF_DIR")"
 run_hook pre suspend
 assert_absent "mode fail: no suspend handoff" "$SUSPEND_FILE"
@@ -1628,6 +1635,7 @@ _handoff_before="$(snapshot_dir "$HANDOFF_DIR")"
 : > "$PUBLISH_OUT"
 : > "$HOOK_ERR"
 HOOK_FAILPOINT=rename
+HOOK_TEST_MODE=1
 run_hook post suspend
 assert_snapshot_same "post rename fail: suspend handoff unchanged" "$HANDOFF_DIR" "$_handoff_before"
 assert_absent "post rename fail: no resume handoff" "$RESUME_FILE"
@@ -1713,6 +1721,7 @@ rm -rf "$_pub_link" "$_pub_target"
 # fail closed, instead of emitting an OK record for a file we did not write.
 reset_case
 HOOK_FAILPOINT=post-swap
+HOOK_TEST_MODE=1
 run_hook pre suspend
 # Failpoint leaves FOREIGN at the unique suspend path; no pointer is published
 # after the failed pair, so locate the entry by name instead of the fixed name.
@@ -1731,6 +1740,7 @@ reset_case
 HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=real
 HOOK_FAILPOINT='root-creator'
+HOOK_TEST_MODE=1
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
 assert_suspend_handoff "root-creator: handoff content" "7" "$(handoff_path "$_user_dir" suspend)"
@@ -1745,6 +1755,7 @@ assert_no_handoff_temp "root-creator: no temp left" "$_user_dir"
 # changed after rename.  Post-verify must reject it AND clean the same inode.
 reset_case
 HOOK_FAILPOINT='post-mode'
+HOOK_TEST_MODE=1
 run_hook pre suspend
 assert_absent "post-mode: handoff removed" "$SUSPEND_FILE"
 assert_no_handoff_publish "post-mode: no OK record"
@@ -1758,6 +1769,7 @@ reset_case
 HOOK_HANDOFF_DIR=""
 STUB_LOGINCTL_MODE=real
 HOOK_FAILPOINT='post-owner'
+HOOK_TEST_MODE=1
 _user_dir="$RUN_USER_ROOT/$(id -u)"
 run_hook pre suspend
 assert_absent "post-owner: handoff removed" "$(handoff_path "$_user_dir" suspend)"
@@ -1770,6 +1782,7 @@ assert_file "post-owner: root state still saved" "$STATE_DIR/state" "7"
 # The second dir-identity recheck must fail closed and remove the handoff.
 reset_case
 HOOK_FAILPOINT='post-dir-mode'
+HOOK_TEST_MODE=1
 run_hook pre suspend
 assert_absent "post-dir-mode: handoff removed" "$SUSPEND_FILE"
 assert_no_handoff_publish "post-dir-mode: no OK record"
@@ -1845,6 +1858,7 @@ assert_log_matches "H2: post fails closed without a marker" "$HOOK_ERR" 'cycle m
 # H3. suspend publish failure: no handoff, no marker, no OK, root state kept.
 reset_case
 HOOK_FAILPOINT=rename
+HOOK_TEST_MODE=1
 run_hook pre suspend
 assert_absent "H3: no suspend handoff after publish failure" "$SUSPEND_FILE"
 assert_absent "H3: no commit marker after publish failure" "$CYCLE_FILE"
@@ -1856,7 +1870,9 @@ assert_log_matches "H3: publish failure reason recorded" "$HOOK_ERR" 'injected r
 # H4. A previous cycle's handoffs + marker are invalidated BEFORE a new token
 #     is minted, including the handoffs in the pinned uid's runtime dir.
 reset_case
-_old_uid=424242
+# C-3: the pinned-uid runtime dir must be owned by that uid (and 0700) for
+# invalidation; in an unprivileged test the uid is the test user itself.
+_old_uid="$(id -u)"
 mkdir -p "$RUN_USER_ROOT/$_old_uid"
 chmod 700 "$RUN_USER_ROOT/$_old_uid"
 printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$RUN_USER_ROOT/$_old_uid/c640-kbd-backlight.suspend"
@@ -2245,7 +2261,7 @@ HOOK_POINTER_FAILPOINT='before-publish'
 HOOK_TEST_MODE=''
 run_hook pre suspend
 H10B_TOKEN="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
-if [[ "$H10B_TOKEN" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+if [[ "$H10B_TOKEN" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$ ]]; then
     ok "H10b: production publishes the pointer despite the knob"
 else
     bad "H10b: production publishes the pointer despite the knob"
@@ -2264,7 +2280,7 @@ printf '%s %s 7\n' "$H11_OLD" "$(stat -c '%d:%i' "$HANDOFF_DIR/$H11_OLD.suspend"
 chmod 600 "$CYCLE_FILE"
 run_hook pre suspend
 H11_NEW="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
-if [[ "$H11_NEW" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]] && [ "$H11_NEW" != "$H11_OLD" ]; then
+if [[ "$H11_NEW" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$ ]] && [ "$H11_NEW" != "$H11_OLD" ]; then
     ok "H11: pointer names a fresh token"
 else
     bad "H11: pointer names a fresh token (got '$H11_NEW')"
@@ -2324,7 +2340,7 @@ assert_absent "P0: ABSENT pointer removes legacy suspend" \
 assert_absent "P0: ABSENT pointer removes legacy resume" \
     "$HANDOFF_DIR/c640-kbd-backlight.resume"
 P0_TOKEN="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo '')"
-if [[ "$P0_TOKEN" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+if [[ "$P0_TOKEN" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$ ]]; then
     ok "P0: fresh pointer published after legacy invalidation"
 else
     bad "P0: fresh pointer published after legacy invalidation (got '$P0_TOKEN')"
@@ -2401,6 +2417,26 @@ for P4_KIND in fifo symlink dir; do
     run_hook pre suspend
     assert_log_matches "P4-$P4_KIND: swapped pointer fails closed" "$HOOK_ERR" "$POINTER_FAIL_RE"
     pointer_no_mutation "P4-$P4_KIND"
+    if [ "$P4_KIND" = symlink ]; then
+        # C-4 / R24-04: the swap must actually complete (pointer is now a
+        # symlink over a preserving hardlink) and rejection must be
+        # symlink/ELOOP, not a generic ENOENT before O_NOFOLLOW is reached.
+        if [ -L "$HANDOFF_POINTER_FILE" ]; then
+            ok "P4-symlink: swap completed (pointer replaced by symlink)"
+        else
+            bad "P4-symlink: swap did not complete"
+        fi
+        if find "$HANDOFF_DIR" -maxdepth 1 -name '.c640-kbd-pointer-link.*' | grep -q .; then
+            ok "P4-symlink: hardlink preserving inode created first"
+        else
+            bad "P4-symlink: no preserving hardlink created"
+        fi
+        if grep -Eqi 'ELOOP|Too[- ]many[- ]levels[- ]of[- ]symbolic[- ]links|symbolic[- ]link' "$HOOK_ERR"; then
+            ok "P4-symlink: rejection reason is symlink/ELOOP"
+        else
+            bad "P4-symlink: rejection reason not symlink/ELOOP"
+        fi
+    fi
 done
 
 # P5. Valid-looking bytes but a forced non-regular fstat result: only the type
@@ -2509,6 +2545,289 @@ assert_log_matches "P8: post product WARN records python3 reason" "$HOOK_ERR" \
     'generation pointer read failed \(fail-closed\): .*\(python3 unavailable\)'
 assert_eq "P8: post handoff dir unchanged" "$P8_POST_BEFORE" "$(snapshot_dir "$HANDOFF_DIR")"
 assert_no_handoff_publish "P8: post emitted no publish record"
+
+# =========================================================================
+# Phase C regressions (C-1..C-4 hardening)
+# =========================================================================
+
+# --- C-1 (R24-03 hook side): identical bounded token grammar everywhere ----
+# The hook must accept ONLY `^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$`, exactly
+# matching the daemon C640_CYCLE_TOKEN_RE, at EVERY token validation site:
+# the pointer reader python TOKEN_RE, the shell re-validation, the cycle
+# marker, and the suspend pair.  Any divergent (e.g. unbounded `[0-9]+`,
+# uppercase hex, 5/13-digit hex, or 11-digit numeric field) must fail closed.
+
+# C-1a. A freshly minted token matches the identical grammar.
+reset_case
+run_hook pre suspend
+C1_TOKEN="$(suspend_token)"
+if [[ "$C1_TOKEN" =~ ^[0-9]{1,10}-[0-9]{1,10}-[0-9a-f]{6,12}$ ]]; then
+    ok "C-1a: minted token matches identical bounded grammar"
+else
+    bad "C-1a: minted token does not match grammar ($C1_TOKEN)"
+fi
+# hook's own canonical regex (sourced) matches the same token AND rejects bad forms
+_c1_check() {
+    (
+        export C640_KBD_SLEEP_SOURCE_ONLY=1
+        # shellcheck source=../systemd/c640-kbd-backlight-sleep.sh
+        . "$HOOK"
+        # shellcheck disable=SC2154 # _CYCLE_TOKEN_RE comes from the sourced hook
+        printf '%s\n' "$1" | grep -Eq "$_CYCLE_TOKEN_RE"
+    )
+}
+if _c1_check "$C1_TOKEN"; then ok "C-1a: hook _CYCLE_TOKEN_RE accepts valid token"; else bad "C-1a: hook rejects valid token"; fi
+# grammar bound checks against the hook's canonical regex
+# invalid forms: CR anywhere (trailing/leading/embedded) on an otherwise valid
+# token, zero-length numeric field(s) (-1-1-aaaaaa / 1--aaaaaa), leading or
+# trailing space variants (space/tab) on the token, empty string, and
+# missing-field structure (1-1, missing hex field)
+for _badtok in \
+    "12345678901-1-aaaaaa" \
+    "1-12345678901-aaaaaa" \
+    "1-1-AAAAAA" \
+    "1-1-aaaaa" \
+    "1-1-aaaaaaaaaaaaa" \
+    $'1-1-aaaaaa\r' \
+    $'\r1-1-aaaaaa' \
+    $'1\r-1-aaaaaa' \
+    $'1-1\r-aaaaaa' \
+    $'1-1-aaaaaa\rX' \
+    "-1-1-aaaaaa" \
+    "1--aaaaaa" \
+    " 1-1-aaaaaa" \
+    "1-1-aaaaaa " \
+    $'\t1-1-aaaaaa' \
+    $'1-1-aaaaaa\t' \
+    "1-1" \
+    "1-1-gggggg" \
+    "1-1-aaaaaa-extra" \
+    ""; do
+    if _c1_check "$_badtok"; then
+        bad "C-1a: hook accepted invalid token '$_badtok'"
+    else
+        ok "C-1a: hook rejected invalid token '$_badtok'"
+    fi
+done
+
+# C-1b. Pointer reader rejects an 11-digit numeric field (bounded {1,10}).
+reset_case
+printf '%s\n' "12345678901-1-a1b2c3d4e5f6" > "$HANDOFF_POINTER_FILE"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_log_matches "C-1b: 11-digit epoch pointer rejected" "$HOOK_ERR" "$POINTER_FAIL_RE"
+assert_log_matches "C-1b: rejected as bad-token (bounded grammar)" "$HOOK_ERR" '\(bad-token\)'
+assert_no_handoff_publish "C-1b: no publish record"
+assert_absent "C-1b: no commit marker" "$CYCLE_FILE"
+
+# C-1c. Cycle marker rejects an 11-digit token field (bounded {1,10}).
+reset_case
+run_hook pre suspend
+_C1C_SUSP="$(find "$HANDOFF_DIR" -maxdepth 1 -name '*.suspend' -print -quit)"
+printf '12345678901-1000-a1b2c3d4e5f6 %s 7\n' "$(stat -c '%d:%i' "$_C1C_SUSP")" > "$CYCLE_FILE"
+chmod 600 "$CYCLE_FILE"
+# keep pointer consistent so we isolate marker token grammar
+printf '12345678901-1000-a1b2c3d4e5f6\n' > "$HANDOFF_POINTER_FILE" 2> /dev/null || true
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_absent "C-1c: invalid-grammar marker token publishes no flag" "$(handoff_path "$HANDOFF_DIR" resume)"
+assert_log_matches "C-1c: invalid cycle marker" "$HOOK_ERR" 'invalid cycle marker'
+
+# C-1d. suspend pair token must equal the validated cycle token (no grammar escape)
+reset_case
+run_hook pre suspend
+_C1D_TOK="$(suspend_token)"
+_C1D_SUSP="$(handoff_path "$HANDOFF_DIR" suspend)"
+printf '12345678901-1000-a1b2c3d4e5f6 7 published\n' > "$_C1D_SUSP"
+: > "$HOOK_ERR"
+run_hook post suspend
+assert_absent "C-1d: out-of-grammar suspend token publishes no flag" "$(handoff_path "$HANDOFF_DIR" resume)"
+
+# --- C-2 (KBD-EX1): privileged publish test failpoints gated on test mode ---
+# The inline python reads C640_KBD_PUBLISH_TEST_FAILPOINT / _OUTSIDE /
+# _MARKER_DIR.  Inherited WITHOUT C640_KBD_TEST_MODE=1 they are inert
+# (ignore/WARN); with test mode they only take effect, and marker_dir is
+# constrained to a test-controlled path.  (mirror P7/P8)
+reset_case
+HOOK_FAILPOINT=rename # inherited failpoint, no test mode
+C2_MARKERS="$TMP_DIR/c2-markers"
+mkdir -p "$C2_MARKERS"
+HOOK_MARKER_DIR="$C2_MARKERS"
+C2_VICTIM="$TMP_DIR/c2-outside-victim"
+printf 'ORIGINAL\n' > "$C2_VICTIM"
+HOOK_OUTSIDE="$C2_VICTIM"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_log_matches "C-2: inherited publish failpoint warned" "$HOOK_ERR" 'publish test hooks ignored \(C640_KBD_TEST_MODE is not 1\)'
+# rename injection ignored => publication succeeds (failpoint inert)
+assert_suspend_handoff "C-2: inert failpoint still publishes" "7" "$(handoff_path "$HANDOFF_DIR" suspend)"
+assert_absent "C-2: no dir-swap artifact" "$HANDOFF_DIR.swapped"
+assert_file "C-2: outside victim untouched" "$C2_VICTIM" "ORIGINAL"
+assert_absent "C-2: no fchmod marker written without test mode" "$C2_MARKERS/fchmod"
+assert_absent "C-2: no fchown marker written without test mode" "$C2_MARKERS/fchown"
+assert_eq "C-2: pre emits exactly two OK records" "2" "$(grep -c '^OK ' "$PUBLISH_OUT" || true)"
+
+# C-2b. marker_dir constrained to a test-controlled path even WITH test mode.
+reset_case
+HOOK_TEST_MODE=1
+HOOK_FAILPOINT=mode
+C2B_MARKERS="$TMP_DIR/c2b-markers"
+mkdir -p "$C2B_MARKERS"
+C2B_LINK="$TMP_DIR/c2b-marker-link"
+ln -s "$C2B_MARKERS" "$C2B_LINK"
+: > "$HOOK_ERR"
+HOOK_MARKER_DIR="$C2B_LINK" # symlinked marker dir -> rejected
+run_hook pre suspend
+assert_absent "C-2b: symlinked marker_dir not used" "$C2B_MARKERS/fchmod"
+assert_absent "C-2b: no marker written through symlink" "$C2B_LINK/fchmod"
+# nonexistent marker dir -> rejected
+: > "$HOOK_ERR"
+HOOK_MARKER_DIR="$TMP_DIR/c2b-does-not-exist"
+run_hook pre suspend
+assert_absent "C-2b: nonexistent marker_dir not created/used" "$TMP_DIR/c2b-does-not-exist/fchmod"
+# plain FILE as marker_dir -> rejected
+C2B_FILE="$TMP_DIR/c2b-file"
+printf 'x\n' > "$C2B_FILE"
+: > "$HOOK_ERR"
+HOOK_MARKER_DIR="$C2B_FILE"
+run_hook pre suspend
+assert_file "C-2b: marker_dir file not appended" "$C2B_FILE" "x"
+
+# C-2c. With test mode the knobs DO work (control case).
+reset_case
+HOOK_TEST_MODE=1
+HOOK_FAILPOINT=mode
+C2C_MARKERS="$TMP_DIR/c2c-markers"
+mkdir -p "$C2C_MARKERS"
+HOOK_MARKER_DIR="$C2C_MARKERS"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_file "C-2c: test mode enables marker + failpoint" "$C2C_MARKERS/fchmod" "called"
+
+# --- C-3 (XD-EX2): validate runtime dir before pointer read + delete -------
+# _invalidate_previous_cycle must call _runtime_dir_ok (real dir, not symlink,
+# mode 0700, owned by uid) BEFORE _read_pointer_token and before any rm, and
+# the python pointer reader re-checks mode/owner.  A world-writable dir must
+# not let a planted pointer name attacker-named files that root would unlink.
+C3_TOKEN="1763800000-1000-a1b2c3d4e5f6"
+
+# C-3a. world-writable OVERRIDE dir + planted pointer + named victim.
+reset_case
+C3_DIR="$TMP_DIR/c3-world-writable"
+mkdir -p "$C3_DIR"
+chmod 777 "$C3_DIR"
+printf '%s\n' "$C3_TOKEN" > "$C3_DIR/c640-kbd-backlight.current"
+printf 'VICTIM\n' > "$C3_DIR/$C3_TOKEN.suspend"
+printf 'VICTIM\n' > "$C3_DIR/$C3_TOKEN.resume"
+C3_BEFORE="$(snapshot_dir "$C3_DIR")"
+HOOK_HANDOFF_DIR="$C3_DIR"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_eq "C-3a: world-writable override dir untouched" "$C3_BEFORE" "$(snapshot_dir "$C3_DIR")"
+assert_file "C-3a: named victim suspend not unlinked" "$C3_DIR/$C3_TOKEN.suspend" "VICTIM"
+assert_file "C-3a: named victim resume not unlinked" "$C3_DIR/$C3_TOKEN.resume" "VICTIM"
+assert_log_matches "C-3a: fail-closed on insecure dir" "$HOOK_ERR" 'fail-closed'
+assert_no_handoff_publish "C-3a: no publish record"
+
+# C-3b. world-writable pinned-uid runtime dir + planted pointer + named victim.
+reset_case
+C3B_DIR="$RUN_USER_ROOT/$(id -u)"
+printf '%s\n' "$C3_TOKEN" > "$C3B_DIR/c640-kbd-backlight.current"
+printf 'VICTIM\n' > "$C3B_DIR/$C3_TOKEN.suspend"
+printf 'VICTIM\n' > "$C3B_DIR/$C3_TOKEN.resume"
+printf '%s\n' "$(id -u)" > "$STATE_DIR/session-uid"
+chmod 600 "$STATE_DIR/session-uid"
+chmod 777 "$C3B_DIR"
+C3B_BEFORE="$(snapshot_dir "$C3B_DIR")"
+: > "$HOOK_ERR"
+run_hook pre suspend
+assert_eq "C-3b: world-writable pinned dir untouched" "$C3B_BEFORE" "$(snapshot_dir "$C3B_DIR")"
+assert_file "C-3b: named victim suspend not unlinked" "$C3B_DIR/$C3_TOKEN.suspend" "VICTIM"
+assert_log_matches "C-3b: fail-closed on insecure pinned dir" "$HOOK_ERR" 'fail-closed'
+assert_no_handoff_publish "C-3b: no publish record"
+chmod 700 "$C3B_DIR"
+
+# --- C-4 (R24-04): preopen-swap-symlink reaches O_NOFOLLOW -----------------
+# create HARDLINK preserving inode first, THEN unlink pathname, THEN symlink.
+# Assert the swap COMPLETED and rejection reason is symlink/ELOOP.
+reset_case
+C4_DIR="$TMP_DIR/c4"
+mkdir -p "$C4_DIR"
+chmod 700 "$C4_DIR"
+printf '%s\n' "$C640_TEST_TOKEN" > "$C4_DIR/c640-kbd-backlight.current"
+C4_ERR="$TMP_DIR/c4.err"
+: > "$C4_ERR"
+C4_OUT=""
+if C4_OUT="$(
+    export PATH="$STUB_DIR:$PATH" C640_KBD_SLEEP_SOURCE_ONLY=1
+    export C640_KBD_TEST_MODE=1 C640_KBD_POINTER_READ_TEST_FAILPOINT=preopen-swap-symlink
+    # shellcheck source=../systemd/c640-kbd-backlight-sleep.sh
+    . "$HOOK"
+    _read_pointer_token "$C4_DIR" c640-kbd-backlight.current "" 2> "$C4_ERR"
+)"; then
+    C4_RC=0
+else
+    C4_RC=1
+fi
+assert_eq "C-4: pointer reader fails closed" "1" "$C4_RC"
+if [ -L "$C4_DIR/c640-kbd-backlight.current" ]; then
+    ok "C-4: swap completed (pointer is now a symlink)"
+else
+    bad "C-4: swap did not complete (no symlink created)"
+fi
+# hardlink preserving the original inode was created before unlinking
+if find "$C4_DIR" -maxdepth 1 -name '.c640-kbd-pointer-link.*' | grep -q .; then
+    ok "C-4: hardlink preserving inode created first"
+else
+    bad "C-4: no preserving hardlink created"
+fi
+# _read_pointer_token emits FAIL on stdout; its WARN goes to stderr ($C4_ERR)
+# python one_line() rewrites spaces to '-' in the emitted detail
+if grep -Eqi 'ELOOP|Too[- ]many[- ]levels[- ]of[- ]symbolic[- ]links|symbolic[- ]link' "$C4_ERR"; then
+    ok "C-4: rejection reason is symlink/ELOOP"
+else
+    bad "C-4: rejection reason not symlink/ELOOP (out='$C4_OUT' err='$(cat "$C4_ERR" 2> /dev/null)')"
+fi
+
+# C-4 mutation test: removing O_NOFOLLOW at the pointer os.open makes the
+# preopen-swap-symlink case FAIL (it would follow the swapped symlink and
+# read the preserved hardlink inode, emitting OK instead of rejecting).
+reset_case
+C4M_DIR="$TMP_DIR/c4-mut"
+mkdir -p "$C4M_DIR"
+chmod 700 "$C4M_DIR"
+printf '%s\n' "$C640_TEST_TOKEN" > "$C4M_DIR/c640-kbd-backlight.current"
+C4M_HOOK="$TMP_DIR/hook-no-nofollow.sh"
+# strip O_NOFOLLOW from the pointer-reader os.open (and any other O_NOFOLLOW open)
+sed 's/os\.O_RDONLY | os\.O_NOFOLLOW | os\.O_NONBLOCK | os\.O_CLOEXEC/os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC/g' \
+    "$HOOK" > "$C4M_HOOK"
+chmod +x "$C4M_HOOK"
+# sanity: mutant really removed at least one O_NOFOLLOW on that open
+if grep -q 'os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC' "$C4M_HOOK"; then
+    ok "C-4-mut: mutant removed O_NOFOLLOW"
+else
+    bad "C-4-mut: failed to construct no-O_NOFOLLOW mutant"
+fi
+C4M_ERR="$TMP_DIR/c4-mut.err"
+: > "$C4M_ERR"
+if (
+    export PATH="$STUB_DIR:$PATH" C640_KBD_SLEEP_SOURCE_ONLY=1
+    export C640_KBD_TEST_MODE=1 C640_KBD_POINTER_READ_TEST_FAILPOINT=preopen-swap-symlink
+    # shellcheck source=/dev/null
+    . "$C4M_HOOK"
+    _read_pointer_token "$C4M_DIR" c640-kbd-backlight.current "" > /dev/null 2> "$C4M_ERR"
+); then
+    C4M_RC=0
+else
+    C4M_RC=1
+fi
+# With O_NOFOLLOW removed, the swapped symlink is followed: no ELOOP and the
+# token would parse -> reader does NOT reject.  The case therefore FAILS.
+if [ "$C4M_RC" = 1 ] && grep -Eqi 'ELOOP|Too[- ]many[- ]levels[- ]of[- ]symbolic[- ]links|symbolic[- ]link' "$C4M_ERR"; then
+    bad "C-4-mut: removing O_NOFOLLOW still rejected symlink (case would still pass)"
+else
+    ok "C-4-mut: removing O_NOFOLLOW makes the symlink case fail"
+fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
