@@ -99,6 +99,15 @@ _warn_hook_side_handoff() {
 }
 
 # --- Stage 6: generation ownership / validity contract ---------------------
+# B-1 (R24-03): ONE canonical per-cycle token grammar, byte-for-byte equivalent
+# to the root sleep hook's _CYCLE_TOKEN_RE.  Every consumer below (pointer,
+# suspend payload, adopt, cycle-begin owner, token-epoch helper, fence
+# publisher) MUST use it.  An unbounded token let an 11-digit PID pass here
+# while the hook rejected it, turning a malformed "foreign owner" into a bypass
+# of the wall-clock skew gate.  The capture form has the SAME bounded fields so
+# payload parsers can extract/rebuild the token without a second grammar.
+C640_CYCLE_TOKEN_CAPTURE='([0-9]{1,10})-([0-9]{1,10})-([0-9a-f]{6,12})'
+C640_CYCLE_TOKEN_RE="^${C640_CYCLE_TOKEN_CAPTURE}"'$'
 # Lazily resolve the handoff pair.  Pointer mode means the root hook published
 # a complete pair under <token>.{suspend,resume}; the pointer is the
 # publication barrier.  A missing/malformed pointer is legacy mode: keep the
@@ -112,7 +121,7 @@ _resolve_handoff_paths() {
     if [ -f "$HANDOFF_POINTER_FILE" ] && [ ! -L "$HANDOFF_POINTER_FILE" ]; then
         raw="$(cat "$HANDOFF_POINTER_FILE" 2> /dev/null || echo "")"
         raw="${raw%$'\n'}"
-        if [[ "$raw" != *$'\n'* ]] && [[ "$raw" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]]; then
+        if [[ "$raw" != *$'\n'* ]] && [[ "$raw" =~ $C640_CYCLE_TOKEN_RE ]]; then
             HANDOFF_MODE="pointer"
             HANDOFF_TOKEN="$raw"
             HANDOFF_SUSPEND_PATH="$dir/$raw.suspend"
@@ -149,7 +158,7 @@ _pair_validity_class() {
     sraw="$(cat "$HANDOFF_SUSPEND_PATH" 2> /dev/null || echo "")"
     sraw="${sraw%$'\n'}"
     if [[ "$sraw" == *$'\n'* ]] \
-        || ! [[ "$sraw" =~ ^([0-9]+)-([0-9]+)-([0-9a-f]{6,12})[[:blank:]]([0-9]+)[[:blank:]]published$ ]]; then
+        || ! [[ "$sraw" =~ ^${C640_CYCLE_TOKEN_CAPTURE}[[:blank:]]([0-9]{1,10})[[:blank:]]published$ ]]; then
         _PAIR_CLASS="invalid"
         return 1
     fi
@@ -1475,6 +1484,42 @@ _publish_restore_gen() {
     _atomic_publish_text "$gen" "$RESTORE_GEN_FILE"
 }
 
+# Whole single-line file check for the restore generation (B-2): after the
+# first line, EOF must follow immediately.  Returns 0 when ANY trailing extra
+# content exists -- another line (even an empty one) or a partial last line
+# without a trailing newline.  Uses the bash `read` builtin on a fresh open;
+# `read` returns nonzero at EOF-without-newline but STILL ASSIGNS, so the
+# assigned remainder is checked too.  Unreadable/cannot-open yields no
+# trailing verdict; the caller has already rejected a present-but-unreadable
+# file and must fail closed separately.
+_restore_gen_file_has_trailing_content() {
+    local rest=""
+    {
+        IFS= read -r _ 2> /dev/null || true
+        if IFS= read -r rest 2> /dev/null; then
+            return 0
+        fi
+        [ -n "$rest" ]
+    } < "$1" 2> /dev/null
+}
+
+# Fail-closed exit for bump_restore_gen() on an unusable on-disk generation
+# (B-2): never publish, never clear guard markers, revoke the retry epoch in
+# place, persist the unhealthy marker for already-forked writers, release
+# WRITE_LOCK, rc=1.  Caller must already hold WRITE_LOCK.
+_bump_restore_gen_invalid() {
+    log_warn "restore generation file invalid ($1); not publishing, invalidating retry epoch"
+    if ! _invalidate_retry_epoch; then
+        log_warn "retry epoch invalidation failed; all brightness writers fail closed"
+    fi
+    # Persist the fail-closed decision for writers forked before this bump,
+    # even when the in-place revocation itself succeeded.  In-process flag
+    # semantics are unchanged: all later gates in this process reject too.
+    _set_coordination_unhealthy
+    _release_write_lock
+    return 1
+}
+
 # Fail-closed generation bump.  The read-modify-publish of the generation and
 # the clearing of the guard markers happen INSIDE WRITE_LOCK -- the same lock
 # a guard holds during its final check -- so two concurrent bumps cannot stamp
@@ -1502,8 +1547,44 @@ bump_restore_gen() {
     # Read the file under the lock with the bash builtin: no cat, no stale
     # in-memory value, no fallback write outside the lock.  In-memory
     # restore_gen is only clamped AFTER a successful publish below.
-    IFS= read -r g 2> /dev/null < "$RESTORE_GEN_FILE" || g=""
-    [[ "$g" =~ ^[0-9]+$ ]] || g=0
+    # B-2 (KBD-EX3): bound the on-disk generation BEFORE arithmetic.  An
+    # oversized value wraps in 10#$g (2^64 -> 0, or an attacker-chosen small
+    # number) and would reset the ordering invariant of guard markers/retries,
+    # letting a revoked or stale writer pass.
+    #   * `read` returns NONZERO at EOF-without-newline BUT STILL ASSIGNS g:
+    #     never clear g on nonzero.  `|| true`, NEVER `|| g=""`.  g="" only
+    #     for a genuinely absent/empty file; a conforming value needs no
+    #     trailing newline.
+    #   * GENUINELY ABSENT -> g=0 (fresh channel).  A PRESENT file that is
+    #     not a regular non-symlink file, or cannot be opened/read, is NOT
+    #     absent and fails closed; it is never silently treated as empty.
+    #   * validate the WHOLE single-line file: no trailing extra content;
+    #     after the first line, EOF must follow immediately.
+    #   * conforming = ^[0-9]{1,10}$ (bounded so 10#$g cannot wrap); any
+    #     other non-conforming value fails closed.
+    # Fail closed = no publish, no guard-marker clear, revoke retry epoch in
+    # place, persist unhealthy, release WRITE_LOCK, rc=1.
+    if [ ! -e "$RESTORE_GEN_FILE" ] && [ ! -L "$RESTORE_GEN_FILE" ]; then
+        g="" # genuinely absent -> g=0 below; NOT "present but unreadable"
+    elif [ -L "$RESTORE_GEN_FILE" ] || [ ! -f "$RESTORE_GEN_FILE" ]; then
+        _bump_restore_gen_invalid "not a regular non-symlink file: $RESTORE_GEN_FILE"
+        return 1
+    elif ! { : < "$RESTORE_GEN_FILE"; } 2> /dev/null; then
+        _bump_restore_gen_invalid "cannot read: $RESTORE_GEN_FILE"
+        return 1
+    else
+        IFS= read -r g 2> /dev/null < "$RESTORE_GEN_FILE" || true
+        if _restore_gen_file_has_trailing_content "$RESTORE_GEN_FILE"; then
+            _bump_restore_gen_invalid "trailing content in $RESTORE_GEN_FILE"
+            return 1
+        fi
+    fi
+    if [ -z "$g" ]; then
+        g=0
+    elif [[ ! "$g" =~ ^[0-9]{1,10}$ ]]; then
+        _bump_restore_gen_invalid "'$g'"
+        return 1
+    fi
     gen=$((10#$g + 1))
     if ! _publish_restore_gen "$gen"; then
         log_warn "restore generation publish failed (gen=$gen); markers and state kept"
@@ -1912,7 +1993,7 @@ _adopt_suspend_handoff_locked() {
     # matches CR, so "token 7\rpublished" would pass the parser and overwrite
     # STATE_FILE (fail open on a torn/malformed handoff).
     if [[ "$raw" == *$'\n'* ]] \
-        || ! [[ "$raw" =~ ^([0-9]+)-([0-9]+)-([0-9a-f]{6,12})[[:blank:]]([0-9]+)[[:blank:]]published$ ]]; then
+        || ! [[ "$raw" =~ ^${C640_CYCLE_TOKEN_CAPTURE}[[:blank:]]([0-9]{1,10})[[:blank:]]published$ ]]; then
         # The sampler calls handle_resume every 5s in a subshell; the
         # file-backed log_warn_once keeps a stale invalid handoff from
         # flooding the journal (an in-process array cannot do this).
@@ -2003,6 +2084,10 @@ _adopt_suspend_handoff_locked() {
     # a DIFFERENT generation must never make this token look stale -- that was
     # the frozen-cleanup / late-fence race.  Only a legacy fence (no owner) or
     # a fence owned by THIS token may apply the wall-clock skew rejection.
+    # B-1: the owner is untrusted input.  Validate it with the SAME canonical
+    # grammar as the hook/pointer BEFORE treating a mismatch as "foreign"; a
+    # malformed owner (e.g. an 11-digit PID) is NOT a foreign generation and
+    # must never skip the skew gate.
     if [ ! -f "$CYCLE_BEGIN_FILE" ]; then
         log_warn "cycle-begin file $CYCLE_BEGIN_FILE missing; suspend handoff not adopted"
         return "$RC_FAIL"
@@ -2010,9 +2095,13 @@ _adopt_suspend_handoff_locked() {
     begin_raw="$(cat "$CYCLE_BEGIN_FILE" 2> /dev/null || echo "")"
     begin_raw="${begin_raw%$'\n'}"
     begin_owner=""
-    if [[ "$begin_raw" =~ ^([0-9]{1,10})[[:blank:]]([0-9]+-[0-9]+-[0-9a-f]{6,12})$ ]]; then
+    if [[ "$begin_raw" =~ ^([0-9]{1,10})[[:blank:]](.+)$ ]]; then
         begin_owner="${BASH_REMATCH[2]}"
         begin_raw="${BASH_REMATCH[1]}"
+        if [[ ! "$begin_owner" =~ $C640_CYCLE_TOKEN_RE ]]; then
+            log_warn "invalid cycle-begin owner '$begin_owner' in $CYCLE_BEGIN_FILE; suspend handoff not adopted"
+            return "$RC_FAIL"
+        fi
     elif [[ ! "$begin_raw" =~ ^[0-9]{1,10}$ ]]; then
         # Same 1-10 digit bound as the token epoch: an oversized begin value
         # wraps in 10#$begin_raw (2^64 -> 0), which would make every stale
@@ -2223,8 +2312,11 @@ _handle_resume_locked() {
             ;;
     esac
 
-    if [ ! -f "$HANDOFF_RESUME_FILE" ]; then
-        _warn_hook_side_handoff "c640-kbd-backlight.resume" "$HANDOFF_RESUME_FILE"
+    # B-4 (KBD-EX3): the diagnostic must use the RESOLVED path and filename;
+    # in pointer mode the hook publishes <token>.resume, not the fixed legacy
+    # name.  Checking the legacy path here would report a phantom mismatch.
+    if [ ! -f "$HANDOFF_RESUME_PATH" ]; then
+        _warn_hook_side_handoff "${HANDOFF_RESUME_PATH##*/}" "$HANDOFF_RESUME_PATH"
         log_debug "resume: no resume flag present; continuing from saved state"
     fi
 
@@ -2837,7 +2929,13 @@ handle_unblank() {
     # here races with the login1 monitor / sampler and lets a later
     # handle_resume() re-adopt a stale handoff value (double gsd write, or
     # overwriting a brightness the user changed in between).
-    if [ -f "$HANDOFF_RESUME_FILE" ]; then
+    # B-3 (XD-EX1): resolve lazily BEFORE the probe.  In pointer mode the hook
+    # publishes <token>.resume; probing the fixed legacy name would miss it and
+    # fall through to the unserialised restore_state() path.  Lock order is
+    # unchanged: this helper takes no lock, handle_resume() still owns
+    # RESUME_LOCK -> STATE_LOCK -> WRITE_LOCK.
+    _resolve_handoff_paths
+    if [ -f "$HANDOFF_RESUME_PATH" ]; then
         log "unblank: resume flag present; routing through handle_resume"
         local rrc=0
         handle_resume || rrc=$?
@@ -2933,7 +3031,7 @@ _suspend_handoff_token_epoch() {
     raw="$(cat "$HANDOFF_SUSPEND_PATH" 2> /dev/null || echo "")"
     raw="${raw%$'\n'}"
     [[ "$raw" != *$'\n'* ]] || return 1
-    [[ "$raw" =~ ^([0-9]+)-([0-9]+)-([0-9a-f]{6,12})[[:blank:]]([0-9]+)[[:blank:]]published$ ]] || return 1
+    [[ "$raw" =~ ^${C640_CYCLE_TOKEN_CAPTURE}[[:blank:]]([0-9]{1,10})[[:blank:]]published$ ]] || return 1
     epoch="${BASH_REMATCH[1]}"
     [[ "$epoch" =~ ^[0-9]{1,10}$ ]] || return 1
     printf '%s\n' "$epoch"
@@ -3009,7 +3107,7 @@ _cleanup_barrier_still_valid() {
 _publish_cycle_begin() {
     local epoch="$1" owner="${2:-}" record="$1"
     if [ -n "$owner" ]; then
-        [[ "$owner" =~ ^[0-9]+-[0-9]+-[0-9a-f]{6,12}$ ]] || return 1
+        [[ "$owner" =~ $C640_CYCLE_TOKEN_RE ]] || return 1
         record="$epoch $owner"
     fi
     _atomic_publish_text "$record" "$CYCLE_BEGIN_FILE"

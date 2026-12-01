@@ -71,6 +71,10 @@ STUB_RETRY_RELEASE="$TMP_DIR/retry-release"
 STUB_RETRY_STARTED="$TMP_DIR/retry-started"
 STUB_WLOCK_HELD="$TMP_DIR/write-lock-held"
 STUB_WLOCK_RELEASE="$TMP_DIR/write-lock-release"
+# B-3: holder for RESUME_LOCK (fd 206), used to prove that a pointer-mode
+# unblank routes through handle_resume() instead of an unserialised write.
+STUB_RESUME_HELD="$TMP_DIR/resume-lock-held"
+STUB_RESUME_RELEASE="$TMP_DIR/resume-lock-release"
 # Torn-meta injection: a stub cat alternates between an OLD and a NEW meta
 # snapshot for the last-user file only.  Old code (two cats) sees old value +
 # new generation; the fixed single-read code always sees one coherent record.
@@ -115,6 +119,10 @@ export C640_KBD_CYCLE_BEGIN_SKEW=5
 C640_TEST_TOKEN="1763800000-1000-a1b2c3d4e5f6"
 C640_OLD_TOKEN="1763700000-1000-001122334455"
 C640_FOREIGN_TOKEN="1763800000-1000-ffeeddccbbaa"
+# B-1: tokens the root hook's bounded grammar rejects (11-digit PID / epoch)
+# but the old unbounded daemon regex accepted as "foreign owners".
+C640_BAD_PID_TOKEN="1763800000-12345678901-a1b2c3d4e5f6"
+C640_BAD_EPOCH_TOKEN="12345678901-1000-a1b2c3d4e5f6"
 # An EXPLICIT C640_KBD_HANDOFF_DIR override is the only hook-side directory
 # the daemon diagnoses: a handoff there that differs from the daemon's own
 # path is a test/configuration error worth a user-visible WARN.  By default
@@ -681,6 +689,9 @@ reset_case() {
     # Disarm the rm fault first: reset_case itself must always be able to
     # clean the state directory.
     export STUB_GEN_RM_FAIL=0
+    # F4 (optional): never leak a previous case's flock audit log; tests that
+    # need it set STUB_FLOCK_LOG explicitly AFTER reset_case.
+    export STUB_FLOCK_LOG=/dev/null
     # Open every gate BEFORE retiring retry/guard subshells from the previous
     # case, otherwise a still-gated child would keep `wait` blocked.
     : > "$STUB_SLEEP_RELEASE"
@@ -721,6 +732,7 @@ reset_case() {
         "$STUB_EPOCH_ACTIVE_COUNT_FILE" \
         "$STUB_RETRY_GATE" "$STUB_RETRY_RELEASE" "$STUB_RETRY_STARTED" \
         "$STUB_WLOCK_HELD" "$STUB_WLOCK_RELEASE" \
+        "$STUB_RESUME_HELD" "$STUB_RESUME_RELEASE" \
         "$STUB_DBUS_STARTED" "$STUB_DBUS_RELEASE" "$STUB_DBUS_RELEASE_FALSE" \
         "$STUB_DBUS_RELEASE_FALSE.armed" "$STUB_DIR/dbus-monitor" \
         "$STUB_TORN_META" "$STUB_TORN_OLD" "$STUB_TORN_NEW" "$STUB_TORN_COUNTER" \
@@ -1154,6 +1166,30 @@ hold_write_lock() {
 release_write_lock_holder() {
     : > "$STUB_WLOCK_RELEASE"
     # Also retires the retry subshell that was blocked on fd 209.
+    wait 2> /dev/null || true
+}
+
+# Hold RESUME_LOCK (fd 206) from another process.  handle_resume() must then
+# defer with zero writes; an unblank that bypasses it writes anyway.
+hold_resume_lock() {
+    rm -f "$STUB_RESUME_HELD" "$STUB_RESUME_RELEASE"
+    (
+        exec 206> "$RESUME_LOCK"
+        flock -n 206 || exit 1
+        : > "$STUB_RESUME_HELD"
+        while [ ! -e "$STUB_RESUME_RELEASE" ]; do
+            /bin/sleep 0.02
+        done
+        flock -u 206 2> /dev/null || true
+        exec 206>&-
+    ) &
+    if ! wait_for_file "$STUB_RESUME_HELD"; then
+        bad "test harness: RESUME_LOCK holder failed to start"
+    fi
+}
+
+release_resume_lock_holder() {
+    : > "$STUB_RESUME_RELEASE"
     wait 2> /dev/null || true
 }
 
@@ -5030,7 +5066,9 @@ assert_eq "D4 (huge token epoch): rejected" "1" "$rc"
 assert_file "D4 (huge token epoch): STATE_FILE unchanged" "$STATE_FILE" "9"
 assert_present "D4 (huge token epoch): handoff retained" "$HANDOFF_SUSPEND_FILE"
 assert_absent "D4 (huge token epoch): no adopted-cycle recorded" "$ADOPTED_CYCLE_FILE"
-assert_log_matches "D4 (huge token epoch): out of range logged" "$DAEMON_ERR" 'out of range'
+# B-1: the canonical token grammar rejects an oversized epoch at the strict
+# parser, so the reason is now "suspend handoff invalid" (still fail closed).
+assert_log_matches "D4 (huge token epoch): invalid handoff logged" "$DAEMON_ERR" 'suspend handoff invalid'
 
 # D5. Missing cycle-begin fails closed (pre vs. PrepareForSleep not tracked).
 reset_case
@@ -5267,7 +5305,9 @@ assert_present "D10e: suspend handoff retained" "$HANDOFF_SUSPEND_FILE"
 assert_present "D10e: resume flag retained" "$HANDOFF_RESUME_FILE"
 assert_absent "D10e: no adopted-cycle recorded" "$ADOPTED_CYCLE_FILE"
 assert_eq "D10e: zero Properties.Set" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
-assert_log_matches "D10e: out of range logged" "$DAEMON_ERR" 'suspend handoff value .* out of range'
+# B-1: the canonical token grammar bounds the suspend value too, so an
+# oversized value is rejected by the strict parser with this reason.
+assert_log_matches "D10e: invalid handoff logged" "$DAEMON_ERR" 'suspend handoff invalid'
 
 # --- Phase D (19th re-review #4): delayed PrepareForSleep(true) -------------
 
@@ -5995,6 +6035,351 @@ assert_eq "D24c (same-owner fence): zero Properties.Set" "0" "$(grep -c 'Propert
 assert_present "D24c (same-owner fence): handoff retained" "$HANDOFF_SUSPEND_FILE"
 assert_absent "D24c (same-owner fence): no adopted-cycle written" "$ADOPTED_CYCLE_FILE"
 assert_log_matches "D24c (same-owner fence): stale token rejected" "$DAEMON_ERR" 'is stale'
+
+# --- Phase B hardening (PR #39): B-1 .. B-4 --------------------------------
+# HANDOFF_* / _PAIR_* globals are set by the sourced daemon (SC2154 disabled
+# locally at the few assertions that reference them directly).
+
+# B-1 (R24-03, daemon half).  An 11-digit PID owner is malformed for the root
+# hook, so it must never be classified as a "foreign owner" and used to skip
+# the wall-clock skew gate.  The suspend payload is a VALID but stale token,
+# so under mutation the stale handoff is actually adopted.
+reset_case
+write_state 9
+printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '1763800000 %s\n' "$C640_BAD_PID_TOKEN" > "$CYCLE_BEGIN_FILE"
+: > "$SET_LOG"
+rc="$(run_fn_rc adopt_suspend_handoff)"
+assert_eq "B-1 (stale + malformed owner): RC_FAIL" "1" "$rc"
+assert_file "B-1 (stale + malformed owner): STATE_FILE untouched" "$STATE_FILE" "9"
+assert_present "B-1 (stale + malformed owner): handoff not consumed" "$HANDOFF_SUSPEND_FILE"
+assert_absent "B-1 (stale + malformed owner): no adopted-cycle" "$ADOPTED_CYCLE_FILE"
+assert_eq "B-1 (stale + malformed owner): zero gsd writes" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_log_matches "B-1 (stale + malformed owner): explicit invalid-owner reason" "$DAEMON_ERR" 'invalid cycle-begin owner'
+
+# A VALID foreign owner must still skip the skew gate (the D24 fence relies on
+# it); validation must reject malformed owners, not every foreign generation.
+reset_case
+write_state 9
+printf '%s 7 published\n' "$C640_OLD_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '1763800000 %s\n' "$C640_TEST_TOKEN" > "$CYCLE_BEGIN_FILE"
+rc="$(run_fn_rc adopt_suspend_handoff)"
+assert_eq "B-1 (valid foreign owner): adopted" "0" "$rc"
+assert_file "B-1 (valid foreign owner): STATE_FILE updated" "$STATE_FILE" "7"
+assert_log_matches "B-1 (valid foreign owner): skew gate skipped" "$DAEMON_ERR" 'belongs to another generation'
+
+# Malformed owner fails closed even when the handoff token is fresh: this
+# isolates owner validation from the staleness decision.
+reset_case
+write_state 9
+printf '%s 7 published\n' "$C640_TEST_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '1763800000 %s\n' "$C640_BAD_EPOCH_TOKEN" > "$CYCLE_BEGIN_FILE"
+rc="$(run_fn_rc adopt_suspend_handoff)"
+assert_eq "B-1 (fresh + malformed owner): RC_FAIL" "1" "$rc"
+assert_file "B-1 (fresh + malformed owner): STATE_FILE untouched" "$STATE_FILE" "9"
+assert_present "B-1 (fresh + malformed owner): handoff not consumed" "$HANDOFF_SUSPEND_FILE"
+assert_log_matches "B-1 (fresh + malformed owner): explicit invalid-owner reason" "$DAEMON_ERR" 'invalid cycle-begin owner'
+
+# Pointer path: a malformed token (11-digit PID / epoch) must not be bound.
+reset_case
+printf '%s\n' "$C640_BAD_PID_TOKEN" > "$HANDOFF_POINTER_FILE"
+_resolve_handoff_paths
+# shellcheck disable=SC2154
+assert_eq "B-1 (pointer, 11-digit PID): mode stays legacy" "legacy" "$HANDOFF_MODE"
+# shellcheck disable=SC2154
+assert_eq "B-1 (pointer, 11-digit PID): no token bound" "" "$HANDOFF_TOKEN"
+# shellcheck disable=SC2154
+assert_eq "B-1 (pointer, 11-digit PID): legacy suspend path" "$HANDOFF_SUSPEND_FILE" "$HANDOFF_SUSPEND_PATH"
+# shellcheck disable=SC2154
+assert_eq "B-1 (pointer, 11-digit PID): legacy resume path" "$HANDOFF_RESUME_FILE" "$HANDOFF_RESUME_PATH"
+
+reset_case
+printf '%s\n' "$C640_BAD_EPOCH_TOKEN" > "$HANDOFF_POINTER_FILE"
+_resolve_handoff_paths
+assert_eq "B-1 (pointer, 11-digit epoch): mode stays legacy" "legacy" "$HANDOFF_MODE"
+assert_eq "B-1 (pointer, 11-digit epoch): no token bound" "" "$HANDOFF_TOKEN"
+
+# Pair classifier and adopt path: the suspend payload must use the same
+# bounded grammar as the hook.
+reset_case
+pair_rc=0
+printf '%s 7 published\n' "$C640_BAD_PID_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+# resolve explicitly: reset_case does not reset the derived path globals
+_resolve_handoff_paths
+_pair_validity_class 2> "$DAEMON_ERR" || pair_rc=$?
+assert_eq "B-1 (pair payload): malformed PID rejected" "1" "$pair_rc"
+# shellcheck disable=SC2154
+assert_eq "B-1 (pair payload): class invalid" "invalid" "$_PAIR_CLASS"
+
+reset_case
+write_state 9
+printf '%s 7 published\n' "$C640_BAD_PID_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+printf '1763800000\n' > "$CYCLE_BEGIN_FILE"
+rc="$(run_fn_rc adopt_suspend_handoff)"
+assert_eq "B-1 (adopt): malformed PID payload rejected" "1" "$rc"
+assert_file "B-1 (adopt): STATE_FILE untouched" "$STATE_FILE" "9"
+assert_present "B-1 (adopt): handoff retained" "$HANDOFF_SUSPEND_FILE"
+assert_absent "B-1 (adopt): no adopted-cycle" "$ADOPTED_CYCLE_FILE"
+assert_log_matches "B-1 (adopt): strict parser warned" "$DAEMON_ERR" 'suspend handoff invalid'
+
+# Token-epoch helper: a malformed token yields no epoch at all.
+reset_case
+printf '%s 7 published\n' "$C640_BAD_EPOCH_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+token_epoch_out="$(_suspend_handoff_token_epoch 2> "$DAEMON_ERR" || true)"
+assert_eq "B-1 (token-epoch helper): no epoch for malformed token" "" "$token_epoch_out"
+
+# F1 (optional): an 11-digit PID variant for the token-epoch helper site --
+# this distinguishes the canonical bounded token grammar, not just a baseline
+# bound; an oversized PID is malformed and yields no epoch.
+reset_case
+printf '%s 7 published\n' "$C640_BAD_PID_TOKEN" > "$HANDOFF_SUSPEND_FILE"
+token_epoch_out="$(_suspend_handoff_token_epoch 2> "$DAEMON_ERR" || true)"
+assert_eq "B-1 (token-epoch helper, 11-digit PID): no epoch" "" "$token_epoch_out"
+
+# Publisher: a malformed owner is never written as a cycle fence; a valid
+# owner still is.
+reset_case
+rm -f "$CYCLE_BEGIN_FILE"
+if _publish_cycle_begin 1763800000 "$C640_BAD_PID_TOKEN" 2> "$DAEMON_ERR"; then
+    bad "B-1 (publisher): malformed owner accepted"
+else
+    ok "B-1 (publisher): malformed owner rejected"
+fi
+assert_absent "B-1 (publisher): no fence written for malformed owner" "$CYCLE_BEGIN_FILE"
+
+reset_case
+rm -f "$CYCLE_BEGIN_FILE"
+if _publish_cycle_begin 1763800000 "$C640_TEST_TOKEN" 2> "$DAEMON_ERR"; then
+    ok "B-1 (publisher): valid owner accepted"
+else
+    bad "B-1 (publisher): valid owner rejected"
+fi
+assert_file "B-1 (publisher): valid fence written" "$CYCLE_BEGIN_FILE" "1763800000 $C640_TEST_TOKEN"
+
+# B-2 (KBD-EX3).  A 20-digit generation would wrap to an attacker-chosen small
+# value in 10#$g, resetting the guard/retry ordering invariant.  Fail closed:
+# no publish, no guarded write, revoked epoch and persistent unhealthy marker.
+reset_case
+write_state 30
+printf '10\n' > "$RAW_FILE"
+printf '18446744073709551616\n' > "$RESTORE_GEN_FILE"
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+# Direct call (not command substitution): the in-process unhealthy flag must
+# remain visible to this shell for the assertion below.
+b2_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2_rc=$?
+assert_eq "B-2 (20-digit generation): bump rejected" "1" "$b2_rc"
+assert_file "B-2 (20-digit generation): no generation publish" "$RESTORE_GEN_FILE" "18446744073709551616"
+assert_file "B-2 (20-digit generation): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
+assert_present "B-2 (20-digit generation): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (20-digit generation): in-process unhealthy flag" "1" "$COORDINATION_UNHEALTHY"
+assert_eq "B-2 (20-digit generation): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_log_matches "B-2 (20-digit generation): invalid generation logged" "$DAEMON_ERR" 'restore generation file invalid'
+: > "$SET_LOG"
+run_fn handle_unblank
+wait 2> /dev/null || true
+assert_eq "B-2 (20-digit generation): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "B-2 (20-digit generation): LED untouched" "$RAW_FILE" "10"
+assert_file "B-2 (20-digit generation): state kept" "$STATE_FILE" "30"
+if grep -q 'unblank guard' "$DAEMON_ERR"; then
+    bad "B-2 (20-digit generation): a guard was armed despite the failed bump"
+else
+    ok "B-2 (20-digit generation): no guard armed after failed bump"
+fi
+
+# B-2 regression (P1 review fix): `read` returns NONZERO at EOF-without-
+# newline BUT STILL ASSIGNS the value.  The old `|| g=""` cleared g, so a
+# present non-conforming file WITHOUT a trailing newline was treated as
+# absent (g=0 -> publish gen=1, clear guards, no unhealthy, rc=0).  Fail
+# closed: rc=1, no generation publish, no guard clear, unhealthy + revoked
+# epoch.  Mutation check: revert `|| true` back to `|| g=""` -> this fails.
+reset_case
+write_state 30
+printf '10\n' > "$RAW_FILE"
+printf '18446744073709551616' > "$RESTORE_GEN_FILE" # 20-digit, NO trailing newline
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+b2nl_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2nl_rc=$?
+assert_eq "B-2 (20-digit no-newline): bump rejected" "1" "$b2nl_rc"
+assert_file "B-2 (20-digit no-newline): no generation publish" "$RESTORE_GEN_FILE" "18446744073709551616"
+assert_file "B-2 (20-digit no-newline): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
+assert_present "B-2 (20-digit no-newline): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (20-digit no-newline): in-process unhealthy flag" "1" "$COORDINATION_UNHEALTHY"
+assert_eq "B-2 (20-digit no-newline): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_log_matches "B-2 (20-digit no-newline): invalid generation logged" "$DAEMON_ERR" 'restore generation file invalid'
+assert_eq "B-2 (20-digit no-newline): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# Same regression, second 20-digit shape with NO trailing newline.
+reset_case
+printf '99999999999999999999' > "$RESTORE_GEN_FILE" # 20 digits, no newline
+printf '3\n' > "$GUARD_WRITTEN_GEN_FILE"
+b2nl2_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2nl2_rc=$?
+assert_eq "B-2 (20-digit no-newline, second shape): bump rejected" "1" "$b2nl2_rc"
+assert_file "B-2 (20-digit no-newline, second shape): no generation publish" "$RESTORE_GEN_FILE" "99999999999999999999"
+assert_file "B-2 (20-digit no-newline, second shape): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "3"
+assert_present "B-2 (20-digit no-newline, second shape): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (20-digit no-newline, second shape): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+
+# Control: a VALID generation with NO trailing newline is NOT cleared; a
+# no-newline-valid file is accepted (read returns nonzero but assigns).
+# rc=0, gen=6, guards cleared, no unhealthy.  (We choose to ACCEPT
+# no-newline-valid, matching `read`'s EOF-without-newline assignment.)
+reset_case
+printf '5' > "$RESTORE_GEN_FILE" # valid 5, NO trailing newline
+printf '9\n' > "$GUARD_WRITTEN_GEN_FILE"
+b2ctl_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2ctl_rc=$?
+assert_eq "B-2 (valid 5 no-newline): bump accepted" "0" "$b2ctl_rc"
+assert_file "B-2 (valid 5 no-newline): gen=6 published" "$RESTORE_GEN_FILE" "6"
+assert_absent "B-2 (valid 5 no-newline): guard marker cleared" "$GUARD_WRITTEN_GEN_FILE"
+assert_absent "B-2 (valid 5 no-newline): no unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (valid 5 no-newline): no in-process unhealthy" "0" "$COORDINATION_UNHEALTHY"
+
+# Whole single-line file: trailing extra content after the first line is
+# non-conforming even when the first line itself is a valid generation.
+reset_case
+printf '5\nextra\n' > "$RESTORE_GEN_FILE"
+printf '4\n' > "$GUARD_WRITTEN_GEN_FILE"
+b2extra_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2extra_rc=$?
+assert_eq "B-2 (trailing extra line): bump rejected" "1" "$b2extra_rc"
+assert_file "B-2 (trailing extra line): no generation publish" "$RESTORE_GEN_FILE" "5
+extra"
+assert_file "B-2 (trailing extra line): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "4"
+assert_present "B-2 (trailing extra line): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (trailing extra line): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+
+reset_case
+printf '5\nextra' > "$RESTORE_GEN_FILE" # extra partial last line, no newline
+b2extra2_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2extra2_rc=$?
+assert_eq "B-2 (trailing partial line no-newline): bump rejected" "1" "$b2extra2_rc"
+assert_present "B-2 (trailing partial line no-newline): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+
+# Present-but-unreadable / non-regular is NOT treated as absent (g=0).
+reset_case
+mkdir "$RESTORE_GEN_FILE" # present directory, not a regular file
+printf '2\n' > "$GUARD_WRITTEN_GEN_FILE"
+b2dir_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2dir_rc=$?
+assert_eq "B-2 (directory in place of file): bump rejected" "1" "$b2dir_rc"
+assert_file "B-2 (directory in place of file): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "2"
+assert_present "B-2 (directory in place of file): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (directory in place of file): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_eq "B-2 (directory in place of file): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+# reset_case uses `rm -f`, which cannot remove a directory; remove it here.
+rmdir "$RESTORE_GEN_FILE"
+
+# A genuinely ABSENT file is still a fresh channel (g=0 -> gen=1), and an
+# EMPTY present file is treated as empty (g=0 -> gen=1).
+reset_case
+rm -f "$RESTORE_GEN_FILE"
+b2abs_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2abs_rc=$?
+assert_eq "B-2 (absent file): fresh channel gen=1" "0" "$b2abs_rc"
+assert_file "B-2 (absent file): gen=1 published" "$RESTORE_GEN_FILE" "1"
+
+reset_case
+: > "$RESTORE_GEN_FILE" # present but empty
+b2empty_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2empty_rc=$?
+assert_eq "B-2 (empty file): fresh channel gen=1" "0" "$b2empty_rc"
+assert_file "B-2 (empty file): gen=1 published" "$RESTORE_GEN_FILE" "1"
+
+# F3 (reviewer suggestion): exercise handle_resume in POINTER mode via the
+# resolved <token>.resume flag with an invalid restore generation.  Fail closed
+# on the restore step: no brightness write, no generation publish, no guard
+# clear, no restore staging.  Note ordering (reviewer N1): handle_resume first
+# consumes <token>.suspend, records adopted-cycle and applies the suspend value
+# to STATE_FILE BEFORE restore_state()->bump_restore_gen() fails; therefore only
+# <token>.resume is retained for retry, <token>.suspend is consumed, no
+# RESTORE_PENDING_FILE is left, and STATE_FILE is not restored (not staged).
+reset_case
+write_state 7
+printf '42\n' > "$RAW_FILE"
+write_handoff_suspend_token "$C640_TEST_TOKEN" 6
+write_handoff_resume_committed 6 "$C640_TEST_TOKEN" suspend
+arm_pointer "$C640_TEST_TOKEN"
+printf '18446744073709551616' > "$RESTORE_GEN_FILE" # 20-digit, no newline
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+b2res_rc="$(run_fn_rc handle_resume)" || true
+# handle_resume maps a failed bump to DEFER (rc=2); nothing is consumed.
+assert_eq "B-2/F3 (handle_resume pointer): deferred, not settled" "2" "$b2res_rc"
+assert_eq "B-2/F3 (handle_resume pointer): zero gsd writes" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "B-2/F3 (handle_resume pointer): LED untouched" "$RAW_FILE" "42"
+assert_file "B-2/F3 (handle_resume pointer): no generation publish" "$RESTORE_GEN_FILE" "18446744073709551616"
+assert_file "B-2/F3 (handle_resume pointer): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
+assert_present "B-2/F3 (handle_resume pointer): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_present "B-2/F3 (handle_resume pointer): <token>.resume retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+assert_absent "B-2/F3 (handle_resume pointer): <token>.suspend consumed before failed restore" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_absent "B-2/F3 (handle_resume pointer): no restore staging left" "$RESTORE_PENDING_FILE"
+assert_eq "B-2/F3 (handle_resume pointer): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_log_matches "B-2/F3 (handle_resume pointer): invalid generation logged" "$DAEMON_ERR" 'restore generation file invalid'
+
+# B-3 (XD-EX1).  In pointer mode the hook publishes <token>.resume.  An
+# unblank must resolve that path and route through handle_resume() (which owns
+# RESUME_LOCK) instead of restore_state(), writing exactly once.
+reset_case
+write_state 7
+write_handoff_suspend_token "$C640_TEST_TOKEN" 6
+write_handoff_resume_committed 6 "$C640_TEST_TOKEN" suspend
+arm_pointer "$C640_TEST_TOKEN"
+: > "$SET_LOG"
+export STUB_FLOCK_LOG="$FLOCK_LOG"
+: > "$FLOCK_LOG"
+run_fn handle_unblank
+assert_log_matches "B-3 (pointer unblank): routed through handle_resume" "$DAEMON_ERR" 'routing through handle_resume'
+assert_eq "B-3 (pointer unblank): exactly one gsd Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "B-3 (pointer unblank): committed value written" "$RAW_FILE" "6"
+assert_file "B-3 (pointer unblank): adopted-cycle recorded" "$ADOPTED_CYCLE_FILE" "$C640_TEST_TOKEN"
+assert_absent "B-3 (pointer unblank): token suspend consumed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_absent "B-3 (pointer unblank): token flag consumed" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+if grep -q 'flock fd=206 .* op=n' "$FLOCK_LOG"; then
+    ok "B-3 (pointer unblank): RESUME_LOCK acquired on fd 206"
+else
+    bad "B-3 (pointer unblank): no RESUME_LOCK acquisition (flock log: $(/bin/cat "$FLOCK_LOG"))"
+fi
+
+# Same case with RESUME_LOCK held: the routed handler must defer with zero
+# writes.  The buggy fixed-path probe bypasses the lock and writes anyway.
+reset_case
+write_state 7
+write_handoff_suspend_token "$C640_TEST_TOKEN" 6
+write_handoff_resume_committed 6 "$C640_TEST_TOKEN" suspend
+arm_pointer "$C640_TEST_TOKEN"
+: > "$SET_LOG"
+hold_resume_lock
+run_fn handle_unblank
+release_resume_lock_holder
+assert_eq "B-3 (pointer unblank, lock held): zero gsd writes" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "B-3 (pointer unblank, lock held): LED untouched" "$RAW_FILE" "42"
+assert_file "B-3 (pointer unblank, lock held): state kept" "$STATE_FILE" "7"
+assert_present "B-3 (pointer unblank, lock held): token suspend retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_present "B-3 (pointer unblank, lock held): token flag retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+assert_absent "B-3 (pointer unblank, lock held): no adopted-cycle" "$ADOPTED_CYCLE_FILE"
+
+# B-4 (KBD-EX3).  The no-flag diagnostic in resume must use the resolved
+# pointer path/filename.  A decoy legacy flag in C640_KBD_HANDOFF_DIR must not
+# produce a spurious "handoff directory mismatch" warning in pointer mode.
+reset_case
+write_state 7
+write_handoff_suspend_token "$C640_TEST_TOKEN" 6
+printf '1763800000 suspend\n' > "$HOOK_HANDOFF_DIR/c640-kbd-backlight.resume"
+arm_pointer "$C640_TEST_TOKEN"
+: > "$SET_LOG"
+run_fn handle_resume
+assert_eq "B-4 (pointer no-flag): exactly one gsd Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "B-4 (pointer no-flag): committed value written" "$RAW_FILE" "6"
+assert_absent "B-4 (pointer no-flag): token suspend consumed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+if grep -q 'handoff directory mismatch' "$DAEMON_ERR"; then
+    bad "B-4 (pointer no-flag): spurious fixed-path mismatch warning (stderr: $(/bin/cat "$DAEMON_ERR"))"
+else
+    ok "B-4 (pointer no-flag): no spurious fixed-path mismatch warning"
+fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
