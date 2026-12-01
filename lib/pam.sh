@@ -5411,7 +5411,7 @@ _pam_txn_post_tool_removal_only() {
     local kind="$1" base="${2:-}" pre="" live="" row="" mode="" owner="" present=""
     local a="" b="" f="" list="" rec="" live_mode="" live_owner="" rc=0 sort_u=1
     local path="" type="" link="" sha="" probe="" lp="" lt="" lm="" lo="" ll=""
-    local pre_seen="" live_seen="" sel_record="" meta_record="" state_record="" txn_bytes=""
+    local pre_seen="" live_seen="" sel_record="" meta_record="" state_record=""
     [ -n "$_PAM_TXN_DIR" ] || return 1
     case "$kind" in
         selection)
@@ -5549,15 +5549,39 @@ _pam_txn_post_tool_removal_only() {
                 return 1
             fi
             [ "$type" = file ] || return 0
+            # A2-2/PAM-EX1: use the SAME full-line multiset rule as the saved
+            # branch. ANY added line — a comment or a duplicate module rule —
+            # is external drift, so only a pure subset of the recorded lines
+            # may be credited to our own tool's removal.
+            sort_u=0
             a="$(_pam_tmp_file)" || return 1
             b="$(_pam_tmp_file)" || {
                 rm -f -- "$a"
                 return 1
             }
-            txn_bytes="$(_pam_txn_read_content "files/$base")" || return 1
-            printf '%s\n' "$txn_bytes" \
-                | awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' > "$a" || rc=1
-            awk 'NF && $0 !~ /^[[:space:]]*#/ { print }' "$path" > "$b" || rc=1
+            rec="$(_pam_tmp_file)" || {
+                rm -f -- "$a" "$b"
+                return 1
+            }
+            : > "$a" || rc=1
+            : > "$b" || rc=1
+            # The txn copy is root:0600 inside a root:0700 dir: copy the EXACT
+            # bytes into a caller-owned buffer before applying the line test.
+            if ! _pam_txn_copy_record "files/$base" "$rec"; then
+                rc=1
+            else
+                awk '{ print }' "$rec" >> "$a" || rc=1
+            fi
+            # A2-1/R24-02: the live common-* target can be root:0600 too.
+            # Materialise it through sudo into a caller-owned buffer and awk
+            # THAT buffer; a read failure is a conflict, never a success.
+            # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+            if ! sudo cat -- "$path" > "$rec" 2> /dev/null; then
+                rc=1
+            else
+                awk '{ print }' "$rec" >> "$b" || rc=1
+            fi
+            rm -f -- "$rec"
             ;;
         *) return 1 ;;
     esac
@@ -5566,13 +5590,25 @@ _pam_txn_post_tool_removal_only() {
         return 1
     fi
     if [ "$sort_u" -eq 1 ]; then
-        LC_ALL=C sort -u -- "$a" > "$a.sorted" || return 1
-        LC_ALL=C sort -u -- "$b" > "$b.sorted" || return 1
+        LC_ALL=C sort -u -- "$a" > "$a.sorted" || rc=1
+        LC_ALL=C sort -u -- "$b" > "$b.sorted" || rc=1
     else
-        LC_ALL=C sort -- "$a" > "$a.sorted" || return 1
-        LC_ALL=C sort -- "$b" > "$b.sorted" || return 1
+        LC_ALL=C sort -- "$a" > "$a.sorted" || rc=1
+        LC_ALL=C sort -- "$b" > "$b.sorted" || rc=1
     fi
-    if LC_ALL=C comm -23 "$b.sorted" "$a.sorted" | grep -q .; then
+    if [ "$rc" -ne 0 ]; then
+        # A2/Fix 3: a failed sort used to `return 1` here, leaking all four
+        # caller-owned temp files. Clean up on every early exit in this path.
+        rm -f -- "$a" "$b" "$a.sorted" "$b.sorted"
+        return 1
+    fi
+    # P3/blank-line drift: `comm -23` emits an EMPTY line when live has one
+    # more blank line than the recorded set. `grep -q .` cannot see an empty
+    # line, so a blank-line-only external edit was misclassified as a
+    # tool-owned removal and silently reverted. `grep -q ''` matches ANY line
+    # (blank included) and still returns 1 on truly empty input, so equal
+    # multisets keep their existing clean result.
+    if LC_ALL=C comm -23 "$b.sorted" "$a.sorted" | grep -q ''; then
         rm -f -- "$a" "$b" "$a.sorted" "$b.sorted"
         return 1
     fi
@@ -5956,7 +5992,9 @@ _pam_txn_saved_matches_dir() { # $1=dir containing saved/, savedir.entries, save
     # The recorded entry set must cover exactly the live set (no extra files).
     while IFS=$'\t' read -r base sha; do
         [ -n "$base" ] || continue
-        [ -f "$_PAM_SAVED_DIR/$base" ] || rc=1
+        # A2-3/PAM-EX2: a non-root caller cannot stat a root:0700 savedir.
+        # Probe the same path through sudo as every other live-side check.
+        _pam_fs_probe f "$_PAM_SAVED_DIR/$base" || rc=1
     done <<< "$sha_record"
     return "$rc"
 }
@@ -6782,17 +6820,43 @@ _pam_strip_fprintd_from_common_files() {
 # silently claimed safe. The canonical project line must appear EXACTLY once
 # (PAM-90/97): "already configured" is not an excuse to skip verification.
 _pam_verify_sudo_no_fp() { # $1=sudo PAM file
-    local file="$1" records rc=0 work="" manifest="" desc="" count=0
+    local file="$1" records rc=0 work="" manifest="" desc="" count="" raw=""
     local argsfp_note=""
     records="$(_pam_tmp_file)" || return 1
+    raw="$(_pam_tmp_file)" || {
+        rm -f -- "$records"
+        return 1
+    }
     _pam_parse_file "$file" "$records" sudo sudo "$_PAM_FP_SUDO_LINE" || rc=$?
     if [ "$rc" -ne 0 ] || _pam_records_have_fp "$records"; then
         log_error "Post-install verification failed: an active fingerprint module remains in $file (or its syntax is uncertain); refusing to claim fingerprint authentication."
-        rm -f -- "$records"
+        rm -f -- "$records" "$raw"
         return 1
     fi
-    count="$(grep -cFx -- "$_PAM_FP_SUDO_LINE" "$file" 2> /dev/null || true)"
-    [ -n "$count" ] || count=0
+    # A2-4/PAM-EX3: never count through the CALLER's privilege. The live sudo
+    # file may be root:0600, so materialise the very bytes the parser just read
+    # via sudo into a caller-owned buffer and count there. A read/count error
+    # is a postcondition failure, NOT a zero-count "no canonical line".
+    # shellcheck disable=SC2024 # caller-owned buffer, not a root-owned redirect
+    if ! sudo cat -- "$file" > "$raw" 2> /dev/null; then
+        log_error "Post-install verification failed: could not read $file through sudo; refusing to claim fingerprint authentication."
+        rm -f -- "$records" "$raw"
+        return 1
+    fi
+    # grep -c exits 1 for ZERO matches (a legitimate count of "0"), so the rc
+    # alone cannot distinguish that from a read error: validate the COUNT.
+    if ! count="$(grep -cFx -- "$_PAM_FP_SUDO_LINE" "$raw" 2> /dev/null)"; then
+        [ "$count" = "0" ] || count=""
+    fi
+    case "$count" in
+        '' | *[!0-9]*)
+            log_error "Post-install verification failed: could not count the canonical sudo fingerprint line in $file; refusing to claim fingerprint authentication."
+            rm -f -- "$records" "$raw"
+            return 1
+            ;;
+        *) : ;; # numeric count (0 is valid; the ==1 assertion is below)
+    esac
+    rm -f -- "$raw"
     if [ "$count" != "1" ]; then
         # Phase C/#3: name an argsfp mismatch when a pam_fprintd.so rule is
         # still present but its arguments differ from the canonical vector.

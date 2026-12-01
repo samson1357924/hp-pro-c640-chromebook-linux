@@ -19679,7 +19679,7 @@ printf '%s\\n' 'target window edit injected' > "$s/target-drift.marker"
 exit 0
 EOF
     chmod +x "$s/converge-hook.sh"
-    cat > "$s/version-rewriter.sh" <<'EOF'
+    cat > "$s/version-rewriter.sh" << 'EOF'
 #!/usr/bin/env bash
 s="$1"
 txn="$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print 2>/dev/null | head -n 1)"
@@ -19738,6 +19738,313 @@ EOF
         "PAM-174: the CRITICAL external-drift conflict path was taken"
     assert_not_contains "PAM operation rollback complete" "$log" \
         "PAM-174: no false success claim"
+}
+
+# uid-1000 probe: classify a LIVE root:0600 common target that currently has a
+# tool-owned line removed, against the ACTIVE txn. A direct caller read must
+# fail; the sudo-backed classifier must still credit the pure removal.
+pam_write_target_classify_probe() { # $1=sandbox
+    cat > "$1/target-classify-probe.sh" << 'EOF'
+#!/usr/bin/env bash
+export PATH="$1/stub:/usr/bin:/bin"
+export CROS_ENABLEMENT_PAM_SUDO_PATH="$1/pam/sudo"
+export CROS_ENABLEMENT_PAM_DIR="$1/pam"
+export CROS_ENABLEMENT_PAM_SAVED_DIR="$1/savedir"
+export CROS_ENABLEMENT_PAM_SELECTION_FILE="$1/manifest/pam-selection"
+source "$2/lib/pam.sh"
+_PAM_TXN_DIR="$3"
+rc=0
+# The root:0600 live target must NOT be openable by the caller.
+if awk 'NF' "$1/pam/common-auth" > /dev/null 2>&1; then rc=1; fi
+# This is the A2-1 path: target classification while the removal is live.
+_pam_txn_post_tool_removal_only target common-auth || rc=2
+printf '%s\n' "$rc" > "$1/userout/target-classify.rc"
+# The low-level detector alone can pass while the PRODUCT-level classifier
+# still fails. Exercise the handler's actual classification entry point while
+# the tool-owned removal is live, and publish both the rc and the target class.
+classify_rc=0
+_pam_txn_classify 1 || classify_rc=$?
+printf '%s\n' "$classify_rc" > "$1/userout/txn-classify.rc"
+printf '%s\n' "${_PAM_TXN_CLASS[common-auth]:-MISSING}" > "$1/userout/txn-classify-class"
+EOF
+    chmod +x "$1/target-classify-probe.sh"
+}
+
+# A2-1/R24-02 (PAM-175): a REAL non-root caller must classify a tool-owned
+# removal from a root:0600 LIVE common-* target through the sudo read path.
+# The early strip failure leaves common-auth already stripped; the handler's
+# only --package call removes one more line from that root-only file while the
+# txn is live, and a uid-1000 probe classifies that exact state. The stub then
+# restores the line so the product's own final classification and rollback can
+# complete byte-exactly and consume the txn.
+test_pam_175_nonroot_root_only_target_removal_only() {
+    local s before log tool_calls probe_rc classify_rc target_class
+    s="$(setup_pam_sandbox txn-private-nonroot-target-removal)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    # A direct non-root read of the live target must genuinely fail; capture
+    # the byte/metadata oracle AFTER the chmod so the 0600 mode is part of it.
+    chmod 0600 -- "$s/pam/common-auth"
+    before="$(pam_common_state "$s")"
+    # Early strip failure: install convergence never runs, so the handler's
+    # --package call below is the ONLY tool invocation in this transaction.
+    pam_fault_sed_fail_nth "$s" 2 ''
+    pam_write_target_classify_probe "$s"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig175"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig175" "\$@"
+# uid 1000 cannot open common-auth directly: the tool edit goes through sudo.
+sudo cp -- "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$s/pre-removal.copy"
+sudo /usr/bin/sed -i '/pam_deny\.so/d' "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+cp -- "\$CROS_ENABLEMENT_PAM_DIR/common-auth" "$s/target-removed.copy"
+printf 'target removal injected\n' > "$s/target-removal.marker"
+# The txn exists RIGHT NOW: let uid 1000 classify this exact live state.
+txn="\$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d -print | head -n 1)"
+[ -n "\$txn" ] || exit 0
+setpriv --reuid=1000 --regid=1000 --clear-groups \
+    bash "$s/target-classify-probe.sh" "$s" "$REPO_ROOT" "\$txn" > /dev/null 2>&1 || :
+# Put the line back before the product's final classification; the rollback
+# itself restores the original bytes from the txn.
+sudo cp -- "$s/pre-removal.copy" "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+exit 0
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    _pam_nonroot_prepare "$s"
+    _pam_nonroot_script "$s" install
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install_nonroot "$s" debian
+    assert_neq "0" "$(cat "$s/userout/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-175: the injected strip failure still fails the install"
+    [ -f "$s/target-removal.marker" ] && ok \
+        || fail "PAM-175: the target removal really happened in the handler's tool call"
+    assert_not_contains "pam_deny.so" "$(cat "$s/target-removed.copy" 2> /dev/null || echo '')" \
+        "PAM-175: the independent tool copy proves the live line was removed"
+    probe_rc="$(cat "$s/userout/target-classify.rc" 2> /dev/null || echo MISSING)"
+    assert_eq "0" "$probe_rc" \
+        "PAM-175: uid 1000 classified the root:0600 target removal via sudo"
+    # The product-level handler path must agree, not just the private helper:
+    # this assertion stays sensitive to the sudo live-target read even though
+    # the stub puts the line back for the final rollback assertions below.
+    classify_rc="$(cat "$s/userout/txn-classify.rc" 2> /dev/null || echo MISSING)"
+    assert_eq "0" "$classify_rc" \
+        "PAM-175: uid 1000's full txn classification succeeded with the removal live"
+    target_class="$(cat "$s/userout/txn-classify-class" 2> /dev/null || echo MISSING)"
+    assert_eq "restore" "$target_class" \
+        "PAM-175: the live root:0600 target was classed restore by the handler path"
+    tool_calls="$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)"
+    assert_eq "1" "$tool_calls" \
+        "PAM-175: the removal happened during the handler's only tool call"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback class: common-auth=restore" "$log" \
+        "PAM-175: the root-only target was classified transaction-owned"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-175: non-root rollback completed through the sudo-backed readers"
+    assert_not_contains "CRITICAL: PAM operation rollback conflict" "$log" \
+        "PAM-175: no false conflict abandoned the rollback"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-175: the successful non-root rollback consumed its txn"
+    assert_eq "$before" "$(pam_common_state "$s")" \
+        "PAM-175: live common-*/sudo bytes restored exactly"
+}
+
+# A2-2/PAM-EX1: append a comment AND a duplicate module line to a LIVE
+# common-* target during the handler's ONLY tool call. Both are external
+# content even though neither is a profile value; the post-tool full-line
+# multiset must see them instead of filtering/comment-deduplicating them away.
+pam_inject_target_comment_drift_tool() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig176"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig176" "\$@"
+printf '%s\n' '# external concurrent target comment' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+printf '%s\n' 'auth requisite pam_deny.so' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+printf 'target comment drift injected\n' > "$s/target-comment.marker"
+exit 0
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+}
+
+test_pam_176_target_comment_during_handler_tool_is_conflict() {
+    local s log tool_calls
+    s="$(setup_pam_sandbox txn-target-comment-race)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_fault_sed_fail_nth "$s" 2 ''
+    pam_inject_target_comment_drift_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-176: strip failure with a target-comment race is rc != 0"
+    tool_calls="$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)"
+    assert_eq "1" "$tool_calls" \
+        "PAM-176: the additions appeared during the handler's only tool call"
+    [ -f "$s/target-comment.marker" ] && ok \
+        || fail "PAM-176: the independent injection marker was written"
+    assert_eq "1" "$(grep -cF '# external concurrent target comment' "$s/pam/common-auth" 2> /dev/null || true)" \
+        "PAM-176: the external comment survived in LIVE common-auth bytes"
+    # The fixture already has one pam_deny.so line; the duplicate MUST survive.
+    assert_eq "2" "$(grep -cFx 'auth requisite pam_deny.so' "$s/pam/common-auth" 2> /dev/null || true)" \
+        "PAM-176: the duplicate module line survived (multiset, not set)"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-176: txn kept for manual recovery on conflict"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: $s/pam/common-auth matches neither" "$log" \
+        "PAM-176: the post-tool target conflict is explicit"
+    assert_contains "CRITICAL: PAM operation rollback conflict detected after the external tool call" "$log" \
+        "PAM-176: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-176: no false success claim after the added target lines"
+}
+
+# A2-3/PAM-EX2: a REAL non-root caller with an active transaction must probe a
+# root:0700 savedir through sudo. The raw `[ -f ]` probe silently reported
+# "absent", producing a false saved=conflict and a stuck transaction.
+# shellcheck disable=SC2120 # the $1 in the generated stub is `bash -c`'s arg
+test_pam_177_nonroot_0700_savedir_classifies() {
+    local s before log
+    s="$(setup_pam_sandbox txn-private-nonroot-0700-savedir)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    before="$(pam_stack_fingerprint "$s")"
+    chmod 0700 -- "$s/savedir"
+    chmod 0600 -- "$s/savedir"/*
+    pam_fault_sed_fail_nth "$s" 2 ''
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig177"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig177" "\$@"
+# The stub runs via sudo (as root): prove the savedir is unreadable to the
+# actual non-root caller with an explicit setpriv probe.
+if setpriv --reuid=1000 --regid=1000 --clear-groups \
+    bash -c 'cat -- "$1" > /dev/null 2>&1' _ "\$CROS_ENABLEMENT_PAM_SAVED_DIR/auth"; then
+    printf 'caller can read root-only savedir\n' > "$s/nonroot-probe.log"
+else
+    printf 'savedir unreadable to caller\n' > "$s/nonroot-probe.log"
+fi
+exit 0
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+    _pam_nonroot_prepare "$s"
+    _pam_nonroot_script "$s" install
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install_nonroot "$s" debian
+    assert_neq "0" "$(cat "$s/userout/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-177: the injected strip failure still fails the install"
+    assert_eq "savedir unreadable to caller" "$(cat "$s/nonroot-probe.log" 2> /dev/null || echo MISSING)" \
+        "PAM-177: the non-root caller really cannot open the root:0700 savedir"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback class: saved=skip" "$log" \
+        "PAM-177: unchanged root-only savedir was classified as untouched"
+    assert_contains "PAM operation rollback complete" "$log" \
+        "PAM-177: non-root rollback completed with the privileged savedir probe"
+    assert_not_contains "CRITICAL: PAM operation rollback conflict" "$log" \
+        "PAM-177: no false saved conflict stranded the transaction"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-177: the successful non-root rollback consumed its txn"
+    assert_eq "$before" "$(pam_stack_fingerprint "$s")" \
+        "PAM-177: sudo/common-*/savedir/selection restored byte-for-byte"
+}
+
+# A2-4/PAM-EX3: the sudo postcondition must count the canonical project line
+# through the SAME privileged read the parser uses. A root:0600 /etc/pam.d/sudo
+# made the old caller-owned grep fail EACCES, which was silently coerced to a
+# zero count and cascaded into a false postcondition failure.
+test_pam_178_nonroot_root_only_sudo_postcondition() {
+    local s log canonical
+    canonical='auth sufficient pam_fprintd.so max-tries=1 timeout=10'
+    s="$(setup_pam_sandbox txn-private-nonroot-sudo-0600)"
+    pam_write_full_stack "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    chmod 0600 -- "$s/pam/sudo"
+    _pam_nonroot_prepare "$s"
+    _pam_nonroot_script "$s" install
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install_nonroot "$s" debian
+    assert_eq "0" "$(cat "$s/userout/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-178: non-root install with a root:0600 sudo target rc 0"
+    if setpriv --reuid=1000 --regid=1000 --clear-groups \
+        bash -c 'cat -- "$1" > /dev/null 2>&1' _ "$s/pam/sudo"; then
+        fail "PAM-178: uid 1000 must NOT be able to open the root:0600 sudo file"
+    else
+        ok
+    fi
+    assert_eq "1" "$(grep -cFx -- "$canonical" "$s/pam/sudo" 2> /dev/null || true)" \
+        "PAM-178: canonical line appears exactly once (independent root oracle)"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Verified sudo PAM has no stale fingerprint module, exactly the canonical project line" "$log" \
+        "PAM-178: sudo postcondition passed"
+    assert_not_contains "Post-install verification failed" "$log" \
+        "PAM-178: no false postcondition failure"
+    assert_not_contains "appears 0 times" "$log" \
+        "PAM-178: the unprivileged count did not collapse to zero"
+    assert_eq "0" "$(pam_txn_count "$s")" \
+        "PAM-178: successful non-root install consumed its txn"
+}
+
+# P3/blank-line-only drift: `comm -23` emits an EMPTY line when the live set
+# has one more blank line than the recorded set. The old `grep -q .` detector
+# could not see it, so a blank-line-only external edit was credited to our own
+# removal and silently reverted. Append ONLY a blank line during the handler's
+# single tool call; the post-tool full-line multiset must flag it as external.
+pam_inject_target_blank_line_drift_tool() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/pam-auth-update" "$s/stub/pam-auth-update.orig179"
+    cat > "$s/stub/pam-auth-update" << EOF
+#!/usr/bin/env bash
+"$s/stub/pam-auth-update.orig179" "\$@"
+printf '\n' >> "\$CROS_ENABLEMENT_PAM_DIR/common-auth"
+printf 'target blank-line drift injected\n' > "$s/target-blank.marker"
+exit 0
+EOF
+    chmod +x "$s/stub/pam-auth-update"
+}
+
+test_pam_179_target_blank_line_during_handler_tool_is_conflict() {
+    local s log tool_calls blank_before tail_bytes
+    s="$(setup_pam_sandbox txn-target-blank-race)"
+    pam_write_full_stack "$s"
+    pam_add_second_common_fp "$s"
+    pam_write_selection "$s" 'unix, fprintd'
+    pam_write_selection_seen "$s" false
+    pam_fault_sed_fail_nth "$s" 2 ''
+    blank_before="$(grep -c '^$' "$s/pam/common-auth" 2> /dev/null || true)"
+    assert_eq "0" "$blank_before" \
+        "PAM-179: the fixture starts with no blank line in common-auth"
+    pam_inject_target_blank_line_drift_tool "$s"
+
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "PAM-179: strip failure with a blank-line race is rc != 0"
+    tool_calls="$(grep -cF 'pam-auth-update --package' "$s/tool.log" 2> /dev/null || true)"
+    assert_eq "1" "$tool_calls" \
+        "PAM-179: the blank-line addition appeared during the handler's only tool call"
+    [ -f "$s/target-blank.marker" ] && ok \
+        || fail "PAM-179: the independent injection marker was written"
+    assert_eq "$((blank_before + 1))" \
+        "$(grep -c '^$' "$s/pam/common-auth" 2> /dev/null || true)" \
+        "PAM-179: the external blank line survived in LIVE common-auth bytes"
+    tail_bytes="$(tail -c 2 -- "$s/pam/common-auth" | od -An -tx1 | tr -d ' \n')"
+    assert_eq "0a0a" "$tail_bytes" \
+        "PAM-179: the live file still ends with the injected blank line"
+    assert_eq "1" "$(pam_txn_count "$s")" \
+        "PAM-179: txn kept for manual recovery on conflict"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "PAM operation rollback conflict: $s/pam/common-auth matches neither" "$log" \
+        "PAM-179: the blank-line-only post-tool conflict is explicit"
+    assert_contains "CRITICAL: PAM operation rollback conflict detected after the external tool call" "$log" \
+        "PAM-179: the CRITICAL external-drift conflict path was taken"
+    assert_not_contains "PAM operation rollback complete" "$log" \
+        "PAM-179: no false success claim after the added blank line"
 }
 
 test_pam_114_parent_jump_into_modified_child
@@ -19801,6 +20108,11 @@ test_pam_171_saved_file_mode_drift_in_prove_record_window
 test_pam_172_saved_entry_added_in_prove_record_window
 test_pam_173_saved_entry_removed_in_prove_record_window
 test_pam_174_target_version_rewrite_leaves_witness_only_detector
+test_pam_175_nonroot_root_only_target_removal_only
+test_pam_176_target_comment_during_handler_tool_is_conflict
+test_pam_177_nonroot_0700_savedir_classifies
+test_pam_178_nonroot_root_only_sudo_postcondition
+test_pam_179_target_blank_line_during_handler_tool_is_conflict
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
