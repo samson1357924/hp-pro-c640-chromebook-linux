@@ -581,14 +581,14 @@ guard marker／保留的 Tier 2 sentinel 路徑；sleep hook 接受 `C640_KBD_SL
 `_UID` / `_BUS` / `_DELAY` bus 探測變數已忽略（hook 不再查 D-Bus、不再延遲）。
 
 **單元測試（不需 root、不碰真實 sysfs/D-Bus）**：stub 工具放在 `PATH` 最前，
-所有狀態都在暫存目錄。daemon 測試有 976 個案例（寫入鏈、重新探測、暫存/驗證、
+所有狀態都在暫存目錄。daemon 測試有 1189 個案例（寫入鏈、重新探測、暫存/驗證、
 三態、喚醒結果碼/重試、熄滅前保存、單次取樣熄滅、無效 state 自我修復、
 經 mutation 驗證的空值 gsd pct、未確認的 sampler 零值、wall-clock 探測期限、
 explicit handoff 目錄覆寫不一致、gsd 確認的新鮮 manual0 adopt、帶 generation 戳記的
 guard 使用者變更保護、過期重試的鎖內 generation gate 與 PENDING 回滾、
 嚴格單調的 generation bump、**fail-closed generation 發布與讀回、epoch barrier 吊銷
 過期 retry/guard、TTL 證據重新探測**、fail-closed 鎖失敗與單次讀取的 last-user cache）；
-sleep hook 測試本機有 398 個案例（review 時點 CI 為 369/3，全為 H6——僅以 push 出去的
+sleep hook 測試本機有 579 個案例（review 時點 CI 為 369/3，全為 H6——僅以 push 出去的
 HEAD 的 CI 為準）（純 handoff、`0600`/`chown` 搭配
 fd 釘住的 inline `python3` 發布器（directory-fd `os.rename` 與 inode／owner／mode
 驗證、無 `cp`／一般 `mv` 降級）、cycle token 與 inode 綁定、三欄 root marker 搭配
@@ -598,7 +598,7 @@ deterministic H6 inode reuse／同 inode 改值 fixture、
 選出單一 active local graphical session 並在 root journal fail closed、uid 釘住與沿用、
 0700 runtime dir 檢查、不寫 LED）。另有唯讀的
 `keyboard/tests/loginctl-contract-check.sh`（systemd host 為 `CONTRACT OK`、其他為 `SKIP`
-——不是真實 S3 測試）。rollback 測試（`tests/rollback-test.sh`，需 root）有 2508 個案例，包含損毀
+——不是真實 S3 測試）。rollback 測試（`tests/rollback-test.sh`，需 root）有 3271 個案例，包含損毀
 與欄位型別錯誤的 manifest fail-closed、副作用前的 rollback gate、pseudo-target 略過、
 unknown 狀態 fail closed、目標缺席時從第一份備份還原、取代失敗時保留目標的原子還原、
 找不到備份回 rc 1、root-only `0600` holder 鎖的絕對路徑/canonical/字面 symlink/inode/
@@ -613,10 +613,10 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 執行 PAM 來回 E2E。
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 976 個案例
-bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 398 個案例（以 CI 為準）
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1189 個案例
+bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
-sudo bash tests/rollback-test.sh                       # 2508 個案例（需 root）
+sudo bash tests/rollback-test.sh                       # 3271 個案例（需 root）
 ```
 
 #### Handoff 發布與協調合約（第十七次 re-review）

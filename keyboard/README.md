@@ -686,7 +686,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 976 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 1189 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -695,7 +695,7 @@ in-lock generation gate with PENDING rollback, strictly monotonic generation bum
 **fail-closed generation publish with readback, epoch barrier that revokes stale
 retries/guards, TTL evidence re-probe**, fail-closed lock failures and single-read
 last-user cache) and the
-sleep-hook suite has 398 cases locally (review-time CI was 369/3, all H6 — only the pushed
+sleep-hook suite has 579 cases locally (review-time CI was 369/3, all H6 — only the pushed
 HEAD's CI is authoritative): pure handoff, `0600`/`chown` with the fd-pinned
 inline-`python3` publisher (dir-fd `os.rename` plus inode/owner/mode verification,
 no `cp`/plain-`mv` fallback), cycle-token and inode binding, three-column root marker
@@ -707,7 +707,7 @@ session IDs) with root-journal fail-closed warnings, uid pin and reuse,
 0700 runtime-dir gate, no LED writes). The separate
 `keyboard/tests/loginctl-contract-check.sh` is a read-only schema check (`CONTRACT OK`
 on a systemd host, `SKIP` otherwise — not a real-S3 test). The rollback suite
-(`tests/rollback-test.sh`, run as root) has 2508 cases, including corrupt and
+(`tests/rollback-test.sh`, run as root) has 3271 cases, including corrupt and
 field-type-invalid manifest fail-closed, the pre-mutation rollback gate, pseudo-target
 skipping, unknown-state fail-closed, absent-target first-backup restore, atomic restores
 that keep the target on a failed swap, missing-backup rc 1, the root-only `0600` holder
@@ -725,10 +725,10 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 976 cases
-bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 398 cases (CI authoritative)
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1189 cases
+bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
-sudo bash tests/rollback-test.sh                       # 2508 cases (root)
+sudo bash tests/rollback-test.sh                       # 3271 cases (root)
 ```
 
 #### Handoff publication and coordination contract (17th re-review)

@@ -64,9 +64,9 @@
 | keyd 選項 B | 🟢 | **2026-10-31 已安裝**（keyd 2.5.0-5，執行檔 `/usr/bin/keyd.rvaiya`），使用 `overloadt2(meta, capslock, 200)`。虛擬 uinput 測試（19:45:37，`keyboard/tests/keyd-dualrole-uinput.py`）PASS：輕點 Search→只有 `CAPSLOCK`（不送 `META`、無防護）、10 組 Search+頂排→`F1`-`F10`（現行測試現已預期 `[meta:M]` 圖層的 `LEFTCTRL` 組合鍵防護）、10 個頂排單按→各自媒體鍵、純長按 Search→乾淨的 `LEFTMETA` 放開且**沒有 `LEFTCTRL` 防護**。語法僅在 CI 以 keyd 2.6.0 驗證（`keyd check`）；行為只在本機以 2.5.0-5 驗證，其它版本未驗證（上游 2.6.x 對 `overloadt2` 有已知差異）。實體按鍵被動擷取（`18:14:47-18:15:18`）：單獨長按放開為乾淨 `LEFTMETA`（畫面確認 GNOME 總覽開啟）、輕點只送 `CAPSLOCK`、單按亮度/靜音/音量確實改變亮度與音量、Search+Back 送出 `F1`。journal 顯示 `match 0001:0001 (AT Translated Set 2 keyboard)` 與 `ignoring 0000:0006 (Video Bus)` |
 | hwdb DMI 命中（真實 modalias） | 🟢 | `udevadm test /sys/class/input/event2` 透過 `evdev:atkbd:` 查詢套用 `KEYBOARD_KEY_*`，即使韌體多了 `br0.0:efr0.0` 欄位仍命中；非 `atkbd` 查詢印 `No entry found from hwdb` 屬正常 |
 | 鍵盤背光 udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` 於 2026-10-31 安裝；`TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` 為 `-rw-rw---- root plugdev`，`udevadm trigger --subsystem-match=leds` 後一般使用者可直接寫入，無需 sudo |
-| 鍵盤背光 daemon | 🟢 | 已安裝至 `/usr/local/bin/`；2026-10-31：`--test-blank` 2→0、`--test-unblank` 0→2，state 檔 `0600` 且會清除；`gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2，使用者 journal **零 sudo 呼叫**。寫入鏈由單元測試驗證：單次 gsd-power `Properties.Set`、UPower 降級附 `[WARN]`、強制 legacy sysfs 路徑、存 0、覆寫非 0 現值、ScreenSaver active 延後還原、日誌出現在 stderr。Phase 6 新增後端重新探測（`RECOVERED`）、寫入+驗證 `set_brightness()` rc、即時讀數優先的 `save_state`、驗證後才消耗的暫存機制、三態延後與喚醒 handoff——第二十輪最後 stage HEAD 的 push 前本機執行為 1027 個 daemon 案例全過、0 失敗（見下）；2026-11-22 的真實 S3 結果屬舊 hook 的歷史證據，第二十輪變更**尚未**通過 HP c640 真實 suspend/resume 驗收——真實 S3 是 merge blocker、不是 push blocker（見下） |
+| 鍵盤背光 daemon | 🟢 | 已安裝至 `/usr/local/bin/`；2026-10-31：`--test-blank` 2→0、`--test-unblank` 0→2，state 檔 `0600` 且會清除；`gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2，使用者 journal **零 sudo 呼叫**。寫入鏈由單元測試驗證：單次 gsd-power `Properties.Set`、UPower 降級附 `[WARN]`、強制 legacy sysfs 路徑、存 0、覆寫非 0 現值、ScreenSaver active 延後還原、日誌出現在 stderr。Phase 6 新增後端重新探測（`RECOVERED`）、寫入+驗證 `set_brightness()` rc、即時讀數優先的 `save_state`、驗證後才消耗的暫存機制、三態延後與喚醒 handoff——第二十輪最後 stage HEAD 的 push 前本機執行為 1027 個 daemon 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」）；2026-11-22 的真實 S3 結果屬舊 hook 的歷史證據，第二十輪變更**尚未**通過 HP c640 真實 suspend/resume 驗收——真實 S3 是 merge blocker、不是 push blocker（見下） |
 | 鍵盤背光 user service | 🟢 | `/etc/systemd/user/`，全域啟用且 **uid 1000 的服務為 active**（`systemctl --global is-enabled`、`systemctl --user is-active` 皆正常）；`StandardError=journal` 讓 daemon 日誌可由 `journalctl --user -u c640-kbd-backlight-sync.service` 查看 |
-| 鍵盤背光 sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`；2026-10-31 直接呼叫：`pre suspend` 存下 6、模擬 0 → `post suspend` 還原 6、state 清除。現已改為**純 handoff 寫入者**（不查 D-Bus／不寫 LED／不刪 state；`0600` + chown + fd 釘住的 inline `python3` `os.rename` 發布與每輪 token／inode 綁定、三欄 root commit marker 與單一 fd byte-exact payload 檢查；`C640_KBD_HANDOFF_DIR`）；第二十輪最後 stage HEAD 的 push 前本機執行為 450 個 hook 案例全過、0 失敗（以 push 出去的 SHA 的 CI 為準）。hook 現在只對單一 active local graphical session 寫 handoff（0 或多個候選在 root journal fail closed），且絕不建立／chmod／chown runtime dir。root 的 `/run/c640-kbd-backlight/state` 只是**本次開機第一次 suspend 的單次診斷快照**——first-wins、不被消耗、也從不用於還原。2026-11-22 的 freeze/thaw 結果為舊 hook 的歷史證據；第二十輪的 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup **待目標機執行**真實 suspend/resume、locked defer 與 unlocked restore——merge blocker、不是 push blocker（詳情見下） |
+| 鍵盤背光 sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`；2026-10-31 直接呼叫：`pre suspend` 存下 6、模擬 0 → `post suspend` 還原 6、state 清除。現已改為**純 handoff 寫入者**（不查 D-Bus／不寫 LED／不刪 state；`0600` + chown + fd 釘住的 inline `python3` `os.rename` 發布與每輪 token／inode 綁定、三欄 root commit marker 與單一 fd byte-exact payload 檢查；`C640_KBD_HANDOFF_DIR`）；第二十輪最後 stage HEAD 的 push 前本機執行為 450 個 hook 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」；以 push 出去的 SHA 的 CI 為準）。hook 現在只對單一 active local graphical session 寫 handoff（0 或多個候選在 root journal fail closed），且絕不建立／chmod／chown runtime dir。root 的 `/run/c640-kbd-backlight/state` 只是**本次開機第一次 suspend 的單次診斷快照**——first-wins、不被消耗、也從不用於還原。2026-11-22 的 freeze/thaw 結果為舊 hook 的歷史證據；第二十輪的 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup **待目標機執行**真實 suspend/resume、locked defer 與 unlocked restore——merge blocker、不是 push blocker（詳情見下） |
 
 #### 真實 S3 驗收 — 2026-11-22 為歷史紀錄；現行 HEAD 待執行（目標機；第二十輪亦待執行，merge blocker）
 
@@ -124,23 +124,26 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-11-30 — 第二十三次 re-review，push 前本機）
+#### 現況與測試總數（截至 2026-12-02 — Phase A1/A2/B/C，push 前本機）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 通過、0 失敗** | `fa9dc97` push 前本機；stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 通過、0 失敗** | `7592c1a` push 前本機；stub |
-| `tests/rollback-test.sh` | **3138 通過、0 失敗** | root；`7592c1a` push 前本機，byte-identical 可 traversal 副本 |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1189 通過、0 失敗** | Phase A1/A2/B/C product HEAD push 前本機；stub |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | Phase A1/A2/B/C product HEAD push 前本機；stub |
+| `tests/rollback-test.sh` | **3271 通過、0 失敗** | root；push 前本機，byte-identical 可 traversal 副本 |
 
-**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**。rollback 3138/0 含 final
-hardening stage `7592c1a` 的 PAM-167，在 byte-identical、可 traversal 的副本上執行
-（在家目錄看到的三次失敗是
-環境因素——home 為 `0750`——在該副本上不存在）；真實 PAM helper + libpam oracle 的 CI job
-在 review 基準通過，ownership stage 也有真實 libpam self-test 通過。本輪最終 push SHA 的
-CI 數字尚未產生：**只有最終 push 出去的 SHA 自己的 CI 是驗收依據**。下方 2026-11-27 的
-表格屬歷史紀錄，刻意不更新。
+**出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。rollback
+**3271/0** 在 byte-identical、可 traversal 的副本上執行；在不可 traversal 的家目錄
+（`0750`）下，同一套件改為回報**七次**本機環境失敗——**3× PAM-164 uid-65534 探測 +
+4× PAM-167 restore-seam fault injection**——且**3271/0 只在可 traversal 的副本上取得**；
+真實 PAM helper + libpam oracle 的 CI job 在 review 基準通過，ownership stage 也有真實
+libpam self-test 通過。本輪最終 push SHA 的 CI 數字尚未產生：**只有最終 push 出去的 SHA
+自己的 CI、在 pushed HEAD 上重跑，是驗收依據**；CI 必須在 pushed HEAD 上重跑。下方
+2026-11-27 snapshot 屬**當時的歷史紀錄**，刻意不更新；更早的總數——1027/450/2897
+（第二十次 re-review）、1084/520/3138（第二十三次 re-review，2026-11-30，`7592c1a`）、
+976/398/2508（第十九次 re-review）——皆**當時的歷史紀錄**，非現行。
 
-#### 現況與測試總數（截至 2026-11-27）
+#### 歷史 snapshot（截至 2026-11-27 — 第二十次 re-review；非現行；見上方區塊）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
@@ -409,7 +412,8 @@ c640 的真實 S3 仍待執行**；2026-11-22 freeze/thaw 是舊 hook 的歷史�
   token 不符不當作刪檔理由、真正過期清理與無新 handoff 復原；D15–D17 另涵蓋 future
   begin/commit proof、legacy 三欄 sidecar 升級與 date fallback。
 
-**本機目前總數：** daemon **976 通過、0 失敗**、sleep hook **398 通過、0 失敗**、
+**當時的本機總數（第十九次 re-review；當時的歷史紀錄，非現行——見本節上方現況區塊）：**
+daemon **976 通過、0 失敗**、sleep hook **398 通過、0 失敗**、
 rollback **2508 通過、0 失敗**；keyd self-test **34 個案例**、
 `check-top-row-hwdb.py` `SELF-TEST=PASS`、`detect-hardware.sh` **28 個斷言**、
 本機 contract check `CONTRACT OK`。
@@ -417,7 +421,7 @@ rollback **2508 通過、0 失敗**；keyd self-test **34 個案例**、
 **CI 如實語：**review 時點（HEAD `8ba9ddb`）`Validate hwdb, udev & keyd` job
 （#139585840279）失敗，daemon **875/0**、hook **369/3**（全為 H6）；Backup/Rollback
 （#139585839927）通過 **2395/0**，其餘 workflows 成功。作者本機 372/0 是 **stub 結果，
-不是 CI 結果**。修正後本機套件為 976/398/2508；請以**新 push 出去的 HEAD** 的 CI 為唯一
+不是 CI 結果**。當時修正後本機套件為 976/398/2508（**當時的歷史紀錄**）；請以**新 push 出去的 HEAD** 的 CI 為唯一
 依據，不沿用舊綠燈或 stub 通過。此處不寫死「新 HEAD SHA」，因為後續 commit 會讓它過期。
 
 ##### 真機觀察（唯讀，2026-11-26）
@@ -520,8 +524,9 @@ argsfp／zero-addition 與 delayed-true 處理）維持結案、不重開。第�
 
 每個 stage 都經過 implementer → **兩位獨立 reviewer** → fixer loop → commit，
 review 過程中也發現並關閉了更多缺口。每項 finding 都有可證偽的負面測試與 mutation：
-退回修復必須讓它們失敗；沒有任何既有斷言只為了讓 CI 變綠而被放寬。push 前本機總數
-為 daemon **1027**、hook **450**、rollback **2897**，全部 0 失敗，review 時點的 CI
+退回修復必須讓它們失敗；沒有任何既有斷言只為了讓 CI 變綠而被放寬。當時 push 前本機總數
+為 daemon **1027**、hook **450**、rollback **2897**，全部 0 失敗（**當時的歷史紀錄**，
+第二十次 re-review；非現行，見上方現況區塊），review 時點的 CI
 事實見上——但 **CI 全綠不是合併的充分理由**。nonblocking verifier 與
 generation-owned cleanup 的真實 HP c640 suspend/resume、locked defer 與 unlocked
 restore **仍待執行**：真實 S3 是 merge blocker、不是 push blocker。
@@ -606,9 +611,9 @@ python3 precheck 的 P8）。先前已結案項目維持結案，而
 
 每個 stage 都經過 implementer → 兩位獨立 reviewer → fixer loop → commit。每項 finding
 都有可證偽的負面測試與 mutation（退回修復必須讓它們失敗）；沒有任何既有斷言只為
-CI 綠燈而被放寬。push 前本機總數為 daemon **1084 通過／0 失敗**、hook
+CI 綠燈而被放寬。當時 push 前本機總數為 daemon **1084 通過／0 失敗**、hook
 **520 通過／0 失敗**、rollback **3138 通過／0 失敗**，全部都是本文件同步 commit
-與 push 之前在各 stage HEAD 上的本機執行。
+與 push 之前在各 stage HEAD 上的本機執行（**當時的歷史紀錄**，第二十三次 re-review；非現行）。
 
 **CI 出處（如實記載）：**基準 `81be5ff` 只有 **6／7 workflows 成功**。
 Markdown Lint & Link Integrity job `141273082993` 在 2026-11-29 07:47:19Z 以
@@ -797,8 +802,9 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   洩漏到 PAM-8。`dab9436` 把故障旗標改為 `run_pam_install()` / `run_pam_uninstall()`
   的明確傳參，且只在 sandbox snippet 內 export，後續 uninstall 不會繼承。新增
   **PAM-9** 回歸先注入 fail=1，再故意把父環境污染為 fail=0，驗證 rollback 乾淨完成、
-  PAM 檔案位元組完全相同（+5 assertions，當時總數來到 **1392**；現行 rollback suite 為
-  **2508** 個案例）。
+  PAM 檔案位元組完全相同（+5 assertions，當時總數來到 **1392**；rollback suite 當時為
+  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **3271**
+  個案例））。
 
 #### 第十二次 re-review 修復（2026-11-24，僅單元測試）
 
@@ -997,8 +1003,8 @@ cat /sys/power/mem_sleep
   出去的 HEAD 的 CI run 為準；**四項修復皆未經真實 S3
   驗證——待目標 HP c640 執行**；22 PASS keyd live run 仍為歷史結果，Tier 2 未實作），
   2026-11-26（第十九次 re-review — 本次 fork：四個 fix commit `14c5c53`、`602acd6`、`ce08384`、
-  `45bd76c` 加上本文件同步 commit；本機目前總數 rollback 2508 / daemon 976 / hook 398，
-  0 失敗；per-management-group PAM handler stack 搭配獨立 libpam oracle 與不支援拓撲 fail
+  `45bd76c` 加上本文件同步 commit；當時本機總數 rollback 2508 / daemon 976 / hook 398，
+  0 失敗（**當時的歷史紀錄**；非現行）；per-management-group PAM handler stack 搭配獨立 libpam oracle 與不支援拓撲 fail
   closed、三欄 root commit marker 搭配單一 fd byte-exact suspend payload 檢查與四欄 resume
   flag、argsfp／零新增 preservation 搭配強制復原、cycle-aware login1 清理搭配無 flag 本地
   state fallback；**review 時點 `8ba9ddb` 的 CI 為 6 成功／1 失敗——daemon 875/0、hook
@@ -1013,7 +1019,8 @@ cat /sys/power/mem_sleep
   `271d34d`、`a428922`、`dd64f9c`、`9ef485b` 加上本文件同步 commit；六項新 finding
   為 4 × P1 + 2 × P2，每 stage 皆經兩位獨立 reviewer、可證偽的負面測試與 mutation，
   沒有任何斷言只為 CI 綠燈而放寬；最後 stage HEAD 的 push 前本機總數 rollback 2897／
-  daemon 1027／hook 450，0 失敗，而 review 時點 `a1b4d17` 的 CI 為 7/7 成功，
+  daemon 1027／hook 450，0 失敗（**當時的歷史紀錄**，第二十次 re-review；非現行），
+  而 review 時點 `a1b4d17` 的 CI 為 7/7 成功，
   daemon 976/0、hook 398/0、rollback 2541/0——僅以 push 出去的 SHA 自己的 CI
   為驗收依據；V2 PAM record 與嚴格驗證、reverse-caller closure 與拓撲 fail closed、
   三態 drift 的 per-operation transaction 與完整 debconf／saved-profile 還原、
@@ -1024,7 +1031,8 @@ cat /sys/power/mem_sleep
   2026-11-29/30（第二十三次 re-review — 本次 fork：基準 `81be5ff` 回覆 REQUEST
   CHANGES，4 P1 + 3 P2；六個 fix commit `f261687`、`2f45740`、`f02ec30`、
   `e44b0ad`、`d2613d4`、`fa9dc97` 加上本文件同步 commit；push 前本機總數
-  daemon 1084/0、hook 520/0、rollback 3138/0 — rollback 數字來自 root-only
+  daemon 1084/0、hook 520/0、rollback 3138/0（**當時的歷史紀錄**，第二十三次 re-review；非現行）
+  — rollback 數字來自 root-only
   txn stage，另有基準的真實 PAM helper CI 通過 — 而 `81be5ff` 的 CI 為 6/7
   （MD013 job `141273082993`、`docs/verification.md:152`、181 > 120），`6f6c9a2`
   在拆行與 network-timeout job 重跑後為 7/7；**只有最終 push SHA 自己的 CI

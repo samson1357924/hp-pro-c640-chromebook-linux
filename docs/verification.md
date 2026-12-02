@@ -66,9 +66,9 @@ diagnostic bundle.
 | keyd option B | 🟢 | **Installed 2026-10-31** (keyd 2.5.0-5 as `/usr/bin/keyd.rvaiya`) with `overloadt2(meta, capslock, 200)`. Virtual uinput test (19:45:37, `keyboard/tests/keyd-dualrole-uinput.py`) PASS: tap Search→`CAPSLOCK` only (no `META`, no guard), all ten Search+top-row chords→`F1`-`F10` (the current test now expects the `[meta:M]` layer's `LEFTCTRL` chord guard), all ten top-row keys alone→their media keycode, hold Search alone→bare `LEFTMETA` release with **no `LEFTCTRL` guard**. Syntax is checked in CI with keyd 2.6.0 (`keyd check`) only; behaviour is verified on this device with 2.5.0-5 only — other versions unverified (upstream 2.6.x has known `overloadt2` differences). Real-key passive capture (`18:14:47-18:15:18`): lone hold released as bare `LEFTMETA` (GNOME overview opened on screen), tap sent `CAPSLOCK` only, single brightness/mute/volume presses changed brightness and volume, Search+Back sent `F1`. Journal shows `match 0001:0001 (AT Translated Set 2 keyboard)` and `ignoring 0000:0006 (Video Bus)` |
 | hwdb DMI match (real modalias) | 🟢 | `udevadm test /sys/class/input/event2` applies `KEYBOARD_KEY_*` via the `evdev:atkbd:` lookup even with the firmware's extra `br0.0:efr0.0` fields; non-`atkbd` lookups printing `No entry found from hwdb` is expected |
 | kbd backlight udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` installed 2026-10-31; `TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` = `-rw-rw---- root plugdev`, user write succeeds without sudo after `udevadm trigger --subsystem-match=leds` |
-| kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — local pre-push runs on the final twentieth-round stage HEAD report 1027 daemon cases passed / 0 failed (below); the 2026-11-22 real S3 result is historical (old hook) and the twentieth-round changes have **not** had real HP c640 suspend/resume acceptance — real S3 is a merge blocker, not a push blocker (see below) |
+| kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — local pre-push runs on the final twentieth-round stage HEAD report 1027 daemon cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below); the 2026-11-22 real S3 result is historical (old hook) and the twentieth-round changes have **not** had real HP c640 suspend/resume acceptance — real S3 is a merge blocker, not a push blocker (see below) |
 | kbd backlight user service | 🟢 | `/etc/systemd/user/`, globally enabled and **active for uid 1000** (`systemctl --global is-enabled`, `systemctl --user is-active` both OK); `StandardError=journal` makes daemon log lines visible in `journalctl --user -u c640-kbd-backlight-sync.service` |
-| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are **pending on the target machine** for real suspend/resume, locked defer and unlocked restore — a merge blocker, not a push blocker (details below) |
+| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below; the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are **pending on the target machine** for real suspend/resume, locked defer and unlocked restore — a merge blocker, not a push blocker (details below) |
 
 #### Real S3 acceptance — historical 2026-11-22 record; current HEAD PENDING (twentieth round also pending; merge blocker)
 
@@ -133,23 +133,28 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-11-30 — twenty-third re-review, local pre-push)
+#### Current status and unit-test totals (as of 2026-12-02 — Phase A1/A2/B/C, local pre-push)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1084 passed, 0 failed** | local at `fa9dc97`; stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **520 passed, 0 failed** | local at `7592c1a`; stub |
-| `tests/rollback-test.sh` | **3138 passed, 0 failed** | root; local at `7592c1a`, byte-identical traverseable copy |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1189 passed, 0 failed** | local pre-push on Phase A1/A2/B/C product HEAD; stub |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on Phase A1/A2/B/C product HEAD; stub |
+| `tests/rollback-test.sh` | **3271 passed, 0 failed** | root; local pre-push, byte-identical traversable copy |
 
-**Provenance:** the three numbers above are **local pre-push runs, not CI results**. The rollback
-3138/0 includes PAM-167 from the final hardening stage `7592c1a` and was run in a byte-identical traversable copy (three
-failures seen in a home directory were environmental — home is `0750` — and absent in that copy);
-the real PAM helper + libpam oracle CI job passed at the review baseline, and a real libpam
-self-test passed at the ownership stage. No CI numbers exist yet for this round's final pushed
-SHA: **only the final pushed SHA's own CI is acceptance evidence**. The dated 2026-11-27 table
-below is historical and is intentionally not updated.
+**Provenance:** the three numbers above are **local pre-push runs, not CI results** and **not
+real-S3 evidence**. The rollback **3271/0** was run in a byte-identical traversable copy; in a
+non-traversable home (`0750`) the same suite instead reports **SEVEN** local-environment
+failures — **3× PAM-164 uid-65534 probes + 4× PAM-167 restore-seam fault injection** — and
+**3271/0 is obtained only from a traversable copy**; the real PAM helper + libpam oracle CI job
+passed at the review baseline, and a real libpam self-test passed at the ownership stage. No CI
+numbers exist yet for this round's final pushed SHA: **only the final pushed SHA's own CI,
+re-run on the pushed HEAD, is acceptance evidence**; CI must re-run on the pushed HEAD. The
+dated 2026-11-27 snapshot below is **historical at that point** and is intentionally not
+updated; earlier totals — 1027/450/2897 (twentieth re-review), 1084/520/3138
+(twenty-third re-review at 2026-11-30, `7592c1a`), 976/398/2508 (nineteenth re-review) —
+are **historical at that point**, not current.
 
-#### Current status and unit-test totals (as of 2026-11-27)
+#### Historical snapshot (as of 2026-11-27 — twentieth re-review; not current; see block above)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
@@ -468,18 +473,19 @@ P1/P1/P2/P2; none of the earlier closed items is reopened.
   a delete reason, genuine stale cleanup and no-fresh-handoff recovery. D15–D17 add the
   future begin/commit proof, the legacy three-column sidecar upgrade and the date fallback.
 
-**Current local totals:** daemon **976 passed, 0 failed**, sleep hook **398 passed,
-0 failed**, rollback **2508 passed, 0 failed**; keyd self-test **34 cases**,
+**Local totals at the time (nineteenth re-review; historical at that point, not current —
+see current block at top of section):** daemon **976 passed, 0 failed**, sleep hook
+**398 passed, 0 failed**, rollback **2508 passed, 0 failed**; keyd self-test **34 cases**,
 `check-top-row-hwdb.py` `SELF-TEST=PASS`, `detect-hardware.sh` **28 assertions**,
 contract check `CONTRACT OK` locally.
 
 **CI honesty:** at review time (HEAD `8ba9ddb`) the `Validate hwdb, udev & keyd` job
 (#139585840279) failed with daemon **875/0** and hook **369/3** (all H6); Backup/Rollback
 (#139585839927) passed **2395/0** and the other workflows succeeded. The author's local
-hook 372/0 is a **stub result, not a CI result**. After the fixes the local suites are
-976/398/2508; only the CI run on the **newly pushed HEAD** is authoritative — no old green
-or stub pass is carried over. No "new HEAD SHA" is named here, because a later commit would
-invalidate it.
+hook 372/0 is a **stub result, not a CI result**. At the time, after the fixes, the local
+suites were 976/398/2508 (**historical at that point**); only the CI run on the
+**newly pushed HEAD** is authoritative — no old green or stub pass is carried over.
+No "new HEAD SHA" is named here, because a later commit would invalidate it.
 
 ##### Real-machine observation (read-only, 2026-11-26)
 
@@ -608,7 +614,8 @@ loops → commit, with review rounds that found and closed further gaps. Each
 finding has falsifiable negative tests and mutations: reverting the fix must
 kill them; no existing assertion was merely relaxed to make CI green. The local
 pre-push totals are daemon **1027**, hook **450**, rollback **2897**, all 0
-failures, and the review-time CI facts are recorded above — but **a green CI is
+failures (**historical at that point**, twentieth re-review; not current), and the
+review-time CI facts are recorded above — but **a green CI is
 not sufficient grounds to merge**. Real HP c640 suspend/resume, locked defer and
 unlocked restore for the nonblocking verifier and generation-owned cleanup are
 **still pending**: real S3 is a merge blocker, not a push blocker.
@@ -705,7 +712,7 @@ Each finding has falsifiable negative tests and mutations (reverting the fix kil
 no existing assertion was relaxed to make CI green. The local pre-push totals are
 daemon **1084 passed / 0 failed**, hook **520 passed / 0 failed** and rollback
 **3138 passed / 0 failed** (all local runs on stage HEADs before this docs commit
-and push).
+and push; **historical at that point**, twenty-third re-review; not current).
 
 **CI provenance (honest):** at baseline `81be5ff` only **6 of 7 workflows succeeded**. The
 Markdown Lint & Link Integrity job `141273082993` failed at 2026-11-29 07:47:19Z with
@@ -926,7 +933,9 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   uninstall cannot inherit it. New **PAM-9** regression injects fail=1 first, then
   deliberately poisons the parent environment with fail=0 and verifies a clean
   rollback with byte-identical PAM files (+5 assertions, bringing the total to
-  **1392** at that point; the current rollback suite is **2508** cases).
+  **1392** at that point; the rollback suite was **2508** cases at that point
+  (historical at that point; current totals are in the current block above; the
+  current rollback suite is **3271** cases)).
 
 #### Twelfth re-review fixes (2026-11-24, unit-tested)
 
@@ -1150,8 +1159,8 @@ cat /sys/power/mem_sleep
   real S3 — pending on the target HP c640**; 22 PASS keyd live run remains historical,
   Tier 2 not implemented),
   2026-11-26 (nineteenth re-review — this fork: four fix commits `14c5c53`, `602acd6`,
-  `ce08384`, `45bd76c` plus this documentation sync commit; current local totals rollback
-  2508 / daemon 976 / hook 398, 0 failures; per-management-group PAM handler stacks with an
+  `ce08384`, `45bd76c` plus this documentation sync commit; local totals at that time rollback
+  2508 / daemon 976 / hook 398, 0 failures (historical at that point); per-management-group PAM handler stacks with an
   independent libpam oracle and fail-closed unsupported topology, three-column root commit
   marker plus a single-fd byte-exact suspend payload check with a four-column resume flag,
   argsfp/zero-addition preservation with force recovery, and cycle-aware login1 cleanup with
@@ -1170,7 +1179,8 @@ cat /sys/power/mem_sleep
   sync commit; six new findings 4 × P1 + 2 × P2, all closed with two independent
   reviewers per stage, falsifiable negative tests and mutations and no relaxed
   assertions; local pre-push totals at the final stage HEAD were rollback 2897 /
-  daemon 1027 / hook 450, 0 failures, while the review-time CI at `a1b4d17` was
+  daemon 1027 / hook 450, 0 failures (**historical at that point**, twentieth
+  re-review; not current), while the review-time CI at `a1b4d17` was
   7/7 success with daemon 976/0, hook 398/0 and rollback 2541/0 — the pushed
   SHA's own CI is the only acceptance evidence; V2 PAM records with strict
   validation, reverse-caller closure with fail-closed topology, a per-operation
@@ -1182,7 +1192,8 @@ cat /sys/power/mem_sleep
   2026-11-29/30 (twenty-third re-review — this fork: baseline `81be5ff` returned
   REQUEST CHANGES with 4 P1 + 3 P2; six fix commits `f261687`, `2f45740`, `f02ec30`,
   `e44b0ad`, `d2613d4`, `fa9dc97` plus this documentation sync commit; local pre-push
-  totals daemon 1084/0, hook 520/0, rollback 3138/0 — the rollback total from the
+  totals daemon 1084/0, hook 520/0, rollback 3138/0 (**historical at that point**,
+  twenty-third re-review; not current) — the rollback total from the
   root-only txn stage, alongside the real PAM helper CI pass at the baseline — while
   CI at `81be5ff` was 6/7 (MD013 job `141273082993`, `docs/verification.md:152`,
   181 > 120) and `6f6c9a2` was 7/7 after the line wrap and network-timeout job
