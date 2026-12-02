@@ -119,6 +119,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Run Ruff Lint
+        run: |
+          pip install ruff
+          ruff check github_bot
+
       - name: Run Bot Unit Tests
         run: |
           python3 -m unittest discover -s github_bot/tests -v

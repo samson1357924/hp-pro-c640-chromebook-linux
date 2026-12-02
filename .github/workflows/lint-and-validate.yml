@@ -35,6 +35,11 @@ jobs:
           chmod +x shfmt
           sudo mv shfmt /usr/local/bin/
 
+      - name: Run Ruff Lint
+        run: |
+          pip install ruff
+          ruff check github_bot
+
       - name: Run actionlint (Workflow & Inline Shell Validation)
         run: |
           actionlint -color
