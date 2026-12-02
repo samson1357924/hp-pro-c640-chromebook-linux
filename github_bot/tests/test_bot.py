@@ -636,5 +636,80 @@ class TestGitHubAPIClientStickyComments(unittest.TestCase):
         )
 
 
+class TestGitHubAPIClientIssueCommentsPagination(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = GitHubAPIClient("owner/repo", "token")
+
+    def test_get_issue_comments_paginates_until_short_page(self) -> None:
+        page1 = [{"id": i} for i in range(100)]
+        page2 = [{"id": 100 + i} for i in range(100)]
+        page3 = [{"id": 200 + i} for i in range(37)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[page1, page2, page3]) as mock_request:
+            result = self.client.get_issue_comments(7)
+
+        self.assertEqual(len(result), 237)
+        self.assertEqual([comment["id"] for comment in result], list(range(237)))
+        self.assertEqual(
+            mock_request.call_args_list,
+            [
+                mock.call("issues/7/comments?per_page=100&page=1"),
+                mock.call("issues/7/comments?per_page=100&page=2"),
+                mock.call("issues/7/comments?per_page=100&page=3"),
+            ],
+        )
+
+    def test_get_issue_comments_stops_on_empty_page(self) -> None:
+        page1 = [{"id": i} for i in range(100)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[page1, []]) as mock_request:
+            result = self.client.get_issue_comments(7)
+
+        self.assertEqual(len(result), 100)
+        self.assertEqual(
+            mock_request.call_args_list,
+            [
+                mock.call("issues/7/comments?per_page=100&page=1"),
+                mock.call("issues/7/comments?per_page=100&page=2"),
+            ],
+        )
+
+    def test_get_issue_comments_stops_on_non_list(self) -> None:
+        page1 = [{"id": i} for i in range(100)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[page1, None]) as mock_request:
+            result = self.client.get_issue_comments(7)
+
+        self.assertEqual(len(result), 100)
+        self.assertEqual(mock_request.call_count, 2)
+
+    def test_get_issue_comments_stops_on_short_batch(self) -> None:
+        page1 = [{"id": i} for i in range(50)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[page1]) as mock_request:
+            result = self.client.get_issue_comments(7)
+
+        self.assertEqual(len(result), 50)
+        self.assertEqual(mock_request.call_count, 1)
+
+    def test_get_issue_comments_filters_non_dict_items(self) -> None:
+        page1 = [{"id": 1}, "not-a-dict", {"id": 2}]
+
+        with mock.patch.object(self.client, "_request", side_effect=[page1]) as mock_request:
+            result = self.client.get_issue_comments(7)
+
+        self.assertEqual(result, [{"id": 1}, {"id": 2}])
+        self.assertEqual(mock_request.call_count, 1)
+
+    def test_get_issue_comments_caps_at_ten_pages(self) -> None:
+        full_page = [{"id": i} for i in range(100)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[full_page] * 11) as mock_request:
+            result = self.client.get_issue_comments(7)
+
+        self.assertEqual(len(result), 1000)
+        self.assertEqual(mock_request.call_count, 10)
+
+
 if __name__ == "__main__":
     unittest.main()
