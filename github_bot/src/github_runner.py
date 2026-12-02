@@ -39,8 +39,8 @@ class GitHubAPIClient:
 
         GITHUB_ACTOR is the workflow *triggerer*, not the comment author
         (comments are posted by e.g. github-actions[bot]), so we resolve the
-        real identity from the token. Returns None if resolution fails; in
-        that case sticky updates are skipped (posting a new comment is safe).
+        real identity from the token. Returns None if resolution fails.
+        Retained for compatibility; sticky updates no longer depend on it.
         """
         if self._bot_login is not None:
             return self._bot_login
@@ -58,7 +58,7 @@ class GitHubAPIClient:
                 me = json.loads(resp.read().decode("utf-8"))
             self._bot_login = (me or {}).get("login")
         except Exception as exc:
-            print(f"[GitHubAPI Warning] Could not resolve token identity, sticky updates disabled: {exc}", file=sys.stderr)
+            print(f"[GitHubAPI Warning] Could not resolve token identity; bot-author fallbacks will be used: {exc}", file=sys.stderr)
         return self._bot_login
 
     def _request(
@@ -106,22 +106,60 @@ class GitHubAPIClient:
         return [f.get("filename", "") for f in data if isinstance(f, dict) and f.get("filename")]
 
     def get_issue_comments(self, issue_number: int) -> list[dict[str, Any]]:
-        return self._request(f"issues/{issue_number}/comments") or []
+        comments: list[dict[str, Any]] = []
+        page = 1
+        while page <= 10:
+            batch = self._request(
+                f"issues/{issue_number}/comments?per_page=100&page={page}"
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if isinstance(item, dict):
+                    comments.append(item)
+            if len(batch) < 100:
+                break
+            page += 1
+        return comments
 
     def publish_sticky_comment(self, issue_number: int, body: str, marker: str) -> None:
-        """Find an existing bot comment with the matching marker and update it in-place."""
+        """Find an existing *bot* comment with the matching marker and update it in-place.
+
+        Sticky updates are not gated solely on resolving the bot login: GitHub's
+        ``GITHUB_TOKEN`` is an installation token for which ``GET /user``
+        may fail in CI. We therefore also accept comments whose author is a
+        known bot account (a ``[bot]`` login or a user with ``type == "Bot"``),
+        so that a human attacker cannot cause their own comment to be
+        overwritten merely by including ``marker`` in its body.
+        """
+        comments = self.get_issue_comments(issue_number) or []
         bot_login = self._resolve_bot_login()
-        if bot_login:
-            comments = self.get_issue_comments(issue_number)
-            for c in comments:
-                c_body = c.get("body", "")
-                c_author = (c.get("user") or {}).get("login", "")
-                if marker in c_body and c_author == bot_login:
-                    cid = c.get("id")
-                    if cid:
-                        print(f"Updating existing bot comment #{cid} with marker {marker}")
-                        self._request(f"issues/comments/{cid}", method="PATCH", data={"body": body})
-                        return
+        for c in comments:
+            if not isinstance(c, dict):
+                continue
+            c_body = c.get("body", "") or ""
+            if not marker or marker not in c_body:
+                continue
+            user = c.get("user")
+            if not isinstance(user, dict):
+                user = {}
+            c_author = user.get("login", "") or ""
+            is_bot_author = False
+            if bot_login and c_author == bot_login:
+                is_bot_author = True
+            elif user.get("type") == "Bot":
+                is_bot_author = True
+            elif isinstance(c_author, str) and c_author.endswith("[bot]"):
+                is_bot_author = True
+            elif c_author in {"github-actions", "github-actions[bot]"}:
+                is_bot_author = True
+            if not is_bot_author:
+                continue
+            cid = c.get("id")
+            if cid:
+                print(f"Updating existing bot comment #{cid} with marker {marker}")
+                self._request(f"issues/comments/{cid}", method="PATCH", data={"body": body})
+                return
 
         print(f"Publishing new comment on issue/PR #{issue_number}")
         self._request(f"issues/{issue_number}/comments", method="POST", data={"body": body})
