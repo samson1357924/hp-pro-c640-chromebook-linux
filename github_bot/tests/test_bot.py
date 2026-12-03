@@ -538,7 +538,7 @@ class TestGitHubAPIClientStickyComments(unittest.TestCase):
         comments = [
             {
                 "id": 42,
-                "body": "old report\n<!-- MARKER -->",
+                "body": "<!-- MARKER -->\nold report",
                 "user": {"login": "github-actions[bot]", "type": "Bot"},
             }
         ]
@@ -565,7 +565,7 @@ class TestGitHubAPIClientStickyComments(unittest.TestCase):
         comments = [
             {
                 "id": 99,
-                "body": "evil <!-- MARKER -->",
+                "body": "<!-- MARKER -->\nevil",
                 "user": {"login": "attacker", "type": "User"},
             }
         ]
@@ -597,7 +597,7 @@ class TestGitHubAPIClientStickyComments(unittest.TestCase):
         comments = [
             None,
             "garbage",
-            {"id": 7, "body": "report <!-- MARKER -->", "user": {"login": "github-actions", "type": "User"}},
+            {"id": 7, "body": "<!-- MARKER -->\nreport", "user": {"login": "github-actions", "type": "User"}},
         ]
         # github-actions is in the known-bot allowlist even without type Bot.
         with mock.patch.object(self.client, "get_issue_comments", return_value=comments), mock.patch.object(
@@ -614,7 +614,7 @@ class TestGitHubAPIClientStickyComments(unittest.TestCase):
         # Simulate token resolving to a custom bot login.
         with mock.patch.object(client, "_resolve_bot_login", return_value="my-custom-bot"):
             comments = [
-                {"id": 11, "body": "r <!-- M -->", "user": {"login": "my-custom-bot", "type": "User"}}
+                {"id": 11, "body": "<!-- M -->\nr", "user": {"login": "my-custom-bot", "type": "User"}}
             ]
             with mock.patch.object(client, "get_issue_comments", return_value=comments), mock.patch.object(
                 client, "_request"
@@ -634,6 +634,106 @@ class TestGitHubAPIClientStickyComments(unittest.TestCase):
         mock_request.assert_called_once_with(
             "issues/7/comments", method="POST", data={"body": "new body"}
         )
+
+
+
+
+class TestStickyCommentR49(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = GitHubAPIClient("owner/repo", "token")
+        patcher = mock.patch.object(self.client, "_resolve_bot_login", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_another_bot_comment_before_correct_one_skipped(self) -> None:
+        comments = [
+            {"id": 1, "body": "<!-- OTHER -->\nfirst", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+            {"id": 2, "body": "<!-- MARKER -->\nsecond", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+        ]
+        with mock.patch.object(self.client, "get_issue_comments", return_value=comments), mock.patch.object(
+            self.client, "_request"
+        ) as mock_request:
+            self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+        mock_request.assert_called_once_with(
+            "issues/comments/2", method="PATCH", data={"body": "new body"}
+        )
+
+    def test_cross_report_marker_reference_not_matched(self) -> None:
+        comments = [
+            {"id": 3, "body": "See <!-- MARKER --> for details", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+        ]
+        with mock.patch.object(self.client, "get_issue_comments", return_value=comments), mock.patch.object(
+            self.client, "_request"
+        ) as mock_request:
+            self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+        mock_request.assert_called_once_with(
+            "issues/7/comments", method="POST", data={"body": "new body"}
+        )
+
+    def test_resolved_identity_rejects_trusted_bot(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(client, "_resolve_bot_login", return_value="my-bot"):
+            comments = [
+                {"id": 4, "body": "<!-- MARKER -->", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+            ]
+            with mock.patch.object(client, "get_issue_comments", return_value=comments), mock.patch.object(
+                client, "_request"
+            ) as mock_request:
+                client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+            mock_request.assert_called_once_with(
+                "issues/7/comments", method="POST", data={"body": "new body"}
+            )
+
+    def test_resolved_identity_accepts_resolved_login(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(client, "_resolve_bot_login", return_value="my-bot"):
+            comments = [
+                {"id": 4, "body": "<!-- MARKER -->", "user": {"login": "my-bot", "type": "User"}},
+            ]
+            with mock.patch.object(client, "get_issue_comments", return_value=comments), mock.patch.object(
+                client, "_request"
+            ) as mock_request:
+                client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+            mock_request.assert_called_once_with(
+                "issues/comments/4", method="PATCH", data={"body": "new body"}
+            )
+
+    def test_unresolved_identity_rejects_generic_bot(self) -> None:
+        comments = [
+            {"id": 5, "body": "<!-- MARKER -->", "user": {"login": "random-bot", "type": "Bot"}},
+        ]
+        with mock.patch.object(self.client, "get_issue_comments", return_value=comments), mock.patch.object(
+            self.client, "_request"
+        ) as mock_request:
+            self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+        mock_request.assert_called_once_with(
+            "issues/7/comments", method="POST", data={"body": "new body"}
+        )
+
+    def test_unresolved_identity_accepts_github_actions(self) -> None:
+        comments = [
+            {"id": 6, "body": "<!-- MARKER -->", "user": {"login": "github-actions", "type": "User"}},
+        ]
+        with mock.patch.object(self.client, "get_issue_comments", return_value=comments), mock.patch.object(
+            self.client, "_request"
+        ) as mock_request:
+            self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+        mock_request.assert_called_once_with(
+            "issues/comments/6", method="PATCH", data={"body": "new body"}
+        )
+
+    def test_patch_failure_propagates(self) -> None:
+        import urllib.error
+        comments = [
+            {"id": 9, "body": "<!-- MARKER -->", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+        ]
+        http_error = urllib.error.HTTPError("http://example.com", 404, "not found", {}, None)
+        with mock.patch.object(self.client, "get_issue_comments", return_value=comments), mock.patch.object(
+            self.client, "_request", side_effect=http_error
+        ) as mock_request:
+            with self.assertRaises(urllib.error.HTTPError):
+                self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+        self.assertEqual(mock_request.call_count, 1)
 
 
 class TestGitHubAPIClientIssueCommentsPagination(unittest.TestCase):
