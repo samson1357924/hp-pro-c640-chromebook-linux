@@ -1502,8 +1502,20 @@ _restore_gen_file_has_trailing_content() {
     # so detect it explicitly before any line-based grammar check.  An
     # embedded/trailing NUL would otherwise be silently removed and the
     # remaining digits accepted as a conforming generation.
-    if [ -f "$1" ] && [ "$(tr -cd '\000' < "$1" 2> /dev/null | wc -c)" -gt 0 ]; then
-        return 0
+    if [ -f "$1" ]; then
+        local nul_count
+        # Fail closed: a tr/read failure must not be collapsed into "no NUL".
+        if ! nul_count="$(set -o pipefail; tr -cd '\000' < "$1" 2> /dev/null | wc -c)"; then
+            return 0
+        fi
+        # Tolerate leading/trailing whitespace from wc on non-GNU systems.
+        nul_count="${nul_count//[[:space:]]/}"
+        case "$nul_count" in
+            ''|*[!0-9]*) return 0 ;;
+        esac
+        if [ "$nul_count" -gt 0 ]; then
+            return 0
+        fi
     fi
     {
         IFS= read -r _ 2> /dev/null || true

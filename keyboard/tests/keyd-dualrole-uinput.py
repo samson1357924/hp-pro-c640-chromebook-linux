@@ -238,23 +238,36 @@ def mod_balanced(values):
     return bal == 0
 
 
-def ctrl_held_at_fkey_down(events, expected):
-    """True if LEFTCTRL is held (down without release) when the expected F-key
-    first goes down. A held LEFTCTRL at that point would turn the chord into
-    Ctrl+F-key, changing its semantics; such a trace must not PASS."""
+def modifier_held_at_key_down(events, modifier, key):
+    """True if `modifier` is still down (unreleased) when `key` first goes down.
+
+    Tracks modifier down/up balance (autorepeat value 2 ignored). A held
+    modifier at key-down time would change the emitted key's semantics
+    (e.g. Meta+F1 instead of bare F1).
+    """
     bal = 0
     seen = False
     for name, value in events:
-        if name == "KEY_LEFTCTRL":
+        if value == 2:
+            continue
+        if name == modifier:
             if value == 1:
                 bal += 1
             elif value == 0 and bal > 0:
                 bal -= 1
-        if (not seen) and name == expected and value == 1:
+        if (not seen) and name == key and value == 1:
             seen = True
             if bal > 0:
                 return True
     return False
+
+
+def ctrl_held_at_fkey_down(events, expected="KEY_F1"):
+    return modifier_held_at_key_down(events, "KEY_LEFTCTRL", expected)
+
+
+def meta_held_at_fkey_down(events, expected="KEY_F1"):
+    return modifier_held_at_key_down(events, "KEY_LEFTMETA", expected)
 
 
 def check_hold(events, expected):
@@ -285,6 +298,7 @@ def check_hold(events, expected):
         and not unexpected_mods(events, allowed=allowed)
         and all(mod_balanced(values_for(events, m)) for m in allowed)
         and not ctrl_held_at_fkey_down(events, expected)
+        and not meta_held_at_fkey_down(events, expected)
     )
     noise = [m for m in allowed if any(values_for(events, m))]
     return ok, {"values": exp_values, "names": held, "noise": noise}
@@ -491,10 +505,16 @@ def run_self_test():
            seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTMETA", [1, 0]), True)
     expect("hold with expected LEFTCTRL chord guard", hold_f1,
            seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTCTRL", [1, 0]), True)
-    expect("hold with full META-layer + LEFTCTRL guard sequence", hold_f1,
+    expect("hold with full META-layer + LEFTCTRL guard sequence (Meta held at F1)", hold_f1,
            seq("KEY_LEFTMETA", [1]) + seq("KEY_F1", [1, 2, 0])
            + seq("KEY_LEFTCTRL", [1]) + seq("KEY_LEFTMETA", [0])
-           + seq("KEY_LEFTCTRL", [0]), True)
+           + seq("KEY_LEFTCTRL", [0]), False)
+    expect("hold Meta+F1 (LEFTMETA held at F-key down)", hold_f1,
+           seq("KEY_LEFTMETA", [1]) + seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTMETA", [0]), False)
+    expect("hold with double guard (modifiers released before F-key)", hold_f1,
+           seq("KEY_LEFTMETA", [1]) + seq("KEY_LEFTCTRL", [1])
+           + seq("KEY_LEFTMETA", [0]) + seq("KEY_LEFTCTRL", [0])
+           + seq("KEY_F1", [1, 2, 0]), True)
     expect("hold with stuck LEFTCTRL (down, no up)", hold_f1,
            seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTCTRL", [1]), False)
     expect("hold with LEFTCTRL held during F1 (Ctrl+F1)", hold_f1,
