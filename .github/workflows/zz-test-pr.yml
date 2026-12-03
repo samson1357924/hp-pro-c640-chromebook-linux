@@ -1,0 +1,11 @@
+name: ZZ Test PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
