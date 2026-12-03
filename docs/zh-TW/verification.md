@@ -66,36 +66,40 @@
 | 鍵盤背光 udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` 於 2026-10-31 安裝；`TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` 為 `-rw-rw---- root plugdev`，`udevadm trigger --subsystem-match=leds` 後一般使用者可直接寫入，無需 sudo |
 | 鍵盤背光 daemon | 🟢 | 已安裝至 `/usr/local/bin/`；2026-10-31：`--test-blank` 2→0、`--test-unblank` 0→2，state 檔 `0600` 且會清除；`gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2，使用者 journal **零 sudo 呼叫**。寫入鏈由單元測試驗證：單次 gsd-power `Properties.Set`、UPower 降級附 `[WARN]`、強制 legacy sysfs 路徑、存 0、覆寫非 0 現值、ScreenSaver active 延後還原、日誌出現在 stderr。Phase 6 新增後端重新探測（`RECOVERED`）、寫入+驗證 `set_brightness()` rc、即時讀數優先的 `save_state`、驗證後才消耗的暫存機制、三態延後與喚醒 handoff——第二十輪最後 stage HEAD 的 push 前本機執行為 1027 個 daemon 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」）；2026-11-22 的真實 S3 結果屬舊 hook 的歷史證據，第二十輪變更**尚未**通過 HP c640 真實 suspend/resume 驗收——真實 S3 是 merge blocker、不是 push blocker（見下） |
 | 鍵盤背光 user service | 🟢 | `/etc/systemd/user/`，全域啟用且 **uid 1000 的服務為 active**（`systemctl --global is-enabled`、`systemctl --user is-active` 皆正常）；`StandardError=journal` 讓 daemon 日誌可由 `journalctl --user -u c640-kbd-backlight-sync.service` 查看 |
-| 鍵盤背光 sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`；2026-10-31 直接呼叫：`pre suspend` 存下 6、模擬 0 → `post suspend` 還原 6、state 清除。現已改為**純 handoff 寫入者**（不查 D-Bus／不寫 LED／不刪 state；`0600` + chown + fd 釘住的 inline `python3` `os.rename` 發布與每輪 token／inode 綁定、三欄 root commit marker 與單一 fd byte-exact payload 檢查；`C640_KBD_HANDOFF_DIR`）；第二十輪最後 stage HEAD 的 push 前本機執行為 450 個 hook 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」；以 push 出去的 SHA 的 CI 為準）。hook 現在只對單一 active local graphical session 寫 handoff（0 或多個候選在 root journal fail closed），且絕不建立／chmod／chown runtime dir。root 的 `/run/c640-kbd-backlight/state` 只是**本次開機第一次 suspend 的單次診斷快照**——first-wins、不被消耗、也從不用於還原。2026-11-22 的 freeze/thaw 結果為舊 hook 的歷史證據；第二十輪的 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup **待目標機執行**真實 suspend/resume、locked defer 與 unlocked restore——merge blocker、不是 push blocker（詳情見下） |
+| 鍵盤背光 sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`；2026-10-31 直接呼叫：`pre suspend` 存下 6、模擬 0 → `post suspend` 還原 6、state 清除。現已改為**純 handoff 寫入者**（不查 D-Bus／不寫 LED／不刪 state；`0600` + chown + fd 釘住的 inline `python3` `os.rename` 發布與每輪 token／inode 綁定、三欄 root commit marker 與單一 fd byte-exact payload 檢查；`C640_KBD_HANDOFF_DIR`）；第二十輪最後 stage HEAD 的 push 前本機執行為 450 個 hook 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」；以 push 出去的 SHA 的 CI 為準）。hook 現在只對單一 active local graphical session 寫 handoff（0 或多個候選在 root journal fail closed），且絕不建立／chmod／chown runtime dir。root 的 `/run/c640-kbd-backlight/state` 只是**本次開機第一次 suspend 的單次診斷快照**——first-wins、不被消耗、也從不用於還原。2026-11-22 的 freeze/thaw 結果為舊 hook 的歷史證據；第二十輪的 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume、locked defer 與 unlocked restore（見真實 S3 驗收）。 |
 
-#### 真實 S3 驗收 — 2026-11-22 為歷史紀錄；現行 HEAD 待執行（目標機；第二十輪亦待執行，merge blocker）
+#### 真實 S3 驗收 — 2026-11-22 為歷史紀錄；2026-12-04 最終驗收已完成（本機 merge blocker 已清除）
 
 > [!IMPORTANT]
-> **本輪並未在 HP Pro c640 以最新 HEAD 重跑真實 S3。** 本輪只驗證了 loginctl
-> `Session.User` schema/selector（`loginctl show-session` 的 `User=<uid>`、
-> session ID 可為英數）在本機 systemd host 上的行為
-> （`keyboard/tests/loginctl-contract-check.sh` → `CONTRACT OK`），以及 stub 測試與 CI。
-> 非 systemd host 會印出 `SKIP`，這也**不是**通過。下方表格是第五輪（2026-11-22）
-> 由**舊 hook** 留下的硬體證據，**不能代替本輪驗收**。所有 ⚠️ 列都必須在目標機
-> 重跑，才能宣稱現行 HEAD 支援真實 S3。
+> 真實 S3 已在本台 HP Pro c640 以最終產品重跑（安裝 `c840c01`，二進位
+> md5 一致；daemon 套件 1237/0）。共兩輪完整 `rtcwake -m no -s 25` +
+> `systemctl suspend` freeze/thaw：(1) 較早一輪抓到跨重裝殘留的舊 daemon
+>（修法：重裝會重啟 user daemon——見 installer 註記），(2) 下方最終乾淨
+>循環，另有 12/03 locked-defer／unlocked-restore 實機報告（PR #7373113914）。
+> 下表保留第五輪（2026-11-22）**舊 hook** 硬體證據，僅作歷史。
 >
-> **第二十次 re-review（2026-11-27）：** nonblocking bounded root verifier 與
-> pointer／per-cycle generation-owned cleanup **尚未**通過 HP c640 真實
-> suspend/resume、locked defer 或 unlocked restore 驗收；下方 2026-11-22 結果
-> 屬於較舊的 hook。真實 S3 是 **merge blocker、不是 push blocker**——必須先完成
-> 該硬體驗收，這些 stage 修復才可合併。
+> 手動 lid-close 仍為補充待測（與 `rtcwake` 同一 freeze/thaw 路徑，未單獨跑）。
 
-| 檢查項目 | 結果（現行 HEAD） | 歷史證據（2026-11-22，舊 hook） |
+> [!IMPORTANT]
+> loginctl `Session.User` schema/selector（`User=<uid>`、session ID 可為英數）在本機
+> systemd host 上的行為由 `keyboard/tests/loginctl-contract-check.sh` →
+> `CONTRACT OK` 覆蓋（非 systemd host 印 `SKIP`，**不是**通過）。第五輪
+> （2026-11-22）欄是**舊 hook** 的硬體證據，僅留作歷史。第二十輪 nonblocking
+> bounded root verifier 與 pointer／per-cycle generation-owned cleanup，已由下方
+> 2026-12-04 最終循環實際驗證。
+
+| 檢查項目 | 結果（最終產品，2026-12-04） | 歷史證據（2026-11-22，舊 hook） |
 | :--- | :---: | :--- |
-| **分支 A — 喚醒後仍鎖定** | ⚠️ **待執行（目標機）** | suspend entry `04:34:19` → exit `04:34:39`（第一次）與 `04:48:37` → `04:48:58`（第二次，`faa458e` 修復後）；ScreenSaver 仍 `true`、亮度 `2`、`state=30` 保留、`handoff.suspend` 已消耗、`handoff.resume` 保留；journal `ignoring blank-side suspend handoff 0; keeping saved user brightness 30`、`resume deferred: ScreenSaver still active (saved=30)`。 |
-| **分支 B — 解鎖後還原** | ⚠️ **待執行（目標機）** | `loginctl unlock-session 2` → `ScreenSaver inactive -> restoring kbd backlight`、`restoring brightness 30`；亮度、gsd-power 與 UPower 三者皆 `30`；state 與兩個 handoff 檔全消耗。 |
-| **本機最後狀態** | ⚠️ **待執行（目標機）** | 已重新鎖定、亮度/gsd/UPower 同步、service 全域與使用者層皆 enabled + active，`state=30`。 |
+| **分支 A — 喚醒後仍鎖定** | 🟢 凍結 00:04:04 → 解凍 00:04:29（25 秒，與 `rtcwake` alarm 一致）。解凍時採納非 0 handoff（`adopted suspend handoff brightness 30`，已消耗）；`state=30` 保留；token resume flag 留存。5 秒迴圈：`resume: ScreenSaver=active … resume deferred: ScreenSaver still active (saved=30)`——乾淨 DEFER，無 FAIL、無寫入。 | suspend entry `04:34:19` → exit `04:34:39`（第一次）與 `04:48:37` → `04:48:58`（第二次，`faa458e` 修復後）；ScreenSaver 仍 `true`、亮度 `2`、`state=30` 保留、`handoff.suspend` 已消耗、`handoff.resume` 保留；journal `ignoring blank-side suspend handoff 0; keeping saved user brightness 30`、`resume deferred: ScreenSaver still active (saved=30)`。 |
+| **分支 B — 解鎖後還原** | 🟢 `loginctl unlock-session 2` → `unblank: resume flag present; routing through handle_resume`、`resume: ScreenSaver=inactive (saved=30)`、`restoring brightness 30`、`resume: restore complete; resume flag consumed`。gsd/UPower/sysfs `30/30/30`；state 與 token flag 雙雙消耗；重試迴圈安靜（還原後無 journal）。 | `loginctl unlock-session 2` → `ScreenSaver inactive -> restoring kbd backlight`、`restoring brightness 30`；亮度、gsd-power 與 UPower 三者皆 `30`；state 與兩個 handoff 檔全消耗。 |
+| **本機最後狀態** | 🟢 daemon＋keyd active，還原後 30/30/30 同步；完整證據見 PR #7373113914（較早循環，含 stale-daemon 教訓）與最終循環 log。 | 已重新鎖定、亮度/gsd/UPower 同步、service 全域與使用者層皆 enabled + active，`state=30`。 |
 
-**Merge blocker 狀態：**上述每一列對第二十輪 HEAD 仍是 ⚠️：nonblocking bounded
-root verifier 與 generation-owned cleanup 都尚未通過 HP c640 真實 suspend/resume、
-locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證據，不能
-升級為現行驗收。下方 checklist 未改動，仍是合併前（不是 push 前）必須完成的
-硬體關卡。
+**Merge blocker 狀態：**上述真實 S3 列對最終產品為 🟢（安裝 `c840c01`，本機）：
+nonblocking bounded root verifier 與 generation-owned cleanup 已於 2026-12-04 在
+HP c640 通過真實 suspend/resume、locked defer 與 unlocked restore。2026-11-22
+那欄是較舊 hook 的歷史證據。較早的 12/04 循環曾因跨重裝殘留舊 daemon 而每 5 秒
+`adoption failed (rc=1)`；重啟為安裝版二進位後解決，installer 現已在重裝時重啟
+user daemon。下方 checklist 的項目均已在上方最終循環執行通過，保留作為合併前硬體關卡紀錄。
 
 **目標機待執行 checklist（必須在 HP Pro c640 以現行 HEAD 執行）：**
 
@@ -124,13 +128,21 @@ locked defer 或 unlocked restore。2026-11-22 那欄是較舊 hook 的歷史證
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-02 — Phase A1/A2/B/C，push 前本機）
+#### 現況與測試總數（截至 2026-12-04 — R27-T regression 新增；push 前本機）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1189 通過、0 失敗** | Phase A1/A2/B/C product HEAD push 前本機；stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | Phase A1/A2/B/C product HEAD push 前本機；stub |
-| `tests/rollback-test.sh` | **3271 通過、0 失敗** | root；push 前本機，byte-identical 可 traversal 副本 |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1237 通過、0 失敗** | 此 HEAD push 前本機（1189＋48 個新增 R27-T pointer-only sampler／NUL／max／pipeline-fault 案例）；stub |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | 此 HEAD push 前本機；stub |
+| `tests/rollback-test.sh` | **3268 通過、3 失敗（0750 家目錄）**／**3271 通過、0 失敗（可 traversal 副本）** | root；3 個失敗是文件已註記的 3× PAM-164 uid-65534 traversal 探測（`0750` 家目錄，正常與劣化環境相同）；PAM-19 隔離兩邊皆綠 |
+
+**出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
+rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
+HEAD 上重跑）。**＋48 R27-T daemon 案例（共 1237）**是 CI 之後在本機新增的，下次
+push 會再被 CI 覆蓋。本機 **3268/3** rollback（正常＋`STUB_FAIL_ROLLBACK_PY=1`
+污染劣化環境，同樣 3× PAM-164）在 `0750` 家目錄上執行；**3271/0** 只在
+byte-identical、可 traversal 的副本上取得。下方真實 S3 是本台 HP Pro c640 的
+實機執行，與所有 stub 測試不同，不可混為一談。
 
 **出處：**上述三個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。rollback
 **3271/0** 在 byte-identical、可 traversal 的副本上執行；在不可 traversal 的家目錄

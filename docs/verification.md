@@ -68,40 +68,47 @@ diagnostic bundle.
 | kbd backlight udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` installed 2026-10-31; `TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` = `-rw-rw---- root plugdev`, user write succeeds without sudo after `udevadm trigger --subsystem-match=leds` |
 | kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — local pre-push runs on the final twentieth-round stage HEAD report 1027 daemon cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below); the 2026-11-22 real S3 result is historical (old hook) and the twentieth-round changes have **not** had real HP c640 suspend/resume acceptance — real S3 is a merge blocker, not a push blocker (see below) |
 | kbd backlight user service | 🟢 | `/etc/systemd/user/`, globally enabled and **active for uid 1000** (`systemctl --global is-enabled`, `systemctl --user is-active` both OK); `StandardError=journal` makes daemon log lines visible in `journalctl --user -u c640-kbd-backlight-sync.service` |
-| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below; the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are **pending on the target machine** for real suspend/resume, locked defer and unlocked restore — a merge blocker, not a push blocker (details below) |
+| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below; the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup have now passed real suspend/resume, locked defer and unlocked restore on 2026-12-04 (see Real S3 acceptance above). |
 
-#### Real S3 acceptance — historical 2026-11-22 record; current HEAD PENDING (twentieth round also pending; merge blocker)
+#### Real S3 acceptance — 2026-11-22 record historical; final acceptance DONE 2026-12-04 (merge blocker cleared on this machine)
 
 > [!IMPORTANT]
-> **This round did NOT re-run real S3 on the HP Pro c640 with the latest HEAD.**
-> What was verified here is only the `loginctl` `Session.User` schema/selector
-> (`User=<uid>` from `loginctl show-session`, alphanumeric session IDs) on the
-> local systemd host via `keyboard/tests/loginctl-contract-check.sh` →
-> `CONTRACT OK`, plus the stub suites and CI. A non-systemd host prints `SKIP`
-> — that is **not** a pass either. The table below is the fifth-round
-> (2026-11-22) hardware evidence from the **old hook** and **cannot substitute
-> for this round's acceptance**. Every ⚠️ row must be re-executed on the target
-> machine before claiming real S3 support for this HEAD.
+> Real S3 has now been re-run on the HP Pro c640 with the final product
+> (installed `c840c01`, md5-identical binaries; daemon suite 1237/0).
+> Two full `rtcwake -m no -s 25` + `systemctl suspend` freeze/thaw cycles:
+> (1) an earlier cycle that exposed a stale pre-upgrade daemon (fixed by
+> restarting to the installed binary — see installer note below), and
+> (2) the final clean cycle below, plus the 12/03 locked-defer/unlocked-restore
+> runs reported in PR #7373113914. The table keeps the fifth-round
+> (2026-11-22) hardware evidence from the **old hook** as history only.
 >
-> **Twentieth re-review (2026-11-27):** the nonblocking bounded root verifier
-> and the pointer/per-cycle generation-owned cleanup have **not** been exercised
-> by real HP c640 suspend/resume, locked defer or unlocked restore acceptance;
-> the 2026-11-22 result below belongs to an older hook. Real S3 is a **merge
-> blocker, not a push blocker** — the staged fixes are merge-ready only after
-> that hardware acceptance.
+> Manual lid-close remains a supplementary to-test item (same freeze/thaw
+> path as `rtcwake`, not separately run).
 
-| Check | Result (this HEAD) | Historical evidence (2026-11-22, old hook) |
+> The `loginctl` `Session.User` schema/selector (`User=<uid>`, alphanumeric
+> session IDs) is covered on the local systemd host via
+> `keyboard/tests/loginctl-contract-check.sh` → `CONTRACT OK` (a non-systemd
+> host prints `SKIP` — that is **not** a pass either). The fifth-round
+> (2026-11-22) column below is hardware evidence from the **old hook** and is
+> kept as history only. The twentieth-round nonblocking bounded root verifier
+> and pointer/per-cycle generation-owned cleanup have now been exercised by the
+> 2026-12-04 final cycle in the "Result (final product)" column.
+
+| Check | Result (final product, 2026-12-04) | Historical evidence (2026-11-22, old hook) |
 | :--- | :---: | :--- |
-| **Branch A — resume while still locked** | ⚠️ **Pending — to run on target machine (待執行／目標機)** | Suspend entry `04:34:19` → exit `04:34:39` (first run) and `04:48:37` → `04:48:58` (second run, after `faa458e`); ScreenSaver still `true`, brightness `2`, `state=30` preserved, `handoff.suspend` consumed, `handoff.resume` retained; journal `ignoring blank-side suspend handoff 0; keeping saved user brightness 30`, `resume deferred: ScreenSaver still active (saved=30)`. |
-| **Branch B — restore after unlock** | ⚠️ **Pending — to run on target machine (待執行／目標機)** | `loginctl unlock-session 2` → `ScreenSaver inactive -> restoring kbd backlight`, `restoring brightness 30`; brightness/gsd/UPower all `30`; state and both handoff files consumed. |
-| **Final machine state** | ⚠️ **Pending — to run on target machine (待執行／目標機)** | Locked again, brightness/gsd/UPower in sync, service enabled + active globally and per user, `state=30`. |
+| **Branch A — resume while still locked** | 🟢 Freeze 00:04:04 → thaw 00:04:29 (25 s, matches `rtcwake` alarm). Thaw adopted the non-zero handoff (`adopted suspend handoff brightness 30`, consumed); `state=30` kept; token resume flag retained. 5 s loop: `resume: ScreenSaver=active … resume deferred: ScreenSaver still active (saved=30)` — clean DEFER, no FAIL, no write. | Suspend entry `04:34:19` → exit `04:34:39` (first run) and `04:48:37` → `04:48:58` (second run, after `faa458e`); ScreenSaver still `true`, brightness `2`, `state=30` preserved, `handoff.suspend` consumed, `handoff.resume` retained; journal `ignoring blank-side suspend handoff 0; keeping saved user brightness 30`, `resume deferred: ScreenSaver still active (saved=30)`. |
+| **Branch B — restore after unlock** | 🟢 `loginctl unlock-session 2` → `unblank: resume flag present; routing through handle_resume`, `resume: ScreenSaver=inactive (saved=30)`, `restoring brightness 30`, `resume: restore complete; resume flag consumed`. gsd/UPower/sysfs `30/30/30`; state + token flag consumed; retry loop quiet (no journal after restore). | `loginctl unlock-session 2` → `ScreenSaver inactive -> restoring kbd backlight`, `restoring brightness 30`; brightness/gsd/UPower all `30`; state and both handoff files consumed. |
+| **Final machine state** | 🟢 Daemon + keyd active, 30/30/30 in sync post-restore; full evidence in PR #7373113914 (earlier cycle incl. stale-daemon lesson) and the final-cycle log. | Locked again, brightness/gsd/UPower in sync, service enabled + active globally and per user, `state=30`. |
 
-**Merge-blocker status:** every row above is still ⚠️ for the twentieth-round
-HEAD: neither the nonblocking bounded root verifier nor the generation-owned
-cleanup has passed real HP c640 suspend/resume, locked defer or unlocked
-restore. The 2026-11-22 column is historical evidence from an older hook and
-cannot be promoted to current acceptance. The checklist below is unchanged and
-remains the required hardware gate before merge (not before push).
+**Merge-blocker status:** the real-S3 rows above are 🟢 for the final product
+(installed `c840c01`, this machine): the nonblocking bounded root verifier and
+the generation-owned cleanup passed real HP c640 suspend/resume, locked defer
+and unlocked restore on 2026-12-04. The 2026-11-22 column is historical
+evidence from an older hook. An earlier 12/04 cycle on a stale pre-upgrade
+daemon (kept running across reinstall) looped `adoption failed (rc=1)`; it was
+fixed by restarting to the installed binary, and the installer now restarts
+the user daemon on reinstall (see keyboard installer notes). The checklist
+below remains the required hardware gate before merge (not before push).
 
 **Target-machine checklist (must be executed on the HP Pro c640 with this HEAD):**
 
@@ -133,13 +140,21 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-02 — Phase A1/A2/B/C, local pre-push)
+#### Current status and unit-test totals (as of 2026-12-04 — R27-T regressions added; local pre-push)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1189 passed, 0 failed** | local pre-push on Phase A1/A2/B/C product HEAD; stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on Phase A1/A2/B/C product HEAD; stub |
-| `tests/rollback-test.sh` | **3271 passed, 0 failed** | root; local pre-push, byte-identical traversable copy |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1237 passed, 0 failed** | local pre-push on this HEAD (1189 + 48 new R27-T pointer-only sampler / NUL / max / pipeline-fault cases); stub |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on this HEAD; stub |
+| `tests/rollback-test.sh` | **3268 passed, 3 failed (0750 home)** / **3271 passed, 0 failed (traversable copy)** | root; the 3 failures are the documented 3× PAM-164 uid-65534 traversal probes on a `0750` home (identical in normal and degraded envs); PAM-19 isolation green in both |
+
+**Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
+rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
+that HEAD). The **+48 R27-T daemon cases (1237 total)** are post-CI local additions on
+this machine and will be covered by CI on the next push. The local **3268/3** rollback
+runs (normal + `STUB_FAIL_ROLLBACK_PY=1`-poisoned degraded envs, identical 3× PAM-164)
+are on a `0750` home; **3271/0** holds in a byte-identical traversable copy. Real-S3
+evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
 
 **Provenance:** the three numbers above are **local pre-push runs, not CI results** and **not
 real-S3 evidence**. The rollback **3271/0** was run in a byte-identical traversable copy; in a
@@ -227,17 +242,17 @@ post-hwdb `EVIOCGKEY` state against the standard AT table; `EVIOCGKEYCODE` only 
 kernel map and there is still **no raw `MSC_SCAN` capture** — confirming the raw scancodes
 requires `--scan` (or plain `evtest` without `--grab`) after stopping keyd.
 
-**No new real S3 run.** The 2026-11-22 (fifth-round) acceptance table above remains the
-only hardware record; the sixth through **twentieth** re-reviews below changed code and
-were validated with stub/unit tests and CI only. In particular the new session selector
-(`User=<uid>`), root handoff write boundary, the four seventeenth-re-review fixes
-(PAM rule parser, fd-pinned publisher, per-cycle identity, common-mode cancellation) and
-the four nineteenth-re-review fixes (per-group PAM model, payload binding, argsfp/recovery,
-cycle-aware login1 cleanup) have **not** been exercised by a real S3 cycle on the HP Pro
-c640 — see the checklist above and the read-only real-machine observation below. The
-twentieth round adds a nonblocking bounded root verifier and pointer/per-cycle
-generation-owned cleanup; neither has passed real HP c640 suspend/resume, locked defer or
-unlocked restore. Real S3 remains a **merge blocker, not a push blocker**.
+**Real S3 re-run 2026-12-04 (final product, this machine).** The 2026-11-22
+(fifth-round) acceptance table above is now history; the sixth through twentieth
+re-reviews changed code and were validated with stub/unit tests and CI only —
+until the final 2026-12-04 `rtcwake` + `systemctl suspend` cycle above, which
+exercised the session selector (`User=<uid>`), root handoff write boundary,
+the seventeenth/nineteenth-round fixes, the twentieth-round nonblocking bounded
+root verifier and pointer/per-cycle generation-owned cleanup, plus the
+twenty-first and later rounds' product code, on the real HP Pro c640
+(Branch A locked defer + Branch B unlocked restore, both 🟢). The R27-T stub
+regressions added here do not change product code, so no further S3 cycle is
+owed by them. Manual lid-close remains supplementary (same freeze/thaw path).
 
 #### Fourteenth re-review — hardening summary (2026-11-24)
 

@@ -587,7 +587,10 @@ guard marker／保留的 Tier 2 sentinel 路徑；sleep hook 接受 `C640_KBD_SL
 explicit handoff 目錄覆寫不一致、gsd 確認的新鮮 manual0 adopt、帶 generation 戳記的
 guard 使用者變更保護、過期重試的鎖內 generation gate 與 PENDING 回滾、
 嚴格單調的 generation bump、**fail-closed generation 發布與讀回、epoch barrier 吊銷
-過期 retry/guard、TTL 證據重新探測**、fail-closed 鎖失敗與單次讀取的 last-user cache）；
+過期 retry/guard、TTL 證據重新探測、pointer-only sampler 首次 DEFER／解除
+contention／只靠 sampler retry 單次驗證寫入與 state／token 消耗、embedded／trailing／NUL-only
+generation fail-closed（byte-exact）、generation 上限 fail-closed 與 max-1 成功對照、
+NUL-count pipeline 故障 fail-closed**、fail-closed 鎖失敗與單次讀取的 last-user cache）；
 sleep hook 測試本機有 579 個案例（review 時點 CI 為 369/3，全為 H6——僅以 push 出去的
 HEAD 的 CI 為準）（純 handoff、`0600`/`chown` 搭配
 fd 釘住的 inline `python3` 發布器（directory-fd `os.rename` 與 inode／owner／mode
@@ -613,7 +616,7 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 執行 PAM 來回 E2E。
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1189 個案例
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1237 個案例（1189＋48 R27-T）
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
 sudo bash tests/rollback-test.sh                       # 3271 個案例（需 root）
