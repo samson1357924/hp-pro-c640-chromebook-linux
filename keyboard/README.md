@@ -686,7 +686,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 1237 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 1240 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -728,7 +728,7 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1237 cases (1189 + 48 R27-T)
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1240 cases (1189 + 48 R27-T + 3 R29)
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
 sudo bash tests/rollback-test.sh                       # 3271 cases (root)

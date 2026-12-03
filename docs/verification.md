@@ -74,7 +74,7 @@ diagnostic bundle.
 
 > [!IMPORTANT]
 > Real S3 has now been re-run on the HP Pro c640 with the final product
-> (installed `c840c01`, md5-identical binaries; daemon suite 1237/0).
+> (installed `c840c01`, md5-identical binaries; daemon suite 1240/0).
 > Two full `rtcwake -m no -s 25` + `systemctl suspend` freeze/thaw cycles:
 > (1) an earlier cycle that exposed a stale pre-upgrade daemon (fixed by
 > restarting to the installed binary — see installer note below), and
@@ -140,17 +140,17 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-04 — R27-T regressions added; local pre-push)
+#### Current status and unit-test totals (as of 2026-12-04 — R27-T regressions + R29 precision added; local pre-push)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1237 passed, 0 failed** | local pre-push on this HEAD (1189 + 48 new R27-T pointer-only sampler / NUL / max / pipeline-fault cases); stub |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | local pre-push on this HEAD (1189 + 51 new: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases); stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on this HEAD; stub |
 | `tests/rollback-test.sh` | **3268 passed, 3 failed (0750 home)** / **3271 passed, 0 failed (traversable copy)** | root; the 3 failures are the documented 3× PAM-164 uid-65534 traversal probes on a `0750` home (identical in normal and degraded envs); PAM-19 isolation green in both |
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
-that HEAD). The **+48 R27-T daemon cases (1237 total)** are post-CI local additions on
+that HEAD). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)** are post-CI local additions on
 this machine and will be covered by CI on the next push. The local **3268/3** rollback
 runs (normal + `STUB_FAIL_ROLLBACK_PY=1`-poisoned degraded envs, identical 3× PAM-164)
 are on a `0750` home; **3271/0** holds in a byte-identical traversable copy. Real-S3

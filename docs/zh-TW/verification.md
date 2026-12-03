@@ -72,7 +72,7 @@
 
 > [!IMPORTANT]
 > 真實 S3 已在本台 HP Pro c640 以最終產品重跑（安裝 `c840c01`，二進位
-> md5 一致；daemon 套件 1237/0）。共兩輪完整 `rtcwake -m no -s 25` +
+> md5 一致；daemon 套件 1240/0）。共兩輪完整 `rtcwake -m no -s 25` +
 > `systemctl suspend` freeze/thaw：(1) 較早一輪抓到跨重裝殘留的舊 daemon
 >（修法：重裝會重啟 user daemon——見 installer 註記），(2) 下方最終乾淨
 >循環，另有 12/03 locked-defer／unlocked-restore 實機報告（PR #7373113914）。
@@ -128,17 +128,17 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-04 — R27-T regression 新增；push 前本機）
+#### 現況與測試總數（截至 2026-12-04 — R27-T regression＋R29 精度案新增；push 前本機）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1237 通過、0 失敗** | 此 HEAD push 前本機（1189＋48 個新增 R27-T pointer-only sampler／NUL／max／pipeline-fault 案例）；stub |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | 此 HEAD push 前本機（1189＋48＋3 個新增：48 R27-T＋3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | 此 HEAD push 前本機；stub |
 | `tests/rollback-test.sh` | **3268 通過、3 失敗（0750 家目錄）**／**3271 通過、0 失敗（可 traversal 副本）** | root；3 個失敗是文件已註記的 3× PAM-164 uid-65534 traversal 探測（`0750` 家目錄，正常與劣化環境相同）；PAM-19 隔離兩邊皆綠 |
 
 **出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
-HEAD 上重跑）。**＋48 R27-T daemon 案例（共 1237）**是 CI 之後在本機新增的，下次
+HEAD 上重跑）。**＋51 daemon 案例（共 1240：48 R27-T＋3 R29 精度）**是 CI 之後在本機新增的，下次
 push 會再被 CI 覆蓋。本機 **3268/3** rollback（正常＋`STUB_FAIL_ROLLBACK_PY=1`
 污染劣化環境，同樣 3× PAM-164）在 `0750` 家目錄上執行；**3271/0** 只在
 byte-identical、可 traversal 的副本上取得。下方真實 S3 是本台 HP Pro c640 的
