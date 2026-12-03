@@ -26,12 +26,14 @@ VALUE 1/0 PAIRING IS A PASS REQUIREMENT:
   is a FAIL. A second up (an extra trailing 0) is NOT a FAIL, because the
   single final 0 already satisfies the release requirement. Forbidden guard
   keys are checked by name only (no pairing requirement, to avoid false
-  FAILs). On the chord path even the *allowed* LEFTCTRL/LEFTMETA guards are
-  not asserted at all: keyd 2.5.0's clear_mod() emits them around every chord
-  press (two cycles per chord on real hardware), so check_hold() reports
-  their presence in detail["noise"] for a WARN line and never FAILs on them.
-  Only the F-key body, stray non-modifier keys and right-side modifiers can
-  FAIL a chord.
+  FAILs). On the chord path the *allowed* LEFTCTRL/LEFTMETA guards are not
+  required to be absent (keyd 2.5.0's clear_mod() emits them around every
+  chord press, two cycles per chord on real hardware), so their presence is
+  reported in detail["noise"] for a WARN line. They must, however, be
+  well-formed: every down needs a matching up (no stuck modifier) and
+  LEFTCTRL must not be held when the F-key is emitted, otherwise the trace
+  FAILs. Only the F-key body, stray non-modifier keys and right-side
+  modifiers can otherwise FAIL a chord.
 
   Run ``python3 keyboard/tests/keyd-dualrole-uinput.py --self-test`` to verify
   these assertions with synthetic events (no root, device or evdev needed).
@@ -215,6 +217,46 @@ def check_tap(events):
     return ok, {"values": cap_values, "names": tap}
 
 
+def mod_balanced(values):
+    """True iff every modifier down is released (no stuck modifier).
+
+    Complete down/up pairs (including several consecutive cycles, as keyd
+    2.5.0's clear_mod() emits on real hardware) are allowed; a down without
+    a matching up (a stuck modifier) is not. Leading/trailing reset 0s are
+    tolerated.
+    """
+    bal = 0
+    for v in values:
+        if v == 1:
+            bal += 1
+        elif v == 0:
+            if bal > 0:
+                bal -= 1
+    # A stuck modifier (down without a matching up) leaves bal > 0 and
+    # fails; extra trailing ups are tolerated. Unmatched ups are treated as
+    # reset noise (intentionally tolerated, not a failure).
+    return bal == 0
+
+
+def ctrl_held_at_fkey_down(events, expected):
+    """True if LEFTCTRL is held (down without release) when the expected F-key
+    first goes down. A held LEFTCTRL at that point would turn the chord into
+    Ctrl+F-key, changing its semantics; such a trace must not PASS."""
+    bal = 0
+    seen = False
+    for name, value in events:
+        if name == "KEY_LEFTCTRL":
+            if value == 1:
+                bal += 1
+            elif value == 0 and bal > 0:
+                bal -= 1
+        if (not seen) and name == expected and value == 1:
+            seen = True
+            if bal > 0:
+                return True
+    return False
+
+
 def check_hold(events, expected):
     """hold Search + key -> one clean down/up of `expected`; guards are noise.
 
@@ -224,7 +266,9 @@ def check_hold(events, expected):
     LEFTCTRL down/META up/LEFTCTRL up around each chord press (two cycles per
     chord on real Dratini hardware: one before the F-key, one on Search
     release). Both are known keyd-2.5.0 noise on this path: their presence is
-    reported in ``detail["noise"]`` for a WARN line, never a FAIL. RIGHTCTRL,
+    reported in ``detail["noise"]`` for a WARN line. Their presence is
+    WARN-only, but malformed guards (a stuck modifier with no matching up,
+    or LEFTCTRL held when the F-key is emitted) FAIL the trace. RIGHTCTRL,
     RIGHTMETA and any other modifier are still forbidden, as is any stray
     non-modifier key (check_lone() keeps forbidding LEFTCTRL on the
     lone-hold path, where it would break Mutter).
@@ -239,6 +283,8 @@ def check_hold(events, expected):
         clean_press(exp_values)
         and set(held_non_mods) == {expected}
         and not unexpected_mods(events, allowed=allowed)
+        and all(mod_balanced(values_for(events, m)) for m in allowed)
+        and not ctrl_held_at_fkey_down(events, expected)
     )
     noise = [m for m in allowed if any(values_for(events, m))]
     return ok, {"values": exp_values, "names": held, "noise": noise}
@@ -449,12 +495,14 @@ def run_self_test():
            seq("KEY_LEFTMETA", [1]) + seq("KEY_F1", [1, 2, 0])
            + seq("KEY_LEFTCTRL", [1]) + seq("KEY_LEFTMETA", [0])
            + seq("KEY_LEFTCTRL", [0]), True)
-    expect("hold with stuck LEFTCTRL (down, no up) -> WARN, still PASS", hold_f1,
-           seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTCTRL", [1]), True)
+    expect("hold with stuck LEFTCTRL (down, no up)", hold_f1,
+           seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTCTRL", [1]), False)
+    expect("hold with LEFTCTRL held during F1 (Ctrl+F1)", hold_f1,
+           seq("KEY_LEFTCTRL", [1]) + seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTCTRL", [0]), False)
     expect("hold with repeated LEFTCTRL guards -> WARN, still PASS", hold_f1,
            seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTCTRL", [1, 0, 1, 0]), True)
-    expect("hold with stuck LEFTMETA (down, no up) -> WARN, still PASS", hold_f1,
-           seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTMETA", [1]), True)
+    expect("hold with stuck LEFTMETA (down, no up)", hold_f1,
+           seq("KEY_F1", [1, 2, 0]) + seq("KEY_LEFTMETA", [1]), False)
     expect("hold with real-hardware double guard cycle -> WARN, still PASS", hold_f1,
            seq("KEY_LEFTMETA", [1, 2, 2])
            + seq("KEY_LEFTCTRL", [1]) + seq("KEY_LEFTMETA", [0]) + seq("KEY_LEFTCTRL", [0])

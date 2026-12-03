@@ -993,7 +993,11 @@ sample_brightness_once() {
     # resume flag left by the sleep hook is picked up by the sampler too.
     # handle_resume serialises itself with RESUME_LOCK, so racing with the
     # login1 monitor cannot issue two writes.
-    if [ -f "$HANDOFF_RESUME_FILE" ]; then
+    # Resolve the handoff pair first so pointer mode (where the hook writes
+    # <token>.resume, not the legacy fixed name) is also retried here.  The
+    # legacy fixed name is only the pointer-less fallback.
+    _resolve_handoff_paths
+    if [ -f "$HANDOFF_RESUME_PATH" ]; then
         # A DEFER (rc=2) keeps the flag for the next 5s tick; it is not a
         # sampler failure.  `|| true` is required under set -e.
         handle_resume || true
@@ -1494,6 +1498,13 @@ _publish_restore_gen() {
 # file and must fail closed separately.
 _restore_gen_file_has_trailing_content() {
     local rest=""
+    # Byte-exact: a NUL byte is invisible to bash `read` (it is stripped),
+    # so detect it explicitly before any line-based grammar check.  An
+    # embedded/trailing NUL would otherwise be silently removed and the
+    # remaining digits accepted as a conforming generation.
+    if [ -f "$1" ] && [ "$(tr -cd '\000' < "$1" 2> /dev/null | wc -c)" -gt 0 ]; then
+        return 0
+    fi
     {
         IFS= read -r _ 2> /dev/null || true
         if IFS= read -r rest 2> /dev/null; then
@@ -1583,6 +1594,14 @@ bump_restore_gen() {
         g=0
     elif [[ ! "$g" =~ ^[0-9]{1,10}$ ]]; then
         _bump_restore_gen_invalid "'$g'"
+        return 1
+    fi
+    # Successor upper bound: a legal on-disk value whose +1 would exceed the
+    # 10-digit grammar (i.e. 9999999999) must not publish an 11-digit
+    # successor that is guaranteed to be rejected on the next read.  Fail
+    # closed instead of silently producing an unusable generation.
+    if [ "$g" = "9999999999" ]; then
+        _bump_restore_gen_invalid "generation at maximum: $g"
         return 1
     fi
     gen=$((10#$g + 1))
