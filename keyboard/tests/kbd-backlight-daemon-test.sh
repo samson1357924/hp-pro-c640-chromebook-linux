@@ -6295,6 +6295,7 @@ if printf '5\n\000' | cmp -s - "$RESTORE_GEN_FILE"; then
 else
     bad "B-2 (trailing NUL): generation file was modified"
 fi
+assert_file "B-2 (trailing NUL): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
 assert_present "B-2 (trailing NUL): persistent unhealthy marker" "$UNHEALTHY_MARKER"
 assert_eq "B-2 (trailing NUL): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
 assert_eq "B-2 (trailing NUL): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
@@ -6303,9 +6304,16 @@ assert_eq "B-2 (trailing NUL): no guarded gsd write" "0" "$(grep -c 'Properties.
 # treated as absent/empty (empty publishes gen=1 with rc=0).
 reset_case
 printf '\000' > "$RESTORE_GEN_FILE"
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
 b2nulonly_rc=0
 bump_restore_gen 2> "$DAEMON_ERR" || b2nulonly_rc=$?
 assert_eq "B-2 (NUL-only): bump rejected" "1" "$b2nulonly_rc"
+if printf '\000' | cmp -s - "$RESTORE_GEN_FILE"; then
+    ok "B-2 (NUL-only): no generation publish (byte-exact)"
+else
+    bad "B-2 (NUL-only): generation file was modified"
+fi
+assert_file "B-2 (NUL-only): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
 assert_present "B-2 (NUL-only): persistent unhealthy marker" "$UNHEALTHY_MARKER"
 assert_eq "B-2 (NUL-only): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
 
