@@ -125,36 +125,36 @@ class GitHubAPIClient:
     def publish_sticky_comment(self, issue_number: int, body: str, marker: str) -> None:
         """Find an existing *bot* comment with the matching marker and update it in-place.
 
-        Sticky updates are not gated solely on resolving the bot login: GitHub's
-        ``GITHUB_TOKEN`` is an installation token for which ``GET /user``
-        may fail in CI. We therefore also accept comments whose author is a
-        known bot account (a ``[bot]`` login or a user with ``type == "Bot"``),
-        so that a human attacker cannot cause their own comment to be
-        overwritten merely by including ``marker`` in its body.
+        A comment is a candidate only when its first non-empty line, stripped,
+        exactly equals the stripped marker. Author identity is strict: if
+        ``_resolve_bot_login()`` returns a login, only that login is accepted;
+        otherwise only ``github-actions`` / ``github-actions[bot]``.
         """
         comments = self.get_issue_comments(issue_number) or []
         bot_login = self._resolve_bot_login()
+        marker_norm = (marker or "").strip()
+        resolved = bool(bot_login)
         for c in comments:
             if not isinstance(c, dict):
                 continue
             c_body = c.get("body", "") or ""
-            if not marker or marker not in c_body:
+            first_line = None
+            for line in str(c_body).splitlines():
+                if line.strip():
+                    first_line = line.strip()
+                    break
+            if not marker_norm or first_line != marker_norm:
                 continue
             user = c.get("user")
             if not isinstance(user, dict):
                 user = {}
             c_author = user.get("login", "") or ""
-            is_bot_author = False
-            if bot_login and c_author == bot_login:
-                is_bot_author = True
-            elif user.get("type") == "Bot":
-                is_bot_author = True
-            elif isinstance(c_author, str) and c_author.endswith("[bot]"):
-                is_bot_author = True
-            elif c_author in {"github-actions", "github-actions[bot]"}:
-                is_bot_author = True
-            if not is_bot_author:
-                continue
+            if resolved:
+                if c_author != bot_login:
+                    continue
+            else:
+                if c_author not in {"github-actions", "github-actions[bot]"}:
+                    continue
             cid = c.get("id")
             if cid:
                 print(f"Updating existing bot comment #{cid} with marker {marker}")
