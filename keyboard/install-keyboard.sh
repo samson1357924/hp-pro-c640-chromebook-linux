@@ -1292,12 +1292,18 @@ _install_keyboard_body() {
             fi
         fi
         sudo systemctl --global enable c640-kbd-backlight-sync.service 2> /dev/null || true
-        # Try to start for current user if graphical session is active
+        # Try to start for current user if graphical session is active.
+        # Use restart (not start): an upgrade replaces the daemon binary, but
+        # `start` is a no-op when the service is already active, so the OLD
+        # daemon would keep running with stale logic until the next login
+        # (observed on real hardware: pre-upgrade daemon kept rejecting the
+        # blank-side suspend handoff after the binary was replaced).
+        # `restart` also starts a fresh install, so both paths are covered.
         if [ -n "${real_user3:-}" ] && [ "$real_user3" != "root" ]; then
             local uid4
             uid4="$(id -u "$real_user3" 2> /dev/null || echo "")"
             if [ -n "$uid4" ] && [ -d "/run/user/$uid4" ]; then
-                sudo -u "$real_user3" XDG_RUNTIME_DIR="/run/user/$uid4" systemctl --user start c640-kbd-backlight-sync.service 2> /dev/null || true
+                sudo -u "$real_user3" XDG_RUNTIME_DIR="/run/user/$uid4" systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
             fi
         fi
         log_success "User service enabled (global) and started where possible"
