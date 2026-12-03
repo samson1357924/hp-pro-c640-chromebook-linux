@@ -773,7 +773,7 @@ sudo python3 keyboard/tests/capture-keyd-output.py --seconds 120
 | LED 節點權限 | 🟢 | `udevadm trigger --subsystem-match=leds` 後 `chromeos::kbd_backlight/brightness` 為 `-rw-rw---- root plugdev`；一般使用者可直接寫入，無需 sudo |
 | daemon 熄滅/恢復 | 🟢 | `--test-blank` 2 → 0、`--test-unblank` 0 → 2，state 檔 `0600` 且會清除 |
 | daemon 事件路徑 | 🟢 | `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 亮度 2 → 0 → 2，使用者 journal **完全沒有 sudo 呼叫** |
-| sleep hook | 🟢 | **2026-10-31 舊 hook 行為（僅供沿革參考，現已不適用）**：`pre suspend` 存下 6，模擬 0，`post suspend` 還原 6，state 檔清除（該 session 以直接呼叫驗證）。現行 hook 已改為**純 handoff 寫入者**，絕不寫亮度或刪 state；2026-11-22 曾以**舊 hook** 觀察到完整真實 S3 freeze/thaw（僅為歷史證據）；現行 HEAD 的 selector／root 邊界與第十九次 payload／login1 修正**待目標機執行**——見 [verification.md](../docs/verification.md)。本機安裝的 daemon 仍對應 `a03e4a0`（早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察））；螢幕黑掉時背光仍亮是已知 Tier 2 限制，非本輪 regression |
+| sleep hook | 🟢 | **2026-10-31 舊 hook 行為（僅供沿革參考，現已不適用）**：`pre suspend` 存下 6，模擬 0，`post suspend` 還原 6，state 檔清除（該 session 以直接呼叫驗證）。現行 hook 已改為**純 handoff 寫入者**，絕不寫亮度或刪 state；2026-11-22 曾以**舊 hook** 觀察到完整真實 S3 freeze/thaw（僅為歷史證據）；第二十輪 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume——分支 A locked defer＋分支 B unlocked restore，30/30/30 同步、flag/state 消耗——見 [verification.md](../docs/verification.md) 的真實 S3 驗收。本機安裝的 daemon 在唯讀稽核時點對應 `a03e4a0`（歷史安裝版本，早於第十九次 re-review 四項 fix）；現行安裝為 `c840c01`（md5 一致）；螢幕黑掉時背光仍亮是已知 Tier 2 限制，非本輪 regression |
 | `--check` | 🟢 | 全綠，含「backlight node writable by group plugdev (mode 660)」 |
 
 **沿革（2026-10-31 已修）：** 先前 `12:49`、`13:25`、`13:26` 的被動擷取出現
