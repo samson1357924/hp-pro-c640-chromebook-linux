@@ -2545,6 +2545,41 @@ assert_absent "N1: state consumed after retry" "$STATE_FILE"
 assert_absent "N1: suspend handoff consumed after retry" "$HANDOFF_SUSPEND_FILE"
 assert_absent "N1: resume flag consumed after retry" "$HANDOFF_RESUME_FILE"
 
+# N1-pointer. Same lock-contention DEFER as N1, but in pointer mode: the
+# handoffs live at $HANDOFF_DIR/<token>.{suspend,resume}. The sampler retry
+# must resolve that pointer path (not the legacy fixed path), issue exactly
+# one verified write, and consume state + both token files.
+reset_case
+isolate_retry_generation
+write_state 30
+printf '42\n' > "$RAW_FILE"
+write_handoff_suspend_token "$C640_TEST_TOKEN" 30
+write_handoff_resume_committed 30 "$C640_TEST_TOKEN" suspend
+arm_pointer "$C640_TEST_TOKEN"
+export STUB_FLOCK_FAIL_FD=205 STUB_FLOCK_FAIL_COUNT=1
+rc="$(run_fn_rc handle_resume)"
+unset STUB_FLOCK_FAIL_FD STUB_FLOCK_FAIL_COUNT
+wait 2> /dev/null || true
+assert_eq "N1-pointer: adopt lock contention returns DEFER (2)" "2" "$rc"
+assert_present "N1-pointer: token resume flag retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+assert_present "N1-pointer: token suspend handoff retained" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_present "N1-pointer: pointer retained" "$HANDOFF_POINTER_FILE"
+assert_file "N1-pointer: saved state retained" "$STATE_FILE" "30"
+assert_file "N1-pointer: LED untouched while deferred" "$RAW_FILE" "42"
+assert_eq "N1-pointer: no gsd write while deferred" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+if grep -q 'handoff adoption deferred: state lock busy' "$DAEMON_ERR"; then
+    ok "N1-pointer: lock contention is logged as a deferral"
+else
+    bad "N1-pointer: no deferral log (stderr: $(cat "$DAEMON_ERR"))"
+fi
+: > "$SET_LOG"
+run_fn sample_brightness_once
+assert_eq "N1-pointer: sampler retry issues exactly one gsd Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "N1-pointer: sampler retry writes adopted 30" "$RAW_FILE" "30"
+assert_absent "N1-pointer: state consumed after retry" "$STATE_FILE"
+assert_absent "N1-pointer: token suspend consumed after retry" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_absent "N1-pointer: token flag consumed after retry" "$HANDOFF_DIR/$C640_TEST_TOKEN.resume"
+
 # N2. Deferred restore: outer ScreenSaver probe sees inactive, but the
 # fail-closed probe inside restore_state() sees active.  Nothing is written and
 # the flag must survive; clearing the gate lets the next attempt converge.
@@ -6222,6 +6257,110 @@ assert_file "B-2 (20-digit no-newline, second shape): no generation publish" "$R
 assert_file "B-2 (20-digit no-newline, second shape): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "3"
 assert_present "B-2 (20-digit no-newline, second shape): persistent unhealthy marker" "$UNHEALTHY_MARKER"
 assert_eq "B-2 (20-digit no-newline, second shape): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+
+# B-2 (embedded NUL): `read` strips NUL bytes, so without the explicit
+# NUL-count pre-check the remaining digits ("56") would look conforming and
+# publish gen=57. Fail closed: rc=1, no publish (byte-exact), guard kept,
+# unhealthy + revoked epoch. Mutation check: bypass the NUL pipeline ->
+# this fails.
+reset_case
+printf '5\0006\n' > "$RESTORE_GEN_FILE"
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+b2nul_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2nul_rc=$?
+assert_eq "B-2 (embedded NUL): bump rejected" "1" "$b2nul_rc"
+if printf '5\0006\n' | cmp -s - "$RESTORE_GEN_FILE"; then
+    ok "B-2 (embedded NUL): no generation publish (byte-exact)"
+else
+    bad "B-2 (embedded NUL): generation file was modified"
+fi
+assert_file "B-2 (embedded NUL): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
+assert_present "B-2 (embedded NUL): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (embedded NUL): in-process unhealthy flag" "1" "$COORDINATION_UNHEALTHY"
+assert_eq "B-2 (embedded NUL): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_log_matches "B-2 (embedded NUL): invalid generation logged" "$DAEMON_ERR" 'restore generation file invalid'
+assert_eq "B-2 (embedded NUL): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# B-2 (trailing NUL): same fail-closed contract for a trailing NUL byte.
+reset_case
+printf '5\n\000' > "$RESTORE_GEN_FILE"
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+b2tnul_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2tnul_rc=$?
+assert_eq "B-2 (trailing NUL): bump rejected" "1" "$b2tnul_rc"
+if printf '5\n\000' | cmp -s - "$RESTORE_GEN_FILE"; then
+    ok "B-2 (trailing NUL): no generation publish (byte-exact)"
+else
+    bad "B-2 (trailing NUL): generation file was modified"
+fi
+assert_present "B-2 (trailing NUL): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (trailing NUL): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_eq "B-2 (trailing NUL): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# B-2 (NUL-only): a file holding only a NUL byte must fail closed, NOT be
+# treated as absent/empty (empty publishes gen=1 with rc=0).
+reset_case
+printf '\000' > "$RESTORE_GEN_FILE"
+b2nulonly_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2nulonly_rc=$?
+assert_eq "B-2 (NUL-only): bump rejected" "1" "$b2nulonly_rc"
+assert_present "B-2 (NUL-only): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (NUL-only): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+
+# B-2 (generation at maximum): 9999999999 is grammatical but its successor
+# would be 11 digits and unusable. Fail closed instead of publishing it.
+reset_case
+printf '9999999999\n' > "$RESTORE_GEN_FILE"
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+b2max_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2max_rc=$?
+assert_eq "B-2 (generation at maximum): bump rejected" "1" "$b2max_rc"
+assert_file "B-2 (generation at maximum): no generation publish" "$RESTORE_GEN_FILE" "9999999999"
+assert_file "B-2 (generation at maximum): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
+assert_present "B-2 (generation at maximum): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (generation at maximum): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_log_matches "B-2 (generation at maximum): invalid generation logged" "$DAEMON_ERR" 'generation at maximum'
+assert_eq "B-2 (generation at maximum): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# Control: max-1 succeeds and publishes the maximum (rc=0, gen=9999999999,
+# guards cleared, no unhealthy). Pairs with the valid-5 control below.
+reset_case
+printf '9999999998\n' > "$RESTORE_GEN_FILE"
+printf '9\n' > "$GUARD_WRITTEN_GEN_FILE"
+b2max1_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2max1_rc=$?
+assert_eq "B-2 (max-1): bump accepted" "0" "$b2max1_rc"
+assert_file "B-2 (max-1): gen=9999999999 published" "$RESTORE_GEN_FILE" "9999999999"
+assert_absent "B-2 (max-1): guard marker cleared" "$GUARD_WRITTEN_GEN_FILE"
+assert_absent "B-2 (max-1): no unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (max-1): no in-process unhealthy" "0" "$COORDINATION_UNHEALTHY"
+
+# B-2 (NUL-count pipeline fault): if `tr -cd '\000' | wc -c` itself fails,
+# the product must fail closed (treat as trailing content), never as "no
+# NUL". Shadow only `tr` on a prepended dir; restore PATH immediately after.
+reset_case
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '7\n' > "$GUARD_WRITTEN_GEN_FILE"
+: > "$SET_LOG"
+_b2_tr_fault_dir="$(mktemp -d)"
+printf '#!/bin/sh\nexit 1\n' > "$_b2_tr_fault_dir/tr"
+chmod +x "$_b2_tr_fault_dir/tr"
+_b2_old_path="$PATH"
+PATH="$_b2_tr_fault_dir:$PATH"
+b2pipe_rc=0
+bump_restore_gen 2> "$DAEMON_ERR" || b2pipe_rc=$?
+PATH="$_b2_old_path"
+rm -rf "$_b2_tr_fault_dir"
+assert_eq "B-2 (NUL-count pipeline fault): bump rejected" "1" "$b2pipe_rc"
+assert_file "B-2 (NUL-count pipeline fault): no generation publish" "$RESTORE_GEN_FILE" "5"
+assert_file "B-2 (NUL-count pipeline fault): guard marker kept" "$GUARD_WRITTEN_GEN_FILE" "7"
+assert_present "B-2 (NUL-count pipeline fault): persistent unhealthy marker" "$UNHEALTHY_MARKER"
+assert_eq "B-2 (NUL-count pipeline fault): retry epoch revoked" "INVALID" "$(_read_retry_epoch)"
+assert_log_matches "B-2 (NUL-count pipeline fault): invalid generation logged" "$DAEMON_ERR" 'restore generation file invalid'
+assert_eq "B-2 (NUL-count pipeline fault): no guarded gsd write" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 
 # Control: a VALID generation with NO trailing newline is NOT cleared; a
 # no-newline-valid file is accepted (read returns nonzero but assigns).
