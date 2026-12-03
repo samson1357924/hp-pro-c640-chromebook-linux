@@ -39,8 +39,10 @@ class GitHubAPIClient:
 
         GITHUB_ACTOR is the workflow *triggerer*, not the comment author
         (comments are posted by e.g. github-actions[bot]), so we resolve the
-        real identity from the token. Returns None if resolution fails.
-        Retained for compatibility; sticky updates no longer depend on it.
+        real identity from the token. Returns None if resolution fails (for example
+        for the installation-token ``GITHUB_TOKEN`` used in CI). Sticky updates
+        use the resolved login when available for exact author matching; when
+        resolution fails they fall back to trusted GitHub Actions bot logins.
         """
         if self._bot_login is not None:
             return self._bot_login
