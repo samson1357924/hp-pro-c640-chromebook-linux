@@ -112,13 +112,21 @@ class GitHubAPIClient:
             batch = self._request(
                 f"issues/{issue_number}/comments?per_page=100&page={page}"
             )
-            if not isinstance(batch, list) or not batch:
+            if not isinstance(batch, list):
+                raise RuntimeError(
+                    f"Incomplete issue comment search: non-list response on page {page}"
+                )
+            if not batch:
                 break
             for item in batch:
                 if isinstance(item, dict):
                     comments.append(item)
             if len(batch) < 100:
                 break
+            if page == 10:
+                raise RuntimeError(
+                    "Incomplete issue comment search: reached 10-page cap with a full final page"
+                )
             page += 1
         return comments
 
