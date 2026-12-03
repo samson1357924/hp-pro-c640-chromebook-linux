@@ -121,6 +121,12 @@ secrets or target selectors):
 
 Provider/model definitions live in `github_bot/config/LLM_config.example.json`
 (copy it to `LLM_config.json`; `${VAR}` placeholders are interpolated from the
-environment). The bot resolves its own identity via `GET /user` with
-`GITHUB_TOKEN` to decide which comments are its own sticky comments — the
-`GITHUB_ACTOR` of the triggering workflow is never trusted for that purpose.
+environment). The bot resolves its own identity via `GET /user` with `GITHUB_TOKEN` when
+possible. Sticky comments are updated in place only when the existing comment's
+first line exactly matches the report marker and its author is the resolved
+identity (or, when identity resolution fails for the installation-token
+`GITHUB_TOKEN`, a trusted GitHub Actions bot login such as
+`github-actions` / `github-actions[bot]`). Comment search paginates up to 10
+pages of 100 comments; if the search is incomplete (non-list response or the
+10-page cap is hit with a full final page) the bot refuses to post a new
+comment and raises an error instead of risking a duplicate.
