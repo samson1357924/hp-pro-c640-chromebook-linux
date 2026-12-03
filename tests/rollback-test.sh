@@ -10217,25 +10217,27 @@ EOF
 }
 
 run_pam_install_nonroot() {
-    local sandbox="$1" distro="$2"
+    local sandbox="$1" distro="$2" fail_rollback="${3:-0}"
     export CROS_ENABLEMENT_PAM_SUDO_PATH CROS_ENABLEMENT_PAM_DIR
     export CROS_ENABLEMENT_PAM_SAVED_DIR="$sandbox/savedir"
     export CROS_ENABLEMENT_PAM_SELECTION_FILE="$sandbox/manifest/pam-selection"
     run_sandboxed "$sandbox" '
+        export STUB_FAIL_ROLLBACK_PY="$4"
         setpriv --reuid=1000 --regid=1000 --clear-groups \
             bash "$2/user-install.sh" "$2" "$1" "$3"
-    ' "$distro"
+    ' "$distro" "$fail_rollback"
 }
 
 run_pam_uninstall_nonroot() {
-    local sandbox="$1" distro="$2"
+    local sandbox="$1" distro="$2" fail_rollback="${3:-0}"
     export CROS_ENABLEMENT_PAM_SUDO_PATH CROS_ENABLEMENT_PAM_DIR
     export CROS_ENABLEMENT_PAM_SAVED_DIR="$sandbox/savedir"
     export CROS_ENABLEMENT_PAM_SELECTION_FILE="$sandbox/manifest/pam-selection"
     run_sandboxed "$sandbox" '
+        export STUB_FAIL_ROLLBACK_PY="$4"
         setpriv --reuid=1000 --regid=1000 --clear-groups \
             bash "$2/user-uninstall.sh" "$2" "$1" "$3"
-    ' "$distro"
+    ' "$distro" "$fail_rollback"
 }
 
 # PAM-1: original sudo PAM already has the EXACT project line. Install skips
