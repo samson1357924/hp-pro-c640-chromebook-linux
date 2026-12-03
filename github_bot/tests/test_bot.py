@@ -735,6 +735,14 @@ class TestStickyCommentR49(unittest.TestCase):
                 self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
         self.assertEqual(mock_request.call_count, 1)
 
+    def test_publish_sticky_does_not_post_when_get_issue_comments_raises(self) -> None:
+        with mock.patch.object(self.client, "get_issue_comments", side_effect=RuntimeError("boom")), mock.patch.object(
+            self.client, "_request"
+        ) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.publish_sticky_comment(7, "new body", "<!-- MARKER -->")
+        mock_request.assert_not_called()
+
 
 class TestGitHubAPIClientIssueCommentsPagination(unittest.TestCase):
     def setUp(self) -> None:
@@ -774,13 +782,13 @@ class TestGitHubAPIClientIssueCommentsPagination(unittest.TestCase):
             ],
         )
 
-    def test_get_issue_comments_stops_on_non_list(self) -> None:
+    def test_get_issue_comments_raises_on_non_list(self) -> None:
         page1 = [{"id": i} for i in range(100)]
 
         with mock.patch.object(self.client, "_request", side_effect=[page1, None]) as mock_request:
-            result = self.client.get_issue_comments(7)
+            with self.assertRaises(RuntimeError):
+                self.client.get_issue_comments(7)
 
-        self.assertEqual(len(result), 100)
         self.assertEqual(mock_request.call_count, 2)
 
     def test_get_issue_comments_stops_on_short_batch(self) -> None:
@@ -801,13 +809,13 @@ class TestGitHubAPIClientIssueCommentsPagination(unittest.TestCase):
         self.assertEqual(result, [{"id": 1}, {"id": 2}])
         self.assertEqual(mock_request.call_count, 1)
 
-    def test_get_issue_comments_caps_at_ten_pages(self) -> None:
+    def test_get_issue_comments_raises_on_cap(self) -> None:
         full_page = [{"id": i} for i in range(100)]
 
         with mock.patch.object(self.client, "_request", side_effect=[full_page] * 11) as mock_request:
-            result = self.client.get_issue_comments(7)
+            with self.assertRaises(RuntimeError):
+                self.client.get_issue_comments(7)
 
-        self.assertEqual(len(result), 1000)
         self.assertEqual(mock_request.call_count, 10)
 
 

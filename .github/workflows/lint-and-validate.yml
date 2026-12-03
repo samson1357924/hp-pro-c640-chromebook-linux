@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   shell-and-workflows:
     name: Shell Scripts & Workflows Lint
@@ -39,6 +42,10 @@ jobs:
         run: |
           pip install ruff
           ruff check github_bot
+
+      - name: Run Python Unit Tests
+        run: |
+          python3 -m unittest discover -s github_bot/tests -v
 
       - name: Run actionlint (Workflow & Inline Shell Validation)
         run: |
