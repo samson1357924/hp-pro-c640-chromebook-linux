@@ -361,7 +361,7 @@ sudo ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt # alt
 
 `--backspace-delete=<search|alt>` requires `--with-keyd` (or
 `--keyd-config-only`) and fails closed without it. `./keyboard/install-keyboard.sh --check`
-reports the detected mode (`search`, `alt`, `both` or none). Uninstall is
+reports the detected mode (`search`, `alt`, `both` or no mapping detected). Uninstall is
 unchanged: it removes whichever variant is deployed.
 
 ---
