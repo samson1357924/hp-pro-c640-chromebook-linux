@@ -15,6 +15,8 @@ press the real one, then reads what keyd's virtual keyboard emits. It verifies:
   4. hold Search, release alone       -> lone META down/up, NO LEFTCTRL guard
                                           (this is what lets Mutter open the
                                           GNOME overview)
+  5. hold Search + Backspace          -> KEY_DELETE (forward Delete)
+  6. Backspace alone                  -> KEY_BACKSPACE (unchanged pass-through)
 
 VALUE 1/0 PAIRING IS A PASS REQUIREMENT:
   Merely seeing a key's *name* was not enough: a stuck press with no release
@@ -55,8 +57,9 @@ SIDE EFFECTS / SAFETY:
   The virtual keyboard we inject into is the device the desktop actually
   listens to, so injected events reach the real compositor. During the run
   CapsLock is toggled, brightness/volume may change, and the GNOME overview is
-  opened ~11 times. Do not touch the keyboard while running. CapsLock state is
-  toggled — re-toggle it afterwards if needed.
+  opened ~11 times. Search+Backspace also emits Delete (Backspace alone
+  passes through unchanged). Do not touch the keyboard while running.
+  CapsLock state is toggled — re-toggle it afterwards if needed.
 
 Requirements (live run only):
   * root (needs /dev/uinput, read-only /dev/input/event*, systemctl)
@@ -136,6 +139,9 @@ def build_keys():
             e.KEY_MUTE,
             e.KEY_VOLUMEDOWN,
             e.KEY_VOLUMEUP,
+            e.KEY_BACKSPACE,
+            e.KEY_DELETE,
+            e.KEY_LEFTALT,
         ]
     )
 
@@ -559,7 +565,28 @@ def run_self_test():
            seq("KEY_LEFTMETA", [1, 2, 0]) + seq("KEY_RIGHTCTRL", [1, 0]), False)
     expect("lone [1,2,0]", check_lone, seq("KEY_LEFTMETA", [1, 2, 0]), True)
 
-    # 5. Composite verdict: assertion health (RESULT=) and keyd restore health
+    # 5. hold Search + Backspace -> KEY_DELETE (forward Delete).
+    hold_delete = lambda ev: check_hold(ev, "KEY_DELETE")
+    expect("hold Search+Backspace [1] only down", hold_delete,
+           seq("KEY_DELETE", [1]), False)
+    expect("hold Search+Backspace [1,2,0]", hold_delete,
+           seq("KEY_DELETE", [1, 2, 0]), True)
+    expect("hold Search+Backspace with LEFTMETA held at DELETE down", hold_delete,
+           seq("KEY_LEFTMETA", [1]) + seq("KEY_DELETE", [1, 2, 0])
+           + seq("KEY_LEFTMETA", [0]), False)
+
+    # 6. Backspace alone -> KEY_BACKSPACE (unchanged pass-through).
+    media_backspace = lambda ev: check_media(ev, "KEY_BACKSPACE")
+    expect("Backspace alone [1] only down", media_backspace,
+           seq("KEY_BACKSPACE", [1]), False)
+    expect("Backspace alone [1,2,0]", media_backspace,
+           seq("KEY_BACKSPACE", [1, 2, 0]), True)
+    expect("Backspace alone stray non-mod down", media_backspace,
+           seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_DELETE", [1, 0]), False)
+    expect("Backspace alone with modifier guard", media_backspace,
+           seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_RIGHTCTRL", [1, 0]), False)
+
+    # 7. Composite verdict: assertion health (RESULT=) and keyd restore health
     #    (SERVICE_RESTORE=) are independent, with distinct exit codes.
     for label, assertions, restore_in, want_code, want_lines in (
         ("verdict pass + restore pass", [], True, 0, ("SERVICE_RESTORE=PASS", "RESULT=PASS")),
@@ -705,6 +732,39 @@ def run_checks(ui, kd, failures):
     else:
         print(f"FAIL: hold Search alone expected a META release without LEFTCTRL guard, got {detail}")
         failures.append("hold-meta-clean")
+
+    # 5. hold Search + Backspace -> KEY_DELETE (forward Delete). Same pattern
+    # as the hold Search + top-row checks above: pressing Backspace while
+    # Search is down resolves overloadt2 as a hold, so the [meta:M] layer
+    # mapping (backspace = delete) applies.
+    ui.write(e.EV_KEY, e.KEY_LEFTMETA, 1)
+    ui.syn()
+    time.sleep(0.6)  # exceed the tap timeout and enter the meta layer
+    press(ui, e.KEY_BACKSPACE)
+    ui.write(e.EV_KEY, e.KEY_LEFTMETA, 0)
+    ui.syn()
+    ok, detail = check_hold(
+        collect_checked(kd, 0.7, "hold Search + Backspace", failures), "KEY_DELETE"
+    )
+    if ok:
+        print(f"PASS: hold Search + Backspace -> KEY_DELETE {detail}")
+        if detail.get("noise"):
+            print(f"WARN: hold Search + Backspace: known keyd-2.5.0 chord-guard "
+                  f"noise ({', '.join(detail['noise'])}); DELETE verdict unaffected")
+    else:
+        print(f"FAIL: hold Search + Backspace expected only KEY_DELETE (one down/up), got {detail}")
+        failures.append("hold-key_delete")
+
+    # 6. Backspace alone -> KEY_BACKSPACE (pass-through; not remapped in [main]).
+    press(ui, e.KEY_BACKSPACE)
+    ok, detail = check_media(
+        collect_checked(kd, 0.6, "Backspace alone", failures), "KEY_BACKSPACE"
+    )
+    if ok:
+        print(f"PASS: Backspace alone -> KEY_BACKSPACE {detail}")
+    else:
+        print(f"FAIL: Backspace alone expected KEY_BACKSPACE (one down/up, no stray down), got {detail}")
+        failures.append("media-backspace")
 
 
 def main(argv=None):
