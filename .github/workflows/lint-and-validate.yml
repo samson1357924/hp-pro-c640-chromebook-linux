@@ -183,6 +183,8 @@ jobs:
           # exits non-zero; the step's default `bash -e` fails the job.
           python3 keyboard/tests/check-top-row-hwdb.py --self-test
           python3 keyboard/tests/keyd-dualrole-uinput.py --self-test
+          python3 keyboard/tests/check-keyd-backspace-delete-variants.py
+          python3 keyboard/tests/check-keyd-backspace-delete-variants.py --self-test
 
       - name: Run Keyboard Backlight Shell Unit Tests
         run: |
@@ -202,6 +204,18 @@ jobs:
           make -C /tmp/keyd-src
           sudo make -C /tmp/keyd-src install
           keyd check keyboard/keyd/cros.conf
+          keyd check keyboard/keyd/cros-alt-backspace-delete.conf
+          # Coarse variant gate: the search variant carries the mapping and
+          # no [alt:A] section; the alt variant carries [alt:A] and the
+          # mapping. Section-aware placement (meta vs alt) is proven by
+          # check-keyd-backspace-delete-variants.py above.
+          grep -qE '^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' keyboard/keyd/cros.conf
+          if grep -qF '[alt:A]' keyboard/keyd/cros.conf; then
+            echo "FAIL: search variant cros.conf must not contain an [alt:A] section"
+            exit 1
+          fi
+          grep -qF '[alt:A]' keyboard/keyd/cros-alt-backspace-delete.conf
+          grep -qE '^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' keyboard/keyd/cros-alt-backspace-delete.conf
           # Semantic assertion (mirrors the install-smoke check): the core
           # dual-role fix must be the precise overloadt2(meta, capslock, <ms>)
           # form. A plain overload() regresses the GNOME overview hold-on-

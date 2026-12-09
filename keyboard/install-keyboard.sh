@@ -26,6 +26,8 @@ SERVICE_SRC="$SCRIPT_DIR/systemd/c640-kbd-backlight-sync.service"
 SERVICE_DST="/etc/systemd/user/c640-kbd-backlight-sync.service"
 SLEEP_SRC="$SCRIPT_DIR/systemd/c640-kbd-backlight-sleep.sh"
 SLEEP_DST="/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh"
+BACKSPACE_DELETE_MODE="search"
+BACKSPACE_DELETE_EXPLICIT=0
 KEYD_SRC="$SCRIPT_DIR/keyd/cros.conf"
 KEYD_DST="/etc/keyd/cros.conf"
 KEYD_LINK="/etc/keyd/default.conf"
@@ -166,6 +168,34 @@ _keyd_path_kind() {
     else
         echo absent
     fi
+}
+
+# Echo the backspace-delete mode of the deployed keyd config: search
+# (backspace = delete under [meta:M] only), alt (under [alt:A] only), both,
+# or none. Read-only and fail-safe: a missing/unreadable file yields none
+# and the helper always returns 0, so --check never fails on it.
+_keyd_backspace_delete_mode() {
+    local file="${1:-$KEYD_DST}"
+    [ -r "$file" ] || {
+        echo none
+        return 0
+    }
+    awk '
+        /^[[:space:]]*\[meta:M\][[:space:]]*$/ { section = "meta"; next }
+        /^[[:space:]]*\[alt:A\][[:space:]]*$/ { section = "alt"; next }
+        /^[[:space:]]*\[/ { section = "other"; next }
+        /^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete([[:space:]]|$)/ {
+            if (section == "meta") { meta++ }
+            else if (section == "alt") { alt++ }
+        }
+        END {
+            if (meta > 0 && alt > 0) { print "both" }
+            else if (meta > 0) { print "search" }
+            else if (alt > 0) { print "alt" }
+            else { print "none" }
+        }
+    ' "$file" 2> /dev/null || echo none
+    return 0
 }
 
 # Fail-closed validation of the snapshot base. A predictable, world-writable
@@ -901,6 +931,8 @@ show_help() {
     echo "                     Fails if the keyd service cannot be activated (rc 1/3)"
     echo "  --keyd             Alias for --with-keyd"
     echo "  --keyd-config-only Also install the keyd config but accept that no keyd service is active (implies --with-keyd)"
+    echo "  --backspace-delete=<search|alt>  Backspace-as-Delete chord (default: search; requires --with-keyd or --keyd-config-only)"
+    echo "                     search = Search+Backspace -> Delete; alt = Alt+Backspace -> Delete (replaces Alt+Backspace word-delete)"
     echo "  --check, -c        Check current keyboard hwdb and backlight sync status"
     echo "  --uninstall, -u    Uninstall top-row hwdb mapping and backlight sync (and keyd config if present)"
     echo "  --dry-run, -n      Preview changes without modifying files"
@@ -911,6 +943,7 @@ show_help() {
     echo "  $0 --with-keyd                  # hwdb + backlight + keyd dual-role"
     echo "  $0 --with-keyd --dry-run        # preview all"
     echo "  $0 --keyd-config-only           # deploy keyd config only (no keyd service)"
+    echo "  $0 --with-keyd --backspace-delete=alt  # hwdb + backlight + keyd (Alt+Backspace -> Delete)"
 }
 
 check_keyboard_status() {
@@ -1030,6 +1063,14 @@ check_keyboard_status() {
                 esac
             fi
         fi
+        local backspace_delete_mode
+        backspace_delete_mode="$(_keyd_backspace_delete_mode "$KEYD_DST" 2> /dev/null || echo none)"
+        case "$backspace_delete_mode" in
+            search) log_success "  backspace-delete mode: search (Search+Backspace -> Delete)" ;;
+            alt) log_success "  backspace-delete mode: alt (Alt+Backspace -> Delete)" ;;
+            both) log_warn "  backspace-delete mode: both (backspace = delete under both [meta:M] and [alt:A] in $KEYD_DST; only one variant is supported)" ;;
+            *) log_warn "  no backspace-delete mapping detected in $KEYD_DST" ;;
+        esac
     else
         log_info "keyd config not installed (optional, use --with-keyd to enable Search tap=CapsLock hold=Super)"
     fi
@@ -1440,6 +1481,30 @@ while [ $# -gt 0 ]; do
             export KEYD_ALLOW_CONFIG_ONLY
             shift
             ;;
+        --backspace-delete)
+            log_error "--backspace-delete requires a value: --backspace-delete=<search|alt>"
+            show_help
+            exit 1
+            ;;
+        --backspace-delete=*)
+            BACKSPACE_DELETE_MODE="${1#--backspace-delete=}"
+            case "$BACKSPACE_DELETE_MODE" in
+                search | alt) ;;
+                *)
+                    log_error "Invalid --backspace-delete value '$BACKSPACE_DELETE_MODE' (expected search or alt)"
+                    show_help
+                    exit 1
+                    ;;
+            esac
+            BACKSPACE_DELETE_EXPLICIT=1
+            export BACKSPACE_DELETE_MODE BACKSPACE_DELETE_EXPLICIT
+            if [ "$BACKSPACE_DELETE_MODE" = "alt" ]; then
+                KEYD_SRC="$SCRIPT_DIR/keyd/cros-alt-backspace-delete.conf"
+            else
+                KEYD_SRC="$SCRIPT_DIR/keyd/cros.conf"
+            fi
+            shift
+            ;;
         --check | -c)
             ACTION="check"
             shift
@@ -1463,6 +1528,15 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+# --backspace-delete only selects between keyd config variants, so it is
+# meaningless (and must not be silently ignored) when keyd is not being
+# installed. WITH_KEYD covers --with-keyd/--keyd/--enable-keyd and
+# --keyd-config-only (which implies --with-keyd above).
+if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ] && [ "${WITH_KEYD:-0}" != "1" ]; then
+    log_error "--backspace-delete=$BACKSPACE_DELETE_MODE requires --with-keyd (or --keyd-config-only); refusing to ignore it"
+    exit 1
+fi
 
 case "$ACTION" in
     install)

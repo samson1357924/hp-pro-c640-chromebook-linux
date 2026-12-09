@@ -284,11 +284,40 @@ rollback 失敗時提前中止收尾。
     * 200 ms 是輕點/長按的分界：在這之內放開是 CapsLock，超過就是 Super；
       Search 按住期間按其他鍵會判定為長按。
     * 頂排鍵刻意不在 `[main]` 重新映射；keyd 對未映射的鍵會原樣放行，因此 hwdb
-      轉出的媒體鍵在單按時仍有效，`[meta:M]` 則提供 F1-F10 層。
+      轉出的媒體鍵在單按時仍有效，`[meta:M]` 提供 F1-F10 層，並在預設的 search
+      變體中提供 `backspace = delete`（Search+Backspace）。
     * keyd 2.5.x 沒有裝置熱插拔偵測：修改 `/etc/keyd/*.conf` 後必須
       `sudo systemctl restart keyd`（`reload` 只會重新解析已被 grab 裝置的設定）。
     * `X11` 使用者：`setxkbmap` 會在 `keyd restart` 後重置，需重套。
     * `TTY` 由 `uinput` 支援；若設定鎖死，急救：`backspace+escape+enter`。
+
+#### Backspace = Delete（預設 Search／可選 Alt）
+
+一次只部署一種變體，路徑一律是 `/etc/keyd/cros.conf`。兩種變體中，單獨的
+Backspace 都不變。
+
+| `--backspace-delete=` | 前進刪除（Delete）組合鍵 | 設定檔 |
+| :--- | :--- | :--- |
+| `search`（預設） | Search+Backspace | `keyboard/keyd/cros.conf`（`[meta:M]`） |
+| `alt` | Alt+Backspace | `keyboard/keyd/cros-alt-backspace-delete.conf`（`[alt:A]`） |
+
+> **Alt 警告：** Alt+Backspace 會取代傳統的「刪除前一字」行為
+>（Alt+Backspace，readline／shell）。
+
+切換方式是加上旗標重新執行安裝器（安裝器會重啟 keyd）：
+
+```bash
+sudo ./keyboard/install-keyboard.sh --with-keyd                        # search（預設）
+sudo ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt # alt
+# 手動等價作法（alt）：
+# sudo install -D -m 0644 keyboard/keyd/cros-alt-backspace-delete.conf /etc/keyd/cros.conf
+# sudo systemctl restart keyd
+```
+
+`--backspace-delete=<search|alt>` 需要搭配 `--with-keyd`（或
+`--keyd-config-only`），未搭配時會 fail closed。
+`./keyboard/install-keyboard.sh --check` 會回報偵測到的模式（`search`、`alt`、
+`both` 或無映射）。解除安裝不變：會移除目前部署的任一變體。
 
 ---
 

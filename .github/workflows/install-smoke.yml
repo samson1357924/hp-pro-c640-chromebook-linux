@@ -185,6 +185,18 @@ jobs:
           test ! -e /etc/keyd/cros.conf
           test ! -e /etc/keyd/default.conf
           test ! -L /etc/keyd/default.conf
+          # dry-run with the alt backspace-delete variant: still no deploy
+          ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt --dry-run
+          test ! -e /etc/keyd/cros.conf
+          # invalid --backspace-delete value must fail closed (non-zero);
+          # capture rc so `set -e` does not kill the step prematurely
+          bogus_rc=0
+          ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=bogus --dry-run > /dev/null 2>&1 || bogus_rc=$?
+          if [ "$bogus_rc" -eq 0 ]; then
+            echo "::error::--backspace-delete=bogus was accepted"
+            exit 1
+          fi
+          test ! -e /etc/keyd/cros.conf
 
       - name: Install Keyboard (real root, simulates target system)
         run: |
@@ -260,6 +272,14 @@ jobs:
             exit 1
           fi
           # Deployed file must be byte-identical to the repo source.
+          diff -u keyboard/keyd/cros.conf /etc/keyd/cros.conf
+          # Alt backspace-delete variant deploys to the same path, then the
+          # default search variant is restored so the uninstall assertions
+          # below still see the default config.
+          USER=smoketest ./keyboard/install-keyboard.sh --with-keyd --keyd-config-only --backspace-delete=alt
+          diff -u keyboard/keyd/cros-alt-backspace-delete.conf /etc/keyd/cros.conf
+          grep -qF '[alt:A]' /etc/keyd/cros.conf
+          USER=smoketest ./keyboard/install-keyboard.sh --with-keyd --keyd-config-only
           diff -u keyboard/keyd/cros.conf /etc/keyd/cros.conf
           # Self-negative test: the new check must reject the old broken form
           # and accept the fixed form (temp files only, no repo changes).
