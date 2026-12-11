@@ -23,6 +23,12 @@ MANIFEST_JSON=""
 # shellcheck disable=SC2034 # read by callers/tests after manifest_load()
 MANIFEST_CREATED=0
 
+# Exact backup path created by the most recent backup_file() call this
+# lifecycle ("" when that call created no file: absent target, dry-run or
+# failure). _backup_file_manifest_aware_body binds it into the manifest
+# record so rollback never has to guess among historical backups (#58).
+BACKUP_FILE_LAST_PATH=""
+
 # ---------------------------------------------------------------------------
 # Cross-process transaction lock for the global install manifest.
 #
@@ -660,6 +666,7 @@ for i, rec in enumerate(data["records"]):
     check(rec, "component",    "str",     where)   # optional: legacy v1 backfill
     check(rec, "was_existing", "bool",    where, required=True)
     check(rec, "installed_at", "str",     where)   # optional: no safety impact
+    check(rec, "backup",       "abspath", where)   # optional: bound backup (#58)
 
 for i, svc in enumerate(data.get("services", [])):
     where = "services[%d]" % i
@@ -767,6 +774,23 @@ sys.exit(1)
     return "$rc"
 }
 
+_remove_created_backup_orphan() {
+    # $1 = backup path created by THIS call, $2 = target (for the log).
+    # Only ever removes paths under our own backup base; a no-op otherwise.
+    local created_backup="$1" target="$2"
+    [ -n "$created_backup" ] || return 0
+    case "$created_backup" in
+        "$BACKUP_BASE_DIR"/*)
+            if sudo rm -rf -- "$created_backup"; then
+                log_warn "Removed orphaned backup $created_backup for $target"
+            else
+                log_warn "Could not remove orphaned backup $created_backup for $target"
+            fi
+            ;;
+    esac
+    return 0
+}
+
 _backup_file_manifest_aware_body() {
     # Gate -> backup -> record as ONE transaction. Called with the manifest
     # lock already held (or in DRY_RUN, where every helper is a no-op logger).
@@ -789,12 +813,41 @@ _backup_file_manifest_aware_body() {
     esac
     local existed=0
     [ -e "$target" ] || [ -L "$target" ] && existed=1
+    BACKUP_FILE_LAST_PATH=""
     if ! backup_file "$target"; then
         log_error "Backup of $target failed; NOT recording a manifest entry (rollback coverage must never be claimed without a real backup)"
         return 1
     fi
-    if ! manifest_add_entry "$target" "$component" "$existed"; then
-        log_error "Manifest write failed for $target: a backup exists but is NOT claimed in the manifest; refusing to continue"
+    # Bind the exact file backup_file() just created (#58). Empty when the
+    # target did not exist (nothing to restore; rollback only deletes).
+    local created_backup="$BACKUP_FILE_LAST_PATH"
+    # Fail closed before recording (#58 review): a non-absolute target must
+    # never be treated as success just because manifest_add_entry skips
+    # such records with rc 0, and an existing target whose backup produced
+    # no absolute path must never be recorded unbound (rollback would have
+    # no backup to restore). DRY_RUN is exempt: it creates no file and
+    # every helper is a no-op logger there. (A NUL in either path cannot
+    # be represented in a bash variable; the manifest writer's python
+    # abspath/NUL check remains the authoritative guard for stored paths.)
+    local bind_error=""
+    if [ -z "$target" ] || [[ "$target" != /* ]]; then
+        bind_error="target is not an absolute path"
+    elif [ "$existed" = "1" ] \
+        && { [ -z "$created_backup" ] || [[ "$created_backup" != /* ]]; }; then
+        bind_error="backup_file succeeded for an existing target but produced no absolute backup path"
+    fi
+    if [ "${DRY_RUN:-0}" != "1" ] && [ -n "$bind_error" ]; then
+        _remove_created_backup_orphan "$created_backup" "$target"
+        log_error "Refusing to record $target in the manifest: $bind_error; its backup is NOT claimed in the manifest; refusing to continue"
+        return 1
+    fi
+    if ! manifest_add_entry "$target" "$component" "$existed" "$created_backup"; then
+        # Orphan hygiene: this call created that backup file, so remove it
+        # rather than leave an unclaimed file a later lifecycle could
+        # mistake for the original. The first-wins gate above returns
+        # before backup_file(), so a pre-existing backup is never deleted.
+        _remove_created_backup_orphan "$created_backup" "$target"
+        log_error "Manifest write failed for $target: its backup is NOT claimed in the manifest; refusing to continue"
         return 1
     fi
     return 0
@@ -829,39 +882,145 @@ backup_meson_install_plan() {
     # symlinks, .pc, .gir, .typelib, headers) into build/meson-info/
     # intro-installed.json. Back up / record every destination that ninja
     # install will write, so uninstall can restore or remove all of them.
+    #
+    # Fail closed (#57): a missing/empty/malformed/wrong-shaped plan, a
+    # failed introspect, any non-absolute/non-string/out-of-allowlist
+    # destination, or any backup failure returns 1 BEFORE the caller runs
+    # a privileged install. The only destinations not backed up are the
+    # intentional installed-tests skips, which are counted and logged.
+    # Every return code is checked explicitly: callers may invoke this in
+    # an `if !` context, where bash suppresses errexit inside the function.
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
     if [ ! -f "$plan" ]; then
-        if command -v meson > /dev/null 2>&1; then
-            meson introspect --installed "$builddir" > "$plan" 2> /dev/null \
-                || log_warn "meson introspect failed; install plan unavailable"
-        else
-            log_warn "No install plan and meson unavailable; rollback coverage for $component will be partial."
-            return 0
+        if ! command -v meson > /dev/null 2>&1; then
+            log_error "No install plan for $builddir and meson is unavailable; refusing to install $component without rollback coverage"
+            return 1
         fi
+        local introspect_tmp=""
+        introspect_tmp="$(mktemp)" || {
+            log_error "Could not create a temporary file for meson introspect output; refusing to install $component"
+            return 1
+        }
+        local intro_rc=0
+        meson introspect --installed "$builddir" > "$introspect_tmp" 2> /dev/null || intro_rc=$?
+        if [ "$intro_rc" -ne 0 ]; then
+            rm -f -- "$introspect_tmp"
+            log_error "meson introspect failed for $builddir (rc=$intro_rc); refusing to install $component without a validated install plan"
+            return 1
+        fi
+        if ! mkdir -p "$(dirname "$plan")" || ! cat "$introspect_tmp" > "$plan"; then
+            rm -f -- "$introspect_tmp"
+            log_error "Could not store the meson install plan at $plan; refusing to install $component"
+            return 1
+        fi
+        rm -f -- "$introspect_tmp"
     fi
-    if [ ! -f "$plan" ]; then
-        log_warn "No install plan for $builddir; rollback coverage for $component will be partial."
-        return 0
+    if [ ! -s "$plan" ]; then
+        log_error "Install plan for $builddir is missing or empty; refusing to install $component without rollback coverage"
+        return 1
     fi
-    local dest
     local skip_prefixes
     skip_prefixes="${CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES:-/usr/libexec/installed-tests/ /usr/share/installed-tests/}"
-    while IFS= read -r dest; do
-        [ -z "$dest" ] && continue
-        backup_file_manifest_aware "$dest" "$component"
-    done < <(python3 -c '
-import json, sys, os
-plan = json.load(open(sys.argv[1]))
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    local dest_tmp=""
+    local summary_tmp=""
+    dest_tmp="$(mktemp)" || {
+        log_error "Could not create a temporary file for the meson install plan; refusing to install $component"
+        return 1
+    }
+    summary_tmp="$(mktemp)" || {
+        rm -f -- "$dest_tmp"
+        log_error "Could not create a temporary file for the meson install plan summary; refusing to install $component"
+        return 1
+    }
+    local parse_rc=0
+    python3 -c '
+import fnmatch, json, os, sys
+plan_path = sys.argv[1]
 skip = tuple(sys.argv[2].split())
-for dest in plan.values():
-    # Only absolute destinations can be tracked: manifest_add_entry stores
-    # this verbatim as a record target, which the validator requires to be
-    # an absolute path. A relative path from the install plan must not make
-    # our own manifest invalid on the next load.
-    if isinstance(dest, str) and os.path.isabs(dest) and not dest.startswith(skip):
-        print(dest)
-' "$plan" "$skip_prefixes")
+allowed = tuple(sys.argv[3].split())
+summary_path = sys.argv[4]
+
+def fail(reason):
+    print("backup_meson_install_plan: invalid install plan %s: %s" % (plan_path, reason), file=sys.stderr)
+    sys.exit(1)
+
+try:
+    with open(plan_path, "r") as f:
+        plan = json.load(f)
+except Exception as e:
+    fail("cannot parse JSON: %s" % e)
+if not isinstance(plan, dict):
+    fail("top-level JSON value is not an object")
+if not plan:
+    fail("install plan is empty (no destinations)")
+skipped = 0
+emit = 0
+for src, dest in plan.items():
+    if not isinstance(dest, str):
+        fail("destination for %s is not a string: %r" % (src, dest))
+    if "\x00" in dest or "\n" in dest:
+        fail("destination for %s contains a NUL or newline byte" % src)
+    if not os.path.isabs(dest):
+        fail("destination for %s is not an absolute path: %r" % (src, dest))
+    # Normalize BEFORE the skip/allowlist tests and emit the normalized
+    # path: a raw dest must never be classified by a prefix its ".."
+    # components escape (e.g. an installed-tests prefix climbing out,
+    # or /usr/../home/... passing a naive startswith allowlist).
+    ndest = os.path.normpath(dest)
+    if ndest.startswith(skip):
+        skipped += 1
+        continue
+    if not any(ndest.startswith(p) or fnmatch.fnmatch(ndest, p) for p in allowed):
+        fail("destination outside the rollback allowlist: %s" % ndest)
+    print(ndest)
+    emit += 1
+if emit == 0:
+    fail("no trackable destinations (all %d destination(s) were intentional skips)" % skipped)
+with open(summary_path, "w") as f:
+    f.write("%d %d %d\n" % (len(plan), skipped, emit))
+' "$plan" "$skip_prefixes" "$allowed_prefixes" "$summary_tmp" > "$dest_tmp" || parse_rc=$?
+    if [ "$parse_rc" -ne 0 ]; then
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Meson install plan for $builddir is invalid; refusing to install $component without rollback coverage"
+        return 1
+    fi
+    local total_count="" skipped_count="" emit_count=""
+    if ! read -r total_count skipped_count emit_count < "$summary_tmp"; then
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Could not read the meson install plan summary for $builddir; refusing to install $component"
+        return 1
+    fi
+    local count_value=""
+    for count_value in "$total_count" "$skipped_count" "$emit_count"; do
+        case "$count_value" in
+            '' | *[!0-9]*)
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                log_error "Meson install plan summary for $builddir is malformed; refusing to install $component"
+                return 1
+                ;;
+        esac
+    done
+    log_info "Meson install plan for $component: $total_count destination(s), $skipped_count installed-tests destination(s) skipped, $emit_count to back up"
+    local dest=""
+    local backed_count=0
+    while IFS= read -r dest || [ -n "$dest" ]; do
+        [ -z "$dest" ] && continue
+        if ! backup_file_manifest_aware "$dest" "$component"; then
+            rm -f -- "$dest_tmp" "$summary_tmp"
+            log_error "Backup of meson destination $dest failed; refusing to install $component with incomplete rollback coverage"
+            return 1
+        fi
+        backed_count=$((backed_count + 1))
+    done < "$dest_tmp"
+    rm -f -- "$dest_tmp" "$summary_tmp"
+    if [ "$backed_count" -ne "$emit_count" ] || [ $((backed_count + skipped_count)) -ne "$total_count" ] || [ "$backed_count" -le 0 ]; then
+        log_error "Meson install plan backed up $backed_count of $emit_count destination(s) for $component; refusing to install with incomplete rollback coverage"
+        return 1
+    fi
+    return 0
 }
 
 _get_real_user_backup() {
@@ -1337,6 +1496,7 @@ remove_group_membership() {
 
 backup_file() {
     local target="$1"
+    BACKUP_FILE_LAST_PATH=""
     [ -z "$target" ] && return 0
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -1362,6 +1522,7 @@ backup_file() {
             esac
             return 1
         fi
+        BACKUP_FILE_LAST_PATH="$backup_path"
         log_info "Backed up existing file: $target -> $backup_path"
     fi
     return 0
@@ -1370,7 +1531,8 @@ backup_file() {
 _manifest_add_entry_body() {
     local target="$1"
     local component="$2"
-    local was_existing="$3" # 1 = yes, 0 = created new
+    local was_existing="$3"    # 1 = yes, 0 = created new
+    local backup_path="${4:-}" # optional: exact backup created by this call (#58)
 
     # Re-read (and validate) INSIDE the lock, immediately before the write: a
     # corrupt manifest must never be replaced with an empty skeleton, and a
@@ -1396,7 +1558,7 @@ _manifest_add_entry_body() {
     fi
     local write_rc=0
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
-manifest_path, target, comp, existing, ts = sys.argv[1:6]
+manifest_path, target, comp, existing, ts, backup = sys.argv[1:7]
 data = json.load(sys.stdin)
 
 data.setdefault("version", "2.0")
@@ -1404,15 +1566,21 @@ data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
 data["records"] = [r for r in data["records"] if r.get("target") != target]
-data["records"].append({
+record = {
     "target": target,
     "component": comp,
     "was_existing": existing == "1",
     "installed_at": ts
-})
+}
+# Bind the exact backup this lifecycle created (#58). Only an absolute
+# path may be stored: the validator requires it, and a relative backup
+# base must never poison our own manifest on the next load.
+if backup and os.path.isabs(backup) and "\x00" not in backup:
+    record["backup"] = backup
+data["records"].append(record)
 
 atomic_write_json(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" || write_rc=$?
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "$backup_path" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
 }
@@ -1420,7 +1588,8 @@ atomic_write_json(manifest_path, data)
 manifest_add_entry() {
     local target="$1"
     local component="$2"
-    local was_existing="$3" # 1 = yes, 0 = created new
+    local was_existing="$3"    # 1 = yes, 0 = created new
+    local backup_path="${4:-}" # optional: exact backup created by this call (#58)
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
@@ -1440,7 +1609,7 @@ manifest_add_entry() {
 
     manifest_lock || return 1
     local rc=0
-    _manifest_add_entry_body "$target" "$component" "$was_existing" || rc=$?
+    _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -1639,14 +1808,52 @@ records = data.get("records", [])
 remaining_records = []
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
-def find_first_backup(target):
-    # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file()
-    # and the _find_rollback_backup() lookup in install-keyboard.sh. Timestamp prefixes are
-    # YYYYMMDD_HHMMSS%N, so sorted()[0] is the FIRST (original) backup.
+def find_backups(target):
+    # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file().
     # glob.escape keeps []*? in a path literal instead of a pattern.
     pattern = os.path.join(backup_base, "*", glob.escape(target.lstrip("/")))
-    matches = sorted(glob.glob(pattern))
-    return matches[0] if matches else None
+    return sorted(glob.glob(pattern))
+
+def bound_backup_ok(bound, target):
+    # A bound record names the exact backup its lifecycle created (#58).
+    # Accept it only when BOTH hold:
+    #  (a) Shape: the normalized bound path is exactly
+    #      normpath(backup_base) + "/" + <one timestamp component> + target
+    #      (backup_file() always writes "$BACKUP_BASE_DIR/$timestamp$target",
+    #      so legitimate records pass; a bound path for a DIFFERENT target
+    #      is rejected even when it sits under backup_base).
+    #  (b) Parent containment: realpath(dirname(bound)) is inside-or-equal
+    #      realpath(backup_base), so an intermediate symlink escaping the
+    #      backup base is rejected. The FINAL component may still be a
+    #      symlink: restore_original recreates it as a link at the target
+    #      and never follows it for content, so that case stays allowed.
+    # Anything failing either check is "missing", never a fallback hint.
+    if not isinstance(bound, str) or not bound or "\x00" in bound:
+        return False
+    if not isinstance(target, str) or not target or "\x00" in target:
+        return False
+    if not os.path.isabs(bound) or not os.path.isabs(target):
+        return False
+    base_norm = os.path.normpath(os.path.abspath(backup_base))
+    bound_norm = os.path.normpath(os.path.abspath(bound))
+    target_norm = os.path.normpath(os.path.abspath(target))
+    prefix = base_norm + "/" if base_norm != "/" else "/"
+    if not bound_norm.startswith(prefix):
+        return False
+    rel = bound_norm[len(prefix):]
+    ts_component, sep, rest = rel.partition("/")
+    if not sep or not ts_component:
+        return False
+    if rest != target_norm.lstrip("/"):
+        return False
+    base_real = os.path.realpath(backup_base)
+    parent_real = os.path.realpath(os.path.dirname(bound_norm))
+    try:
+        if os.path.commonpath([base_real, parent_real]) != base_real:
+            return False
+    except ValueError:
+        return False
+    return os.path.lexists(bound_norm)
 
 def remove_path(path):
     """Return None on success, an error string on failure; never raise."""
@@ -1739,16 +1946,55 @@ for rec in records:
 
     real = os.path.realpath(target) if target else ""
     if not target or real in PROTECTED_DIRS or not in_scope(real):
+        # #63: retaining the record is right (target untouched), but the
+        # rollback is incomplete, so it must fail non-zero via problem().
+        if not target:
+            reason = "empty target"
+        elif real in PROTECTED_DIRS:
+            reason = "protected target real=%s" % real
+        else:
+            reason = "out-of-scope target real=%s" % real
         print("  [SKIPPED OUT-OF-SCOPE TARGET] %s" % target, file=sys.stderr)
+        problem("RECORD_OUT_OF_SCOPE",
+                "target=%s component=%s reason=%s; not touched, record kept" %
+                (target, comp, reason))
         remaining_records.append(rec)
         continue
 
     print("Processing rollback for: %s (component: %s)" % (target, comp))
     if was_existing:
-        # Find the first backup REGARDLESS of whether the target still exists.
+        # Resolve the backup REGARDLESS of whether the target still exists.
         # A user or another tool may have removed our installed file; the
-        # original must still be restored from the first backup (finding #2).
-        backup = find_first_backup(target)
+        # original must still be restored (finding #2).
+        # Bound records (#58) name the exact backup this lifecycle created:
+        # use exactly it, and never fall back to a historical glob match.
+        # Legacy unbound records are conservative: exactly one match is
+        # unambiguous, zero is missing, and more than one is ambiguous.
+        backup = None
+        if "backup" in rec:
+            bound = rec.get("backup")
+            if bound_backup_ok(bound, target):
+                backup = os.path.normpath(os.path.abspath(bound))
+            else:
+                print("  [WARN NO BACKUP] %s: bound backup unavailable; record kept" %
+                      target, file=sys.stderr)
+                problem("RECORD_BACKUP_MISSING",
+                        "target=%s component=%s backup=%s backup_base=%s; bound backup missing or outside backup base; original unavailable; record kept" %
+                        (target, comp, bound, backup_base))
+                remaining_records.append(rec)
+                continue
+        else:
+            matches = find_backups(target)
+            if len(matches) == 1:
+                backup = matches[0]
+            elif len(matches) > 1:
+                print("  [WARN AMBIGUOUS BACKUP] %s: %d legacy backups; record kept" %
+                      (target, len(matches)), file=sys.stderr)
+                problem("RECORD_BACKUP_AMBIGUOUS",
+                        "target=%s component=%s matches=%d backup_base=%s; legacy record has multiple candidate backups; record kept" %
+                        (target, comp, len(matches), backup_base))
+                remaining_records.append(rec)
+                continue
         if backup is None:
             # Keep the record for a later retry, but do NOT invent a file.
             # This is a real failure: report it via problem() so the single
@@ -1800,7 +2046,8 @@ if problems:
             rc=1
         fi
     else
-        log_warn "python3 not found; automatic rollback unavailable. Files may need manual restoration."
+        log_error "python3 not found; automatic rollback unavailable. Files may need manual restoration."
+        rc=1
     fi
     return "$rc"
 }

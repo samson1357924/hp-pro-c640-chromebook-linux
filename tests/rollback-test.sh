@@ -406,7 +406,9 @@ test_double_install() {
 }
 
 # ---------------------------------------------------------------------------
-# 4. out-of-scope / dangerous targets are skipped and stay in the manifest
+# 4. out-of-scope / dangerous targets are skipped and stay in the manifest,
+#    but the rollback reports the incomplete state with rc 1 (#63). The
+#    in-scope sibling record is still consumed (mixed success/failure).
 # ---------------------------------------------------------------------------
 test_scope_protection() {
     local sandbox="/tmp/rollback-test-scope"
@@ -421,12 +423,351 @@ test_scope_protection() {
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        rollback_component "demo"
-    '
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "out-of-scope retention makes rollback return 1 (#63)"
 
     local remaining
     remaining="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$sandbox/manifest/install-manifest.json")"
     assert_eq "1" "$remaining" "out-of-scope targets remain in the manifest"
+    local remaining_target
+    remaining_target="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["target"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "/var/log/foo.log" "$remaining_target" \
+        "only the out-of-scope record is retained (in-scope sibling consumed)"
+    assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
+        "out-of-scope retention is reported via RECORD_OUT_OF_SCOPE"
+}
+
+# ---------------------------------------------------------------------------
+# 4a. #63 symlink variant: an in-scope-looking target replaced by a symlink
+#     pointing outside the allowed prefixes must be retained untouched
+#     with rc 1 (scope is judged on realpath, not the literal target).
+# ---------------------------------------------------------------------------
+test_scope_symlink_out_of_scope() {
+    local sandbox="/tmp/rollback-test-scope-symlink"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
+    ln -s /var/log/cros-pr1-scope-evil "$sandbox/etc/link.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/link.conf" "demo"
+    '
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink-to-out-of-scope: rollback rc 1 (#63)"
+    assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
+        "symlink-to-out-of-scope: RECORD_OUT_OF_SCOPE reported"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "symlink-to-out-of-scope: record retained"
+    if [ -L "$sandbox/etc/link.conf" ] \
+        && [ "$(readlink "$sandbox/etc/link.conf")" = "/var/log/cros-pr1-scope-evil" ]; then
+        ok
+    else
+        fail "symlink-to-out-of-scope: symlink must be left untouched"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 4b. #58 two lifecycles: install over A, roll back, update the original to B,
+#     install again, roll back must restore B (the bound backup), not the
+#     oldest-ever A backup still sitting in the backup tree.
+# ---------------------------------------------------------------------------
+test_rollback_two_cycle_uses_bound_backup() {
+    local sandbox="/tmp/rollback-test-two-cycle"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "A" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-a-rc.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-a-rc.txt" 2> /dev/null || echo MISSING)" \
+        "two-cycle: first rollback rc 0"
+    assert_eq "A" "$(cat "$sandbox/etc/demo.conf")" "two-cycle: first rollback restores A"
+
+    echo "B" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM-B" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-b-rc.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-b-rc.txt" 2> /dev/null || echo MISSING)" \
+        "two-cycle: second rollback rc 0"
+    assert_eq "B" "$(cat "$sandbox/etc/demo.conf")" \
+        "two-cycle: second rollback restores B, not stale A"
+    local backup_count
+    backup_count="$(find "$sandbox/backups" -name demo.conf 2> /dev/null | wc -l | tr -d '[:space:]')"
+    assert_eq "2" "$backup_count" "two-cycle: both lifecycle backups remain on disk"
+}
+
+# ---------------------------------------------------------------------------
+# 4c. #58 orphan cycle: backup created but the manifest write fails. The
+#     orphan must be removed, and a later B lifecycle must roll back to B.
+# ---------------------------------------------------------------------------
+test_rollback_orphan_cycle_uses_bound_backup() {
+    local sandbox="/tmp/rollback-test-orphan-cycle"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "A" > "$sandbox/etc/demo.conf"
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ "$#" -ge 6 ]; then
+    printf 'STUB: manifest write refused\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/python3"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/orphan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/orphan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "orphan cycle: manifest-write failure returns 1"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "orphan cycle: backup created by the failed call is removed"
+    assert_eq "A" "$(cat "$sandbox/etc/demo.conf")" "orphan cycle: target untouched"
+
+    echo "B" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM-B" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "orphan cycle: second rollback rc 0"
+    assert_eq "B" "$(cat "$sandbox/etc/demo.conf")" \
+        "orphan cycle: second rollback restores B"
+}
+
+# ---------------------------------------------------------------------------
+# 4d. #58 bound-but-missing: the exact bound backup is gone, a stale backup
+#     exists. Rollback must fail, retain the record, leave the target alone
+#     and never fall back to the stale file.
+# ---------------------------------------------------------------------------
+test_rollback_bound_backup_missing_never_falls_back() {
+    local sandbox="/tmp/rollback-test-bound-missing"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "A" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    local bound
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$sandbox/manifest/install-manifest.json")"
+    if [ -n "$bound" ] && [ -e "$bound" ]; then
+        ok
+    else
+        fail "bound-missing setup: record must bind an existing backup (got '$bound')"
+    fi
+    if [ -n "$bound" ]; then
+        sudo rm -f -- "$bound"
+    fi
+    mkdir -p "$sandbox/backups/20200101_000000000000000$sandbox/etc"
+    echo "STALE" > "$sandbox/backups/20200101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "bound-missing: rollback rc 1"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "bound-missing: target unchanged (stale backup not used)"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "bound-missing: record retained"
+    assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
+        "bound-missing: RECORD_BACKUP_MISSING reported"
+}
+
+# ---------------------------------------------------------------------------
+# 4d2. #58 bound hardening: (i) an intermediate symlink under the backup
+#      base escaping to an outside dir, and (ii) a bound path with writer
+#      shape for a DIFFERENT target, are both rejected as missing (rc 1,
+#      record retained, target unchanged).
+# ---------------------------------------------------------------------------
+test_rollback_bound_backup_shape_and_containment() {
+    # (i) Intermediate symlink escape: $BASE/<ts> -> outside dir holding
+    #     the target-shaped file. Shape matches; parent realpath escapes.
+    local sandbox="/tmp/rollback-test-bound-symlink-escape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/outside$sandbox/etc"
+    echo "EVIL" > "$sandbox/outside$sandbox/etc/demo.conf"
+    ln -s "$sandbox/outside" "$sandbox/backups/20260101_000000000000000"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    local bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/demo.conf\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "bound symlink-escape: rollback rc 1"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "bound symlink-escape: target unchanged (outside file not restored)"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "bound symlink-escape: record retained"
+    assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
+        "bound symlink-escape: RECORD_BACKUP_MISSING reported"
+
+    # (ii) Suffix mismatch: bound backup exists under the base with writer
+    #      shape, but for a different target (.../etc/shadow vs .../etc/foo).
+    sandbox="/tmp/rollback-test-bound-suffix"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    echo "SHADOW" > "$sandbox/backups/20260101_000000000000000$sandbox/etc/shadow"
+    echo "CUSTOM" > "$sandbox/etc/foo"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/shadow"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/foo\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "bound suffix-mismatch: rollback rc 1"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/foo")" \
+        "bound suffix-mismatch: target unchanged (other target's backup not used)"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "bound suffix-mismatch: record retained"
+    assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
+        "bound suffix-mismatch: RECORD_BACKUP_MISSING reported"
+}
+
+# ---------------------------------------------------------------------------
+# 4e. #58 legacy unbound record with two candidate backups is ambiguous:
+#     rollback must fail and retain the record rather than pick the oldest.
+# ---------------------------------------------------------------------------
+test_rollback_legacy_multi_match_is_ambiguous() {
+    local sandbox="/tmp/rollback-test-legacy-multi"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/backups/20200101_000000000000000$sandbox/etc" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    echo "OLDER" > "$sandbox/backups/20200101_000000000000000$sandbox/etc/demo.conf"
+    echo "NEWER" > "$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/demo.conf\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "legacy multi-match: rollback rc 1"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "legacy multi-match: target unchanged"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "legacy multi-match: record retained"
+    assert_contains "RECORD_BACKUP_AMBIGUOUS" "$(cat "$sandbox/rollback.log")" \
+        "legacy multi-match: ambiguity reported"
+}
+
+# ---------------------------------------------------------------------------
+# 4f. scripts/backup-restore.sh --list prints manifest records and exits 0
+#     (#65: the embedded python must also parse on Python <= 3.11; a record
+#     with missing component/installed_at prints None via %-formatting).
+# ---------------------------------------------------------------------------
+test_backup_restore_list() {
+    local sandbox="/tmp/rollback-test-backup-restore-list"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    cat > "$sandbox/manifest/install-manifest.json" << EOF
+{"version":"2.0","records":[{"target":"$sandbox/etc/demo.conf","component":"demo","was_existing":true,"installed_at":"2026-01-01 00:00:00"},{"target":"$sandbox/etc/other.conf","component":"audio","was_existing":false,"installed_at":"2026-01-02 00:00:00"},{"target":"$sandbox/etc/third.conf","was_existing":true}],"services":[],"groups":[]}
+EOF
+
+    local out="" rc=0
+    out="$(CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash "$REPO_ROOT/scripts/backup-restore.sh" --list 2>&1)" || rc=$?
+    assert_eq "0" "$rc" "backup-restore --list: exit 0"
+    assert_contains "Total installed entries: 3" "$out" \
+        "backup-restore --list: entry count printed"
+    assert_contains "Component: demo" "$out" \
+        "backup-restore --list: demo record printed"
+    assert_contains "$sandbox/etc/other.conf" "$out" \
+        "backup-restore --list: second target printed"
+    assert_contains "$sandbox/etc/third.conf" "$out" \
+        "backup-restore --list: record with missing fields printed"
+    assert_contains "Component: None" "$out" \
+        "backup-restore --list: missing component prints None (pinned %-format behavior)"
+
+    # Anti-vacuous #65 guard: extract the embedded python snippet from
+    # scripts/backup-restore.sh (between the python3 -c ' opener and the
+    # closing ' "$MANIFEST_FILE" line) and assert it parses under the
+    # Python 3.11 grammar. Extraction failure fails loudly (rc != 0),
+    # never silently passes.
+    cat > "$sandbox/extract-snippet.py" << 'PY'
+import ast, sys
+path = sys.argv[1]
+text = open(path, "r").read()
+start_marker = "python3 -c '"
+start = text.find(start_marker)
+if start < 0:
+    print("EXTRACT-FAIL: start marker not found", file=sys.stderr)
+    sys.exit(3)
+start += len(start_marker)
+end_marker = "\n' \"$MANIFEST_FILE\""
+end = text.find(end_marker, start)
+if end < 0:
+    print("EXTRACT-FAIL: end marker not found", file=sys.stderr)
+    sys.exit(3)
+snippet = text[start:end]
+try:
+    ast.parse(snippet, feature_version=(3, 11))
+except SyntaxError as e:
+    print("AST-PARSE-FAIL (py3.11 grammar): %s" % e, file=sys.stderr)
+    sys.exit(4)
+print("ast-parse-3.11-ok")
+PY
+    local extract_out="" extract_rc=0
+    extract_out="$(python3 "$sandbox/extract-snippet.py" "$REPO_ROOT/scripts/backup-restore.sh" 2>&1)" || extract_rc=$?
+    assert_eq "0" "$extract_rc" \
+        "backup-restore --list: embedded python extraction succeeds (markers must not move silently)"
+    assert_contains "ast-parse-3.11-ok" "$extract_out" \
+        "backup-restore --list: embedded python parses under Python 3.11 grammar (#65)"
 }
 
 # ---------------------------------------------------------------------------
@@ -501,6 +842,180 @@ EOF
     else
         ok
     fi
+    assert_contains "2 installed-tests destination(s) skipped" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "plan: intentional installed-tests skips are counted and logged (#57)"
+}
+
+# ---------------------------------------------------------------------------
+# 6b. #57: every invalid meson plan shape fails closed (rc 1) instead of
+#     silently permitting an untracked privileged install.
+#     Note: the caller-guard assertion "ninja never invoked on plan
+#     failure" is deferred to PR2's fingerprint harness (this suite has no
+#     fingerprint caller sandbox); these cases assert
+#     backup_meson_install_plan itself fails closed / tracks correctly.
+# ---------------------------------------------------------------------------
+test_meson_plan_fail_closed() {
+    local case_name sandbox plan_file
+    for case_name in empty-file empty-object malformed list-shape \
+        relative-value non-string-value out-of-allowlist \
+        allowlist-escape newline-value; do
+        sandbox="/tmp/rollback-test-plan-invalid-$case_name"
+        rm -rf "$sandbox"
+        mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+            "$sandbox/root/usr/lib"
+        plan_file="$sandbox/build/meson-info/intro-installed.json"
+        case "$case_name" in
+            empty-file) : > "$plan_file" ;;
+            empty-object) printf '{}' > "$plan_file" ;;
+            malformed) printf 'this is not json {' > "$plan_file" ;;
+            list-shape) printf '["%s/root/usr/lib/foo.so"]' "$sandbox" > "$plan_file" ;;
+            relative-value) printf '{"src.c":"relative/foo.so"}' > "$plan_file" ;;
+            non-string-value) printf '{"src.c":123}' > "$plan_file" ;;
+            out-of-allowlist) printf '{"src.c":"/home/evil/foo.so"}' > "$plan_file" ;;
+            allowlist-escape) printf '{"src.c":"/usr/../home/evil/x"}' > "$plan_file" ;;
+            newline-value) printf '{"src.c":"%s/root/usr/lib/foo.so\\n"}' "$sandbox" > "$plan_file" ;;
+        esac
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+            printf "%s\n" "$rc" > "$2/plan-rc.txt"
+            exit 0
+        '
+        assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+            "meson plan $case_name: rc 1"
+    done
+
+    # Introspection failure: meson exists but exits non-zero, plan absent.
+    sandbox="/tmp/rollback-test-plan-invalid-introspect-fail"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        meson() { return 1; }
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson plan introspect-failure: rc 1"
+
+    # Meson absent: PATH contains only the tools the missing-meson branch
+    # needs (date/mkdir/dirname for the logger), never a meson binary.
+    sandbox="/tmp/rollback-test-plan-invalid-meson-absent"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub-bin"
+    for tool in date mkdir dirname rm cat mktemp; do
+        ln -s "$(command -v "$tool")" "$sandbox/stub-bin/$tool"
+    done
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        export PATH="$2/stub-bin"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson plan meson-absent: rc 1"
+
+    # Skip-escape: a raw dest under an installed-tests prefix that climbs
+    # out via ".." must NOT be silently skipped. Normalized dest is
+    # $sandbox/root/etc/cron.d/evil (in-allowlist via the sandbox glob),
+    # so the plan is rc 0 and the record target is the normalized path.
+    sandbox="/tmp/rollback-test-plan-skip-escape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"src.c":"%s/root/usr/libexec/installed-tests/../../../etc/cron.d/evil"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson skip-escape: rc 0 (normalized dest is tracked, not skipped)"
+    local escape_records
+    escape_records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    assert_contains "$sandbox/root/etc/cron.d/evil" "$escape_records" \
+        "meson skip-escape: record target is the normalized dest"
+    assert_not_contains "installed-tests" "$escape_records" \
+        "meson skip-escape: raw escaping dest is not recorded verbatim"
+    assert_contains "0 installed-tests destination(s) skipped" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "meson skip-escape: dest not counted as an intentional skip"
+
+    # All-skipped plan: only installed-tests dests -> no trackable
+    # destinations -> rc 1.
+    sandbox="/tmp/rollback-test-plan-invalid-all-skipped"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"a.c":"%s/root/usr/libexec/installed-tests/foo.test","b.c":"%s/root/usr/share/installed-tests/bar.test"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson all-skipped plan: rc 1"
+
+    # Duplicate dests: two plan entries for the same dest -> rc 0 with
+    # exactly one manifest record (first-wins on the second call).
+    sandbox="/tmp/rollback-test-plan-duplicate"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    touch "$sandbox/root/usr/lib/dup.so"
+    printf '{"a.c":"%s/root/usr/lib/dup.so","b.c":"%s/root/usr/lib/dup.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson duplicate dests: rc 0"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "meson duplicate dests: exactly one manifest record (first-wins)"
+
+    # Loop backup failure: valid 2-dest plan, cp stub fails the copy for
+    # the second dest -> backup_meson_install_plan propagates rc 1.
+    sandbox="/tmp/rollback-test-plan-backup-fail"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/stub"
+    touch "$sandbox/root/usr/lib/good.so" "$sandbox/root/usr/lib/failme.so"
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    cat > "$sandbox/stub/cp" << 'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        */backups/*failme.so*)
+            printf 'STUB: backup cp refused\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/cp "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/cp"
+    printf '{"good.c":"%s/root/usr/lib/good.so","fail.c":"%s/root/usr/lib/failme.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson loop backup-failure: rc 1 (propagated, not swallowed)"
+    local fail_records
+    fail_records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    assert_contains "$sandbox/root/usr/lib/good.so" "$fail_records" \
+        "meson loop backup-failure: first dest was backed up before the failure"
 }
 
 # ---------------------------------------------------------------------------
@@ -2111,6 +2626,47 @@ test_keyd_prepare_link_without_backup() {
 }
 
 # ---------------------------------------------------------------------------
+# 23b. #58 keyboard mirror: a bound-but-missing backup must not be masked by
+#      a stale glob match. _prepare_keyd_link_for_rollback leaves no
+#      placeholder because rollback would refuse the bound record.
+# ---------------------------------------------------------------------------
+test_keyd_prepare_link_bound_missing_no_placeholder() {
+    local sandbox="/tmp/rollback-test-keyd-bound-missing"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups/20200101_000000000000000$sandbox/etc/keyd" \
+        "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    : > "$sandbox/systemctl.log"
+    ln -s cros.conf "$sandbox/backups/20200101_000000000000000$sandbox/etc/keyd/default.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/keyd/default.conf" \
+        "$sandbox/backups/20260101_000000000000000" << 'PY'
+import json, sys
+mp, target, bound_ts = sys.argv[1:4]
+bound = bound_ts + target
+data = {"version": "2.0",
+        "records": [{"target": target, "component": "keyboard",
+                     "was_existing": True, "backup": bound}],
+        "services": [], "groups": []}
+json.dump(data, open(mp, "w"), indent=2)
+PY
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+        _prepare_keyd_link_for_rollback
+    '
+    assert_eq "" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "keyd bound-missing: stale glob match is not reported as the rollback backup"
+    if [ ! -e "$sandbox/etc/keyd/default.conf" ] && [ ! -L "$sandbox/etc/keyd/default.conf" ]; then
+        ok
+    else
+        fail "keyd bound-missing: placeholder must not be created"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # 24. unrecoverable restart: step returns 1, caller sets KEYD_DEPLOYED=0 and
 #     never prints the keyd success line
 # ---------------------------------------------------------------------------
@@ -2928,8 +3484,9 @@ test_keyd_manifest_write_failure_fails_closed() {
     ln -s cros.conf "$sandbox/etc/keyd/default.conf"
     : > "$sandbox/systemctl.log"
 
-    # manifest_add_entry() calls python3 -c with 7 args; allow the 4/5-arg
-    # readers (manifest_has_target, _manifest_was_existing, normalize).
+    # manifest_add_entry() calls python3 -c with 8 args (#58 bound backup);
+    # allow the 4/5-arg readers (manifest_has_target, _manifest_was_existing,
+    # normalize).
     cat > "$sandbox/stub/python3" << 'EOF'
 #!/usr/bin/env bash
 if [ "$1" = "-c" ] && [ "$#" -ge 6 ]; then
@@ -2943,7 +3500,9 @@ EOF
     if run_keyd_caller "$sandbox" 1 0 0 0 2> "$sandbox/caller.log"; then
         fail "manifest write failure: CLI must return 1"
     fi
-    assert_keyd_backup_failure_fails_closed "$sandbox" "manifest write failure" 1
+    # #58 orphan hygiene: the backup created by the failed call is removed,
+    # so no backup file remains (previously this expected the orphan kept).
+    assert_keyd_backup_failure_fails_closed "$sandbox" "manifest write failure" 0
 }
 
 # Fail ONLY the legacy symlink backup (cros.conf was already backed up). This
@@ -2996,7 +3555,8 @@ print(sum(1 for r in data.get("records", []) if r.get("target") == sys.argv[2]))
 # would still enable/restart keyd with NO ownership record, so uninstall would
 # leave the service running. The narrow python3 stub below refuses only the
 # service write (8 args, script mentioning was_enabled): manifest_add_entry
-# (7 args) and all readers still succeed, proving the failure point is the
+# (also 8 args since #58, but its script never mentions was_enabled) and all
+# readers still succeed, proving the failure point is the
 # service manifest and not the earlier file backup/record.
 # ---------------------------------------------------------------------------
 test_keyd_service_manifest_failure_fails_closed() {
@@ -3208,8 +3768,8 @@ EOF
     '
     assert_eq "1" "$(cat "$sandbox/helper-rc.txt" 2> /dev/null || echo MISSING)" \
         "backup_file_manifest_aware: manifest write failure returns 1"
-    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
-        "backup_file_manifest_aware: backup kept when manifest write fails"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "backup_file_manifest_aware: orphan backup removed when manifest write fails (#58)"
     local records
     records="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' \
         "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
@@ -9258,8 +9818,16 @@ test_restore_existing
 test_remove_new_file
 test_double_install
 test_scope_protection
+test_scope_symlink_out_of_scope
+test_rollback_two_cycle_uses_bound_backup
+test_rollback_orphan_cycle_uses_bound_backup
+test_rollback_bound_backup_missing_never_falls_back
+test_rollback_bound_backup_shape_and_containment
+test_rollback_legacy_multi_match_is_ambiguous
+test_backup_restore_list
 test_symlink_restore
 test_meson_plan
+test_meson_plan_fail_closed
 test_service_manifest
 test_group_manifest
 test_legacy_manifest
@@ -9294,6 +9862,7 @@ test_with_keyd_config_only_optin
 test_with_keyd_source_missing_returns_failure
 test_without_with_keyd_stays_zero
 test_keyd_prepare_link_without_backup
+test_keyd_prepare_link_bound_missing_no_placeholder
 test_keyd_restart_unrecoverable_returns_failure
 test_keyd_was_existing_false_removes_new_link
 test_keyd_legacy_manifest_without_component
@@ -9868,8 +10437,8 @@ exit 0
 EOF
 
     # Rollback fault injection. argc=6 plus the target_comp marker identifies
-    # the rollback writer; the manifest add-entry writer (argc=7) still works,
-    # so the record survives exactly as on a real failed rollback.
+    # the rollback writer; the manifest add-entry writer (argc=8 since #58)
+    # still works, so the record survives exactly as on a real failed rollback.
     cat > "$s/stub/python3" << 'EOF'
 #!/usr/bin/env bash
 if [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ] && [ "$1" = "-c" ] && [ "$#" -eq 6 ] \

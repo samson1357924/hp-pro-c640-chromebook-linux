@@ -532,6 +532,18 @@ install_fp_from_source() {
 
         ninja -C build
 
+        # Back up every file that ninja install will write (libraries with
+        # soname symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev
+        # rules) from meson's install plan, so uninstall can restore or
+        # remove all of them — not just libfprint-2.so*. The plan must
+        # validate before ANY privileged mutation below; the /usr/local
+        # cleanup's removal/refusal is #56/PR2, but it must not run ahead
+        # of a failed plan check either.
+        if ! backup_meson_install_plan "$crfpmoc_dir/build" "fingerprint"; then
+            log_error "Meson install-plan backup failed; refusing to run privileged 'ninja install' without rollback coverage"
+            return 1
+        fi
+
         # Clean any stale /usr/local artifacts
         sudo rm -f /usr/local/lib/*/libfprint-2.so* \
             /usr/local/lib/libfprint-2.so* \
@@ -539,12 +551,6 @@ install_fp_from_source() {
             /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
             /usr/local/share/gir-1.0/FPrint-2.0.gir || true
         sudo rm -rf /usr/local/include/libfprint-2 || true
-
-        # Back up every file that ninja install will write (libraries with
-        # soname symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev
-        # rules) from meson's install plan, so uninstall can restore or
-        # remove all of them — not just libfprint-2.so*.
-        backup_meson_install_plan "$crfpmoc_dir/build" "fingerprint"
 
         sudo ninja -C build install
         sudo ldconfig

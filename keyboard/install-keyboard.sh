@@ -110,16 +110,94 @@ else:
 ' 2> /dev/null || echo 0
 }
 
-# Mirror lib/backup.sh rollback's lookup: the oldest backup matching
-# "$BACKUP_BASE_DIR/*/<target without leading slash>". Used before creating
-# any placeholder so we never leave behind a file that rollback cannot
-# replace. Prints the backup path, or nothing when no backup exists.
+# Mirror lib/backup.sh rollback's resolution (#58): a record's bound
+# "backup" path wins exactly (and only when it passes the same shape +
+# parent-realpath binding rollback applies and still exists); a legacy
+# unbound record resolves only when exactly one backup matches
+# "$BACKUP_BASE_DIR/*/<target without leading slash>".
+# Used before creating any placeholder so we never leave behind a file
+# that rollback cannot replace. Prints the backup path, or nothing when
+# rollback would not be able to use one.
 _find_rollback_backup() {
     local target="$1"
     [ -n "$target" ] || return 0
     # shellcheck disable=SC2154 # BACKUP_BASE_DIR is defined in lib/backup.sh
-    find "$BACKUP_BASE_DIR" -path "$BACKUP_BASE_DIR/*/${target#/}" -print 2> /dev/null \
-        | LC_ALL=C sort | head -n 1 || true
+    local bound=""
+    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
+    if [ -f "$MANIFEST_FILE" ] && command -v python3 > /dev/null 2>&1; then
+        bound="$(
+            python3 - "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR" << 'PY' 2> /dev/null || true
+import json, os, sys
+manifest, target, backup_base = sys.argv[1:4]
+
+def bound_ok(bound):
+    # Identical binding to lib/backup.sh rollback bound_backup_ok():
+    # writer shape (base + one timestamp component + target, all
+    # normalized) AND realpath(dirname) inside realpath(base). The final
+    # component may be a symlink; intermediate escapes are rejected.
+    if not isinstance(bound, str) or not bound or "\x00" in bound:
+        return False
+    if not os.path.isabs(bound) or not os.path.isabs(target):
+        return False
+    base_norm = os.path.normpath(os.path.abspath(backup_base))
+    bound_norm = os.path.normpath(os.path.abspath(bound))
+    target_norm = os.path.normpath(os.path.abspath(target))
+    prefix = base_norm + "/" if base_norm != "/" else "/"
+    if not bound_norm.startswith(prefix):
+        return False
+    rel = bound_norm[len(prefix):]
+    ts_component, sep, rest = rel.partition("/")
+    if not sep or not ts_component:
+        return False
+    if rest != target_norm.lstrip("/"):
+        return False
+    base_real = os.path.realpath(backup_base)
+    parent_real = os.path.realpath(os.path.dirname(bound_norm))
+    try:
+        if os.path.commonpath([base_real, parent_real]) != base_real:
+            return False
+    except ValueError:
+        return False
+    return os.path.lexists(bound_norm)
+
+try:
+    for record in json.load(open(manifest)).get("records", []):
+        if record.get("target") != target:
+            continue
+        if "backup" in record:
+            backup = record.get("backup")
+            # Print the normalized bound only when it passes the same
+            # binding rollback applies. A present-but-unusable bound
+            # value prints a space so the shell treats the record as
+            # bound (no legacy fallback), mirroring rollback.
+            if bound_ok(backup):
+                print(os.path.normpath(os.path.abspath(backup)))
+            else:
+                print(" ")
+        break
+except Exception:
+    pass
+PY
+        )"
+    fi
+    if [ -n "$bound" ]; then
+        case "$bound" in
+            "$BACKUP_BASE_DIR"/*)
+                if [ -e "$bound" ] || [ -L "$bound" ]; then
+                    printf '%s\n' "$bound"
+                fi
+                ;;
+        esac
+        return 0
+    fi
+    local matches=""
+    matches="$(find "$BACKUP_BASE_DIR" -path "$BACKUP_BASE_DIR/*/${target#/}" -print 2> /dev/null \
+        | LC_ALL=C sort || true)"
+    if [ -n "$matches" ] \
+        && [ "$(printf '%s\n' "$matches" | wc -l | tr -d '[:space:]')" = "1" ]; then
+        printf '%s\n' "$matches"
+    fi
+    return 0
 }
 
 # True when $1 (default: $KEYD_LINK) is a symlink pointing at keyd's cros.conf.
