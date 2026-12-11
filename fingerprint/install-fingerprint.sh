@@ -311,137 +311,512 @@ configure_service_and_pam() {
     fi
 }
 
-# Prebuilt-install return-code contract (#60). try_install_prebuilt_package()
-# is invoked from _install_fp_body() in a tested context (`cmd || rc=$?`),
-# which suppresses errexit throughout the function, so every failure below
-# is checked explicitly instead of relying on set -e:
-#   rc 0  package manager records libfprint-crfpmoc installed at the version
-#         encoded in the candidate filename (postcondition verified);
-#   rc 1  not available / not attempted — no libfprint-crfpmoc package-manager
-#         mutation happened, so the auto-mode source fallback stays safe.
-#         This includes runtime-dependency failure: the crfpmoc package
-#         itself was never attempted (only distro deps may be partial, and
-#         the source path re-runs its own build-dependency install);
-#   rc 2  partial mutation — a package-manager install/repair was attempted
-#         and the postcondition failed (package absent, half-configured, or
-#         a different version than the candidate file). The dpkg/rpm/pacman
-#         state may be dirty, so callers must NEVER fall back blindly.
-verify_prebuilt_package_installed() {
-    # $1 = pkg_type (deb|rpm|arch), $2 = candidate package file. The expected
-    # version is derived from the candidate filename itself, so an arbitrary
-    # local candidate picked by `find|head -n1` (A7) must prove that exactly
-    # that file's version is recorded installed — a manager command's exit
-    # status alone is never install proof (#60).
-    local pkg_type="$1" pkg_file="$2"
-    local base="${pkg_file##*/}" core=""
+# Prebuilt-install return-code contract (#60, R72-01/R72-04/R72-05).
+# try_install_prebuilt_package() is invoked from _install_fp_body() in a
+# tested context (`cmd || rc=$?`), which suppresses errexit throughout the
+# function, so every failure below is checked explicitly instead of relying
+# on set -e. It snapshots the libfprint-crfpmoc package-manager state before
+# ANY manager mutation (runtime deps or the candidate install) and then
+# classifies the outcome by comparing snapshot, post-install state and the
+# candidate identity:
+#   rc 0  success: the manager transaction/repair succeeded
+#         (manager_final_ok) AND the verified postcondition holds. A failed
+#         manager rc is never masked by a pre-existing matching package.
+#   rc 1  not available / rejected with no state change: no candidate could
+#         be attempted, or the attempt left the (absent-clean) snapshot
+#         unchanged, so the auto-mode source fallback stays safe.
+#   rc 2  new partial mutation: the snapshot was absent-clean and the
+#         post-install state differs (a package the failed candidate just
+#         introduced). Callers may run the snapshot-gated cleanup, which
+#         removes only this case; never fall back blindly.
+#   rc 3  preserved/unknown: the snapshot was a pre-existing healthy or
+#         dirty package (preserved intact, never removed here), the state
+#         changed under a present snapshot, the manager failed while the
+#         desired version was already recorded, a dependency failure left
+#         a present/changed state, or a state query was unknown. Callers
+#         must not clean up by removal, fall back, or configure PAM.
+PREBUILT_QUERY_CLASS="unknown"
+PREBUILT_QUERY_EVRA=""
+PREBUILT_QUERY_ARCH=""
+PREBUILT_SNAP_CLASS=""
+PREBUILT_SNAP_EVRA=""
+PREBUILT_SNAP_ARCH=""
+PREBUILT_SNAP_PKG_TYPE=""
+PREBUILT_POST_CLASS="unknown"
+PREBUILT_POST_EVRA=""
+PREBUILT_POST_ARCH=""
+PREBUILT_EXPECTED_EVRA=""
+PREBUILT_EXPECTED_ARCH=""
+
+query_prebuilt_package_state() {
+    # $1 = pkg_type (deb|rpm|arch). Normalized tri-state query captured with
+    # LC_ALL=C so the absent message matching is locale-independent:
+    #   rc 0  decidable present; PREBUILT_QUERY_CLASS is present-healthy or
+    #         present-dirty and PREBUILT_QUERY_EVRA/_ARCH hold its identity
+    #   rc 1  proven absent-clean (strict allowlist per family, below)
+    #   rc 2  unknown/query-error (any other rc/stderr, empty or multi-line
+    #         or malformed output); PREBUILT_QUERY_CLASS is "unknown"
+    # A query error is never treated as absence (R72-04).
+    local pkg_type="${1:-}"
+    PREBUILT_QUERY_CLASS="unknown"
+    PREBUILT_QUERY_EVRA=""
+    PREBUILT_QUERY_ARCH=""
+    case "$pkg_type" in
+        deb | rpm | arch) ;;
+        *)
+            log_error "Prebuilt package state query failed: unknown package type '$pkg_type'"
+            return 2
+            ;;
+    esac
+    local out="" err="" qrc=0 err_file=""
+    err_file="$(mktemp -t crfpmoc-query-XXXXXX 2> /dev/null)" || err_file=""
+    if [ -z "$err_file" ] || [ ! -f "$err_file" ]; then
+        log_error "Prebuilt package state query failed: cannot create a temporary file for stderr capture (package type '$pkg_type')"
+        return 2
+    fi
     case "$pkg_type" in
         deb)
-            core="${base#libfprint-crfpmoc_}"
-            core="${core%_amd64.deb}"
-            [ -n "$core" ] || return 1
-            local status=""
-            if ! status="$(dpkg-query -W -f='${Status}' libfprint-crfpmoc 2> /dev/null)"; then
-                log_error "Prebuilt postcondition failed: dpkg-query cannot find libfprint-crfpmoc (candidate $base)"
-                return 1
-            fi
-            if [ "$status" != "install ok installed" ]; then
-                log_error "Prebuilt postcondition failed: libfprint-crfpmoc dpkg status is '$status', expected 'install ok installed' (candidate $base)"
-                return 1
-            fi
-            local version=""
-            if ! version="$(dpkg-query -W -f='${Version}' libfprint-crfpmoc 2> /dev/null)"; then
-                log_error "Prebuilt postcondition failed: dpkg-query cannot read libfprint-crfpmoc version (candidate $base)"
-                return 1
-            fi
-            if [ "$version" != "$core" ]; then
-                log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc version '$version' != candidate version '$core' (candidate $base)"
-                return 1
-            fi
+            out="$(LC_ALL=C dpkg-query -W -f='${Status}\t${Version}\t${Architecture}' libfprint-crfpmoc 2> "$err_file")" || qrc=$?
             ;;
         rpm)
-            core="${base#libfprint-crfpmoc-}"
-            core="${core%.x86_64.rpm}"
-            [ -n "$core" ] || return 1
-            local queried=""
-            if ! queried="$(rpm -q libfprint-crfpmoc 2> /dev/null)"; then
-                log_error "Prebuilt postcondition failed: rpm -q cannot find libfprint-crfpmoc (candidate $base)"
-                return 1
+            out="$(LC_ALL=C rpm -q --queryformat '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' libfprint-crfpmoc 2> "$err_file")" || qrc=$?
+            ;;
+        arch)
+            out="$(LC_ALL=C pacman -Q libfprint-crfpmoc 2> "$err_file")" || qrc=$?
+            ;;
+    esac
+    err="$(cat "$err_file" 2> /dev/null)" || err=""
+    rm -f "$err_file"
+    case "$pkg_type" in
+        deb)
+            if [ "$qrc" -ne 0 ]; then
+                case "$err" in
+                    *"no packages found matching"*)
+                        PREBUILT_QUERY_CLASS="absent-clean"
+                        return 1
+                        ;;
+                esac
+                return 2
             fi
-            case "$queried" in
-                "libfprint-crfpmoc-${core}".* | "libfprint-crfpmoc-${core}") ;;
+            case "$out" in
+                "" | *$'\n'*)
+                    return 2
+                    ;;
+            esac
+            # Split the TSV manually (not IFS read): tab is IFS whitespace,
+            # so an IFS split would collapse empty Version/Architecture
+            # fields of a not-installed row.
+            local deb_rest="$out" deb_status="" deb_version="" deb_arch="" deb_extra=""
+            case "$deb_rest" in
+                *$'\t'*)
+                    deb_status="${deb_rest%%$'\t'*}"
+                    deb_rest="${deb_rest#*$'\t'}"
+                    case "$deb_rest" in
+                        *$'\t'*)
+                            deb_version="${deb_rest%%$'\t'*}"
+                            deb_arch="${deb_rest#*$'\t'}"
+                            case "$deb_arch" in
+                                *$'\t'*) deb_extra="1" ;;
+                            esac
+                            ;;
+                        *)
+                            return 2
+                            ;;
+                    esac
+                    ;;
                 *)
-                    log_error "Prebuilt postcondition failed: rpm -q reports '$queried', expected libfprint-crfpmoc-$core (candidate $base)"
+                    return 2
+                    ;;
+            esac
+            if [ -n "$deb_extra" ]; then
+                return 2
+            fi
+            local deb_want="" deb_err="" deb_state="" deb_extra_tok=""
+            read -r deb_want deb_err deb_state deb_extra_tok <<< "$deb_status" || true
+            if [ -z "$deb_want" ] || [ -z "$deb_err" ] || [ -z "$deb_state" ] || [ -n "$deb_extra_tok" ]; then
+                return 2
+            fi
+            PREBUILT_QUERY_EVRA="$deb_version"
+            PREBUILT_QUERY_ARCH="$deb_arch"
+            case "$deb_want/$deb_err/$deb_state" in
+                install/ok/installed | hold/ok/installed)
+                    if [ -z "$deb_version" ] || [ -z "$deb_arch" ]; then
+                        PREBUILT_QUERY_EVRA=""
+                        PREBUILT_QUERY_ARCH=""
+                        return 2
+                    fi
+                    PREBUILT_QUERY_CLASS="present-healthy"
+                    return 0
+                    ;;
+                deinstall/ok/not-installed | deinstall/ok/config-files | purge/ok/not-installed | purge/ok/config-files | unknown/ok/not-installed | unknown/ok/config-files)
+                    # Clear the identity: every absent-clean state compares
+                    # equal (as rpm/arch already do), regardless of any
+                    # version retained for config-file remnants.
+                    PREBUILT_QUERY_EVRA=""
+                    PREBUILT_QUERY_ARCH=""
+                    PREBUILT_QUERY_CLASS="absent-clean"
                     return 1
                     ;;
             esac
+            PREBUILT_QUERY_CLASS="present-dirty"
+            return 0
+            ;;
+        rpm)
+            if [ "$qrc" -eq 1 ]; then
+                case "$err" in
+                    *"is not installed"*)
+                        PREBUILT_QUERY_CLASS="absent-clean"
+                        return 1
+                        ;;
+                esac
+                return 2
+            fi
+            if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            case "$out" in
+                "" | *$'\n'*)
+                    return 2
+                    ;;
+            esac
+            local rpm_rest="$out" rpm_name="" rpm_epoch="" rpm_version="" rpm_release="" rpm_arch="" rpm_extra=""
+            case "$rpm_rest" in
+                *$'\t'*)
+                    rpm_name="${rpm_rest%%$'\t'*}"
+                    rpm_rest="${rpm_rest#*$'\t'}"
+                    case "$rpm_rest" in
+                        *$'\t'*)
+                            rpm_epoch="${rpm_rest%%$'\t'*}"
+                            rpm_rest="${rpm_rest#*$'\t'}"
+                            case "$rpm_rest" in
+                                *$'\t'*)
+                                    rpm_version="${rpm_rest%%$'\t'*}"
+                                    rpm_rest="${rpm_rest#*$'\t'}"
+                                    case "$rpm_rest" in
+                                        *$'\t'*)
+                                            rpm_release="${rpm_rest%%$'\t'*}"
+                                            rpm_arch="${rpm_rest#*$'\t'}"
+                                            case "$rpm_arch" in
+                                                *$'\t'*) rpm_extra="1" ;;
+                                            esac
+                                            ;;
+                                        *)
+                                            return 2
+                                            ;;
+                                    esac
+                                    ;;
+                                *)
+                                    return 2
+                                    ;;
+                            esac
+                            ;;
+                        *)
+                            return 2
+                            ;;
+                    esac
+                    ;;
+                *)
+                    return 2
+                    ;;
+            esac
+            if [ -n "$rpm_extra" ] || [ "$rpm_name" != "libfprint-crfpmoc" ] || [ -z "$rpm_version" ] || [ -z "$rpm_release" ] || [ -z "$rpm_arch" ]; then
+                return 2
+            fi
+            # Normalize no-epoch spellings so EVRA compares equal across
+            # rpm builds; a real nonzero epoch stays in the EVRA prefix.
+            case "$rpm_epoch" in
+                "(none)" | "" | "0") rpm_epoch="" ;;
+            esac
+            if [ -n "$rpm_epoch" ]; then
+                PREBUILT_QUERY_EVRA="${rpm_epoch}:${rpm_version}-${rpm_release}.${rpm_arch}"
+            else
+                PREBUILT_QUERY_EVRA="${rpm_version}-${rpm_release}.${rpm_arch}"
+            fi
+            PREBUILT_QUERY_ARCH="$rpm_arch"
+            PREBUILT_QUERY_CLASS="present-healthy"
+            return 0
             ;;
         arch)
+            if [ "$qrc" -eq 1 ]; then
+                case "$err" in
+                    *"was not found"*)
+                        PREBUILT_QUERY_CLASS="absent-clean"
+                        return 1
+                        ;;
+                esac
+                return 2
+            fi
+            if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            case "$out" in
+                "" | *$'\n'*)
+                    return 2
+                    ;;
+            esac
+            local arch_name="" arch_version="" arch_extra=""
+            read -r arch_name arch_version arch_extra <<< "$out" || true
+            if [ "$arch_name" != "libfprint-crfpmoc" ] || [ -z "$arch_version" ] || [ -n "$arch_extra" ]; then
+                return 2
+            fi
+            PREBUILT_QUERY_EVRA="$arch_version"
+            PREBUILT_QUERY_ARCH=""
+            PREBUILT_QUERY_CLASS="present-healthy"
+            return 0
+            ;;
+    esac
+    return 2
+}
+
+snapshot_prebuilt_package_state() {
+    # $1 = pkg_type. Records PREBUILT_SNAP_CLASS/_EVRA/_ARCH (and the type)
+    # from query_prebuilt_package_state; returns that helper's tri-state rc
+    # (0 present, 1 absent-clean, 2 unknown).
+    local pkg_type="${1:-}" qrc=0
+    PREBUILT_SNAP_PKG_TYPE="$pkg_type"
+    # Reset the post-attempt state so rc-3 dispatch can never mistake a
+    # stale post value from an earlier attempt for this attempt's outcome.
+    PREBUILT_POST_CLASS="unknown"
+    PREBUILT_POST_EVRA=""
+    PREBUILT_POST_ARCH=""
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    PREBUILT_SNAP_CLASS="$PREBUILT_QUERY_CLASS"
+    PREBUILT_SNAP_EVRA="$PREBUILT_QUERY_EVRA"
+    PREBUILT_SNAP_ARCH="$PREBUILT_QUERY_ARCH"
+    return "$qrc"
+}
+
+candidate_expected_identity() {
+    # $1 = pkg_type, $2 = candidate package file. Sets PREBUILT_EXPECTED_EVRA
+    # /_ARCH from the candidate filename (metadata validation is a later
+    # phase); returns 1 when the basename does not parse for its type.
+    local pkg_type="${1:-}" pkg_file="${2:-}" base="" core=""
+    PREBUILT_EXPECTED_EVRA=""
+    PREBUILT_EXPECTED_ARCH=""
+    base="${pkg_file##*/}"
+    case "$pkg_type" in
+        deb)
+            case "$base" in
+                libfprint-crfpmoc_*_amd64.deb) ;;
+                *) return 1 ;;
+            esac
+            core="${base#libfprint-crfpmoc_}"
+            core="${core%_amd64.deb}"
+            [ -n "$core" ] || return 1
+            PREBUILT_EXPECTED_EVRA="$core"
+            PREBUILT_EXPECTED_ARCH="amd64"
+            ;;
+        rpm)
+            case "$base" in
+                libfprint-crfpmoc-*.x86_64.rpm) ;;
+                *) return 1 ;;
+            esac
+            core="${base#libfprint-crfpmoc-}"
+            core="${core%.x86_64.rpm}"
+            [ -n "$core" ] || return 1
+            PREBUILT_EXPECTED_EVRA="${core}.x86_64"
+            PREBUILT_EXPECTED_ARCH="x86_64"
+            ;;
+        arch)
+            case "$base" in
+                libfprint-crfpmoc-*-x86_64.pkg.tar.*) ;;
+                *) return 1 ;;
+            esac
             core="${base#libfprint-crfpmoc-}"
             core="${core%%-x86_64*}"
             [ -n "$core" ] || return 1
-            local queried="" queried_version=""
-            if ! queried="$(pacman -Q libfprint-crfpmoc 2> /dev/null)"; then
-                log_error "Prebuilt postcondition failed: pacman -Q cannot find libfprint-crfpmoc (candidate $base)"
-                return 1
-            fi
-            queried_version="${queried#libfprint-crfpmoc }"
-            if [ "$queried_version" != "$core" ]; then
-                log_error "Prebuilt postcondition failed: pacman -Q reports '$queried', expected 'libfprint-crfpmoc $core' (candidate $base)"
-                return 1
-            fi
+            PREBUILT_EXPECTED_EVRA="$core"
+            PREBUILT_EXPECTED_ARCH="x86_64"
             ;;
         *)
-            log_error "Prebuilt postcondition failed: unknown package type '$pkg_type'"
             return 1
             ;;
     esac
     return 0
 }
 
-cleanup_failed_prebuilt_package() {
-    # Best-effort removal of libfprint-crfpmoc after an rc-2 postcondition
-    # failure (#60). Returns 0 only when the package manager confirms the
-    # package is no longer installed; called from a tested context, so every
-    # rc is captured explicitly rather than relying on errexit.
-    local remove_rc=0
-    case "$DISTRO_FAMILY" in
-        debian)
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
-            local status=""
-            status="$(dpkg-query -W -f='${Status}' libfprint-crfpmoc 2> /dev/null)" || status=""
-            if [ "$status" = "install ok installed" ]; then
-                log_error "Cleanup failed: libfprint-crfpmoc is still installed after apt-get remove"
-                return 1
-            fi
-            ;;
-        fedora)
-            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
-            if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
-                log_error "Cleanup failed: libfprint-crfpmoc is still installed after dnf remove"
-                return 1
-            fi
-            ;;
-        suse)
-            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
-            if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
-                log_error "Cleanup failed: libfprint-crfpmoc is still installed after zypper remove"
+verify_prebuilt_package_installed() {
+    # $1 = pkg_type (deb|rpm|arch), $2 = candidate package file. Reimplemented
+    # on the structured query helper: success requires a present-healthy
+    # record whose EVRA (and architecture, where the query carries one)
+    # exactly equals the candidate-filename identity — no trailing-junk
+    # wildcard. The caller in try_install_prebuilt_package additionally
+    # requires manager_final_ok, so a pre-existing matching package cannot
+    # mask a failed candidate transaction (R72-05).
+    local pkg_type="$1" pkg_file="$2"
+    local base="${pkg_file##*/}"
+    if ! candidate_expected_identity "$pkg_type" "$pkg_file"; then
+        log_error "Prebuilt postcondition failed: cannot derive the expected version from candidate $base (package type '$pkg_type')"
+        return 1
+    fi
+    local expected_evra="$PREBUILT_EXPECTED_EVRA" expected_arch="$PREBUILT_EXPECTED_ARCH" qrc=0
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    if [ "$qrc" -eq 1 ]; then
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc is absent-clean, expected version $expected_evra (candidate $base)"
+        return 1
+    fi
+    if [ "$qrc" -ne 0 ]; then
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc package state query is unknown, expected version $expected_evra (candidate $base)"
+        return 1
+    fi
+    if [ "$PREBUILT_QUERY_CLASS" != "present-healthy" ]; then
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc state is '${PREBUILT_QUERY_CLASS}' (${PREBUILT_QUERY_EVRA}), expected a healthy install of $expected_evra (candidate $base)"
+        return 1
+    fi
+    if [ "$PREBUILT_QUERY_EVRA" != "$expected_evra" ]; then
+        log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc identity '${PREBUILT_QUERY_EVRA}' != candidate identity '$expected_evra' (candidate $base)"
+        return 1
+    fi
+    case "$pkg_type" in
+        deb | rpm)
+            if [ "$PREBUILT_QUERY_ARCH" != "$expected_arch" ]; then
+                log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc architecture '${PREBUILT_QUERY_ARCH}' != candidate architecture '$expected_arch' (candidate $base)"
                 return 1
             fi
             ;;
         arch)
-            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
-            if pacman -Q libfprint-crfpmoc > /dev/null 2>&1; then
-                log_error "Cleanup failed: libfprint-crfpmoc is still installed after pacman -R"
-                return 1
-            fi
-            ;;
-        *)
-            log_warn "Cleanup skipped: unknown distro family '$DISTRO_FAMILY' (no removal command known)"
-            return 1
+            # pacman -Q carries no architecture; name+EVRA exactness above
+            # (the query helper validates the name) is the identity check.
             ;;
     esac
-    if [ "$remove_rc" -ne 0 ]; then
-        log_warn "Cleanup removal command exited rc=$remove_rc, but the package-manager query confirms libfprint-crfpmoc is no longer installed"
+    return 0
+}
+
+cleanup_failed_prebuilt_package() {
+    # Snapshot-gated cleanup after an rc-2 failure (#60, R72-01/R72-04).
+    # $1 (optional) = pkg_type; defaults to the snapshot type, then to the
+    # distro family. Returns:
+    #   0  verified absent-clean after an eligible removal
+    #   1  still present/dirty after an attempted removal
+    #   2  preserved/no-remove: snapshot present-healthy/dirty unchanged, or
+    #      snapshot absent-clean and already absent-clean (no spurious rm)
+    #   3  unknown: query error, no decidable snapshot, a present snapshot
+    #      whose state changed, or no removal command for the family
+    # A removal is attempted ONLY when the snapshot was absent-clean and the
+    # current state is not absent-clean (i.e. only a partial package this
+    # candidate just introduced). A failed removal command is never
+    # downgraded to verified absence: only a final absent-clean query (rc 1
+    # from the helper) returns 0. Called from a tested context, so every rc
+    # is captured explicitly rather than relying on errexit.
+    local pkg_type="${1:-${PREBUILT_SNAP_PKG_TYPE:-}}"
+    if [ -z "$pkg_type" ]; then
+        case "${DISTRO_FAMILY:-}" in
+            debian) pkg_type="deb" ;;
+            fedora | suse) pkg_type="rpm" ;;
+            arch) pkg_type="arch" ;;
+        esac
+    fi
+    if [ -z "${PREBUILT_SNAP_CLASS:-}" ] || [ "$PREBUILT_SNAP_CLASS" = "unknown" ]; then
+        log_error "Cleanup skipped: no decidable pre-transaction snapshot for libfprint-crfpmoc, so no removal will be attempted"
+        return 3
+    fi
+    if [ -z "$pkg_type" ]; then
+        log_error "Cleanup skipped: unknown package type for distro family '${DISTRO_FAMILY:-}'"
+        return 3
+    fi
+    local post_rc=0
+    query_prebuilt_package_state "$pkg_type" || post_rc=$?
+    local post_class="$PREBUILT_QUERY_CLASS" post_evra="$PREBUILT_QUERY_EVRA" post_arch="$PREBUILT_QUERY_ARCH"
+    if [ "$PREBUILT_SNAP_CLASS" != "absent-clean" ]; then
+        if [ "$post_rc" -eq 2 ]; then
+            log_error "Cleanup skipped: libfprint-crfpmoc state query is unknown and the snapshot was ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}; no removal will be attempted"
+            return 3
+        fi
+        if [ "$post_class" = "$PREBUILT_SNAP_CLASS" ] && [ "$post_evra" = "$PREBUILT_SNAP_EVRA" ] && [ "$post_arch" = "$PREBUILT_SNAP_ARCH" ]; then
+            log_warn "Cleanup skipped: previous libfprint-crfpmoc version ${PREBUILT_SNAP_EVRA} preserved unchanged; no removal attempted"
+            return 2
+        fi
+        log_error "Cleanup skipped: libfprint-crfpmoc state changed from snapshot (${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}) to ${post_class} ${post_evra}; manual recovery required, no removal attempted"
+        return 3
+    fi
+    if [ "$post_rc" -eq 1 ]; then
+        log_info "Cleanup skipped: libfprint-crfpmoc is already absent-clean; no removal necessary"
+        return 2
+    fi
+    if [ "$post_rc" -eq 2 ]; then
+        log_warn "Cleanup: libfprint-crfpmoc state query is currently unknown, but the snapshot was absent-clean, so removal of the newly introduced partial package will be attempted"
+    fi
+    local remove_rc=0
+    case "${DISTRO_FAMILY:-}" in
+        debian)
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        fedora)
+            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        suse)
+            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        arch)
+            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
+            ;;
+        *)
+            log_error "Cleanup skipped: unknown distro family '${DISTRO_FAMILY:-}' (no removal command known)"
+            return 3
+            ;;
+    esac
+    local final_rc=0
+    query_prebuilt_package_state "$pkg_type" || final_rc=$?
+    if [ "$final_rc" -eq 1 ]; then
+        if [ "$remove_rc" -ne 0 ]; then
+            log_warn "Cleanup removal command exited rc=$remove_rc, but the package-manager query confirms libfprint-crfpmoc is absent-clean"
+        fi
+        log_info "Cleanup removed the partially installed libfprint-crfpmoc; its absence verified"
+        return 0
+    fi
+    if [ "$final_rc" -eq 2 ]; then
+        log_error "Cleanup failed: libfprint-crfpmoc state is unknown after a removal attempt (remove rc=$remove_rc); no clean state was verified"
+        return 3
+    fi
+    log_error "Cleanup failed: libfprint-crfpmoc is still present (${PREBUILT_QUERY_CLASS} ${PREBUILT_QUERY_EVRA}) after a removal attempt (remove rc=$remove_rc)"
+    return 1
+}
+
+report_failed_prebuilt_cleanup() {
+    # Runs the snapshot-gated cleanup for an rc-2 prebuilt failure and logs
+    # outcome-specific guidance per cleanup rc. Always returns 0 (the
+    # failure itself is reported by the caller returning 1); never falls
+    # back to a source build or configures PAM.
+    local cleanup_rc=0
+    cleanup_failed_prebuilt_package || cleanup_rc=$?
+    case "$cleanup_rc" in
+        0)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package has been removed and its absence verified. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
+            ;;
+        2)
+            if [ "${PREBUILT_SNAP_CLASS:-}" = "absent-clean" ]; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package is already absent-clean and its absence verified, so no removal was necessary. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
+            else
+                log_error "Prebuilt install failed (rc=2); previous version ${PREBUILT_SNAP_EVRA:-unknown} preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
+            fi
+            ;;
+        1)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup removal was attempted but the package is still present/dirty; a clean package state could not be verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            ;;
+        3)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager query error); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            ;;
+        *)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup returned unexpected rc=$cleanup_rc. Inspect the libfprint-crfpmoc package state manually before retrying."
+            ;;
+    esac
+    return 0
+}
+
+log_prebuilt_rc3_guidance() {
+    # Logs honest rc-3 guidance from the snapshot/post globals propagated
+    # out of try_install_prebuilt_package: "preserved unchanged" is claimed
+    # ONLY when the post state provably equals the snapshot; a changed
+    # post state says the previous version is NOT intact, and an unknown
+    # post state says so. Always returns 0 (callers return 1 themselves).
+    local snap_class="${PREBUILT_SNAP_CLASS:-unknown}" snap_evra="${PREBUILT_SNAP_EVRA:-}" snap_arch="${PREBUILT_SNAP_ARCH:-}"
+    local post_class="${PREBUILT_POST_CLASS:-unknown}" post_evra="${PREBUILT_POST_EVRA:-}" post_arch="${PREBUILT_POST_ARCH:-}"
+    if [ "$post_class" = "unknown" ]; then
+        log_error "Prebuilt install failed (rc=3); libfprint-crfpmoc current state unknown (snapshot ${snap_class} ${snap_evra}); refusing cleanup removal, source fallback or PAM on unknown state. Inspect the package state manually before retrying."
+    elif [ "$snap_class" != "absent-clean" ] && [ "$post_class" = "$snap_class" ] && [ "$post_evra" = "$snap_evra" ] && [ "$post_arch" = "$snap_arch" ]; then
+        log_error "Prebuilt install failed (rc=3); previous libfprint-crfpmoc version ${snap_evra} preserved unchanged (snapshot ${snap_class}), no cleanup removal, source fallback or PAM will be attempted. Fix the candidate or inspect the package state manually before retrying."
+    else
+        log_error "Prebuilt install failed (rc=3); libfprint-crfpmoc recorded ${snap_class} ${snap_evra} before the attempt, current state is ${post_class} ${post_evra} — previous version is NOT intact; refusing cleanup removal, source fallback or PAM. Inspect the package state manually before retrying."
     fi
     return 0
 }
@@ -596,17 +971,51 @@ try_install_prebuilt_package() {
         fi
     fi
 
-    # 3. Install runtime dependencies. Explicit rc check: this function runs
-    # in an errexit-suppressed context at the call site, so a bare
+    # Snapshot the package-manager state before ANY manager mutation
+    # (runtime deps below, then the candidate install). Placement choice:
+    # immediately before the dependency install, once the candidate and its
+    # pkg_type are known — searching/downloading above performs no manager
+    # mutation, so this is still strictly pre-mutation, and a missing
+    # candidate keeps its rc-1 (not-available) meaning. An unknown snapshot
+    # fails closed with rc 3 before anything is mutated.
+    local snap_rc=0
+    snapshot_prebuilt_package_state "$pkg_type" || snap_rc=$?
+    if [ "$snap_rc" -eq 2 ] || [ "$PREBUILT_SNAP_CLASS" = "unknown" ]; then
+        log_error "Prebuilt package state snapshot before installation is unknown for libfprint-crfpmoc (query rc=$snap_rc); refusing to mutate the package state (rc=3)"
+        return 3
+    fi
+    log_info "Prebuilt package snapshot before installation: ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA} ${PREBUILT_SNAP_ARCH}"
+
+    # 3. Install runtime dependencies. Explicit rc capture: this function
+    # runs in an errexit-suppressed context at the call site, so a bare
     # install_packages call would let execution continue into the package
-    # install after a dependency failure (#60). No libfprint-crfpmoc
-    # mutation has been attempted yet, so this maps to rc 1 (see contract
-    # above verify_prebuilt_package_installed).
+    # install after a dependency failure (#60). A dependency failure is
+    # reclassified by re-querying the crfpmoc package state (NEW-1): only an
+    # unchanged absent-clean state keeps rc 1 (the source path re-runs its
+    # own build-dependency install); a present, changed or unknown state is
+    # rc 3, because the dependency transaction may have mutated it.
     log_info "Installing runtime dependencies for $DISTRO_FAMILY..."
     read -r -a runtime_deps <<< "$(get_fingerprint_runtime_deps)"
-    if ! install_packages "${runtime_deps[@]}"; then
-        log_error "Runtime dependency installation failed for $DISTRO_FAMILY; refusing to attempt installing $pkg_file"
-        return 1
+    local deps_rc=0
+    install_packages "${runtime_deps[@]}" || deps_rc=$?
+    if [ "$deps_rc" -ne 0 ]; then
+        local dep_post_rc=0
+        query_prebuilt_package_state "$pkg_type" || dep_post_rc=$?
+        PREBUILT_POST_CLASS="$PREBUILT_QUERY_CLASS"
+        PREBUILT_POST_EVRA="$PREBUILT_QUERY_EVRA"
+        PREBUILT_POST_ARCH="$PREBUILT_QUERY_ARCH"
+        if [ "$dep_post_rc" -eq 1 ] && [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] && [ "$PREBUILT_QUERY_CLASS" = "absent-clean" ] && [ "$PREBUILT_QUERY_EVRA" = "$PREBUILT_SNAP_EVRA" ] && [ "$PREBUILT_QUERY_ARCH" = "$PREBUILT_SNAP_ARCH" ]; then
+            log_error "Runtime dependency installation failed for $DISTRO_FAMILY; libfprint-crfpmoc unchanged and absent-clean, refusing to attempt installing $pkg_file (rc=1)"
+            return 1
+        fi
+        if [ "$dep_post_rc" -eq 2 ]; then
+            log_error "Runtime dependency installation failed for $DISTRO_FAMILY and the post-dependency libfprint-crfpmoc state is unknown (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}); refusing candidate install and fallback (rc=3)"
+        elif [ "$PREBUILT_QUERY_CLASS" = "$PREBUILT_SNAP_CLASS" ] && [ "$PREBUILT_QUERY_EVRA" = "$PREBUILT_SNAP_EVRA" ] && [ "$PREBUILT_QUERY_ARCH" = "$PREBUILT_SNAP_ARCH" ]; then
+            log_error "Runtime dependency installation failed for $DISTRO_FAMILY; libfprint-crfpmoc state is not unchanged absent-clean but is unchanged from the snapshot (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, post-dependency ${PREBUILT_QUERY_CLASS} ${PREBUILT_QUERY_EVRA}); previous state preserved unchanged, refusing candidate install and fallback (rc=3)"
+        else
+            log_error "Runtime dependency installation failed for $DISTRO_FAMILY and libfprint-crfpmoc state changed during the dependency attempt (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, post-dependency ${PREBUILT_QUERY_CLASS} ${PREBUILT_QUERY_EVRA}); previous version is NOT intact, refusing candidate install and fallback (rc=3)"
+        fi
+        return 3
     fi
 
     # 4. Install native package
@@ -614,17 +1023,16 @@ try_install_prebuilt_package() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install prebuilt package ($pkg_type): $pkg_file"
     else
-        # Every branch below captures the manager rc explicitly and then
-        # requires the postcondition (see verify_prebuilt_package_installed)
-        # before claiming success: a zero manager rc is not proof (apt-get
-        # install -f can "succeed" by REMOVING a package dpkg -i rejected),
-        # and a non-zero manager rc does not prove absence either. Success
-        # is exactly "postcondition passed"; postcondition failure after an
-        # attempted mutation is rc 2 (partial mutation, never a clean
-        # fallback — see contract above).
+        # Capture every manager rc explicitly, run the verified
+        # postcondition, re-query the post state, then classify by
+        # snapshot/post/desired comparison (see the contract above
+        # verify_prebuilt_package_installed). Success (fall through to
+        # rc 0) requires manager_final_ok AND verify_ok AND the post state
+        # at the desired identity; a failed manager is never masked by a
+        # pre-existing matching package (R72-05).
+        local manager_final_ok=0 dpkg_rc=0 apt_rc=0 rpm_rc=0 arch_rc=0
         case "$pkg_type" in
             deb)
-                local dpkg_rc=0 apt_rc=0
                 sudo dpkg -i "$pkg_file" || dpkg_rc=$?
                 if [ "$dpkg_rc" -ne 0 ]; then
                     log_info "dpkg -i failed (rc=$dpkg_rc); attempting dependency repair with apt-get install -f (repair success alone is NOT install proof — the postcondition below decides)..."
@@ -633,15 +1041,16 @@ try_install_prebuilt_package() {
                         log_warn "apt-get install -f repair also failed (rc=$apt_rc)"
                     fi
                 fi
-                if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
-                else
-                    log_error "Failed to install deb package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
-                    return 2
+                # Explicit final-ok assignment: dpkg success alone counts;
+                # otherwise only a successful apt repair (which ran only
+                # because dpkg failed) counts.
+                if [ "$dpkg_rc" -eq 0 ]; then
+                    manager_final_ok=1
+                elif [ "$apt_rc" -eq 0 ]; then
+                    manager_final_ok=1
                 fi
                 ;;
             rpm)
-                local rpm_rc=0
                 if [ "$DISTRO_FAMILY" = "fedora" ]; then
                     sudo dnf install -y "$pkg_file" || rpm_rc=$?
                 else
@@ -650,27 +1059,116 @@ try_install_prebuilt_package() {
                 if [ "$rpm_rc" -ne 0 ]; then
                     log_warn "rpm manager install exited rc=$rpm_rc; checking the recorded package state before deciding"
                 fi
-                if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
-                else
-                    log_error "Failed to install rpm package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
-                    return 2
+                if [ "$rpm_rc" -eq 0 ]; then
+                    manager_final_ok=1
                 fi
                 ;;
             arch)
-                local arch_rc=0
                 sudo pacman -U --noconfirm --overwrite='*' "$pkg_file" || arch_rc=$?
                 if [ "$arch_rc" -ne 0 ]; then
                     log_warn "pacman -U exited rc=$arch_rc; checking the recorded package state before deciding"
                 fi
-                if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
-                else
-                    log_error "Failed to install arch package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
-                    return 2
+                if [ "$arch_rc" -eq 0 ]; then
+                    manager_final_ok=1
                 fi
                 ;;
+            *)
+                log_error "Failed to install package $pkg_file: unknown package type '$pkg_type' (rc=3)"
+                return 3
+                ;;
         esac
+
+        local verify_ok=0
+        if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
+            verify_ok=1
+        fi
+        local post_rc=0
+        query_prebuilt_package_state "$pkg_type" || post_rc=$?
+        local post_class="$PREBUILT_QUERY_CLASS" post_evra="$PREBUILT_QUERY_EVRA" post_arch="$PREBUILT_QUERY_ARCH"
+        PREBUILT_POST_CLASS="$post_class"
+        PREBUILT_POST_EVRA="$post_evra"
+        PREBUILT_POST_ARCH="$post_arch"
+        local expected_ok=0 expected_evra="" expected_arch=""
+        if candidate_expected_identity "$pkg_type" "$pkg_file"; then
+            expected_ok=1
+            expected_evra="$PREBUILT_EXPECTED_EVRA"
+            expected_arch="$PREBUILT_EXPECTED_ARCH"
+        fi
+        local post_is_snapshot=0 post_is_desired=0
+        if [ "$post_class" = "$PREBUILT_SNAP_CLASS" ] && [ "$post_evra" = "$PREBUILT_SNAP_EVRA" ] && [ "$post_arch" = "$PREBUILT_SNAP_ARCH" ]; then
+            post_is_snapshot=1
+        fi
+        if [ "$expected_ok" -eq 1 ] && [ "$post_class" = "present-healthy" ] && [ "$post_evra" = "$expected_evra" ]; then
+            case "$pkg_type" in
+                deb | rpm)
+                    if [ "$post_arch" = "$expected_arch" ]; then
+                        post_is_desired=1
+                    fi
+                    ;;
+                arch)
+                    post_is_desired=1
+                    ;;
+            esac
+        fi
+
+        if [ "$post_rc" -eq 2 ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: post-install libfprint-crfpmoc state query is unknown (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}); refusing to claim success (rc=3)"
+            return 3
+        elif [ "$manager_final_ok" -eq 1 ] && [ "$verify_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ]; then
+            manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+        elif [ "$verify_ok" -eq 1 ] && [ "$manager_final_ok" -ne 1 ] && [ "$post_is_snapshot" -eq 1 ] && [ "$post_is_desired" -eq 1 ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc already recorded at desired version $expected_evra but candidate install/repair failed; preserved unchanged and not claiming success (rc=3)"
+            return 3
+        elif [ "$verify_ok" -eq 1 ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: manager success was not confirmed (transaction failed or post state inconsistent) but libfprint-crfpmoc is recorded at desired version $expected_evra; not claiming success and refusing fallback on an unconfirmed transaction (rc=3)"
+            return 3
+        elif [ "$manager_final_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ] && [ "$verify_ok" -ne 1 ]; then
+            # Query-flap guard: the postcondition read failed transiently
+            # but the post-install query shows the desired healthy
+            # package. Reads are inconsistent — fail closed with rc 3 so
+            # the snapshot/rc2 branches (and cleanup) can never remove a
+            # genuinely installed desired package.
+            log_error "Failed to install $pkg_type package $pkg_file: inconsistent libfprint-crfpmoc package-state reads (postcondition failed but post-install query shows desired version $expected_evra); refusing to claim success or remove the package (rc=3)"
+            return 3
+        elif [ "$post_is_snapshot" -eq 1 ]; then
+            case "$PREBUILT_SNAP_CLASS" in
+                absent-clean)
+                    if [ "$manager_final_ok" -eq 1 ]; then
+                        log_warn "Failed to install $pkg_type package $pkg_file: manager completed but libfprint-crfpmoc is not recorded at the candidate version; state remains absent-clean (snapshot unchanged), returning rc=1 for safe fallback"
+                    else
+                        log_warn "Failed to install $pkg_type package $pkg_file: candidate rejected with no state change; libfprint-crfpmoc remains absent-clean (snapshot unchanged), returning rc=1 for safe fallback"
+                    fi
+                    return 1
+                    ;;
+                present-healthy)
+                    log_error "Failed to install $pkg_type package $pkg_file: previous libfprint-crfpmoc version $PREBUILT_SNAP_EVRA preserved intact (unchanged healthy snapshot); candidate not installed and no removal will be attempted (rc=3)"
+                    return 3
+                    ;;
+                present-dirty)
+                    log_error "Failed to install $pkg_type package $pkg_file: previous libfprint-crfpmoc state ($PREBUILT_SNAP_EVRA) preserved unchanged (dirty snapshot); candidate not installed and no removal will be attempted (rc=3)"
+                    return 3
+                    ;;
+                *)
+                    log_error "Failed to install $pkg_type package $pkg_file: package state unchanged from an unknown snapshot; refusing to claim success (rc=3)"
+                    return 3
+                    ;;
+            esac
+        else
+            case "$PREBUILT_SNAP_CLASS" in
+                absent-clean)
+                    log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version and a new partial state was introduced (post ${post_class} ${post_evra} differs from the absent-clean snapshot); partial mutation (rc=2)"
+                    return 2
+                    ;;
+                present-healthy | present-dirty)
+                    log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc state changed from snapshot (${PREBUILT_SNAP_CLASS} $PREBUILT_SNAP_EVRA) to ${post_class} ${post_evra}; manual recovery required, no automatic removal (rc=3)"
+                    return 3
+                    ;;
+                *)
+                    log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc state changed from an unknown snapshot (${post_class} ${post_evra}); manual recovery required (rc=3)"
+                    return 3
+                    ;;
+            esac
+        fi
 
         if [ -n "${tmp_download_dir:-}" ] && [ -d "$tmp_download_dir" ]; then
             rm -rf "$tmp_download_dir"
@@ -1003,15 +1501,24 @@ _install_fp_body() {
     # errexit-suppressed context, and its rc contract (see
     # verify_prebuilt_package_installed) decides what may happen next —
     # rc 0 only reaches the success log and PAM setup below; rc 1 is the
-    # clean, mutation-free case that may fall back to source; rc 2 means
-    # the package-manager state may be mutated and must never fall back
-    # blindly (#60).
+    # clean, unchanged-absent case that may fall back to source; rc 2 is a
+    # newly introduced partial mutation whose snapshot-gated cleanup runs
+    # before failing; rc 3 is a preserved/unknown state that must never be
+    # removed, fallen back from, or PAM-configured on top of (#60).
     local installed_ok=0
     local prebuilt_rc=0
     if [ "$INSTALL_MODE" = "prebuilt" ]; then
         try_install_prebuilt_package || prebuilt_rc=$?
         if [ "$prebuilt_rc" -eq 0 ]; then
             installed_ok=1
+        elif [ "$prebuilt_rc" -eq 2 ]; then
+            # NEW-5: prebuilt-only mode gets the same snapshot-aware
+            # cleanup and outcome guidance as auto mode (no fallback/PAM).
+            report_failed_prebuilt_cleanup
+            return 1
+        elif [ "$prebuilt_rc" -eq 3 ]; then
+            log_prebuilt_rc3_guidance
+            return 1
         else
             log_error "Prebuilt package installation requested, but no matching package could be installed (rc=$prebuilt_rc)."
             return 1
@@ -1026,25 +1533,26 @@ _install_fp_body() {
             log_success "Prebuilt package installed successfully! (Plan C)"
             installed_ok=1
         elif [ "$prebuilt_rc" -eq 2 ]; then
-            # Partial mutation: attempt verified cleanup, then fail with
-            # instructions instead of silently starting a source build on
-            # top of dirty package-manager state. The user can re-run with
-            # --source explicitly once the state is known-clean.
-            if cleanup_failed_prebuilt_package; then
-                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package has been removed and its absence verified. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
-            else
-                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup could not verify a clean package state. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
-            fi
+            # New partial mutation: attempt snapshot-gated cleanup, then
+            # fail with outcome-specific instructions instead of silently
+            # starting a source build on top of dirty package-manager
+            # state. Cleanup only ever removes a package this candidate
+            # introduced (snapshot absent-clean); a pre-existing package
+            # is preserved by construction (it returns rc 3, not rc 2).
+            report_failed_prebuilt_cleanup
+            return 1
+        elif [ "$prebuilt_rc" -eq 3 ]; then
+            log_prebuilt_rc3_guidance
             return 1
         elif [ "$prebuilt_rc" -eq 1 ]; then
             log_info "No prebuilt package available or download failed; falling back to source compilation (Plan A)..."
             install_fp_from_source
             installed_ok=1
         else
-            # Fail closed: rc outside the documented 0/1/2 contract means
+            # Fail closed: rc outside the documented 0/1/2/3 contract means
             # the package-manager state is unknown — never fall back to a
             # source build on top of it, and never configure PAM.
-            log_error "Prebuilt package installation returned unexpected rc=$prebuilt_rc (expected 0, 1 or 2); refusing to fall back to a source build or configure PAM on unknown package state"
+            log_error "Prebuilt package installation returned unexpected rc=$prebuilt_rc (expected 0, 1, 2 or 3); refusing to fall back to a source build or configure PAM on unknown package state"
             return 1
         fi
     fi

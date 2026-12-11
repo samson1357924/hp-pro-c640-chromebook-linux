@@ -105,6 +105,26 @@ prepare_fp_sandbox_script() {
 write_stubs() {
     # $1 = sandbox. Stubs log to $STUB_CALL_LOG and are env-driven so each
     # case picks its failure mode without rewriting the stub dir.
+    # Phase 1 (#60) extensions, all backward-compatible with existing seeds:
+    #   dpkg-query: one-call Status/Version/Architecture TSV form, hold
+    #     status, forced rc/stderr (STUB_DPKG_QUERY_RC/_ERR), and post-manager
+    #     query-error marker (see below); missing status file now exits 1
+    #     with the real "no packages found matching" stderr.
+    #   rpm -q --queryformat: emits name/epoch/version/release/arch TSV from
+    #     rpm.q; a legacy plain "name-ver-rel.arch" seed is parsed into
+    #     fields, a TSV seed is passed through. Absent exits 1 with the
+    #     "is not installed" stderr. Forced via STUB_RPM_Q_RC/_ERR.
+    #   pacman -Q: absent exits 1 with "was not found" stderr; forced via
+    #     STUB_PACMAN_Q_RC/_ERR. Remove effects via *_REMOVE_EFFECT.
+    #   apt-get: update rc (STUB_APT_UPDATE_RC), regular install rc
+    #     (STUB_APT_INSTALL_RC), remove effects removed|unchanged|half|
+    #     config-files (STUB_APT_REMOVE_EFFECT).
+    #   Query-error-after-manager/remove: manager stubs touch
+    #     $STUB_SANDBOX/query-error.marker when STUB_QUERY_ERROR_AFTER_MANAGER
+    #     / _AFTER_REMOVE is 1; query stubs then fail with a non-absent
+    #     error (STUB_DPKG_QUERY_RC_POST/_ERR_POST, STUB_RPM_Q_RC_POST/_ERR_POST,
+    #     STUB_PACMAN_Q_RC_POST/_ERR_POST), simulating a database error
+    #     that appears only after the install/remove attempt.
     local sandbox="$1" stub="$1/stub"
     mkdir -p "$stub"
 
@@ -173,16 +193,22 @@ printf 'dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "${1:-}" in
     -i)
         case "${STUB_DPKG_EFFECT:-installed}" in
-            installed | half)
-                if [ "${STUB_DPKG_EFFECT:-installed}" = "half" ]; then
-                    printf 'install ok half-configured' > "${STUB_PKG_STATUS_FILE:?}"
-                else
-                    printf 'install ok installed' > "${STUB_PKG_STATUS_FILE:?}"
-                fi
+            installed | half | hold)
+                case "${STUB_DPKG_EFFECT:-installed}" in
+                    half) printf 'install ok half-configured' > "${STUB_PKG_STATUS_FILE:?}" ;;
+                    hold) printf 'hold ok installed' > "${STUB_PKG_STATUS_FILE:?}" ;;
+                    *) printf 'install ok installed' > "${STUB_PKG_STATUS_FILE:?}" ;;
+                esac
                 printf '%s' "${STUB_PKG_VERSION:-1.94.10-2}" > "${STUB_PKG_VERSION_FILE:?}"
+                if [ -n "${STUB_PKG_ARCH_FILE:-}" ]; then
+                    printf '%s' "${STUB_PKG_ARCH:-amd64}" > "$STUB_PKG_ARCH_FILE"
+                fi
                 ;;
             unchanged) : ;;
         esac
+        if [ "${STUB_QUERY_ERROR_AFTER_MANAGER:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_DPKG_RC:-0}"
         ;;
     *)
@@ -194,10 +220,41 @@ EOF
     cat > "$stub/dpkg-query" << 'EOF'
 #!/usr/bin/env bash
 printf 'dpkg-query %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
-[ -f "${STUB_PKG_STATUS_FILE:?}" ] || exit 1
+if [ -n "${STUB_DPKG_QUERY_RC:-}" ]; then
+    if [ -n "${STUB_DPKG_QUERY_ERR:-}" ]; then
+        printf '%s\n' "$STUB_DPKG_QUERY_ERR" >&2
+    fi
+    exit "$STUB_DPKG_QUERY_RC"
+fi
+if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
+    printf '%s\n' "${STUB_DPKG_QUERY_ERR_POST:-dpkg-query: error: unable to open the dpkg database (stub)}" >&2
+    exit "${STUB_DPKG_QUERY_RC_POST:-2}"
+fi
+if [ ! -f "${STUB_PKG_STATUS_FILE:?}" ]; then
+    printf 'dpkg-query: no packages found matching libfprint-crfpmoc\n' >&2
+    exit 1
+fi
 case "$*" in
+    *'${Status}'*'${Version}'*'${Architecture}'*)
+        _ver=""
+        if [ -f "${STUB_PKG_VERSION_FILE:?}" ]; then
+            _ver="$(cat "$STUB_PKG_VERSION_FILE")"
+        fi
+        _arch="amd64"
+        if [ -n "${STUB_PKG_ARCH_FILE:-}" ] && [ -f "$STUB_PKG_ARCH_FILE" ]; then
+            _arch="$(cat "$STUB_PKG_ARCH_FILE")"
+        fi
+        printf '%s\t%s\t%s\n' "$(cat "$STUB_PKG_STATUS_FILE")" "$_ver" "$_arch"
+        ;;
     *Status*) cat "$STUB_PKG_STATUS_FILE" ;;
     *Version*) cat "${STUB_PKG_VERSION_FILE:?}" ;;
+    *Architecture*)
+        if [ -n "${STUB_PKG_ARCH_FILE:-}" ] && [ -f "$STUB_PKG_ARCH_FILE" ]; then
+            cat "$STUB_PKG_ARCH_FILE"
+        else
+            printf 'amd64'
+        fi
+        ;;
     *) printf 'libfprint-crfpmoc\t%s\n' "$(cat "${STUB_PKG_VERSION_FILE:?}")" ;;
 esac
 exit 0
@@ -209,20 +266,54 @@ printf 'apt-get %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
     *"install -f"*)
         case "${STUB_APT_EFFECT:-unchanged}" in
-            removed) rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_VERSION_FILE:?}" ;;
+            removed)
+                rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_VERSION_FILE:?}"
+                if [ -n "${STUB_PKG_ARCH_FILE:-}" ]; then rm -f "$STUB_PKG_ARCH_FILE"; fi
+                ;;
             installed)
                 printf 'install ok installed' > "${STUB_PKG_STATUS_FILE:?}"
                 printf '%s' "${STUB_PKG_VERSION:-1.94.10-2}" > "${STUB_PKG_VERSION_FILE:?}"
+                if [ -n "${STUB_PKG_ARCH_FILE:-}" ]; then
+                    printf '%s' "${STUB_PKG_ARCH:-amd64}" > "$STUB_PKG_ARCH_FILE"
+                fi
                 ;;
             unchanged) : ;;
         esac
+        if [ "${STUB_QUERY_ERROR_AFTER_MANAGER:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_APT_RC:-0}"
         ;;
+    *update*)
+        exit "${STUB_APT_UPDATE_RC:-0}"
+        ;;
     *remove*)
-        if [ "${STUB_APT_REMOVE_EFFECT:-removed}" = "removed" ]; then
-            rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_VERSION_FILE:?}"
+        case "${STUB_APT_REMOVE_EFFECT:-removed}" in
+            removed)
+                rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_VERSION_FILE:?}"
+                if [ -n "${STUB_PKG_ARCH_FILE:-}" ]; then rm -f "$STUB_PKG_ARCH_FILE"; fi
+                ;;
+            half)
+                printf 'install ok half-configured' > "${STUB_PKG_STATUS_FILE:?}"
+                if [ ! -f "${STUB_PKG_VERSION_FILE:?}" ]; then
+                    printf '%s' "${STUB_PKG_VERSION:-1.94.10-2}" > "$STUB_PKG_VERSION_FILE"
+                fi
+                ;;
+            config-files)
+                printf 'deinstall ok config-files' > "${STUB_PKG_STATUS_FILE:?}"
+                if [ ! -f "${STUB_PKG_VERSION_FILE:?}" ]; then
+                    printf '%s' "${STUB_PKG_VERSION:-1.94.10-2}" > "$STUB_PKG_VERSION_FILE"
+                fi
+                ;;
+            unchanged) : ;;
+        esac
+        if [ "${STUB_QUERY_ERROR_AFTER_REMOVE:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
         fi
         exit "${STUB_APT_REMOVE_RC:-0}"
+        ;;
+    *install*)
+        exit "${STUB_APT_INSTALL_RC:-0}"
         ;;
     *)
         exit 0
@@ -238,10 +329,18 @@ case "$*" in
         if [ "${STUB_DNF_EFFECT:-installed}" = "installed" ]; then
             printf '%s' "${STUB_RPM_Q:-libfprint-crfpmoc-1.94.10-2.fc42.x86_64}" > "${STUB_RPM_Q_FILE:?}"
         fi
+        if [ "${STUB_QUERY_ERROR_AFTER_MANAGER:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_DNF_RC:-0}"
         ;;
     *remove*)
-        rm -f "${STUB_RPM_Q_FILE:?}"
+        if [ "${STUB_DNF_REMOVE_EFFECT:-removed}" = "removed" ]; then
+            rm -f "${STUB_RPM_Q_FILE:?}"
+        fi
+        if [ "${STUB_QUERY_ERROR_AFTER_REMOVE:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_DNF_REMOVE_RC:-0}"
         ;;
     *)
@@ -258,10 +357,18 @@ case "$*" in
         if [ "${STUB_DNF_EFFECT:-installed}" = "installed" ]; then
             printf '%s' "${STUB_RPM_Q:-libfprint-crfpmoc-1.94.10-2.x86_64}" > "${STUB_RPM_Q_FILE:?}"
         fi
+        if [ "${STUB_QUERY_ERROR_AFTER_MANAGER:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_DNF_RC:-0}"
         ;;
     *remove*)
-        rm -f "${STUB_RPM_Q_FILE:?}"
+        if [ "${STUB_DNF_REMOVE_EFFECT:-removed}" = "removed" ]; then
+            rm -f "${STUB_RPM_Q_FILE:?}"
+        fi
+        if [ "${STUB_QUERY_ERROR_AFTER_REMOVE:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_DNF_REMOVE_RC:-0}"
         ;;
     *)
@@ -275,10 +382,42 @@ EOF
 printf 'rpm %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "${1:-}" in
     -q)
+        if [ -n "${STUB_RPM_Q_RC:-}" ]; then
+            if [ -n "${STUB_RPM_Q_ERR:-}" ]; then
+                printf '%s\n' "$STUB_RPM_Q_ERR" >&2
+            fi
+            exit "$STUB_RPM_Q_RC"
+        fi
+        if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
+            printf '%s\n' "${STUB_RPM_Q_ERR_POST:-error: rpmdb open failed (stub)}" >&2
+            exit "${STUB_RPM_Q_RC_POST:-1}"
+        fi
         if [ -f "${STUB_RPM_Q_FILE:?}" ]; then
-            cat "$STUB_RPM_Q_FILE"
+            case "$*" in
+                *--queryformat*)
+                    _content="$(cat "$STUB_RPM_Q_FILE")"
+                    case "$_content" in
+                        *$'\t'*)
+                            printf '%s\n' "$_content"
+                            ;;
+                        *)
+                            _rest="${_content#libfprint-crfpmoc-}"
+                            _arch="${_rest##*.}"
+                            _verrel="${_rest%.*}"
+                            _ver="${_verrel%%-*}"
+                            _rel="${_verrel#*-}"
+                            if [ "$_rel" = "$_verrel" ]; then _rel=""; fi
+                            printf 'libfprint-crfpmoc\t(none)\t%s\t%s\t%s\n' "$_ver" "$_rel" "$_arch"
+                            ;;
+                    esac
+                    ;;
+                *)
+                    cat "$STUB_RPM_Q_FILE"
+                    ;;
+            esac
             exit 0
         fi
+        printf 'package libfprint-crfpmoc is not installed\n' >&2
         exit 1
         ;;
     *)
@@ -295,19 +434,41 @@ case "$*" in
         if [ "${STUB_PACMAN_EFFECT:-installed}" = "installed" ]; then
             printf 'libfprint-crfpmoc %s' "${STUB_PACMAN_VERSION:-1.94.10-2}" > "${STUB_PACMAN_Q_FILE:?}"
         fi
+        if [ "${STUB_QUERY_ERROR_AFTER_MANAGER:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_PACMAN_RC:-0}"
         ;;
     *-R*)
-        rm -f "${STUB_PACMAN_Q_FILE:?}"
+        if [ "${STUB_PACMAN_REMOVE_EFFECT:-removed}" = "removed" ]; then
+            rm -f "${STUB_PACMAN_Q_FILE:?}"
+        fi
+        if [ "${STUB_QUERY_ERROR_AFTER_REMOVE:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            : > "$STUB_SANDBOX/query-error.marker"
+        fi
         exit "${STUB_PACMAN_REMOVE_RC:-0}"
         ;;
     *-Q*)
+        if [ -n "${STUB_PACMAN_Q_RC:-}" ]; then
+            if [ -n "${STUB_PACMAN_Q_ERR:-}" ]; then
+                printf '%s\n' "$STUB_PACMAN_Q_ERR" >&2
+            fi
+            exit "$STUB_PACMAN_Q_RC"
+        fi
+        if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
+            printf '%s\n' "${STUB_PACMAN_Q_ERR_POST:-error: could not open local database (stub)}" >&2
+            exit "${STUB_PACMAN_Q_RC_POST:-1}"
+        fi
         if [ -f "${STUB_PACMAN_Q_FILE:?}" ]; then
             cat "$STUB_PACMAN_Q_FILE"
             printf '\n'
             exit 0
         fi
+        printf "error: package 'libfprint-crfpmoc' was not found\n" >&2
         exit 1
+        ;;
+    *-S*)
+        exit "${STUB_PACMAN_INSTALL_RC:-0}"
         ;;
     *)
         exit 1
@@ -334,8 +495,11 @@ setup_case_sandbox() {
 }
 
 write_runner_header() {
-    # $1 = sandbox; writes run.sh up to (and including) function overrides.
-    local sandbox="$1"
+    # $1 = sandbox; $2 = override (default) | real. Writes run.sh up to (and
+    # including) function overrides. "real" omits the install_packages
+    # override so the snippet exercises the real lib/distro.sh helper
+    # against the apt-get stub (R72-06 coverage).
+    local sandbox="$1" mode="${2:-override}"
     cat > "$sandbox/run.sh" << 'EOF'
 #!/usr/bin/env bash
 REPO_ROOT="$1"
@@ -350,6 +514,7 @@ export STUB_SANDBOX="$SANDBOX"
 export STUB_NINJA_INSTALL_MARKER="$SANDBOX/ninja-install.called"
 export STUB_PKG_STATUS_FILE="$SANDBOX/pkg.status"
 export STUB_PKG_VERSION_FILE="$SANDBOX/pkg.version"
+export STUB_PKG_ARCH_FILE="$SANDBOX/pkg.arch"
 export STUB_RPM_Q_FILE="$SANDBOX/rpm.q"
 export STUB_PACMAN_Q_FILE="$SANDBOX/pacman.q"
 cd "$SANDBOX"
@@ -357,10 +522,16 @@ source "$SANDBOX/install-fp-sandbox.sh"
 # --clean-local-libfprint is CLI-only: opt-in snippets below assign the
 # variable exactly as the installer's CLI parser does, never via inherited
 # env (the installer resets it to 0 unconditionally at startup).
+EOF
+    if [ "$mode" != "real" ]; then
+        cat >> "$sandbox/run.sh" << 'EOF'
 install_packages() {
     printf 'install_packages %s\n' "$*" >> "$STUB_CALL_LOG"
     return "${STUB_INSTALL_PACKAGES_RC:-0}"
 }
+EOF
+    fi
+    cat >> "$sandbox/run.sh" << 'EOF'
 get_real_user() { echo testuser; }
 EOF
 }
@@ -500,6 +671,24 @@ setup_prebuilt_fixture() {
         rpm) printf 'fake rpm\n' > "$sandbox/fingerprint/packages/libfprint-crfpmoc-1.94.10-2.fc42.x86_64.rpm" ;;
         arch) printf 'fake arch\n' > "$sandbox/fingerprint/packages/libfprint-crfpmoc-1.94.10-2-x86_64.pkg.tar.zst" ;;
     esac
+}
+
+seed_deb_pkg() {
+    # $1 = sandbox, $2 = dpkg Status, $3 = Version, $4 = Architecture (amd64)
+    printf '%s' "$2" > "$1/pkg.status"
+    printf '%s' "$3" > "$1/pkg.version"
+    printf '%s' "${4:-amd64}" > "$1/pkg.arch"
+}
+
+seed_rpm_pkg() {
+    # $1 = sandbox, $2 = rpm.q content: legacy plain
+    # "name-version-release.arch" string or a TSV EVRA seed line.
+    printf '%s' "$2" > "$1/rpm.q"
+}
+
+seed_arch_pkg() {
+    # $1 = sandbox, $2 = pacman version (e.g. 1.94.10-1)
+    printf 'libfprint-crfpmoc %s' "$2" > "$1/pacman.q"
 }
 
 # ---------------------------------------------------------------------------
@@ -764,9 +953,12 @@ run_try_prebuilt() {
 }
 
 test_prebuilt_dep_failure() {
+    # Phase 1 (NEW-1): preseed an absent-clean config-files row; a runtime
+    # dependency failure with the state unchanged absent-clean keeps rc 1.
     setup_case_sandbox "pkg-dep-fail"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -778,16 +970,21 @@ EOF
     run_try_prebuilt "$s"
 
     assert_eq "0" "$(cat "$s/run.rc")" "#60 dep failure: snippet rc 0 (rc captured)"
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 dep failure: try rc 1 (not available, pre-mutation)"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 dep failure: try rc 1 (unchanged absent-clean after dep failure)"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "#60 dep failure: dpkg stub never invoked"
     assert_not_contains "apt-get install -f" "$(calls_log "$s")" "#60 dep failure: no repair attempted"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "#60 dep failure: snapshot and post-dep requery ran"
+    assert_contains "install_packages" "$(calls_log "$s")" "#60 dep failure: runtime dependency install attempted"
+    assert_eq "deinstall ok config-files" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "#60 dep failure: seed status intact"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "#60 dep failure: seed version intact"
 }
 
-test_auto_rc2_apt_repair_removes_package() {
-    # (a) dpkg -i fails, apt-get install -f "succeeds" by removing the
-    # package -> rc 2, cleanup attempted, NO source fallback, NO PAM, no
-    # success log.
-    setup_case_sandbox "pkg-auto-rc2"
+test_auto_apt_repair_removes_falls_back() {
+    # Phase 1 contract change: dpkg -i fails, apt-get install -f
+    # "succeeds" by removing the package -> the post state is verified
+    # absent-clean and unchanged from the snapshot, so try returns rc 1
+    # and auto mode MAY fall back to source (no cleanup removal needed).
+    setup_case_sandbox "pkg-auto-repair-removes"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
     write_runner_header "$s"
@@ -809,12 +1006,13 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_snippet "$s"
 
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 auto rc2: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "#60 auto rc2: cleanup apt-get remove attempted"
-    assert_not_contains "source" "$(cat "$s/body.log")" "#60 auto rc2: source build NEVER invoked"
-    assert_not_contains "pam" "$(cat "$s/body.log")" "#60 auto rc2: PAM configuration NEVER invoked"
-    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "#60 auto rc2: no prebuilt success log"
-    assert_not_contains "Fingerprint setup completed successfully" "$(run_log "$s")" "#60 auto rc2: no final success banner"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair removes: body rc 0 via source fallback"
+    assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair removes: apt repair attempted"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (verified unchanged absent-clean)"
+    assert_contains "source" "$(cat "$s/body.log")" "#60 apt repair removes: source fallback invoked"
+    assert_contains "pam" "$(cat "$s/body.log")" "#60 apt repair removes: PAM configuration invoked after fallback"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "#60 apt repair removes: no prebuilt success log"
+    assert_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "#60 apt repair removes: final success banner via source (stderr, not log.txt)"
 }
 
 test_auto_apt_repair_success_installs() {
@@ -851,20 +1049,25 @@ EOF
     assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair success: apt repair attempted"
 }
 
-test_auto_rc2_cleanup_failure_still_no_fallback() {
-    # Version mismatch -> rc 2; cleanup removal leaves the package recorded
-    # installed, so cleanup cannot verify a clean state. Auto mode must
-    # still fail with instructions: no source fallback, no PAM, no success.
-    setup_case_sandbox "pkg-auto-rc2-cleanup-fail"
+test_auto_preserved_healthy_old_deb() {
+    # R72-01 core (deb): a healthy 1.94.10-1 is PRESEEDED directly (not
+    # installed by the manager in this run). The -2 candidate and its
+    # repair both fail without changing state, so try returns rc 3
+    # (preserved): NO removal of the healthy old package, no source
+    # fallback, no PAM, no absence-verified claim. This remodels the old
+    # test_auto_rc2_cleanup_failure case, which seeded -1 via a manager
+    # install in the same run and therefore encoded the R72-01 bug.
+    setup_case_sandbox "pkg-auto-preserved-deb"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
-export STUB_DPKG_RC=0
-export STUB_DPKG_EFFECT=installed
-export STUB_PKG_VERSION=1.94.10-1
-export STUB_APT_REMOVE_EFFECT=unchanged
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=1
 check_dmi_board() { return 0; }
 check_cros_fp_device() { return 0; }
 configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
@@ -877,15 +1080,20 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_snippet "$s"
 
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 auto rc2 cleanup-fail: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "#60 auto rc2 cleanup-fail: cleanup attempted"
-    assert_contains "cleanup could not verify a clean package state" "$(run_log "$s")" "#60 auto rc2 cleanup-fail: instructions logged"
-    assert_not_contains "source" "$(cat "$s/body.log")" "#60 auto rc2 cleanup-fail: source build NEVER invoked"
-    assert_not_contains "pam" "$(cat "$s/body.log")" "#60 auto rc2 cleanup-fail: PAM configuration NEVER invoked"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: body rc 1 (fail, no fallback)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-01 preserved deb: NO removal of the healthy old package"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: seed status intact"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved deb: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R72-01 preserved deb: PAM configuration NEVER invoked"
+    assert_contains "preserved" "$(run_log "$s")" "R72-01 preserved deb: preserved guidance logged"
+    assert_contains "1.94.10-1" "$(run_log "$s")" "R72-01 preserved deb: old EVR logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R72-01 preserved deb: no verified-absence claim"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-01 preserved deb: no prebuilt success log"
 }
 
 test_auto_unexpected_prebuilt_rc_fails_closed() {
-    # A#7a: an rc outside the documented 0/1/2 contract must fail closed
+    # A#7a: an rc outside the documented 0/1/2/3 contract must fail closed
     # in auto mode — no source fallback, no PAM.
     setup_case_sandbox "pkg-auto-unexpected-rc"
     local s="$CASE_SANDBOX"
@@ -989,7 +1197,9 @@ EOF
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 happy rpm: rpm -q postcondition ran"
 }
 
-test_prebuilt_rpm_not_installed_rc2() {
+test_prebuilt_rpm_not_installed_rc1_unchanged_absent() {
+    # Phase 1 matrix: manager ok but nothing recorded, snapshot and post
+    # both absent-clean and unchanged => rc 1 (safe fallback), not rc 2.
     setup_case_sandbox "pkg-rpm-missing"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
@@ -1004,7 +1214,7 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
 
-    assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 rpm manager ok but not recorded: rc 2"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 rpm manager ok but not recorded unchanged absent: rc 1"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 rpm not installed: rpm -q postcondition ran"
 }
 
@@ -1037,7 +1247,501 @@ try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
-    assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 arch manager ok but not recorded: rc 2"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 arch manager ok but not recorded unchanged absent: rc 1"
+}
+
+test_auto_preserved_healthy_old_rpm() {
+    # R72-01 (rpm/fedora): preseeded healthy 1.94.10-1.fc42, -2 candidate
+    # manager fails unchanged => rc 3 preserved, no dnf remove.
+    setup_case_sandbox "pkg-auto-preserved-rpm"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=none
+export STUB_DNF_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved rpm: body rc 1 (fail, no fallback)"
+    assert_not_contains "dnf remove" "$(calls_log "$s")" "R72-01 preserved rpm: NO removal of the healthy old package"
+    assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R72-01 preserved rpm: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved rpm: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R72-01 preserved rpm: PAM configuration NEVER invoked"
+    assert_contains "preserved" "$(run_log "$s")" "R72-01 preserved rpm: preserved guidance logged"
+    assert_contains "1.94.10-1" "$(run_log "$s")" "R72-01 preserved rpm: old EVR logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R72-01 preserved rpm: no verified-absence claim"
+}
+
+test_auto_preserved_healthy_old_arch() {
+    # R72-01 (arch/pacman): preseeded healthy 1.94.10-1, -2 candidate
+    # manager fails unchanged => rc 3 preserved, no pacman -R.
+    setup_case_sandbox "pkg-auto-preserved-arch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    seed_arch_pkg "$s" "1.94.10-1"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=none
+export STUB_PACMAN_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved arch: body rc 1 (fail, no fallback)"
+    assert_not_contains "pacman -R" "$(calls_log "$s")" "R72-01 preserved arch: NO removal of the healthy old package"
+    assert_eq "libfprint-crfpmoc 1.94.10-1" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "R72-01 preserved arch: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved arch: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R72-01 preserved arch: PAM configuration NEVER invoked"
+    assert_contains "preserved" "$(run_log "$s")" "R72-01 preserved arch: preserved guidance logged"
+    assert_contains "1.94.10-1" "$(run_log "$s")" "R72-01 preserved arch: old EVR logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R72-01 preserved arch: no verified-absence claim"
+}
+
+test_auto_absent_half_cleanup_removes_verified() {
+    # Absent before, half-configured after the candidate => rc 2, cleanup
+    # removes the newly introduced partial package and the final query
+    # proves absent-clean => verified-absence guidance, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-absent-half-cleanup-ok"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_REMOVE_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup ok: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup ok: removal attempted"
+    assert_absent "$s/pkg.status" "absent+half cleanup ok: package files removed"
+    assert_contains "absence verified" "$(run_log "$s")" "absent+half cleanup ok: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup ok: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "absent+half cleanup ok: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "absent+half cleanup ok: no prebuilt success log"
+}
+
+test_auto_absent_half_cleanup_remove_fails() {
+    # R72-04: absent before, half-configured after, removal fails and
+    # leaves half-configured => cleanup rc 1, manual guidance, and NO
+    # verified-absence claim (a failed remove is never downgraded).
+    setup_case_sandbox "pkg-auto-absent-half-cleanup-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=half
+export STUB_APT_REMOVE_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup fails: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup fails: removal attempted"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "absent+half cleanup fails: half-configured state remains"
+    assert_not_contains "absence verified" "$(run_log "$s")" "absent+half cleanup fails: no verified-absence claim"
+    assert_contains "still present" "$(run_log "$s")" "absent+half cleanup fails: still-present guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup fails: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "absent+half cleanup fails: PAM configuration NEVER invoked"
+}
+
+test_auto_absent_half_cleanup_query_error() {
+    # R72-04 query-error variant: removal fails and the final state query
+    # errors (marker created by the remove stub) => cleanup rc 3, manual
+    # guidance, no verified-absence claim.
+    setup_case_sandbox "pkg-auto-absent-half-cleanup-qerr"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=half
+export STUB_APT_REMOVE_RC=1
+export STUB_QUERY_ERROR_AFTER_REMOVE=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup qerr: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup qerr: removal attempted"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "absent+half cleanup qerr: half-configured state remains"
+    assert_not_contains "absence verified" "$(run_log "$s")" "absent+half cleanup qerr: no verified-absence claim"
+    assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "absent+half cleanup qerr: unknown-outcome guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup qerr: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "absent+half cleanup qerr: PAM configuration NEVER invoked"
+}
+
+test_auto_same_version_manager_fail_rc3() {
+    # R72-05.1: preseeded healthy -2 (the desired version), candidate and
+    # repair both fail unchanged => rc 3, NOT a masked success: no PAM,
+    # no success banner, no removal.
+    setup_case_sandbox "pkg-auto-same-version-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "same-version manager fail: body rc 1 (rc3, not masked success)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "same-version manager fail: NO removal attempted"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "same-version manager fail: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "same-version manager fail: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "same-version manager fail: PAM configuration NEVER invoked"
+    assert_contains "not claiming success" "$(run_log "$s")" "same-version manager fail: not-claiming-success logged"
+    assert_contains "1.94.10-2" "$(run_log "$s")" "same-version manager fail: desired EVR logged"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "same-version manager fail: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "same-version manager fail: no final success banner (stderr, not log.txt)"
+}
+
+test_prebuilt_hold_accepted() {
+    # R72-05.3: a held (hold ok installed) package preseeded at the
+    # candidate version with a successful manager rc is a valid install
+    # (rc 0); the hold status itself must remain intact.
+    setup_case_sandbox "pkg-hold-ok"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "hold ok installed" "1.94.10-2" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=unchanged
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "hold ok installed + dpkg rc0: rc 0"
+    assert_eq "hold ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "hold ok installed: seed status still hold"
+    assert_contains "Status" "$(calls_log "$s")" "hold ok installed: dpkg-query Status postcondition ran"
+}
+
+test_auto_dep_failure_preserved_rc3() {
+    # NEW-1: runtime dependency failure with a preseeded healthy package
+    # => post-dep requery unchanged present => rc 3, no candidate attempt,
+    # no fallback/PAM, no removal.
+    setup_case_sandbox "pkg-auto-dep-fail-preserved"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_INSTALL_PACKAGES_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dep fail preserved: body rc 1 (rc3, no fallback)"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "dep fail preserved: candidate install NEVER attempted"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dep fail preserved: NO removal attempted"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dep fail preserved: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dep fail preserved: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dep fail preserved: PAM configuration NEVER invoked"
+    assert_contains "preserved unchanged" "$(run_log "$s")" "dep fail preserved: preserved-unchanged guidance logged (post==snapshot)"
+    assert_not_contains "absence verified" "$(run_log "$s")" "dep fail preserved: no verified-absence claim"
+}
+
+test_prebuilt_real_distro_apt_update_failure() {
+    # R72-06: real lib/distro.sh helper (runner WITHOUT the install_packages
+    # override): apt-get update rc 1 must stop the helper before install,
+    # so the prebuilt attempt is rc 1 (unchanged absent-clean) and dpkg -i
+    # is never called.
+    setup_case_sandbox "pkg-real-distro-update-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s" real
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_APT_UPDATE_RC=1
+export STUB_APT_INSTALL_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "real distro apt update fail: snippet rc 0 (rc captured)"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "real distro apt update fail: try rc 1 (unchanged absent-clean)"
+    assert_contains "apt-get update" "$(calls_log "$s")" "real distro apt update fail: apt-get update attempted"
+    assert_not_contains "apt-get install -y --no-install-recommends" "$(calls_log "$s")" "real distro apt update fail: install skipped after update failure"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "real distro apt update fail: dpkg -i NEVER invoked"
+}
+
+test_prebuilt_only_rc2_cleanup_guidance() {
+    # NEW-5: prebuilt-only mode runs the same snapshot-aware cleanup and
+    # guidance on rc 2 (no fallback exists in this mode), returning 1.
+    setup_case_sandbox "pkg-prebuilt-only-rc2"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_REMOVE_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=prebuilt
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "prebuilt-only rc2: body rc 1"
+    assert_contains "apt-get remove" "$(calls_log "$s")" "prebuilt-only rc2: cleanup removal attempted"
+    assert_absent "$s/pkg.status" "prebuilt-only rc2: package files removed by cleanup"
+    assert_contains "absence verified" "$(run_log "$s")" "prebuilt-only rc2: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "prebuilt-only rc2: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "prebuilt-only rc2: PAM configuration NEVER invoked"
+}
+
+test_cleanup_direct_preserved_and_absent_skip() {
+    # Direct cleanup rc contract: snapshot present-healthy unchanged =>
+    # rc 2 with no removal; snapshot absent-clean and already absent-clean
+    # => rc 2 with no spurious removal.
+    setup_case_sandbox "pkg-cleanup-direct-preserved"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+snapshot_prebuilt_package_state deb || true
+crc=0
+cleanup_failed_prebuilt_package || crc=$?
+printf '%s\n' "$crc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup direct preserved: rc 2 (no-remove)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "cleanup direct preserved: NO removal attempted"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "cleanup direct preserved: seed version intact"
+
+    setup_case_sandbox "pkg-cleanup-direct-absent-skip"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+snapshot_prebuilt_package_state deb || true
+crc=0
+cleanup_failed_prebuilt_package || crc=$?
+printf '%s\n' "$crc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup direct absent-skip: rc 2 (no-remove)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "cleanup direct absent-skip: NO removal attempted"
+}
+
+test_prebuilt_snapshot_unknown_rc3() {
+    # Unknown snapshot (forced dpkg-query error, no absent message) =>
+    # rc 3 before ANY manager mutation, including runtime deps.
+    setup_case_sandbox "pkg-snapshot-unknown"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_QUERY_RC=2
+export STUB_DPKG_QUERY_ERR="dpkg-query: error: unable to open the dpkg database (stub)"
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "snapshot unknown: try rc 3 (fail closed pre-mutation)"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "snapshot unknown: runtime deps NEVER attempted"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "snapshot unknown: dpkg stub never invoked"
+}
+
+test_prebuilt_rpm_tsv_seed_happy() {
+    # Stub fidelity: a TSV EVRA rpm.q seed passes through --queryformat
+    # unchanged and verifies exactly (manager ok, unchanged desired).
+    setup_case_sandbox "pkg-rpm-tsv-seed"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64'
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=none
+export STUB_DNF_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "rpm TSV seed: rc 0"
+    assert_contains "rpm -q" "$(calls_log "$s")" "rpm TSV seed: rpm -q --queryformat postcondition ran"
+}
+
+test_auto_rc3_changed_state_not_preserved() {
+    # Required P2 regression: preseeded healthy -1, dpkg -i fails and the
+    # apt-get install -f repair REMOVES the package (apt_rc 0). Try
+    # returns rc 3 with a changed post state, so dispatch must NOT claim
+    # the previous version was "preserved unchanged" — it must say the
+    # state changed and the previous version is NOT intact. No cleanup
+    # removal (rc 3), no source fallback, no PAM.
+    setup_case_sandbox "pkg-auto-rc3-changed"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=removed
+export STUB_APT_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "rc3 changed: body rc 1 (fail, no fallback)"
+    assert_not_contains "preserved unchanged" "$(run_log "$s")" "rc3 changed: NO false preserved-unchanged claim"
+    assert_contains "NOT intact" "$(run_log "$s")" "rc3 changed: changed-state guidance logged"
+    assert_contains "current state is absent-clean" "$(run_log "$s")" "rc3 changed: current absent-clean state logged"
+    assert_contains "1.94.10-1" "$(run_log "$s")" "rc3 changed: snapshot EVR logged"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "rc3 changed: NO cleanup removal attempted"
+    assert_absent "$s/pkg.status" "rc3 changed: repair really removed the package files"
+    assert_not_contains "source" "$(cat "$s/body.log")" "rc3 changed: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "rc3 changed: PAM configuration NEVER invoked"
+    assert_not_contains "absence verified" "$(run_log "$s")" "rc3 changed: no verified-absence claim"
+}
+
+test_auto_post_manager_query_error_rc3() {
+    # F2: the package-state query starts failing only AFTER the manager
+    # install (marker created by the dpkg stub): verify and post queries
+    # are unknown => rc 3, honest unknown-state guidance, no removal,
+    # no source fallback, no PAM, and no preserved-unchanged claim.
+    setup_case_sandbox "pkg-auto-postmgr-qerr"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+export STUB_QUERY_ERROR_AFTER_MANAGER=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "post-manager qerr: body rc 1 (rc3, no fallback)"
+    assert_contains "state query is unknown" "$(run_log "$s")" "post-manager qerr: unknown postcondition logged"
+    assert_contains "current state unknown" "$(run_log "$s")" "post-manager qerr: unknown-state dispatch guidance logged"
+    assert_not_contains "preserved unchanged" "$(run_log "$s")" "post-manager qerr: NO preserved-unchanged claim"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "post-manager qerr: NO removal attempted"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "post-manager qerr: package status intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "post-manager qerr: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "post-manager qerr: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "post-manager qerr: no prebuilt success log"
 }
 
 # ---------------------------------------------------------------------------
@@ -1100,16 +1804,31 @@ test_source_removal_failure_blocks_ninja
 test_source_tracked_conflict_missing_bound_backup_refuses
 test_source_outside_symlink_conflict_warns
 test_prebuilt_dep_failure
-test_auto_rc2_apt_repair_removes_package
+test_auto_apt_repair_removes_falls_back
 test_auto_apt_repair_success_installs
-test_auto_rc2_cleanup_failure_still_no_fallback
+test_auto_preserved_healthy_old_deb
 test_auto_unexpected_prebuilt_rc_fails_closed
 test_prebuilt_half_configured_rc2
 test_prebuilt_version_mismatch_rc2
 test_prebuilt_deb_happy
 test_prebuilt_rpm_happy
-test_prebuilt_rpm_not_installed_rc2
+test_prebuilt_rpm_not_installed_rc1_unchanged_absent
 test_prebuilt_arch_happy_and_missing
+test_auto_preserved_healthy_old_rpm
+test_auto_preserved_healthy_old_arch
+test_auto_absent_half_cleanup_removes_verified
+test_auto_absent_half_cleanup_remove_fails
+test_auto_absent_half_cleanup_query_error
+test_auto_same_version_manager_fail_rc3
+test_prebuilt_hold_accepted
+test_auto_dep_failure_preserved_rc3
+test_prebuilt_real_distro_apt_update_failure
+test_prebuilt_only_rc2_cleanup_guidance
+test_cleanup_direct_preserved_and_absent_skip
+test_prebuilt_snapshot_unknown_rc3
+test_prebuilt_rpm_tsv_seed_happy
+test_auto_rc3_changed_state_not_preserved
+test_auto_post_manager_query_error_rc3
 test_cli_surface
 
 printf 'fingerprint-install-test: %s passed, %s failed\n' "$PASS" "$FAIL"
