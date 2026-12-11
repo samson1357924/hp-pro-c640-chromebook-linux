@@ -126,6 +126,15 @@ write_stubs() {
     #   apt-get: update rc (STUB_APT_UPDATE_RC), regular install rc
     #     (STUB_APT_INSTALL_RC), remove effects removed|unchanged|half|
     #     config-files (STUB_APT_REMOVE_EFFECT).
+    #   R2-P2 dependency-transaction effects (install_packages override
+    #     in write_runner_header; env-gated, applied BEFORE the forced
+    #     STUB_INSTALL_PACKAGES_RC return so effect + rc 1 models a
+    #     changed-then-failed dependency transaction):
+    #     STUB_DEP_EFFECT_DEB_VERSION (+STUB_DEP_EFFECT_DEB_STATUS,
+    #     default "install ok installed", +STUB_DEP_EFFECT_DEB_ARCH,
+    #     default amd64) writes pkg.status/.version/.arch;
+    #     STUB_DEP_EFFECT_RPM_Q writes rpm.q verbatim;
+    #     STUB_DEP_EFFECT_PACMAN_VERSION writes pacman.q only.
     #   Query-error-after-manager/remove: manager stubs touch
     #     $STUB_SANDBOX/query-error.marker when STUB_QUERY_ERROR_AFTER_MANAGER
     #     / _AFTER_REMOVE is 1; query stubs then fail with a non-absent
@@ -824,6 +833,26 @@ EOF
         cat >> "$sandbox/run.sh" << 'EOF'
 install_packages() {
     printf 'install_packages %s\n' "$*" >> "$STUB_CALL_LOG"
+    # R2-P2 dependency-transaction effect hooks (env-gated; applied
+    # BEFORE the forced rc return so effect + RC=1 models a dependency
+    # transaction that changed the custom package and then failed):
+    #   STUB_DEP_EFFECT_DEB_VERSION (+_STATUS default "install ok
+    #     installed", +_ARCH default amd64) writes pkg.status/.version/
+    #     .arch seed files via STUB_PKG_*_FILE.
+    #   STUB_DEP_EFFECT_RPM_Q writes rpm.q (STUB_RPM_Q_FILE) verbatim.
+    #   STUB_DEP_EFFECT_PACMAN_VERSION writes pacman.q
+    #     (STUB_PACMAN_Q_FILE) only (no pacman.arch seed exists yet).
+    if [ -n "${STUB_DEP_EFFECT_DEB_VERSION:-}" ]; then
+        printf '%s' "${STUB_DEP_EFFECT_DEB_STATUS:-install ok installed}" > "$STUB_PKG_STATUS_FILE"
+        printf '%s' "$STUB_DEP_EFFECT_DEB_VERSION" > "$STUB_PKG_VERSION_FILE"
+        printf '%s' "${STUB_DEP_EFFECT_DEB_ARCH:-amd64}" > "$STUB_PKG_ARCH_FILE"
+    fi
+    if [ -n "${STUB_DEP_EFFECT_RPM_Q:-}" ]; then
+        printf '%s' "$STUB_DEP_EFFECT_RPM_Q" > "$STUB_RPM_Q_FILE"
+    fi
+    if [ -n "${STUB_DEP_EFFECT_PACMAN_VERSION:-}" ]; then
+        printf 'libfprint-crfpmoc %s' "$STUB_DEP_EFFECT_PACMAN_VERSION" > "$STUB_PACMAN_Q_FILE"
+    fi
     return "${STUB_INSTALL_PACKAGES_RC:-0}"
 }
 EOF
@@ -2085,9 +2114,12 @@ run_try_prebuilt() {
     run_snippet "$s"
 }
 
-test_prebuilt_dep_failure() {
-    # Phase 1 (NEW-1): preseed an absent-clean config-files row; a runtime
-    # dependency failure with the state unchanged absent-clean keeps rc 1.
+test_prebuilt_dep_failure_rc3_mutating() {
+    # R2-P2/R72-06: ANY runtime dependency failure is rc 3, even with an
+    # unchanged absent-clean single-package state — the dependency
+    # transaction may have partially mutated other packages, so no
+    # source fallback is safe on a name-only query. The post-dep requery
+    # is guidance only; the candidate is never attempted.
     setup_case_sandbox "pkg-dep-fail"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -2103,7 +2135,10 @@ EOF
     run_try_prebuilt "$s"
 
     assert_eq "0" "$(cat "$s/run.rc")" "#60 dep failure: snippet rc 0 (rc captured)"
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 dep failure: try rc 1 (unchanged absent-clean after dep failure)"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 dep failure: try rc 3 (conservative, dep transaction may have mutated)"
+    assert_contains "runtime dependency installation failed" "$(run_log "$s")" "#60 dep failure: dep-failure refusal logged"
+    assert_contains "refusing candidate install, source fallback and PAM" "$(run_log "$s")" "#60 dep failure: no-fallback refusal logged"
+    assert_not_contains "returning rc=1" "$(run_log "$s")" "#60 dep failure: no rc1 fallback claim"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "#60 dep failure: dpkg stub never invoked"
     assert_not_contains "apt-get install -f" "$(calls_log "$s")" "#60 dep failure: no repair attempted"
     assert_contains "dpkg-query" "$(calls_log "$s")" "#60 dep failure: snapshot and post-dep requery ran"
@@ -2112,19 +2147,21 @@ EOF
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "#60 dep failure: seed version intact"
 }
 
-test_auto_apt_repair_removes_falls_back() {
-    # Phase 1 contract change: dpkg -i fails, apt-get install -f
-    # "succeeds" by removing the package -> the post state is verified
-    # absent-clean and unchanged from the snapshot, so try returns rc 1
-    # and auto mode MAY fall back to source (no cleanup removal needed).
-    setup_case_sandbox "pkg-auto-repair-removes"
+test_auto_apt_repair_removes_stops_no_fallback() {
+    # R2-P2/R72-11: dpkg -i partially unpacks the candidate (half effect,
+    # rc 1), apt-get install -f "succeeds" by removing it -> the
+    # candidate transaction WAS attempted and the final state is
+    # absent-clean, so try returns rc 3 DIRECTLY (attempted-absent): no
+    # source fallback, no PAM, no cleanup removal, no success banner.
+    # Final absence alone never proves an unchanged system.
+    setup_case_sandbox "pkg-auto-repair-removes-stops"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
 export STUB_DPKG_RC=1
-export STUB_DPKG_EFFECT=unchanged
+export STUB_DPKG_EFFECT=half
 export STUB_APT_EFFECT=removed
 export STUB_APT_RC=0
 check_dmi_board() { return 0; }
@@ -2139,20 +2176,27 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_snippet "$s"
 
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair removes: body rc 0 via source fallback"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair removes: body rc 1 (try rc3 attempted-absent, stops)"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair removes: apt repair attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (verified unchanged absent-clean)"
-    assert_contains "source" "$(cat "$s/body.log")" "#60 apt repair removes: source fallback invoked"
-    assert_contains "pam" "$(cat "$s/body.log")" "#60 apt repair removes: PAM configuration invoked after fallback"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (direct rc3, already absent)"
+    assert_not_contains "source" "$(cat "$s/body.log")" "#60 apt repair removes: source fallback NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "#60 apt repair removes: PAM configuration NEVER invoked"
+    assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 apt repair removes: attempted-transaction refusal logged"
+    assert_not_contains "safe fallback" "$(run_log "$s")" "#60 apt repair removes: no safe-fallback claim"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "#60 apt repair removes: no prebuilt success log"
-    assert_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "#60 apt repair removes: final success banner via source (stderr, not log.txt)"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "#60 apt repair removes: no final success banner (stderr, not log.txt)"
+    assert_absent "$s/pkg.status" "#60 apt repair removes: package absent after repair removal"
 }
 
-test_auto_apt_repair_success_installs() {
-    # dpkg -i fails, apt-get install -f genuinely installs the package ->
-    # the postcondition passes, so auto mode succeeds via prebuilt: body
-    # rc 0, PAM configured, prebuilt success logged, no source fallback.
-    setup_case_sandbox "pkg-auto-apt-repair-ok"
+test_auto_apt_repair_noop_after_dpkg_reject_rc3() {
+    # R2-P2/R72-05: dpkg rejects the candidate pre-unpack (rc 1,
+    # unchanged, so the post-dpkg observation D equals the pre-candidate
+    # snapshot P) and apt-get install -f then records the desired
+    # package rc 0. Final == desired is NOT candidate-applied evidence
+    # (D == P): try rc 3 identity-not-applied, no PAM, no success, no
+    # manifest record. (A genuine repair is covered by
+    # test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0.)
+    setup_case_sandbox "pkg-auto-apt-repair-noop"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
     write_runner_header "$s"
@@ -2174,12 +2218,15 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_snippet "$s"
 
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair success: body rc 0"
-    assert_contains "pam" "$(cat "$s/body.log")" "#60 apt repair success: PAM configuration invoked"
-    assert_not_contains "source" "$(cat "$s/body.log")" "#60 apt repair success: source build NEVER invoked"
-    assert_contains "Prebuilt package installed successfully" "$(run_log "$s")" "#60 apt repair success: prebuilt success log"
-    assert_contains "Status" "$(calls_log "$s")" "#60 apt repair success: dpkg-query Status postcondition ran"
-    assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair success: apt repair attempted"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair noop: body rc 1 (try rc3 identity-not-applied)"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "#60 apt repair noop: PAM configuration NEVER invoked"
+    assert_not_contains "source" "$(cat "$s/body.log")" "#60 apt repair noop: source build NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "#60 apt repair noop: no prebuilt success log"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "#60 apt repair noop: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "#60 apt repair noop: not-claiming-success logged"
+    assert_contains "Status" "$(calls_log "$s")" "#60 apt repair noop: dpkg-query Status postcondition ran"
+    assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair noop: apt repair attempted"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 apt repair noop: no manifest package record added"
 }
 
 test_auto_preserved_healthy_old_deb() {
@@ -2333,9 +2380,10 @@ EOF
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 happy rpm: rpm -q postcondition ran"
 }
 
-test_prebuilt_rpm_not_installed_rc1_unchanged_absent() {
-    # Phase 1 matrix: manager ok but nothing recorded, snapshot and post
-    # both absent-clean and unchanged => rc 1 (safe fallback), not rc 2.
+test_prebuilt_rpm_not_installed_stops_no_fallback() {
+    # R2-P2/R72-11: manager ok but nothing recorded, snapshot/pre-
+    # candidate/post all absent-clean => the transaction was attempted,
+    # so try rc 3 attempted-absent (direct, no cleanup), NOT rc 1.
     setup_case_sandbox "pkg-rpm-missing"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
@@ -2350,11 +2398,14 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
 
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 rpm manager ok but not recorded unchanged absent: rc 1"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 rpm manager ok but not recorded unchanged absent: rc 3 (attempted-absent, stops)"
+    assert_not_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "#60 rpm not installed: no rc1 safe-fallback claim"
+    assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 rpm not installed: attempted-transaction refusal logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 rpm not installed: no manifest package record added"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 rpm not installed: rpm -q postcondition ran"
 }
 
-test_prebuilt_arch_happy_and_missing() {
+test_prebuilt_arch_happy_and_missing_stops() {
     setup_case_sandbox "pkg-arch-happy"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
@@ -2383,7 +2434,9 @@ try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 arch manager ok but not recorded unchanged absent: rc 1"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 arch manager ok but not recorded unchanged absent: rc 3 (attempted-absent, stops)"
+    assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 arch missing: attempted-transaction refusal logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 arch missing: no manifest package record added"
 }
 
 test_auto_preserved_healthy_old_rpm() {
@@ -2747,9 +2800,11 @@ EOF
 }
 
 test_auto_dep_failure_preserved_rc3() {
-    # NEW-1: runtime dependency failure with a preseeded healthy package
-    # => post-dep requery unchanged present => rc 3, no candidate attempt,
-    # no fallback/PAM, no removal.
+    # R2-P2/R72-06: runtime dependency failure with a preseeded healthy
+    # package => rc 3 UNCONDITIONALLY (post-dep requery is guidance
+    # only): no candidate attempt, no fallback/PAM, no removal, and the
+    # rc-3 guidance must NOT claim the package was preserved unchanged —
+    # the dependency transaction may have mutated other packages.
     setup_case_sandbox "pkg-auto-dep-fail-preserved"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -2776,15 +2831,19 @@ EOF
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dep fail preserved: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dep fail preserved: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dep fail preserved: PAM configuration NEVER invoked"
-    assert_contains "preserved unchanged" "$(run_log "$s")" "dep fail preserved: preserved-unchanged guidance logged (post==snapshot)"
+    assert_contains "runtime dependency installation failed" "$(run_log "$s")" "dep fail preserved: dep-failure refusal logged"
+    assert_contains "refusing candidate install, source fallback and PAM" "$(run_log "$s")" "dep fail preserved: no-fallback refusal logged"
+    assert_contains "dependency transaction may have partially mutated other packages; health unproven" "$(run_log "$s")" "dep fail preserved: health-unproven guidance logged"
+    assert_not_contains "preserved unchanged" "$(run_log "$s")" "dep fail preserved: NO preserved-unchanged claim even though post==snapshot"
     assert_not_contains "absence verified" "$(run_log "$s")" "dep fail preserved: no verified-absence claim"
 }
 
-test_prebuilt_real_distro_apt_update_failure() {
+test_prebuilt_real_distro_apt_update_failure_rc3() {
     # R72-06: real lib/distro.sh helper (runner WITHOUT the install_packages
     # override): apt-get update rc 1 must stop the helper before install,
-    # so the prebuilt attempt is rc 1 (unchanged absent-clean) and dpkg -i
-    # is never called.
+    # and ANY install_packages failure is now rc 3 (R2-P2 conservative
+    # dep-failure; no-mutation cannot be proven from one package name);
+    # dpkg -i is never called.
     setup_case_sandbox "pkg-real-distro-update-fail"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -2800,7 +2859,8 @@ EOF
     run_try_prebuilt "$s"
 
     assert_eq "0" "$(cat "$s/run.rc")" "real distro apt update fail: snippet rc 0 (rc captured)"
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "real distro apt update fail: try rc 1 (unchanged absent-clean)"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "real distro apt update fail: try rc 3 (dep-failed, conservative)"
+    assert_contains "runtime dependency installation failed" "$(run_log "$s")" "real distro apt update fail: dep-failure refusal logged"
     assert_contains "apt-get update" "$(calls_log "$s")" "real distro apt update fail: apt-get update attempted"
     assert_not_contains "apt-get install -y --no-install-recommends" "$(calls_log "$s")" "real distro apt update fail: install skipped after update failure"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "real distro apt update fail: dpkg -i NEVER invoked"
@@ -4159,12 +4219,13 @@ EOF
 }
 
 test_prebuilt_deb_query_flap_rc3_not_cleanup() {
-    # Phase 1 query flap: snapshot absent-clean (call 1), manager
-    # installs the desired package, the VERIFY query (call 2) fails
-    # transiently, the POST query (call 3) shows the desired healthy
-    # package => inconsistent reads => try rc 3 (flap guard), body
-    # rc 1, NO cleanup removal (rc 3 never removes), files intact,
-    # no source fallback, no PAM, no success banner.
+    # Query flap (R2-P2 numbering): initial snapshot absent-clean
+    # (call 1), pre-candidate snapshot (call 2), manager installs the
+    # desired package (dpkg rc 0: no post-dpkg query), the VERIFY query
+    # (call 3) fails transiently, the POST query (call 4) shows the
+    # desired healthy package => inconsistent reads => try rc 3 (flap
+    # guard), body rc 1, NO cleanup removal (rc 3 never removes), files
+    # intact, no source fallback, no PAM, no success banner.
     setup_case_sandbox "pkg-deb-query-flap"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -4174,7 +4235,7 @@ DISTRO_FAMILY=debian
 export STUB_DPKG_RC=0
 export STUB_DPKG_EFFECT=installed
 export STUB_PKG_VERSION=1.94.10-2
-export STUB_DPKG_QUERY_FAIL_ON_CALL=2
+export STUB_DPKG_QUERY_FAIL_ON_CALL=3
 check_dmi_board() { return 0; }
 check_cros_fp_device() { return 0; }
 configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
@@ -4190,10 +4251,10 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "query flap: body rc 1 (try rc 3, no fallback)"
     local dq_count=0
     dq_count="$(grep -c '^dpkg-query ' "$s/calls.log" || true)"
-    if [ "$dq_count" -ge 3 ]; then
+    if [ "$dq_count" -ge 4 ]; then
         ok
     else
-        fail "query flap: dpkg-query post query ran (calls: $dq_count, expected >= 3: snapshot=1 verify=2 post=3)"
+        fail "query flap: dpkg-query post query ran (calls: $dq_count, expected >= 4: initial=1 precand=2 verify=3 post=4)"
     fi
     assert_not_contains "apt-get remove" "$(calls_log "$s")" "query flap: NO cleanup removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "query flap: installed status intact"
@@ -4205,14 +4266,13 @@ EOF
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "query flap: no success banner"
 }
 
-test_auto_deb_configfiles_snapshot_to_absent_rc1_fallback() {
-    # Phase 1 deb transition: snapshot is deinstall/ok/config-files
+test_auto_deb_configfiles_snapshot_to_absent_stops() {
+    # R2-P2 deb transition: snapshot is deinstall/ok/config-files
     # (absent-clean, EVR cleared); dpkg -i fails unchanged and the
-    # apt-get install -f repair removes the remnant (rc 0). Post ==
-    # snapshot absent-clean => try rc 1, so auto MAY fall back: the
-    # source stub marker distinguishes this from any rc-2 cleanup
-    # messaging (no "absence verified", no removal, no partial-
-    # mutation guidance).
+    # apt-get install -f repair removes the remnant (rc 0). The
+    # candidate transaction WAS attempted and the final state is
+    # absent-clean => try rc 3 attempted-absent DIRECT (no cleanup
+    # removal), so auto STOPS: no source fallback, no PAM, no banner.
     setup_case_sandbox "pkg-deb-configfiles-transition"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -4236,13 +4296,15 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_snippet "$s"
 
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "config-files transition: body rc 0 via source fallback (rc 1 disposition)"
-    assert_contains "source" "$(cat "$s/body.log")" "config-files transition: source fallback invoked (rc1, not rc2)"
-    assert_contains "pam" "$(cat "$s/body.log")" "config-files transition: PAM configuration invoked after fallback"
-    assert_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "config-files transition: rc 1 disposition logged"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "config-files transition: body rc 1 (try rc3 attempted-absent, stops)"
+    assert_not_contains "source" "$(cat "$s/body.log")" "config-files transition: source fallback NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "config-files transition: PAM configuration NEVER invoked"
+    assert_not_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "config-files transition: no rc1 safe-fallback claim"
+    assert_contains "candidate transaction was attempted" "$(run_log "$s")" "config-files transition: attempted-transaction refusal logged"
     assert_not_contains "apt-get remove" "$(calls_log "$s")" "config-files transition: NO cleanup removal attempted"
     assert_not_contains "absence verified" "$(run_log "$s")" "config-files transition: no rc2 cleanup verified-absence messaging"
-    assert_not_contains "partially mutated" "$(run_log "$s")" "config-files transition: no rc2 partial-mutation messaging"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "config-files transition: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "config-files transition: no success banner"
     assert_absent "$s/pkg.status" "config-files transition: repair removed the remnant files"
 }
 
@@ -4552,9 +4614,11 @@ EOF
 }
 
 test_prebuilt_download_failure_rc1() {
-    # Pure download failure for every remote candidate (curl rc 22):
-    # plain rc-1 not-available return; no snapshot taken, no metadata
-    # query, no deps, no manager.
+    # Pure download failure for every remote candidate (curl rc 22)
+    # with no preseeded package: the shared no-candidate disposition
+    # snapshots (dpkg-query runs) and proves absent-clean => rc 1; no
+    # metadata query, no deps, no manager. (Present/unknown snapshots
+    # are covered by test_auto_download_unavailable_preserves_existing.)
     setup_case_sandbox "pkg-download-failure"
     local s="$CASE_SANDBOX"
     write_runner_header "$s"
@@ -4570,9 +4634,10 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
 
-    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "download failure: try rc 1 (not available)"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "download failure: try rc 1 (not available, proven absent-clean)"
     assert_contains "not available from GitHub Releases" "$(run_log "$s")" "download failure: not-available logged"
     assert_contains "curl " "$(calls_log "$s")" "download failure: curl attempted"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "download failure: disposition snapshot query ran"
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "download failure: metadata NEVER queried"
     assert_not_contains "install_packages" "$(calls_log "$s")" "download failure: deps NEVER installed"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "download failure: manager NEVER called"
@@ -4871,6 +4936,418 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# R2-P2 transaction-contract cases (R72-05 provenance, R72-06 dep failure,
+# R72-10 download-unavailable disposition, R72-11 attempted-absent rc3)
+# ---------------------------------------------------------------------------
+
+test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3() {
+    # R72-05 regression (deb): the dependency transaction itself records
+    # the desired -2 package, then dpkg rejects the candidate pre-unpack
+    # (rc 1, unchanged: post-dpkg D == pre-candidate P) and apt -f no-ops
+    # rc 0. Final == desired is dependency-transaction provenance, NOT
+    # candidate-applied evidence => try rc 3, no manifest record.
+    setup_case_sandbox "pkg-deb-dep-desired"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-2
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb dep-desired: try rc 3 (identity-not-applied)"
+    assert_contains "install_packages" "$(calls_log "$s")" "deb dep-desired: dependency transaction ran"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "deb dep-desired: candidate dpkg attempted"
+    assert_contains "apt-get install -f" "$(calls_log "$s")" "deb dep-desired: apt repair attempted"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "deb dep-desired: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "deb dep-desired: not-claiming-success logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb dep-desired: no manifest package record added"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb dep-desired: dep-effect status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb dep-desired: dep-effect version intact"
+}
+
+test_prebuilt_rpm_dep_transaction_establishes_desired_dnf_noop_rc3() {
+    # R72-05 regression (rpm): the dependency transaction records the
+    # desired package, then dnf no-ops rc 0 (already installed). Final
+    # == pre-candidate P, so no candidate-applied evidence => rc 3.
+    setup_case_sandbox "pkg-rpm-dep-desired"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DEP_EFFECT_RPM_Q=$'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64'
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DNF_EFFECT=none
+export STUB_DNF_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "rpm dep-desired: try rc 3 (identity-not-applied)"
+    assert_contains "install_packages" "$(calls_log "$s")" "rpm dep-desired: dependency transaction ran"
+    assert_contains "dnf install" "$(calls_log "$s")" "rpm dep-desired: dnf attempted"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "rpm dep-desired: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "rpm dep-desired: not-claiming-success logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "rpm dep-desired: no manifest package record added"
+    assert_eq $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64' "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "rpm dep-desired: dep-effect seed intact"
+}
+
+test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0() {
+    # Positive control: dependency transaction records old -1 healthy
+    # (P), dpkg partially unpacks the candidate then fails (post-dpkg D
+    # half-configured -2 != P), apt -f genuinely repairs to installed
+    # -2 rc 0 => applied evidence (apt rc 0 && D!=P && F==desired) =>
+    # try rc 0 with a manifest package record.
+    setup_case_sandbox "pkg-deb-apt-repair-positive"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-1
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=half
+export STUB_APT_EFFECT=installed
+export STUB_APT_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb apt repair positive: try rc 0 (genuine repair applied)"
+    assert_contains "install_packages" "$(calls_log "$s")" "deb apt repair positive: dependency transaction ran"
+    assert_contains "apt-get install -f" "$(calls_log "$s")" "deb apt repair positive: apt repair attempted"
+    # Row 2 is the ONLY classification row that calls manifest_add_entry;
+    # lib/backup.sh deliberately skips the non-absolute pseudo-target
+    # with this warning instead of writing an invalid record, so the
+    # warning is the observable proof the manifest call happened.
+    assert_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" "$(run_log "$s")" "deb apt repair positive: manifest record call reached (row 2 only)"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb apt repair positive: repaired status installed"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb apt repair positive: candidate version recorded"
+}
+
+test_prebuilt_dep_failure_after_dep_mutation_rc3() {
+    # R72-06: the dependency transaction changes the custom package
+    # (desired -2 via the dep-effect hook) and THEN fails (rc 1):
+    # try rc 3 with dep-failed guidance naming snapshot vs post-dep
+    # state, candidate never attempted, dep-effect version intact.
+    setup_case_sandbox "pkg-dep-fail-after-mutation"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-2
+export STUB_INSTALL_PACKAGES_RC=1
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dep fail after mutation: try rc 3 (dep-failed)"
+    assert_contains "runtime dependency installation failed" "$(run_log "$s")" "dep fail after mutation: dep-failure refusal logged"
+    assert_contains "snapshot absent-clean" "$(run_log "$s")" "dep fail after mutation: snapshot state logged"
+    assert_contains "post-dependency present-healthy" "$(run_log "$s")" "dep fail after mutation: changed post-dep state logged"
+    assert_not_contains "preserved unchanged" "$(run_log "$s")" "dep fail after mutation: no preserved-unchanged claim"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "dep fail after mutation: candidate install NEVER attempted"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dep fail after mutation: dep-effect version intact"
+}
+
+test_prebuilt_precand_unknown_rc3() {
+    # R2-P2/R72-05: initial snapshot (call 1) absent-clean, deps succeed,
+    # pre-candidate query (call 2) fails transiently => rc 3 BEFORE the
+    # manager runs (cause precand-unknown); deps WERE attempted.
+    setup_case_sandbox "pkg-precand-unknown"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_QUERY_FAIL_ON_CALL=2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "precand unknown: try rc 3 (fail closed pre-manager)"
+    assert_contains "install_packages" "$(calls_log "$s")" "precand unknown: runtime deps WAS attempted"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "precand unknown: candidate install NEVER attempted"
+    assert_not_contains "apt-get install -f" "$(calls_log "$s")" "precand unknown: no repair attempted"
+    assert_contains "pre-candidate snapshot is unknown" "$(run_log "$s")" "precand unknown: precand refusal logged"
+    assert_contains "precand-unknown" "$(run_log "$s")" "precand unknown: cause named in log"
+}
+
+test_prebuilt_deb_repair_fail_absent_stops() {
+    # R72-11 (failed repair): dpkg fails unchanged and apt -f also fails
+    # unchanged with the package absent-clean => attempted transaction
+    # ending absent => try rc 3 row 5 direct, no cleanup removal call.
+    setup_case_sandbox "pkg-deb-repair-fail-absent"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=1
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb repair fail absent: try rc 3 (attempted-absent, stops)"
+    assert_contains "candidate transaction was attempted" "$(run_log "$s")" "deb repair fail absent: attempted-transaction refusal logged"
+    assert_contains "apt-get install -f" "$(calls_log "$s")" "deb repair fail absent: apt repair attempted"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "deb repair fail absent: NO cleanup removal attempted"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb repair fail absent: no manifest package record added"
+}
+
+test_auto_download_unavailable_preserves_existing() {
+    # R72-10: pure download failure (curl rc 22 for every candidate) on
+    # supported families must run the shared no-candidate disposition,
+    # never plain rc 1 over an existing package: healthy/dirty present
+    # => try rc 3 preserved (no source/PAM/remove, seed intact, state
+    # query ran); unknown snapshot => rc 3 fail closed; proven absent
+    # => rc 1 and auto source fallback (control subcase).
+    local s=""
+
+    # deb healthy -1 preseeded.
+    setup_case_sandbox "pkg-dl-unavail-deb-healthy"
+    s="$CASE_SANDBOX"
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: body rc 1 (try rc3 preserved, no fallback)"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb healthy: disposition snapshot query ran"
+    assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb healthy: metadata NEVER queried (download failed)"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "dl unavail deb healthy: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "dl unavail deb healthy: manager NEVER called"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb healthy: NO removal attempted"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: seed status intact"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb healthy: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail deb healthy: PAM configuration NEVER invoked"
+    assert_contains "preserved unchanged" "$(run_log "$s")" "dl unavail deb healthy: preserved guidance logged"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "dl unavail deb healthy: no prebuilt success log"
+
+    # deb dirty (half-configured) preseeded.
+    setup_case_sandbox "pkg-dl-unavail-deb-dirty"
+    s="$CASE_SANDBOX"
+    seed_deb_pkg "$s" "install ok half-configured" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: body rc 1 (try rc3, no fallback)"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb dirty: disposition snapshot query ran"
+    assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb dirty: metadata NEVER queried"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb dirty: NO removal attempted"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: seed status intact"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb dirty: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail deb dirty: PAM configuration NEVER invoked"
+
+    # deb unknown snapshot (forced query error).
+    setup_case_sandbox "pkg-dl-unavail-deb-unknown"
+    s="$CASE_SANDBOX"
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+export STUB_DPKG_QUERY_RC=2
+export STUB_DPKG_QUERY_ERR="dpkg-query: error: unable to open the dpkg database (stub)"
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb unknown: body rc 1 (try rc3 fail closed)"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb unknown: disposition snapshot query ran"
+    assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb unknown: metadata NEVER queried"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb unknown: NO removal attempted"
+    assert_contains "snapshot is unknown" "$(run_log "$s")" "dl unavail deb unknown: unknown-snapshot refusal logged"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb unknown: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb unknown: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail deb unknown: PAM configuration NEVER invoked"
+
+    # rpm fedora healthy preseeded.
+    setup_case_sandbox "pkg-dl-unavail-rpm-healthy"
+    s="$CASE_SANDBOX"
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail rpm healthy: body rc 1 (try rc3 preserved, no fallback)"
+    assert_contains "rpm -q" "$(calls_log "$s")" "dl unavail rpm healthy: disposition snapshot query ran"
+    assert_not_contains "dnf install" "$(calls_log "$s")" "dl unavail rpm healthy: manager NEVER called"
+    assert_not_contains "dnf remove" "$(calls_log "$s")" "dl unavail rpm healthy: NO removal attempted"
+    assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dl unavail rpm healthy: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail rpm healthy: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail rpm healthy: PAM configuration NEVER invoked"
+    assert_contains "preserved unchanged" "$(run_log "$s")" "dl unavail rpm healthy: preserved guidance logged"
+
+    # rpm suse healthy preseeded.
+    setup_case_sandbox "pkg-dl-unavail-suse-healthy"
+    s="$CASE_SANDBOX"
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=suse
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail suse healthy: body rc 1 (try rc3 preserved, no fallback)"
+    assert_contains "rpm -q" "$(calls_log "$s")" "dl unavail suse healthy: disposition snapshot query ran"
+    assert_not_contains "zypper" "$(calls_log "$s")" "dl unavail suse healthy: zypper NEVER called"
+    assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dl unavail suse healthy: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail suse healthy: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail suse healthy: PAM configuration NEVER invoked"
+
+    # arch healthy preseeded.
+    setup_case_sandbox "pkg-dl-unavail-arch-healthy"
+    s="$CASE_SANDBOX"
+    seed_arch_pkg "$s" "1.94.10-1"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail arch healthy: body rc 1 (try rc3 preserved, no fallback)"
+    assert_contains "pacman -Q" "$(calls_log "$s")" "dl unavail arch healthy: disposition snapshot query ran"
+    assert_not_contains "pacman -U" "$(calls_log "$s")" "dl unavail arch healthy: manager NEVER called"
+    assert_not_contains "pacman -R" "$(calls_log "$s")" "dl unavail arch healthy: NO removal attempted"
+    assert_eq "libfprint-crfpmoc 1.94.10-1" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "dl unavail arch healthy: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail arch healthy: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail arch healthy: PAM configuration NEVER invoked"
+
+    # absent control: no preseed, proven absent-clean => rc 1 fallback.
+    setup_case_sandbox "pkg-dl-unavail-absent-control"
+    s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail absent control: body rc 0 via source fallback (rc1 disposition)"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail absent control: disposition snapshot query ran"
+    assert_contains "curl " "$(calls_log "$s")" "dl unavail absent control: downloads attempted"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "dl unavail absent control: manager NEVER called"
+    assert_contains "source" "$(cat "$s/body.log")" "dl unavail absent control: source fallback invoked"
+    assert_contains "pam" "$(cat "$s/body.log")" "dl unavail absent control: PAM configuration invoked after fallback"
+}
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 
@@ -4913,17 +5390,17 @@ test_install_fp_body_source_failure_blocks_pam
 test_source_build_step_failures_hardened
 test_source_temp_build_tree_cleaned_on_clone_failure
 test_auto_prebuilt_success_clean_flag_warns
-test_prebuilt_dep_failure
-test_auto_apt_repair_removes_falls_back
-test_auto_apt_repair_success_installs
+test_prebuilt_dep_failure_rc3_mutating
+test_auto_apt_repair_removes_stops_no_fallback
+test_auto_apt_repair_noop_after_dpkg_reject_rc3
 test_auto_preserved_healthy_old_deb
 test_auto_unexpected_prebuilt_rc_fails_closed
 test_prebuilt_half_configured_rc2
 test_prebuilt_version_mismatch_rc2
 test_prebuilt_deb_happy
 test_prebuilt_rpm_happy
-test_prebuilt_rpm_not_installed_rc1_unchanged_absent
-test_prebuilt_arch_happy_and_missing
+test_prebuilt_rpm_not_installed_stops_no_fallback
+test_prebuilt_arch_happy_and_missing_stops
 test_auto_preserved_healthy_old_rpm
 test_auto_preserved_healthy_old_arch
 test_auto_absent_half_cleanup_removes_verified
@@ -4935,7 +5412,7 @@ test_prebuilt_rpm_dnf_noop_same_version_rc3
 test_prebuilt_arch_pacman_reinstall_same_version_rc0
 test_prebuilt_hold_accepted
 test_auto_dep_failure_preserved_rc3
-test_prebuilt_real_distro_apt_update_failure
+test_prebuilt_real_distro_apt_update_failure_rc3
 test_prebuilt_only_rc2_cleanup_guidance
 test_cleanup_direct_preserved_and_absent_skip
 test_prebuilt_snapshot_unknown_rc3
@@ -4972,7 +5449,7 @@ test_source_guard_relative_bound_refuses
 test_source_toctou_append_mutation_aborts
 test_source_fresh_setup_branch
 test_prebuilt_deb_query_flap_rc3_not_cleanup
-test_auto_deb_configfiles_snapshot_to_absent_rc1_fallback
+test_auto_deb_configfiles_snapshot_to_absent_stops
 test_source_r205_clone_sed_ninja_install_failures
 test_install_fp_body_dryrun_preview_once_r205
 test_source_temp_trap_late_guard_refusal_r205
@@ -4992,6 +5469,13 @@ test_auto_rc2_cleanup_removes_verified_fedora
 test_cli_uninstall_clean_local_warns
 test_setup_dryrun_all_no_success_banner
 test_configure_service_and_pam_success_banner
+test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3
+test_prebuilt_rpm_dep_transaction_establishes_desired_dnf_noop_rc3
+test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0
+test_prebuilt_dep_failure_after_dep_mutation_rc3
+test_prebuilt_precand_unknown_rc3
+test_prebuilt_deb_repair_fail_absent_stops
+test_auto_download_unavailable_preserves_existing
 
 printf 'fingerprint-install-test: %s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
