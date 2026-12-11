@@ -578,8 +578,9 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 
 **選用 idle-dim following**（預設關閉：以 `C640_KBD_ENABLE_IDLE_DIM=1` 啟用；預設翻轉待階段 5
 真機驗證，故此路徑**尚未經真機驗證**）。其沒有可訂閱的亮度訊號，因此 5 秒 sampler 輪詢
-gsd-power 使用的相同輸入（`org.gnome.desktop.session idle-dim`／`idle-delay`、session
-active 狀態、IDLE inhibitor、ScreenSaver 三態與 Mutter `GetIdletime`）：dim 閾值依 gsd 公式為
+gsd-power 使用的相同輸入（`org.gnome.settings-daemon.plugins.power idle-dim`、
+`org.gnome.desktop.session idle-delay`、session active 狀態、IDLE inhibitor、
+ScreenSaver 三態與 Mutter `GetIdletime`）：dim 閾值依 gsd 公式為
 `idle-delay/2`（`idle-delay 0` → 60 秒；閾值小於 10 秒視為 nodim），任何查詢失敗或無法解析都降級為
 `unknown` 且不經 idle-dim 路徑寫 LED（無 dim record 時仍 fall through 到既有
 last-user 取樣）。進入 dim 時 sampler 凍結 last-user，並記錄 `pre_dim` 與 `phase=dim`

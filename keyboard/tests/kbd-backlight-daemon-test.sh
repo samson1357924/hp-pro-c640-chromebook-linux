@@ -466,7 +466,7 @@ printf '%s\n' "$*" >> "${STUB_GSETTINGS_LOG:-/dev/null}" 2> /dev/null || true
 case "$*" in
     # Anchored on the full schema+key argument string; every daemon caller
     # (observer and idle_poll_loop alike) uses exactly this shape.
-    *"get org.gnome.desktop.session idle-dim"*)
+    *"get org.gnome.settings-daemon.plugins.power idle-dim"*)
         if [ "${STUB_IDLE_DIM:-true}" = "fail" ]; then
             exit 1
         fi

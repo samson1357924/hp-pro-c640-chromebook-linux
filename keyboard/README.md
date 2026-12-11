@@ -680,8 +680,9 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 `C640_KBD_ENABLE_IDLE_DIM=1`; the default flip awaits stage-5 real-machine
 verification, so this path is **not yet hardware-verified**). There is no
 subscribeable brightness signal, so the 5s sampler polls the same inputs gsd-power
-uses (`org.gnome.desktop.session idle-dim` / `idle-delay`, session active state, the
-IDLE inhibitor, ScreenSaver tristate and Mutter `GetIdletime`): the dim threshold is
+uses (`org.gnome.settings-daemon.plugins.power idle-dim` and
+`org.gnome.desktop.session idle-delay`, session active state, the IDLE
+inhibitor, ScreenSaver tristate and Mutter `GetIdletime`): the dim threshold is
 `idle-delay/2` following the gsd formula (`idle-delay 0` → 60s; a threshold below 10s
 is treated as nodim), and any failed or unparsable query degrades to `unknown` and
 makes no idle-dim corrective LED write (with no dim record it falls through to

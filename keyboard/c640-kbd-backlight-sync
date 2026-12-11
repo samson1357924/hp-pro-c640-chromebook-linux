@@ -1083,10 +1083,11 @@ current_restore_gen() {
 
 # --- Idle-dim observer + corrective writer (Stages 1-2) ---------------------
 # gsd-power itself dims the keyboard to idle-brightness once idle time passes
-# idle-delay/2 (idle-delay 0 -> 60s) while org.gnome.desktop.session
-# idle-dim is true, the session is active, no IDLE inhibitor is held and the
-# screen is not yet blank.  There is no subscribeable brightness signal, so
-# the sampler POLLS the same inputs (gsettings is re-read every tick).
+# idle-delay/2 (idle-delay 0 -> 60s) while
+# org.gnome.settings-daemon.plugins.power idle-dim is true, the session is
+# active, no IDLE inhibitor is held and the screen is not yet blank.  There is
+# no subscribeable brightness signal, so the sampler POLLS the same inputs
+# (gsettings is re-read every tick).
 # Stage 1 freezes last-user during dim and records pre_dim in IDLE_DIM_FILE.
 # Stage 2 keeps that freeze but also corrects the physical LED through the
 # single set_brightness() chain when gsd-power's own dim or undim write did
@@ -1124,7 +1125,7 @@ _dim_evaluate() {
     command -v gsettings > /dev/null 2>&1 || return 0
     command -v gdbus > /dev/null 2>&1 || return 0
 
-    idle_dim_raw="$(timeout 3 gsettings get org.gnome.desktop.session idle-dim 2> /dev/null)" || return 0
+    idle_dim_raw="$(timeout 3 gsettings get org.gnome.settings-daemon.plugins.power idle-dim 2> /dev/null)" || return 0
     case "$idle_dim_raw" in
         true) ;;
         false)
