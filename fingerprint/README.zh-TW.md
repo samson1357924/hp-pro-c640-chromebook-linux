@@ -54,6 +54,9 @@ chmod +x install-fingerprint.sh
 
 * `./install-fingerprint.sh --install`（或 `-i`）：預設混合安裝模式。
 * `./install-fingerprint.sh --source`（或 `--build`）：強制從原始碼編譯安裝（Plan A）。
+* `./install-fingerprint.sh --clean-local-libfprint`：搭配 `--source` 使用時，允許清理
+  既有的 `/usr/local` libfprint 檔案；未給此旗標時源碼安裝會拒絕刪除它們，給予時則先備份
+  （可 rollback 還原）再移除後安裝。
 * `./install-fingerprint.sh --prebuilt`（或 `--pkg`）：強制僅使用預編譯安裝包（Plan C）。
 * `./install-fingerprint.sh --release-tag <TAG>`：指定下載預編譯包的 GitHub Release 版本標籤。
 * `./install-fingerprint.sh --check`（或 `-c`）：檢查指紋硬體節點、驅動與已註冊指紋狀態。
