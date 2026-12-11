@@ -30,7 +30,10 @@ press the real one, then reads what keyd's virtual keyboard emits. It verifies:
 The deployed variant is detected section-aware from the deployed config
 (--config, default /etc/keyd/cros.conf): `backspace = delete` under
 [meta:M] only = search, under [alt:A] only = alt. Both or neither mapping
-fails the run before any chord is asserted.
+fails the run before any chord is asserted; a config the detector cannot
+classify confidently (malformed lines, conflicting or non-`delete`
+backspace assignments, includes/aliases) yields "unknown" and likewise
+fails the run.
 
 VALUE 1/0 PAIRING IS A PASS REQUIREMENT:
   Merely seeing a key's *name* was not enough: a stuck press with no release
@@ -189,35 +192,110 @@ def build_top_row():
 
 
 def detect_backspace_delete_variant(text):
-    """Section-aware variant of a keyd config's backspace-delete mapping.
+    r"""Section-aware variant of a keyd config's backspace-delete mapping.
 
-    Returns "search" (`backspace = delete` under [meta:M] only), "alt"
-    (under [alt:A] only), "both", or "none". Trailing `#...` comments are
-    stripped before recognising headers/mappings (matching keyd and the
-    installer's --check awk helper), so a full-line comment reduces to ""
-    and never matches: the normalised code line must be exactly
-    `backspace=delete` (spacing tolerant), and only the current section
-    header ([meta:M] / [alt:A]) decides which bucket it lands in.
+    Conservative parsing contract shared by both Python parsers in this
+    repository: trim space/tab from both ends of each line; a blank line is
+    OK and a full-line comment is a trimmed line starting with '#'; any other
+    '#' on a line is malformed (inline comments are unsupported); a header
+    line is a trimmed line starting with '[' and must match exactly
+    '^\[[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)?\]$' (no spaces inside, no
+    trailing junk); any other non-blank, non-comment line is a binding/entry
+    line belonging to the current section (empty before the first header); its
+    key is the trimmed text before the first '=', if any; collect every
+    'backspace' assignment per section in order -- more than one in a section
+    is a conflict (keyd is last-wins, so an earlier 'delete' is not effective);
+    an 'include' line or an '[aliases]' header is unsupported and yields
+    unknown/FAIL closed, never followed and never silently ignored.
+
+    Returns "search" (exactly one backspace assignment in total:
+    `backspace = delete` under [meta:M]), "alt" (the same under [alt:A]
+    only), "both" (one such assignment under each of [meta:M] and [alt:A]
+    and nowhere else), "none" (no backspace assignment at all), or
+    "unknown" for everything else involving a backspace assignment
+    (duplicate/conflicting assignments in a section, an RHS other than
+    exactly 'delete' -- including dotted chords and trailing junk -- or a
+    'delete' assignment under any other section) and for any malformed,
+    include, or [aliases] line. The live caller already FAILs on any
+    return value other than "search"/"alt", so "unknown" never proceeds
+    with a guessed variant.
     """
-    section = None
-    meta = False
-    alt = False
+    def header_name(trimmed):
+        # Manual equivalent of ^\[[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)?\]$
+        # (no `re` import in this file; keep the check exactly in sync).
+        if len(trimmed) < 3 or not trimmed.endswith("]"):
+            return None
+        inner = trimmed[1:-1]
+        head, sep, tail = inner.partition(":")
+        if sep and (":" in tail or not tail):
+            return None
+        def word_ok(word, allow_digit_first):
+            if not word:
+                return False
+            first = word[0]
+            if not allow_digit_first and not (
+                "A" <= first <= "Z" or "a" <= first <= "z"
+            ):
+                return False
+            return all(
+                "A" <= c <= "Z" or "a" <= c <= "z" or "0" <= c <= "9"
+                or c == "_" or c == "-"
+                for c in word
+            )
+        if not word_ok(head, allow_digit_first=False):
+            return None
+        if sep and not word_ok(tail, allow_digit_first=True):
+            return None
+        return inner
+
+    section = ""
+    assignments = []
+    per_section = {}
+    unknown = False
     for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip()
-        elif "".join(line.split()) == "backspace=delete":
-            if section == "meta:M":
-                meta = True
-            elif section == "alt:A":
-                alt = True
-    if meta and alt:
-        return "both"
-    if meta:
+        trimmed = raw.strip(" \t")
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        if "#" in trimmed:
+            unknown = True
+            continue
+        if (
+            trimmed == "include"
+            or trimmed.startswith("include ")
+            or trimmed.startswith("include\t")
+        ):
+            unknown = True
+            continue
+        if trimmed.startswith("["):
+            name = header_name(trimmed)
+            if name is None:
+                unknown = True
+                continue
+            if name == "aliases":
+                unknown = True
+            section = name
+            continue
+        if "=" in trimmed:
+            key, rhs = (part.strip(" \t") for part in trimmed.split("=", 1))
+            if key == "backspace":
+                assignments.append((section, rhs))
+                per_section[section] = per_section.get(section, 0) + 1
+                if per_section[section] > 1:
+                    unknown = True
+    if unknown:
+        return "unknown"
+    if not assignments:
+        return "none"
+    if any(rhs != "delete" for _sec, rhs in assignments):
+        return "unknown"
+    sections = [sec for sec, _rhs in assignments]
+    if sections == ["meta:M"]:
         return "search"
-    if alt:
+    if sections == ["alt:A"]:
         return "alt"
-    return "none"
+    if len(sections) == 2 and sorted(sections) == ["alt:A", "meta:M"]:
+        return "both"
+    return "unknown"
 
 
 def key_name(code):
@@ -722,10 +800,38 @@ def run_self_test():
         ("detect no variant", "[meta:M]\nvolumeup = f10\n", "none"),
         ("detect ignores commented mapping",
          "[meta:M]\n# backspace = delete\n", "none"),
-        ("detect search variant with trailing comments",
-         "[meta:M] # search layer\nbackspace = delete # forward Delete\n", "search"),
-        ("detect alt variant with trailing comments",
-         "[meta:M]\nvolumeup = f10\n[alt:A] # alt layer\nbackspace = delete # fwd\n", "alt"),
+        ("detect trailing comments on mapping/header are unknown",
+         "[meta:M] # search layer\nbackspace = delete # forward Delete\n", "unknown"),
+        ("detect alt trailing comments on mapping/header are unknown",
+         "[meta:M]\nvolumeup = f10\n[alt:A] # alt layer\nbackspace = delete # fwd\n", "unknown"),
+        ("detect inline comment on mapping is unknown",
+         "[meta:M]\nbackspace = delete # note\n", "unknown"),
+        ("detect inline comment on alt header is unknown",
+         "[alt:A] # alt layer\nbackspace = delete\n", "unknown"),
+        ("detect trailing junk after delete is unknown",
+         "[meta:M]\nbackspace = delete garbage\n", "unknown"),
+        ("detect delete#x is unknown",
+         "[meta:M]\nbackspace = delete#x\n", "unknown"),
+        ("detect dotted chord RHS is unknown",
+         "[meta:M]\nbackspace = meta.delete\n", "unknown"),
+        ("detect conflicting duplicate delete-then-backspace is unknown",
+         "[meta:M]\nbackspace = delete\nbackspace = backspace\n", "unknown"),
+        ("detect conflicting duplicate backspace-then-delete is unknown",
+         "[meta:M]\nbackspace = backspace\nbackspace = delete\n", "unknown"),
+        ("detect duplicate delete in one section is unknown",
+         "[meta:M]\nbackspace = delete\nbackspace = delete\n", "unknown"),
+        ("detect malformed header with inline comment is unknown",
+         "[meta:M] # search layer\nbackspace = delete\n", "unknown"),
+        ("detect spaced header is unknown",
+         "[ meta:M ]\nbackspace = delete\n", "unknown"),
+        ("detect header with trailing junk is unknown",
+         "[meta:M] junk\nbackspace = delete\n", "unknown"),
+        ("detect delete in main is unknown",
+         "[main]\nbackspace = delete\n", "unknown"),
+        ("detect include line is unknown",
+         "include extra.conf\n[meta:M]\nbackspace = delete\n", "unknown"),
+        ("detect aliases header is unknown",
+         "[aliases]\nfoo = bar\n[meta:M]\nbackspace = delete\n", "unknown"),
     ):
         got = detect_backspace_delete_variant(text)
         ok = got == want
