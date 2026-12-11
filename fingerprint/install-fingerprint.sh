@@ -2034,12 +2034,16 @@ capture_conflict_identity() {
 # CONFLICT_VALIDATION_REASON and returns 1. Checks, in order: absolute
 # under literal /usr/local, lexists, no newline/CR/control bytes,
 # special-file allowlist (regular|symlink|directory only), directory
-# descendant mount crossing (any descendant st_dev != top dir st_dev),
+# descendant checks (any descendant st_dev != top dir st_dev, any
+# descendant that is not a regular file/directory/symlink, and any
+# mountinfo mount boundary strictly inside the directory or on the
+# directory itself with a non-/ root — R72-13, dirs only),
 # canonical parent containment, and the leaf-symlink allowed-prefix
 # policy. Performs no writes.
 validate_local_libfprint_conflict() {
     # $1 = candidate path
     local candidate="$1" top_dev="" desc_dev="" desc_devs="" resolved_link=""
+    local unsupported_desc="" unsupported_first="" candidate_real="" mountinfo_file="" mount_rc=0
     CONFLICT_VALIDATION_REASON=""
     case "$candidate" in
         /usr/local/*) ;;
@@ -2081,6 +2085,104 @@ validate_local_libfprint_conflict() {
                 return 1
             fi
         done <<< "$desc_devs"
+        # R72-13 descendant type walk (no -L: symlinked directories are
+        # not descended, and a symlink descendant is, by itself, an
+        # allowed type). Any descendant that is neither a regular
+        # file, directory nor symlink (FIFO, socket, device, ...) makes
+        # backup/removal unsafe; a find failure (e.g. an unreadable
+        # subdirectory) refuses fail-closed, consistent with the
+        # st_dev walk above.
+        if ! unsupported_desc="$(find "$candidate" ! -type f ! -type d ! -type l -print 2> /dev/null)"; then
+            CONFLICT_VALIDATION_REASON="cannot inspect descendants of directory $candidate; refusing to remove it"
+            return 1
+        fi
+        if [ -n "$unsupported_desc" ]; then
+            IFS= read -r unsupported_first <<< "$unsupported_desc" || unsupported_first=""
+            CONFLICT_VALIDATION_REASON="directory $candidate contains an unsupported descendant special file: $unsupported_first; refusing to remove it"
+            return 1
+        fi
+        # R72-13 mount-boundary check (dirs only). Same-device bind
+        # mounts share the top st_dev, so the walk above cannot see
+        # them; parse mountinfo instead and refuse if any mountpoint
+        # lies strictly inside the candidate, or the candidate itself
+        # is a mountpoint whose root is not "/" (removing it would
+        # cross/remove a bind-mounted tree). A mountpoint at the
+        # candidate with root "/" is allowed, as are unrelated
+        # mountpoints. Fail closed (dirs only) when python3 or
+        # realpath is unavailable, the mountinfo file is unreadable,
+        # or a line is malformed. The mountinfo path comes from
+        # _CROS_CONFLICT_MOUNTINFO_FILE (test override) evaluated at
+        # validation time, defaulting to /proc/self/mountinfo.
+        # Python exit codes: 0 = allowed, 3 = nested mountpoint,
+        # 4 = candidate mountpoint with non-/ root, 5 = malformed
+        # mountinfo, 2 = unreadable mountinfo; anything else refuses.
+        if ! command -v python3 > /dev/null 2>&1; then
+            log_error "Cannot verify mount boundaries for directory $candidate (python3 unavailable); refusing to remove it"
+            CONFLICT_VALIDATION_REASON="python3 unavailable to verify mount boundaries for directory $candidate; refusing to remove it"
+            return 1
+        fi
+        if ! command -v realpath > /dev/null 2>&1; then
+            CONFLICT_VALIDATION_REASON="realpath is unavailable to verify mount boundaries for directory $candidate; refusing to remove it"
+            return 1
+        fi
+        if ! candidate_real="$(realpath -- "$candidate" 2> /dev/null)" || [ -z "$candidate_real" ]; then
+            CONFLICT_VALIDATION_REASON="cannot resolve directory $candidate (realpath failed) to verify mount boundaries; refusing to remove it"
+            return 1
+        fi
+        mountinfo_file="${_CROS_CONFLICT_MOUNTINFO_FILE:-/proc/self/mountinfo}"
+        python3 - "$mountinfo_file" "$candidate_real" << 'PY' || mount_rc=$?
+import os, re, sys
+mountinfo, candidate = sys.argv[1:3]
+def decode(value):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+try:
+    fh = open(mountinfo)
+except Exception:
+    sys.exit(2)
+candidate_norm = os.path.normpath(candidate)
+inside_prefix = candidate_norm.rstrip("/") + "/"
+with fh:
+    for raw in fh:
+        line = raw.strip()
+        fields = line.split()
+        if "-" not in fields:
+            sys.exit(5)
+        sep = fields.index("-")
+        if sep < 5:
+            sys.exit(5)
+        root = os.path.normpath(decode(fields[3]))
+        mountpoint = os.path.normpath(decode(fields[4]))
+        if mountpoint == candidate_norm:
+            if root != "/":
+                sys.exit(4)
+            continue
+        if mountpoint.startswith(inside_prefix):
+            sys.exit(3)
+sys.exit(0)
+PY
+        case "$mount_rc" in
+            0) ;;
+            3)
+                CONFLICT_VALIDATION_REASON="directory $candidate contains a nested mountpoint (mountinfo mount boundary); refusing to remove it"
+                return 1
+                ;;
+            4)
+                CONFLICT_VALIDATION_REASON="directory $candidate is itself a mountpoint with a non-/ root (mountinfo mount boundary); refusing to remove it"
+                return 1
+                ;;
+            5)
+                CONFLICT_VALIDATION_REASON="malformed mountinfo while verifying mount boundaries for directory $candidate; refusing to remove it"
+                return 1
+                ;;
+            2)
+                CONFLICT_VALIDATION_REASON="cannot read mountinfo ($mountinfo_file) to verify mount boundaries for directory $candidate; refusing to remove it"
+                return 1
+                ;;
+            *)
+                CONFLICT_VALIDATION_REASON="mount boundary check for directory $candidate failed (mountinfo helper exited $mount_rc); refusing to remove it"
+                return 1
+                ;;
+        esac
     else
         CONFLICT_VALIDATION_REASON="candidate is a special file (only regular file, symlink or directory may be removed): $candidate"
         return 1
@@ -2117,8 +2219,12 @@ validate_local_libfprint_conflict() {
 # In DRY_RUN it instead logs a would-refuse / would-back-up-and-remove /
 # would-refuse-invalid preview per conflict and returns 0. Call sites:
 # top of install_fp_from_source (before build deps), _install_fp_body
-# before udev for explicit --source, and authoritatively after the
-# meson-plan gate before conflict backup/removal. Residual: in auto
+# before udev for explicit --source, and authoritatively late in
+# install_fp_from_source after `ninja -C build` but BEFORE
+# backup_meson_install_plan creates any plan records (R72-08), so a
+# late refusal leaves no new plan records. Residual: a conflict
+# created during the plan backup itself, after that late validation,
+# is not enumerated (the snapshot is taken at validation); in auto
 # fallback the prebuilt attempt and udev have already run by the time
 # the source preflight fires; explicit-source refusal is early.
 preflight_local_libfprint_conflicts() {
@@ -2177,9 +2283,12 @@ preflight_local_libfprint_conflicts() {
         done
         # NOT side-effect-free overall: this check deleted nothing and ran
         # no install, but earlier steps may already have run (udev in
-        # auto mode, prebuilt deps). In explicit --source mode this
-        # refusal is raised before udev/deps/plan records (R72-08).
-        log_error "Nothing was deleted and no install was run by this refusal, but earlier steps (udev/dependencies/plan records in auto-fallback cases) may already have run — this refusal is not a guarantee of a side-effect-free run. Re-run with --clean-local-libfprint to back up each untracked conflict and remove these /usr/local artifacts (already-tracked artifacts reuse their original first-wins backup; uninstall/rollback restores from it), or remove them manually and re-run."
+        # auto mode, prebuilt deps, and at the late call site the
+        # build). In explicit --source mode this refusal is raised
+        # before udev/deps/plan records (R72-08); the late call site
+        # raises it before backup_meson_install_plan, so no plan
+        # records have been created by this source attempt either.
+        log_error "Nothing was deleted and no install was run by this refusal, but earlier steps (udev/dependencies/build in auto-fallback and late-validation cases) may already have run — this refusal is not a guarantee of a side-effect-free run. Re-run with --clean-local-libfprint to back up each untracked conflict and remove these /usr/local artifacts (already-tracked artifacts reuse their original first-wins backup; uninstall/rollback restores from it), or remove them manually and re-run."
         return 1
     fi
     # Opt-in: every already-tracked conflict must prove a restorable
@@ -2494,6 +2603,35 @@ install_fp_from_source() {
             return 1
         fi
 
+        # #56 authoritative late re-validation BEFORE
+        # backup_meson_install_plan stages any backups (staging writes
+        # zero manifest records) (R72-08 reorder). Ordering: the early
+        # preflight (top of this function, and in _install_fp_body for
+        # explicit --source) refuses PRE-EXISTING conflicts before any
+        # plan records exist; a conflict appearing DURING the build is
+        # caught here, before staging, so a late refusal leaves no
+        # staged journal/backups and no new plan records, and the new
+        # conflict itself stays untouched (not backed up, removed, or
+        # installed over) when this refusal fires. The plan is still
+        # validated and staged below, before any conflict
+        # backup/removal, so an invalid plan still blocks conflict
+        # backup/removal. Residual window: a conflict created during
+        # plan staging itself, after this validation, is not
+        # enumerated — the snapshot below is taken at validation time.
+        # Pre-existing /usr/local artifacts are outside the /usr plan
+        # and may be a manually installed libfprint. Without the
+        # explicit --clean-local-libfprint opt-in preflight refuses (it
+        # normally already refused at the top of this function, before
+        # deps).
+        if ! preflight_local_libfprint_conflicts; then
+            log_error "Source install refused by the late /usr/local libfprint conflict re-validation (see above); refusing to back up/remove conflicts or run 'ninja install'"
+            return 1
+        fi
+        local -a local_conflicts=()
+        if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
+            local_conflicts=("${LOCAL_LIBFPRINT_CONFLICTS[@]}")
+        fi
+
         # Stage -> mark attempted -> install -> commit (journal-backed):
         # stage backups for the untracked destinations ninja install will
         # write (libraries with soname symlinks, pkgconfig, GIR/typelib,
@@ -2528,38 +2666,17 @@ install_fp_from_source() {
             return 1
         fi
 
-        # #56 authoritative late re-validation AFTER the invalid-plan gate
-        # above. Ordering, honestly: the early preflight (top of this
-        # function, and in _install_fp_body for explicit --source)
-        # refuses PRE-EXISTING conflicts before any plan records exist;
-        # a conflict appearing DURING the build is caught here, after
-        # plan validation and backup_meson_install_plan have recorded
-        # /usr plan records — those records exist by design (rollback
-        # covers them), but the new conflict itself stays untouched (not
-        # backed up, removed, or installed over) when this refusal
-        # fires. An invalid plan still blocks conflict backup/removal.
-        # Pre-existing /usr/local artifacts are outside the /usr plan and
-        # may be a manually installed libfprint. Without the explicit
-        # --clean-local-libfprint opt-in preflight refuses (it normally
-        # already refused at the top of this function, before deps). With
-        # the opt-in: capture each conflict's TOCTOU identity + canonical
-        # parent at backup time, back up ALL conflicts first via
-        # backup_file_manifest_aware (regular files, symlinks via cp -a,
-        # headers directory; rollback restores all three), re-run the
-        # restorability guard, then revalidate identity + parent
-        # immediately before each removal. Already-tracked conflicts are
-        # NOT re-backed-up (first-wins original backup; the resulting
-        # stale-content delta is PR1 first-wins semantics). Any
-        # backup/removal/identity failure aborts before `ninja install`;
-        # already-removed conflicts stay backed up for rollback.
-        if ! preflight_local_libfprint_conflicts; then
-            log_error "Source install refused by the late /usr/local libfprint conflict re-validation (see above); refusing to back up/remove conflicts or run 'ninja install'"
-            return 1
-        fi
-        local -a local_conflicts=()
-        if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
-            local_conflicts=("${LOCAL_LIBFPRINT_CONFLICTS[@]}")
-        fi
+        # With the opt-in: capture each conflict's TOCTOU identity +
+        # canonical parent at backup time, back up ALL conflicts first
+        # via backup_file_manifest_aware (regular files, symlinks via
+        # cp -a, headers directory; rollback restores all three),
+        # re-run the restorability guard, then revalidate identity +
+        # parent immediately before each removal. Already-tracked
+        # conflicts are NOT re-backed-up (first-wins original backup;
+        # the resulting stale-content delta is PR1 first-wins
+        # semantics). Any backup/removal/identity failure aborts
+        # before `ninja install`; already-removed conflicts stay
+        # backed up for rollback.
         local conflict_path=""
         if [ "${#local_conflicts[@]}" -gt 0 ]; then
             log_warn "--clean-local-libfprint given: backing up each untracked conflict (already-tracked artifacts reuse their first-wins backup) and removing ${#local_conflicts[@]} conflicting /usr/local libfprint artifact(s) (rollback can restore them)"
@@ -2681,7 +2798,9 @@ _install_fp_body() {
     # deps or meson-plan records (R72-08). Auto fallback residual: the
     # prebuilt attempt (and udev below) has already run by the time the
     # source preflight inside install_fp_from_source fires — that path
-    # cannot be retroactively side-effect-free and says so in its log.
+    # cannot be retroactively side-effect-free and says so in its log,
+    # although its late re-validation now also runs before any
+    # meson-plan records are created.
     if [ "$INSTALL_MODE" = "source" ]; then
         if ! preflight_local_libfprint_conflicts; then
             log_error "Explicit source install refused before udev/dependency/plan setup by the /usr/local libfprint conflict preflight (see above)"

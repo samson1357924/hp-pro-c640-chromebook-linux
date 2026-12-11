@@ -1026,6 +1026,41 @@ sys.exit(1)
 PY
 }
 
+assert_no_manifest_record() {
+    # $1 = sandbox, $2 = target. Passes when the manifest is absent or
+    # contains no record for the target (any component).
+    local sandbox="$1" target="$2" py_rc=0
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then
+        ok
+        return 0
+    fi
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'PY' || py_rc=$?
+import json, sys
+mp, target = sys.argv[1:3]
+try:
+    data = json.load(open(mp))
+except Exception:
+    sys.exit(1)
+for r in data.get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        sys.exit(1)
+sys.exit(0)
+PY
+    if [ "$py_rc" -eq 0 ]; then
+        ok
+    else
+        fail "no manifest record for $target (sandbox $sandbox)"
+    fi
+}
+
+seed_headers_only_conflict() {
+    # $1 = sandbox. Minimal conflict set: only the headers directory.
+    local sandbox="$1" base="$1/usrlocal"
+    mkdir -p "$base/include/libfprint-2/sub"
+    printf 'MANUAL-HDR\n' > "$base/include/libfprint-2/fprint.h"
+    printf 'MANUAL-HDR-SUB\n' > "$base/include/libfprint-2/sub/extra.h"
+}
+
 snapshot_manifest() {
     # $1 = sandbox; copies the seeded manifest for byte-compare checks.
     cp "$1/manifest/install-manifest.json" "$1/expected-manifest.json"
@@ -1279,6 +1314,9 @@ EOF
     assert_absent "$s/ninja-install.called" "#57 invalid plan: ninja install marker absent"
     assert_conflict_tree_intact "$s"
     assert_not_contains "sudo rm" "$(calls_log "$s")" "#57 invalid plan: no deletion before plan validation"
+    # R72-08: this fixture seeds no manifest, and the invalid-plan abort
+    # happens before any manifest write, so no records may exist.
+    assert_absent "$s/manifest/install-manifest.json" "#57 invalid plan: no manifest records written on abort"
 }
 
 test_source_driver_sync_failure() {
@@ -1889,6 +1927,227 @@ test_source_fifo_conflict_refuses() {
     fi
     assert_contains "special file" "$(run_log "$s")" "fifo conflict: refusal reason logged"
     assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "fifo conflict: nothing removed"
+}
+
+test_source_nested_fifo_in_headers_refuses() {
+    # R72-13: a FIFO nested inside the headers conflict directory is an
+    # unsupported descendant: refuse in the early preflight (rc 1),
+    # before build deps, with the whole tree (FIFO included) intact.
+    # A dry-run preview of the same tree logs would-refuse-invalid.
+    setup_case_sandbox "src-nested-fifo-refuses"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    mkfifo "$s/usrlocal/include/libfprint-2/sub/pipe.fifo"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "nested fifo: rc 1 (unsupported descendant refusal)"
+    assert_absent "$s/ninja-install.called" "nested fifo: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "nested fifo: fprint.h intact"
+    assert_eq "MANUAL-HDR-SUB" "$(cat "$s/usrlocal/include/libfprint-2/sub/extra.h")" "nested fifo: extra.h intact"
+    if [ -p "$s/usrlocal/include/libfprint-2/sub/pipe.fifo" ]; then
+        ok
+    else
+        fail "nested fifo: fifo intact"
+    fi
+    assert_not_contains "install_packages" "$(calls_log "$s")" "nested fifo: refused in preflight before build deps"
+    assert_not_contains "sudo rm" "$(calls_log "$s")" "nested fifo: nothing removed"
+    assert_no_manifest_record "$s" "$s/usrlocal/include/libfprint-2"
+    assert_contains "unsupported descendant" "$(run_log "$s")" "nested fifo: unsupported descendant reason logged"
+
+    # Dry-run preview: would-refuse-invalid, rc 0, zero writes.
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export DRY_RUN=1
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "nested fifo dry: rc 0 (preview)"
+    assert_contains "would-refuse-invalid:" "$(run_log "$s")" "nested fifo dry: would-refuse-invalid preview logged"
+    assert_contains "unsupported descendant" "$(run_log "$s")" "nested fifo dry: unsupported descendant reason in preview"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "nested fifo dry: fprint.h intact"
+    assert_absent "$s/ninja-install.called" "nested fifo dry: no ninja install"
+    assert_no_manifest_record "$s" "$s/usrlocal/include/libfprint-2"
+}
+
+test_source_mount_boundary_refuses() {
+    # R72-13 mountinfo boundary (dirs only): a mountpoint strictly
+    # inside the headers candidate, or the candidate itself mounted
+    # with a non-/ root, refuses; the candidate mounted with root /
+    # (plus unrelated mountpoints) proceeds; an unreadable mountinfo
+    # refuses a directory conflict but not a file-only conflict set;
+    # a malformed mountinfo line refuses a directory conflict.
+    # Fixture mountpoints use the realpath-resolved sandbox candidate
+    # path, matching canonical mountinfo paths.
+    setup_case_sandbox "src-mount-nested"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local headers_real=""
+    headers_real="$(realpath "$s/usrlocal/include/libfprint-2")"
+    printf '%s\n' \
+        "36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw" \
+        "37 36 8:1 /some/subdir $headers_real/sub rw,relatime - ext4 /dev/sda1 rw" \
+        > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mount nested: rc 1 (nested mountpoint refusal)"
+    assert_absent "$s/ninja-install.called" "mount nested: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "mount nested: refused in preflight before build deps"
+    assert_not_contains "sudo rm" "$(calls_log "$s")" "mount nested: nothing removed"
+    assert_contains "nested mountpoint" "$(run_log "$s")" "mount nested: nested mountpoint reason logged"
+
+    # Candidate itself a mountpoint with root != /.
+    setup_case_sandbox "src-mount-candidate-nonroot"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    headers_real="$(realpath "$s/usrlocal/include/libfprint-2")"
+    printf '%s\n' \
+        "36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw" \
+        "38 36 8:1 /some/subdir $headers_real rw,relatime - ext4 /dev/sda1 rw" \
+        > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mount candidate non-/ root: rc 1 (mountpoint refusal)"
+    assert_absent "$s/ninja-install.called" "mount candidate non-/ root: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "mount candidate non-/ root: refused in preflight before build deps"
+    assert_contains "itself a mountpoint" "$(run_log "$s")" "mount candidate non-/ root: candidate mountpoint reason logged"
+
+    # Candidate itself a mountpoint with root / (plus unrelated
+    # mountpoints): allowed -- headers-only opt-in proceeds. The
+    # candidate root is octal-encoded (\057) to exercise decode.
+    setup_case_sandbox "src-mount-candidate-root"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    headers_real="$(realpath "$s/usrlocal/include/libfprint-2")"
+    printf '%s\n' \
+        "36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw" \
+        "37 36 8:1 /some/subdir /some/other/place rw,relatime - ext4 /dev/sda1 rw" \
+        "38 36 8:2 \\057 $headers_real rw,relatime - ext4 /dev/sda2 rw" \
+        > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "mount candidate root /: rc 0 (allowed, unrelated mountpoints ignored)"
+    assert_present "$s/ninja-install.called" "mount candidate root /: ninja install invoked"
+    assert_absent "$s/usrlocal/include/libfprint-2" "mount candidate root /: headers conflict removed"
+
+    # Unreadable mountinfo (nonexistent override path): a directory
+    # conflict refuses fail-closed.
+    setup_case_sandbox "src-mountinfo-unreadable-dir"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/no-such-mountinfo"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mountinfo unreadable dir: rc 1 (fail-closed refusal)"
+    assert_absent "$s/ninja-install.called" "mountinfo unreadable dir: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mountinfo unreadable dir: headers intact"
+    assert_contains "cannot read mountinfo" "$(run_log "$s")" "mountinfo unreadable dir: mountinfo reason logged"
+
+    # Unreadable mountinfo with a file-only conflict set: the mount
+    # check is dirs-only, so the install proceeds.
+    setup_case_sandbox "src-mountinfo-unreadable-file"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    printf 'MANUAL-SO-DIRECT\n' > "$s/usrlocal/lib/libfprint-2.so"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/no-such-mountinfo"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "mountinfo unreadable file-only: rc 0 (dirs-only check)"
+    assert_present "$s/ninja-install.called" "mountinfo unreadable file-only: ninja install invoked"
+    assert_absent "$s/usrlocal/lib/libfprint-2.so" "mountinfo unreadable file-only: file conflict removed"
+
+    # Malformed mountinfo line: a directory conflict refuses.
+    setup_case_sandbox "src-mountinfo-malformed"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    printf '%s\n' \
+        "36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw" \
+        "garbage line without a separator" \
+        > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mountinfo malformed: rc 1 (fail-closed refusal)"
+    assert_absent "$s/ninja-install.called" "mountinfo malformed: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mountinfo malformed: headers intact"
+    assert_contains "malformed mountinfo" "$(run_log "$s")" "mountinfo malformed: malformed reason logged"
+}
+
+test_source_nested_ordinary_tree_proceeds_rollback_restores() {
+    # R72-13 positive control: an ordinary headers tree with a nested
+    # symlink descendant (allowed type) passes the type walk and the
+    # mount boundary check; opt-in removal proceeds and rollback
+    # restores the tree including the nested symlink.
+    setup_case_sandbox "src-nested-ordinary-tree"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    ln -s ../fprint.h "$s/usrlocal/include/libfprint-2/sub/link.h"
+    # Re-snapshot the expected tree after adding the nested symlink.
+    rm -rf "$s/expected-usrlocal"
+    cp -a "$s/usrlocal" "$s/expected-usrlocal"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "nested ordinary tree: rc 0 (opt-in install proceeds)"
+    assert_present "$s/ninja-install.called" "nested ordinary tree: ninja install invoked"
+    assert_conflict_tree_removed "$s"
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "nested ordinary tree: rollback rc 0"
+    assert_conflict_tree_intact "$s"
+    assert_eq "../fprint.h" "$(readlink "$s/usrlocal/include/libfprint-2/sub/link.h" 2> /dev/null || echo MISSING)" "nested ordinary tree: nested symlink restored with its target"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "nested ordinary tree: fprint.h restored"
 }
 
 test_source_second_backup_failure_blocks_removal() {
@@ -3960,6 +4219,22 @@ EOF
     else
         ok
     fi
+    # R72-08 reorder: the late validation now runs BEFORE
+    # backup_meson_install_plan, so this refusal writes NO plan records
+    # at all (this fixture seeds no manifest). A plan target created
+    # afterwards (it was absent from the plan backup that never ran)
+    # must therefore survive a later rollback untouched.
+    assert_absent "$s/manifest/install-manifest.json" "G1 late conflict: no plan records written on late refusal (manifest absent)"
+    mkdir -p "$s/usr/lib"
+    printf 'SENTINEL-PLAN-TARGET\n' > "$s/usr/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "G1 late conflict: rollback rc 0 with no plan records"
+    assert_eq "SENTINEL-PLAN-TARGET" "$(cat "$s/usr/lib/libfprint-2.so.2")" "G1 late conflict: later-created plan target byte-intact after rollback"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
 
     setup_case_sandbox "src-late-build-optin"
     s="$CASE_SANDBOX"
@@ -4508,6 +4783,7 @@ test_source_temp_trap_late_guard_refusal_r205() {
     mkdir -p "$s/usrlocal/lib"
     local late_target="$s/usrlocal/lib/libfprint-2.so.late"
     append_manifest_record "$s" "$late_target" "fingerprint" "true" "-"
+    snapshot_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 ROOT_DIR="$SANDBOX/fake-root"
@@ -4532,6 +4808,9 @@ EOF
         *) fail "R2-05 temp late refusal: recorded target is a crfpmoc-build-* mktemp dir (got: $temp_dir)" ;;
     esac
     assert_absent "$temp_dir" "R2-05 temp late refusal: RETURN trap removed the mktemp tree"
+    # R72-08 reorder: the late guard refusal now fires before
+    # backup_meson_install_plan, so the seeded manifest is untouched.
+    assert_manifest_unchanged "$s"
 }
 
 # ---------------------------------------------------------------------------
@@ -5528,6 +5807,9 @@ test_source_default_refusal_no_side_effects
 test_source_env_inherited_clean_flag_refused
 test_source_toctou_mutation_aborts
 test_source_fifo_conflict_refuses
+test_source_nested_fifo_in_headers_refuses
+test_source_mount_boundary_refuses
+test_source_nested_ordinary_tree_proceeds_rollback_restores
 test_source_second_backup_failure_blocks_removal
 test_source_second_removal_failure_blocks_ninja
 test_source_dryrun_conflict_preview
