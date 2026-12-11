@@ -185,7 +185,9 @@ sudo sed -i '/pam_fprintd\.so/d' /etc/pam.d/common-auth
 > kernel `7.0.0-44`; `/sys/class/leds/chromeos::kbd_backlight` with `max=100` / current `30`,
 > daemon running) the installed `/usr/local/bin/c640-kbd-backlight-sync` still matches
 > `a03e4a0` — **predates all four nineteenth-re-review fixes (observed at the time of the
-> read-only audit)** — CI's byte-identical assertion is not a local fact. The backlight staying
-> on when the screen blacks out is a known **Tier 2** limitation (idle-dim/idle-brightness
-> with ScreenSaver inactive; IdleMonitor not
-> implemented), not a regression; real S3 / lock-unlock on HEAD is still pending.
+> read-only audit)** — CI's byte-identical assertion is not a local fact. At that time the
+> backlight staying on when the screen blacks out was a known limitation (idle-dim /
+> idle-brightness with ScreenSaver inactive), not a regression, and real S3 / lock-unlock
+> on that HEAD was still pending. Idle-dim following covering that observation is now
+> implemented (issue #69 stages 1–3) behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`, default
+> still `0` pending real-machine verification.

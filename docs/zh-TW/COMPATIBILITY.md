@@ -21,7 +21,7 @@ HP Pro c640 Chromebook (開發代號：**Google `dratini`**，Baseboard：**`hat
 | **GPU / 內顯** | Intel UHD Graphics 620 | `i915` | ⚠️ **驅動已綁定** | 顯示開箱即用；**VA-API 4K 60fps 解碼未量測**。 |
 | **視訊鏡頭** | 720p HD Camera (附隱私蓋) | `uvcvideo` | ⚠️ **驅動已綁定** | 標準 USB UVC 鏡頭；**擷取未測試**。 |
 | **雙 Type-C 輸出** | 2x USB-C 3.2 Gen 1 (PD + DP) | `typec` / `xhci_pci` | ⚠️ **充電正常** | PD 充電節點存在；**DP 1.2 螢幕輸出未驗證**。 |
-| **鍵盤頂排按鍵與背光同步** | ChromeOS Top-Row + `chromeos::kbd_backlight` | `udev hwdb` / `keyd` + `c640-kbd-backlight-sync`（user service + system-sleep）+ `61-chromeos-kbd-backlight.rules` | 🟢 **頂排＋雙重角色＋背光皆已驗證（2026-10-31）** | 頂排 hwdb 映射的 AT 掃描碼 `0x3b`-`0x44` 是由 hwdb 轉換後 `EVIOCGKEY` 對照標準 AT 表推論（不是 ChromeOS action 掃描碼）；`check-top-row-hwdb.py` 在實體鍵盤上確認 11 條 `EVIOCGKEYCODE` 全數相符（只證明核心映射表 — 原始 `MSC_SCAN` 未捕獲，確認需停掉 keyd 後用 `--scan`），實體按鍵被動擷取也確認按鍵以 hwdb 轉換後的 `EV_KEY` 送達桌面。keyd 雙重角色 Search：虛擬 uinput 測試 PASS — 輕點 CapsLock（無 Meta、無防護）、**單獨長按** Super 無 `LEFTCTRL` 防護、Super+頂排 F1–F10（10 組全過，`[meta:M]` 圖層的 `LEFTCTRL` 組合鍵防護屬預期）、10 個頂排單按各自媒體鍵；實體被動擷取確認單獨長按會開 GNOME 總覽、單按可調亮度/音量/靜音。背光於螢幕熄滅自動關閉/恢復（`ScreenSaver.ActiveChanged` 2→0→2，無 sudo）與 sleep hook 發布 S3 handoff 檔（由解凍後的使用者 daemon 還原）皆已驗證；sysfs `0660 root:plugdev`。2026-11-22 曾以**舊 hook** 觀察到完整 S3 freeze/thaw（`rtcwake` + `systemctl suspend`）——僅為歷史證據；**現行 HEAD（新 selector／root 邊界）待目標機執行**，手動盒蓋循環仍為補充待測。**keyd 版本範圍：**語法僅在 CI 以 2.6.0 驗證（`keyd check`）；tap/hold/防護行為只在實機以 2.5.0-5 驗證；其它版本未驗證（上游 2.6.x 對 `overloadt2` 有已知行為差異）。本機安裝的 daemon 仍對應 `a03e4a0`（早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察）），螢幕黑掉時背光仍維持 30——已知 Tier 2 限制、非本輪 regression；見下方真機觀察。 |
+| **鍵盤頂排按鍵與背光同步** | ChromeOS Top-Row + `chromeos::kbd_backlight` | `udev hwdb` / `keyd` + `c640-kbd-backlight-sync`（user service + system-sleep）+ `61-chromeos-kbd-backlight.rules` | 🟢 **頂排＋雙重角色＋背光皆已驗證（2026-10-31）** | 頂排 hwdb 映射的 AT 掃描碼 `0x3b`-`0x44` 是由 hwdb 轉換後 `EVIOCGKEY` 對照標準 AT 表推論（不是 ChromeOS action 掃描碼）；`check-top-row-hwdb.py` 在實體鍵盤上確認 11 條 `EVIOCGKEYCODE` 全數相符（只證明核心映射表 — 原始 `MSC_SCAN` 未捕獲，確認需停掉 keyd 後用 `--scan`），實體按鍵被動擷取也確認按鍵以 hwdb 轉換後的 `EV_KEY` 送達桌面。keyd 雙重角色 Search：虛擬 uinput 測試 PASS — 輕點 CapsLock（無 Meta、無防護）、**單獨長按** Super 無 `LEFTCTRL` 防護、Super+頂排 F1–F10（10 組全過，`[meta:M]` 圖層的 `LEFTCTRL` 組合鍵防護屬預期）、10 個頂排單按各自媒體鍵；實體被動擷取確認單獨長按會開 GNOME 總覽、單按可調亮度/音量/靜音。背光於螢幕熄滅自動關閉/恢復（`ScreenSaver.ActiveChanged` 2→0→2，無 sudo）與 sleep hook 發布 S3 handoff 檔（由解凍後的使用者 daemon 還原）皆已驗證；sysfs `0660 root:plugdev`。2026-11-22 曾以**舊 hook** 觀察到完整 S3 freeze/thaw（`rtcwake` + `systemctl suspend`）——僅為歷史證據；**現行 HEAD（新 selector／root 邊界）待目標機執行**，手動盒蓋循環仍為補充待測。**keyd 版本範圍：**語法僅在 CI 以 2.6.0 驗證（`keyd check`）；tap/hold/防護行為只在實機以 2.5.0-5 驗證；其它版本未驗證（上游 2.6.x 對 `overloadt2` 有已知行為差異）。本機安裝的 daemon 在當時唯讀稽核時點對應 `a03e4a0`（早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察））。涵蓋當時觀察（螢幕黑掉時背光仍維持 30）的 idle-dim following 現已實作（issue #69 階段 1–3），位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後；預設仍為 `0`，待真機驗證（階段 5 翻轉）——見下方真機觀察。 |
 | **待機休眠** | S0ix Modern Standby + ACPI S3 | `s2idle` + `deep` | 🟢 **S3 盒蓋週期已驗證** | 預設 S3 `deep`；2026-08-18 實測真實盒蓋週期。**按鍵/指紋喚醒未測試**；開蓋後螢幕需按鍵才亮（見 [TROUBLESHOOTING.md §15](TROUBLESHOOTING.md)）。 |
 
 ### Sleep hook handoff 支援範圍
@@ -77,11 +77,12 @@ root system-sleep hook 只在下列條件下發布 S3 handoff 檔：
 `/sys/class/leds/chromeos::kbd_backlight` 存在（`max=100`、目前 `30`），且使用者 daemon
 正在執行。不過 `/usr/local/bin/c640-kbd-backlight-sync` 對應舊 commit `a03e4a0`，
 **早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察）**——因此 CI 的「installed == repo」byte-identical 檢查
-**不是本機事實**。使用者回報螢幕黑掉時鍵盤背光仍維持 `30`。工作假說是已知
-**Tier 2** 限制（daemon 只把 `ScreenSaver.ActiveChanged` 當 blank 觸發；Wayland 的
-`idle-dim=true`／`idle-brightness=30` 可能讓螢幕黑掉而 ScreenSaver 仍 inactive；
-IdleMonitor／brightness-signal 支援未實作且預設關閉），**不是本輪 regression**。
-現行 HEAD 的真實 S3／lock-unlock 仍 pending。
+**不是本機事實**。使用者當時回報螢幕黑掉時鍵盤背光仍維持 `30`。當時的工作假說是
+daemon 只把 `ScreenSaver.ActiveChanged` 當 blank 觸發，而 Wayland 的
+`idle-dim=true`／`idle-brightness=30` 可能讓螢幕黑掉而 ScreenSaver 仍 inactive——**不是當輪
+regression**，且當時現行 HEAD 的真實 S3／lock-unlock 仍 pending。**現況：**該 dim 路徑現已實作
+（issue #69 階段 1–3）為位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後的 idle-dim following；
+預設仍為 `0`，待真機驗證後翻轉，翻轉留待階段 5。
 
 #### 升級窗（第十七次 ↔ 第十九次 re-review）
 

@@ -4292,7 +4292,19 @@ check_status() {
             idle_dim_phase="${idle_dim_record##* }"
         fi
     fi
-    echo "Idle dim enabled: $C640_KBD_ENABLE_IDLE_DIM state=$_C640_IDLE_DIM_STATE threshold=${_C640_IDLE_DIM_THRESHOLD_S:-n/a} idletime=${_C640_IDLE_DIM_IDLETIME_MS:-n/a} active=$idle_dim_active pre_dim=$idle_dim_pre_dim phase=$idle_dim_phase"
+    local idle_dim_ttl_ticks="${C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS:-120}"
+    case "$idle_dim_ttl_ticks" in
+        '' | *[!0-9]*) idle_dim_ttl_ticks=120 ;;
+    esac
+    if [ "${#idle_dim_ttl_ticks}" -gt 10 ]; then
+        idle_dim_ttl_ticks=120
+    else
+        idle_dim_ttl_ticks=$((10#$idle_dim_ttl_ticks))
+        if [ "$idle_dim_ttl_ticks" -lt 1 ]; then
+            idle_dim_ttl_ticks=120
+        fi
+    fi
+    echo "Idle dim enabled: $C640_KBD_ENABLE_IDLE_DIM state=$_C640_IDLE_DIM_STATE threshold=${_C640_IDLE_DIM_THRESHOLD_S:-n/a} idletime=${_C640_IDLE_DIM_IDLETIME_MS:-n/a} active=$idle_dim_active pre_dim=$idle_dim_pre_dim phase=$idle_dim_phase ttl_ticks=$idle_dim_ttl_ticks"
     ensure_backends
     echo "gsd-power keyboard backend: $([ "$HAVE_GSD_KBD" = "1" ] && echo yes || echo no)"
     echo "UPower keyboard backend: $([ "$HAVE_UPOWER_KBD" = "1" ] && echo yes || echo no)"

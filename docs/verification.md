@@ -513,16 +513,18 @@ daemon is running. The installed `/usr/local/bin/c640-kbd-backlight-sync` matche
 commit `a03e4a0` — **predates all four nineteenth-re-review fixes (observed at the time of
 the read-only audit)** — so the CI wording that the installed binary is byte-identical to the
 repo does **not** hold on this host. The user
-reported that the keyboard backlight stays at `30` when the screen goes black. The working
-hypothesis is a known **Tier 2** limitation, not a regression from this round: the daemon
-treats only `ScreenSaver.ActiveChanged` as a blank trigger, while Wayland with
-`idle-dim=true` / `idle-brightness=30` can blank the screen with ScreenSaver still inactive;
-the Tier 2 brightness-signal / IdleMonitor path is not implemented (default off). A real S3
-cycle / lock-unlock on this HEAD is **still pending** (authorised, scheduled after this
-push); the 2026-11-22 record remains historical evidence from the old hook. The
-twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are
-also untested on hardware: no real HP c640 suspend/resume, locked defer or unlocked
-restore has been observed for them. Real S3 is a **merge blocker, not a push blocker**.
+reported at the time that the keyboard backlight stayed at `30` when the screen went black.
+The working hypothesis then was that the daemon treated only `ScreenSaver.ActiveChanged`
+as a blank trigger, while Wayland with `idle-dim=true` / `idle-brightness=30` can blank
+the screen with ScreenSaver still inactive — not a regression from that round. A real S3
+cycle / lock-unlock on that HEAD was **still pending at that time** (authorised, scheduled
+after that push). At the time, the then-current round was also untested on hardware and
+real S3 was a merge blocker; the 2026-11-22 record remains historical evidence from the
+old hook.
+**Current status:** that dim path is now implemented (issue #69 stages 1–3) as idle-dim
+following behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`; the default stays `0` pending
+real-machine verification, and flipping it is left to stage 5. The idle-dim path itself
+has **not yet been verified on real hardware**.
 
 #### Twentieth re-review — hardening summary (2026-11-27)
 
@@ -1219,7 +1221,19 @@ cat /sys/power/mem_sleep
   witness with version-record ownership, root-only txn snapshots and a
   generation-bound cycle-begin fence; **no real S3, locked defer or unlocked
   restore on this HEAD — merge blocker, not push blocker**; 2026-11-22 remains
-  historical for an older hook)
+  historical for an older hook),
+  2026-12-12 (issue #69 keyboard backlight idle-dim following — branch
+  `fix/kbd-backlight-tier2-dim-69`: four stage commits `c5a5f97` fix(keyboard):
+  verify backlight writes against physical sysfs value (#69), `bb78c65`
+  feat(keyboard): track idle-dim as sampler observer (#69), `c8c897c`
+  feat(keyboard): correct idle-dim brightness when gsd desyncs (#69), `ac2c703`
+  feat(keyboard): converge suspend handoff and bound dim freeze (#69), plus this
+  documentation sync (including the daemon `--check` `ttl_ticks=` display field);
+  daemon 1708 passed / sleep-hook 579 passed, 0 failed — local
+  stub suites, not real-hardware evidence; idle-dim following is implemented but
+  opt-in `C640_KBD_ENABLE_IDLE_DIM=1`, default remains `0` pending stage-5
+  real-machine verification — no claim of default enablement or on-device
+  verification)
 * **OS / kernel**: Ubuntu 26.04 LTS; `7.0.0-38-generic` for the 2026-10-31
   keyboard/backlight session, `7.0.0-29-generic` for the 2026-08 evidence bundle
 * **Firmware**: MrChromebox `2606.1`

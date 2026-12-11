@@ -260,7 +260,9 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   > `HP` board、coreboot `MrChromebox-2606.1`、hostname `ubuntu-c640`、kernel
   > `7.0.0-44`；LED 節點存在、`max=100`／目前 `30`），但
   > `/usr/local/bin/c640-kbd-backlight-sync` 仍對應 `a03e4a0`（早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察））。
-  > 螢幕黑掉時背光仍亮是已知 **Tier 2** 限制，非本輪 regression；現行 HEAD 的真實
+  > 當時螢幕黑掉時背光仍亮是當時 daemon 的已知限制，非本輪 regression；涵蓋該觀察的
+  > idle-dim following 現已實作（issue #69 階段 1–3），位在 opt-in
+  > `C640_KBD_ENABLE_IDLE_DIM=1` 之後，預設仍為 `0`、待真機驗證。當時現行 HEAD 的真實
   > S3／lock-unlock 仍 pending。
 
 * **僅移除電源管理調校**（logind 設定、休眠輔助、TLP 設定、thermald 服務啟用）：

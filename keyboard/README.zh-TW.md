@@ -518,9 +518,11 @@ unblank guard 的決策表（依序）：
 DEFER（暫存值會回滾）；`handle_blank()` 在保存成功後保持 LED 亮著；
 `--test-blank` 回 1 並印出 `simulated blank: failed to set 0`；guard 記錄
 `WRITE_LOCK unavailable` 並略過。
-`C640_KBD_SELF_WRITE_SENTINEL` 是選用 **Tier 2 brightness-signal**（在
-`WRITE_LOCK` 內、`set_brightness` 前寫入 `value:gen`，避免自我寫入被當成使用者意圖）
-的保留欄位；**Tier 2 尚未實作**，該 sentinel 只由測試建立/清除，Tier 1 不會讀它。
+`C640_KBD_SELF_WRITE_SENTINEL` 由 idle-dim corrective 路徑本身寫入（issue #69 階段 1–3）：
+在 `WRITE_LOCK` 內、corrective `set_brightness()` 前發布 `<value>:<gen>`，value 可能是 dim
+target，或在 pending-restore（exit）路徑上是要還原的 `pre_dim` 值。目前**沒有 production reader**
+讀此 sentinel：避免把自我寫入誤認為使用者意圖的防護來自 dim/exit 期間的 sampler freeze，而非
+sentinel 本身。sentinel 僅供稽核，並保留給未來辨識自寫之用。
 
 adopt、還原與 `verify_restore_applied()` 共用一組結果碼：
 `0 = RC_DONE`（寫入已驗證，`STATE`/`restore-pending` 已消耗）、`1 = RC_FAIL`（輸入無效
@@ -574,8 +576,52 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 # 停用：sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
 ```
 
+**選用 idle-dim following**（預設關閉：以 `C640_KBD_ENABLE_IDLE_DIM=1` 啟用；預設翻轉待階段 5
+真機驗證，故此路徑**尚未經真機驗證**）。其沒有可訂閱的亮度訊號，因此 5 秒 sampler 輪詢
+gsd-power 使用的相同輸入（`org.gnome.desktop.session idle-dim`／`idle-delay`、session
+active 狀態、IDLE inhibitor、ScreenSaver 三態與 Mutter `GetIdletime`）：dim 閾值依 gsd 公式為
+`idle-delay/2`（`idle-delay 0` → 60 秒；閾值小於 10 秒視為 nodim），任何查詢失敗或無法解析都降級為
+`unknown` 且不經 idle-dim 路徑寫 LED（無 dim record 時仍 fall through 到既有
+last-user 取樣）。進入 dim 時 sampler 凍結 last-user，並記錄 `pre_dim` 與 `phase=dim`
+（進入當 tick 本身不 corrective LED——仍寫 dim state 檔）；dim 期間若 gsd 的寫入未落到實體 LED，則經單一
+`set_brightness()` 鏈 corrective，使 LED 維持在 `min(pre_dim, idle-brightness)`
+（先在 `WRITE_LOCK` 內寫入 self-write sentinel）。undim edge 時 phase 翻為 `exit`，
+sampler 在 pending restore 驗證／corrective 回 `pre_dim` 期間持續凍結（exit 寫入仍要求
+ScreenSaver 明確 inactive）；人工值達 `pre_dim` 以上者保留不動。dim record 存在而 verdict
+持續 `unknown` 時，sampler 凍結以 `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` 個連續 ticks 為上限
+（預設 120；無效值 fallback 為 120），到期即丟棄該 record。root hook 在 dim 期間發布的
+suspend（發布的是即時、可能已 dim 的 sysfs 值）會在 daemon adopt 時依 dim record 收斂：
+僅當 `0 < val < pre_dim` 時，該 handoff 值才會被提升至 `pre_dim`；
+`val=0` 沿用 Branch A 既有處理，相等或更高者保留原值。
+
+```bash
+# 透過 drop-in 啟用 idle-dim following（opt-in；預設仍為 0）：
+sudo mkdir -p /etc/systemd/user/c640-kbd-backlight-sync.service.d
+echo -e "[Service]\nEnvironment=C640_KBD_ENABLE_IDLE_DIM=1" | sudo tee /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf > /dev/null
+sudo systemctl daemon-reload
+sudo systemctl --global daemon-reload 2> /dev/null || true
+systemctl --user daemon-reload 2> /dev/null || true
+systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
+# 停用：sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
+# 與 IdleMonitor 合用：把兩行 Environment= 放進同一個 override.conf。
+```
+
+**組合矩陣：**只開 idle-dim 涵蓋 GNOME Wayland 的 dim → blank 路徑（gsd 在 `idle-delay/2`
+變暗，之後正常 blank 觸發仍會熄滅，且 `compute_save_brightness` 在存新 STATE 時選
+`pre_dim` 而非已 dim 的即時值；已有 valid STATE 時 first-wins 不覆寫）；
+只開 IdleMonitor 是無 ScreenSaver 環境的備援（Mutter IdleMonitor 可用時）；
+兩者同時開啟時，仲裁仍依既有規則——`compute_save_brightness` 在 idle-dim 開啟且要存
+新 STATE 時選 `pre_dim`，但已有 valid STATE 時 first-wins 不覆寫、idle-dim exit
+corrective writes 要求 ScreenSaver 明確 `inactive`（既有 opt-in
+`C640_KBD_RESUME_ALLOW_UNKNOWN=1` 仍是一般還原三態把關的例外，不適用於 idle-dim exit
+corrective）、且 dim/exit 期間 sampler 凍結，兩條路徑都不會把已 dim 的 LED 當成使用者
+意圖取樣。
+
 **Wayland/X11 相容性：** 主要路徑為 `org.gnome.ScreenSaver`（GNOME Wayland
-原生，事件驅動，無輪詢）。`IdleMonitor` 為選用。S3 盒蓋喚醒時 `system-sleep` hook
+原生，事件驅動，無輪詢）。`IdleMonitor` 為選用。idle-dim following 為第三個 opt-in 觸發路徑：
+在 GNOME/gsettings/Mutter 可用時輪詢 gsd dim 輸入（見上），不可用或無法解析時降級為
+`unknown` 且不經 idle-dim 路徑寫 LED；在無此介面的環境（如 X11／非 GNOME）則完全不起作用，改走
+ScreenSaver／IdleMonitor 路徑。S3 盒蓋喚醒時 `system-sleep` hook
 只發佈 handoff 檔，還原由 thaw 後的使用者 daemon 執行，因此使用者服務必須在運行。
 
 **日誌：** daemon 訊息全部寫到 stderr；unit 設了 `StandardError=journal`，因此
@@ -600,7 +646,10 @@ journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" | cat
 `C640_KBD_RESUME_PROBE_MAX` 限制 thaw 後 ScreenSaver 輪詢的 **wall-clock 預算
 （每次探測後檢查；最壞 ≈ 預算 + 一次查詢）**（預設 10 秒）；
 `C640_KBD_RESUME_ALLOW_UNKNOWN=1` 選擇在答案未知時仍還原；
-`C640_KBD_GUARD_EVIDENCE_TTL` 限制 guard 證據的最大年齡（秒，預設 6），超過即重新探測。
+`C640_KBD_GUARD_EVIDENCE_TTL` 限制 guard 證據的最大年齡（秒，預設 6），超過即重新探測；
+`C640_KBD_ENABLE_IDLE_DIM=1` 選擇啟用 idle-dim following（預設 `0`，待真機驗證）；
+`C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` 限制 dim record 存在時 `unknown` verdict 的連續凍結
+ticks 上限（預設 120；非數字、`<1` 或超過 10 位數的值 fallback 為 120）。
 所有實體寫入都由 `C640_KBD_WRITE_LOCK`（預設 `$STATE_DIR/c640-kbd-backlight.write.lock`）序列化。
 
 **僅供測試的環境變數**（不碰系統檔案）：daemon 接受 `C640_KBD_SYSFS_BRIGHTNESS` /
@@ -610,14 +659,15 @@ journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" | cat
 另有 `C640_KBD_WRITE_LOCK`、`C640_KBD_RESTORE_GEN_FILE`、
 `C640_KBD_RESTORE_RETRY_EPOCH`、`C640_KBD_GUARD_WRITTEN_GEN` 與
 `C640_KBD_SELF_WRITE_SENTINEL` 覆寫 write lock／generation／retry epoch／
-guard marker／保留的 Tier 2 sentinel 路徑；sleep hook 接受 `C640_KBD_SLEEP_SYSFS`、`C640_KBD_SLEEP_STATE_DIR`、
+guard marker／self-write sentinel 路徑（sentinel 由 idle-dim corrective 路徑寫入，見上方
+sentinel 段落）；sleep hook 接受 `C640_KBD_SLEEP_SYSFS`、`C640_KBD_SLEEP_STATE_DIR`、
 `C640_KBD_HANDOFF_DIR` 與 `C640_KBD_RUN_USER_ROOT`；explicit
 `C640_KBD_HANDOFF_DIR` 會跳過 loginctl 選擇與 uid 釘住，daemon 只用同一值做
 覆寫不一致 WARN（不再有跨 uid 掃描）。舊的 `C640_KBD_SLEEP_USER` /
 `_UID` / `_BUS` / `_DELAY` bus 探測變數已忽略（hook 不再查 D-Bus、不再延遲）。
 
 **單元測試（不需 root、不碰真實 sysfs/D-Bus）**：stub 工具放在 `PATH` 最前，
-所有狀態都在暫存目錄。daemon 測試有 1240 個案例（1189＋48 R27-T＋3 R29）（寫入鏈、重新探測、暫存/驗證、
+所有狀態都在暫存目錄。daemon 測試有 1708 個案例（寫入鏈、重新探測、暫存/驗證、
 三態、喚醒結果碼/重試、熄滅前保存、單次取樣熄滅、無效 state 自我修復、
 經 mutation 驗證的空值 gsd pct、未確認的 sampler 零值、wall-clock 探測期限、
 explicit handoff 目錄覆寫不一致、gsd 確認的新鮮 manual0 adopt、帶 generation 戳記的
@@ -652,7 +702,7 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 執行 PAM 來回 E2E。
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1240 個案例（1189＋48 R27-T＋3 R29）
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1708 個案例
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
 sudo bash tests/rollback-test.sh                       # 3271 個案例（需 root）
@@ -809,7 +859,7 @@ sudo python3 keyboard/tests/capture-keyd-output.py --seconds 120
 | LED 節點權限 | 🟢 | `udevadm trigger --subsystem-match=leds` 後 `chromeos::kbd_backlight/brightness` 為 `-rw-rw---- root plugdev`；一般使用者可直接寫入，無需 sudo |
 | daemon 熄滅/恢復 | 🟢 | `--test-blank` 2 → 0、`--test-unblank` 0 → 2，state 檔 `0600` 且會清除 |
 | daemon 事件路徑 | 🟢 | `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 亮度 2 → 0 → 2，使用者 journal **完全沒有 sudo 呼叫** |
-| sleep hook | 🟢 | **2026-10-31 舊 hook 行為（僅供沿革參考，現已不適用）**：`pre suspend` 存下 6，模擬 0，`post suspend` 還原 6，state 檔清除（該 session 以直接呼叫驗證）。現行 hook 已改為**純 handoff 寫入者**，絕不寫亮度或刪 state；2026-11-22 曾以**舊 hook** 觀察到完整真實 S3 freeze/thaw（僅為歷史證據）；第二十輪 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume——分支 A locked defer＋分支 B unlocked restore，30/30/30 同步、flag/state 消耗——見 [verification.md](../docs/verification.md) 的真實 S3 驗收。本機安裝的 daemon 在唯讀稽核時點對應 `a03e4a0`（歷史安裝版本，早於第十九次 re-review 四項 fix）；現行安裝為 `c840c01`（md5 一致）；螢幕黑掉時背光仍亮是已知 Tier 2 限制，非本輪 regression |
+| sleep hook | 🟢 | **2026-10-31 舊 hook 行為（僅供沿革參考，現已不適用）**：`pre suspend` 存下 6，模擬 0，`post suspend` 還原 6，state 檔清除（該 session 以直接呼叫驗證）。現行 hook 已改為**純 handoff 寫入者**，絕不寫亮度或刪 state；2026-11-22 曾以**舊 hook** 觀察到完整真實 S3 freeze/thaw（僅為歷史證據）；第二十輪 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume——分支 A locked defer＋分支 B unlocked restore，30/30/30 同步、flag/state 消耗——見 [verification.md](../docs/verification.md) 的真實 S3 驗收。本機安裝的 daemon 在唯讀稽核時點對應 `a03e4a0`（歷史安裝版本，早於第十九次 re-review 四項 fix）；現行安裝為 `c840c01`（md5 一致）；啟用 idle-dim following 時，dim 期間的 suspend handoff 由 daemon adopt 路徑依 dim record 收斂（階段 3），僅當 `0 < val < pre_dim` 時才提升至 `pre_dim`（`val=0` 沿用 Branch A 既有處理，相等或更高者保留原值），flag 關閉時的舊行為不變——idle-dim following 已實作但 opt-in（預設 `0`），尚未經真機驗證 |
 | `--check` | 🟢 | 全綠，含「backlight node writable by group plugdev (mode 660)」 |
 
 **沿革（2026-10-31 已修）：** 先前 `12:49`、`13:25`、`13:26` 的被動擷取出現

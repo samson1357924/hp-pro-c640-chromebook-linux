@@ -442,15 +442,14 @@ rollback **2508 通過、0 失敗**；keyd self-test **34 個案例**、
 `/sys/class/leds/chromeos::kbd_backlight` 存在（`max=100`、目前 `30`），且使用者 daemon
 正在執行。安裝的 `/usr/local/bin/c640-kbd-backlight-sync` 對應舊 commit `a03e4a0`，
 **早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察）**——所以 CI 文件中「installed 與 repo byte-identical」的
-說法在本機**不成立**。使用者回報螢幕變黑時鍵盤背光仍維持 `30`。工作假說是已知
-**Tier 2** 限制，而非本輪 regression：daemon 只把 `ScreenSaver.ActiveChanged` 當 blank
-觸發，但 Wayland 在 `idle-dim=true`／`idle-brightness=30` 下可能讓螢幕黑掉而
-ScreenSaver 仍 inactive；Tier 2 brightness signal／IdleMonitor 路徑未實作（預設關閉）。
-現行 HEAD 的真實 S3／lock-unlock **仍 pending**（已授權，排在本輪 push 後）；
-2026-11-22 紀錄仍是舊 hook 的歷史證據。第二十輪的 nonblocking bounded verifier 與
-pointer／generation-owned cleanup 也未經硬體驗證：沒有觀察到任何針對它們的真實
-HP c640 suspend/resume、locked defer 或 unlocked restore。真實 S3 是 **merge
-blocker、不是 push blocker**。
+說法在本機**不成立**。使用者當時回報螢幕變黑時鍵盤背光仍維持 `30`。當時的工作假說是
+daemon 只把 `ScreenSaver.ActiveChanged` 當 blank 觸發，但 Wayland 在
+`idle-dim=true`／`idle-brightness=30` 下可能讓螢幕黑掉而 ScreenSaver 仍 inactive——而非當輪
+regression。當時現行 HEAD 的真實 S3／lock-unlock **仍 pending**（已授權，排在本輪 push 後）。
+當時，本輪也尚未經硬體驗證，真實 S3 當時是 merge blocker（不是 push blocker）；
+2026-11-22 紀錄仍是舊 hook 的歷史證據。**現況：**該 dim 路徑現已實作（issue #69 階段 1–3）為
+位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後的 idle-dim following；預設仍為 `0`，待真機驗證後
+翻轉，翻轉留待階段 5。idle-dim 路徑本身**尚未經真機驗證**。
 
 #### 第二十次 re-review — 修復摘要（2026-11-27）
 
@@ -1051,7 +1050,17 @@ cat /sys/power/mem_sleep
   與 version-record ownership、root-only txn snapshots 及 generation-bound
   cycle-begin fence；**現行 HEAD 沒有真實 S3、locked defer 或 unlocked
   restore — merge blocker、不是 push blocker**；2026-11-22 對較舊 hook 而言
-  仍是歷史結果）
+  仍是歷史結果），
+  2026-12-12（issue #69 鍵盤背光 idle-dim following——分支
+  `fix/kbd-backlight-tier2-dim-69`：四個 stage commit `c5a5f97` fix(keyboard):
+  verify backlight writes against physical sysfs value (#69)、`bb78c65`
+  feat(keyboard): track idle-dim as sampler observer (#69)、`c8c897c`
+  feat(keyboard): correct idle-dim brightness when gsd desyncs (#69)、`ac2c703`
+  feat(keyboard): converge suspend handoff and bound dim freeze (#69)，外加本文件
+  同步（含 daemon `--check` 的 `ttl_ticks=` 顯示欄位）；daemon 1708 通過／sleep-hook
+  579 通過、0 失敗——本機 stub 套件，非真機證據；
+  idle-dim following 已實作但 opt-in `C640_KBD_ENABLE_IDLE_DIM=1`，預設仍為 `0`，
+  待階段 5 真機驗證後翻轉——不宣稱預設啟用或真機已驗證）
 * **OS / 核心**：Ubuntu 26.04 LTS；2026-10-31 鍵盤/背光 session 為 `7.0.0-38-generic`，2026-08 證據包為 `7.0.0-29-generic`
 * **韌體**：MrChromebox `2606.1`
 * **硬體**：HP Pro c640 Chromebook（`dratini`/`hatch`）

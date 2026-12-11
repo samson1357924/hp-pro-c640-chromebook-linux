@@ -21,10 +21,17 @@ RestartSec=2
 RestartSteps=3
 RestartMaxDelaySec=30
 # Optional IdleMonitor polling: override via drop-in or user env.
-# To enable: mkdir -p ~/.config/systemd/user/c640-kbd-backlight-sync.service.d
+# Per-user alternative: mkdir -p ~/.config/systemd/user/c640-kbd-backlight-sync.service.d
 # and create override.conf with [Service] Environment=C640_KBD_ENABLE_IDLEMONITOR=1
 # Do NOT use `systemctl --global set-environment` (not supported for user manager).
 # Environment=C640_KBD_ENABLE_IDLEMONITOR=0
+# Optional idle-dim following (GNOME Wayland dim -> blank): use
+# /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf (the path
+# used by the README/installer) with [Service]
+# Environment=C640_KBD_ENABLE_IDLE_DIM=1 (opt-in only; default remains 0
+# pending real-machine verification).
+# Optional: C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=N bounds the unknown-verdict
+# sampler freeze (default 120 ticks; invalid values fall back to 120).
 
 [Install]
 WantedBy=graphical-session.target

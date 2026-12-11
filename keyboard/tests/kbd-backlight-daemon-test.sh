@@ -7178,6 +7178,8 @@ assert_file "IDIM-7: retry tick stays frozen (last-user still original)" "$LAST_
 # IDIM-8. --check status line mirrors the IdleMonitor line (enabled case).
 # Stage 2 adds phase= to the line, so the enabled/disabled patterns below
 # pin the new trailing field instead of the Stage 1 end-of-line pre_dim.
+# Stage 4 appends ttl_ticks=<sanitized> (shown even when disabled, pinned
+# to the sanitized default 120 by the disabled patterns below).
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
@@ -7185,19 +7187,19 @@ run_fn sample_brightness_once
 printf '30\n' > "$RAW_FILE"
 check_out="$(check_status 2> /dev/null || true)"
 printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
-assert_log_matches "IDIM-8 (stage2): check line shows active dim with pre_dim and phase" "$TMP_DIR/check.out" 'Idle dim enabled: 1 state=dim threshold=150 idletime=151000 active=yes pre_dim=50 phase=dim$'
+assert_log_matches "IDIM-8 (stage2): check line shows active dim with pre_dim and phase" "$TMP_DIR/check.out" 'Idle dim enabled: 1 state=dim threshold=150 idletime=151000 active=yes pre_dim=50 phase=dim ttl_ticks=120$'
 reset_case
 printf '50\n' > "$IDLE_DIM_FILE"
 check_out="$(check_status 2> /dev/null || true)"
 printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
 assert_log_matches "IDIM-8: check line shows disabled dim by default" "$TMP_DIR/check.out" 'Idle dim enabled: 0 state=disabled .*active=no'
-assert_log_matches "IDIM-8 (stage2): disabled check hides a stale dim file" "$TMP_DIR/check.out" 'active=no pre_dim= phase=$'
+assert_log_matches "IDIM-8 (stage2): disabled check hides a stale dim file" "$TMP_DIR/check.out" 'active=no pre_dim= phase= ttl_ticks=120$'
 reset_case
 arm_idle_dim
 printf '50 exit\n' > "$IDLE_DIM_FILE"
 check_out="$(check_status 2> /dev/null || true)"
 printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
-assert_log_matches "IDIM-8 (stage2): check line shows pending exit phase" "$TMP_DIR/check.out" 'active=yes pre_dim=50 phase=exit$'
+assert_log_matches "IDIM-8 (stage2): check line shows pending exit phase" "$TMP_DIR/check.out" 'active=yes pre_dim=50 phase=exit ttl_ticks=120$'
 
 # --- Stage 2: idle-dim corrective writer (IDIM-9) ---------------------------
 # arm_idle_dim gives idle-delay 300 (threshold 150s), idletime 151s and

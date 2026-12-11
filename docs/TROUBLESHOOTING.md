@@ -341,21 +341,33 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
 * **Common fixes**:
   * After install, **re-login** (for `plugdev` / `uaccess` ACL), or `systemctl --user start c640-kbd-backlight-sync.service`.
   * If service not enabled: `sudo systemctl --global enable c640-kbd-backlight-sync.service && systemctl --user daemon-reload`.
-  * If `ScreenSaver available: no` on KDE/Sway, the `system-sleep` hook still publishes
-    handoff files for lid close (`suspend`), but the thawed user daemon owns the restore,
-    so keep it enabled; idle blank needs IdleMonitor: see `keyboard/README.md`
-    `C640_KBD_ENABLE_IDLEMONITOR=1`.
-  * **Screen blacks out but the backlight stays on (real-machine observation,
-    2026-11-26):** on the local host (DMI `Google` / `Dratini` / `HP` board, coreboot
+  * If `ScreenSaver available: no` on KDE/Sway (no `org.gnome.ScreenSaver`), the
+    `system-sleep` hook still publishes handoff files for lid close (`suspend`), but the
+    thawed user daemon owns the restore, so keep it enabled; idle blank in such an
+    environment needs the IdleMonitor fallback (`C640_KBD_ENABLE_IDLEMONITOR=1`),
+    where Mutter IdleMonitor is available (without its `GetIdletime` interface,
+    idle polling disables itself). On GNOME Wayland, by contrast, idle-dim
+    following (opt-in, see below) covers the
+    dim → blank path where ScreenSaver stays inactive. See `keyboard/README.md`.
+  * **Screen blacks out but the backlight stays on (real-machine observation at the
+    time, 2026-11-26):** on the local host (DMI `Google` / `Dratini` / `HP` board, coreboot
     `MrChromebox-2606.1`, hostname `ubuntu-c640`, kernel `7.0.0-44`, LED node
     `max=100` / current `30`, daemon running) the user saw the keyboard backlight stay
-    at `30` after the screen went black. This is the known **Tier 2** limitation, not a
-    regression: the daemon only treats `ScreenSaver.ActiveChanged` as a blank trigger,
-    while Wayland `idle-dim=true` / `idle-brightness=30` can blank the screen with
-    ScreenSaver still inactive; the brightness-signal / IdleMonitor path is not
-    implemented (off by default). The installed daemon also matches `a03e4a0`, which predates
-    all four nineteenth-re-review fixes (observed at the time of the read-only audit). Real S3 /
-    lock-unlock on HEAD is still pending.
+    at `30` after the screen went black **at that time**: the daemon only treated
+    `ScreenSaver.ActiveChanged` as a blank trigger, while Wayland `idle-dim=true` /
+    `idle-brightness=30` could blank the screen with ScreenSaver still inactive. The
+    installed daemon at that audit also matched `a03e4a0`, which predated all four
+    nineteenth-re-review fixes (observed at the time of the read-only audit).
+  * **Current behaviour (issue #69, stages 1–3 — implemented but opt-in):** idle-dim
+    following is now implemented behind `C640_KBD_ENABLE_IDLE_DIM=1`; the default stays
+    `0` until a later stage flips it after real-machine verification, so this path is
+    **not yet hardware-verified**. To triage: check the `--check` **Idle dim** line
+    (`state=` / `threshold=` / `idletime=` / `active=` / `pre_dim=` / `phase=` /
+    `ttl_ticks=`), grep the journal for `idle-dim entered`, `idle-dim corrective` and
+    `idle-dim restore corrective`, confirm the drop-in was not overwritten
+    (`systemctl --user cat c640-kbd-backlight-sync.service` and look for the
+    `Environment=C640_KBD_ENABLE_IDLE_DIM=1` drop-in), and check the
+    `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` env (default 120 ticks).
   * For `brightness` permission denied: check `groups` includes `plugdev`, or `udevadm trigger --subsystem-match=leds`.
   * On Ubuntu 26.04 the LED attribute is only writable if the udev rule applied its
     `RUN+=chgrp plugdev` + `RUN+=chmod 0660` (verified: `-rw-rw---- root plugdev`).
