@@ -205,17 +205,37 @@ jobs:
           sudo make -C /tmp/keyd-src install
           keyd check keyboard/keyd/cros.conf
           keyd check keyboard/keyd/cros-alt-backspace-delete.conf
-          # Coarse variant gate: the search variant carries the mapping and
-          # no [alt:A] section; the alt variant carries [alt:A] and the
-          # mapping. Section-aware placement (meta vs alt) is proven by
-          # check-keyd-backspace-delete-variants.py above.
+          # Coarse backstop only: these greps prove the exact delete line
+          # is present, exactly one backspace assignment per file, and
+          # anchored section headers with the expected counts. They do
+          # NOT prove section-aware placement of ALL bindings; that is
+          # proven by check-keyd-backspace-delete-variants.py above.
           grep -qE '^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' keyboard/keyd/cros.conf
-          if grep -qF '[alt:A]' keyboard/keyd/cros.conf; then
-            echo "FAIL: search variant cros.conf must not contain an [alt:A] section"
+          grep -qE '^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' keyboard/keyd/cros-alt-backspace-delete.conf
+          if [ "$(grep -cE '^[[:space:]]*\[alt:A\][[:space:]]*$' keyboard/keyd/cros.conf || true)" != "0" ]; then
+            echo "FAIL: search variant cros.conf must not contain an anchored [alt:A] section header"
             exit 1
           fi
-          grep -qF '[alt:A]' keyboard/keyd/cros-alt-backspace-delete.conf
-          grep -qE '^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' keyboard/keyd/cros-alt-backspace-delete.conf
+          if [ "$(grep -cE '^[[:space:]]*\[alt:A\][[:space:]]*$' keyboard/keyd/cros-alt-backspace-delete.conf || true)" != "1" ]; then
+            echo "FAIL: alt variant cros-alt-backspace-delete.conf must contain exactly one anchored [alt:A] section header"
+            exit 1
+          fi
+          if [ "$(grep -cE '^[[:space:]]*\[meta:M\][[:space:]]*$' keyboard/keyd/cros.conf || true)" != "1" ]; then
+            echo "FAIL: search variant cros.conf must contain exactly one anchored [meta:M] section header"
+            exit 1
+          fi
+          if [ "$(grep -cE '^[[:space:]]*\[meta:M\][[:space:]]*$' keyboard/keyd/cros-alt-backspace-delete.conf || true)" != "1" ]; then
+            echo "FAIL: alt variant cros-alt-backspace-delete.conf must contain exactly one anchored [meta:M] section header"
+            exit 1
+          fi
+          if [ "$(grep -cE '^[[:space:]]*backspace[[:space:]]*=' keyboard/keyd/cros.conf || true)" != "1" ]; then
+            echo "FAIL: search variant cros.conf must contain exactly one backspace assignment"
+            exit 1
+          fi
+          if [ "$(grep -cE '^[[:space:]]*backspace[[:space:]]*=' keyboard/keyd/cros-alt-backspace-delete.conf || true)" != "1" ]; then
+            echo "FAIL: alt variant cros-alt-backspace-delete.conf must contain exactly one backspace assignment"
+            exit 1
+          fi
           # Semantic assertion (mirrors the install-smoke check): the core
           # dual-role fix must be the precise overloadt2(meta, capslock, <ms>)
           # form. A plain overload() regresses the GNOME overview hold-on-

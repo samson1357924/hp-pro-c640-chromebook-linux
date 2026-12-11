@@ -197,6 +197,101 @@ jobs:
             exit 1
           fi
           test ! -e /etc/keyd/cros.conf
+          # --backspace-delete must also fail closed (non-zero) when bare,
+          # empty, given without --with-keyd, given conflicting duplicates,
+          # or combined with a non-install action; capture rc so `set -e`
+          # does not kill the step before the explicit ::error:: gate.
+          expect_fail() {
+            local desc="$1" rc=0
+            shift
+            "$@" > /dev/null 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::$desc was unexpectedly accepted: $*"
+              exit 1
+            fi
+          }
+          expect_fail "--backspace-delete (bare, missing value)" ./keyboard/install-keyboard.sh --with-keyd --backspace-delete --dry-run
+          expect_fail "--backspace-delete= (empty value)" ./keyboard/install-keyboard.sh --with-keyd --backspace-delete= --dry-run
+          expect_fail "--backspace-delete=alt without --with-keyd" ./keyboard/install-keyboard.sh --backspace-delete=alt --dry-run
+          expect_fail "conflicting --backspace-delete=alt then --backspace-delete=search" ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt --backspace-delete=search --dry-run
+          # ACTION gate exits before dispatch, so --check is safe here (the
+          # pre-install step has deployed nothing for it to inspect).
+          gate_rc=0
+          gate_out=$(./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt --check 2>&1) || gate_rc=$?
+          if [ "$gate_rc" -eq 0 ]; then
+            echo "::error::--backspace-delete=alt with --check was unexpectedly accepted"
+            exit 1
+          fi
+          if ! printf '%s\n' "$gate_out" | grep -qF 'requires the install action'; then
+            echo "::error::--backspace-delete=alt with --check failed without the expected 'requires the install action' gate message"
+            printf '%s\n' "$gate_out"
+            exit 1
+          fi
+          test ! -e /etc/keyd/cros.conf
+          # setup.sh forwarding (dry-run only): an explicit alt value must
+          # reach the keyboard installer regardless of argument order.
+          if ! setup_out=$(./setup.sh --keyboard --with-keyd --backspace-delete=alt --dry-run 2>&1); then
+            echo "::error::setup.sh --keyboard --with-keyd --backspace-delete=alt --dry-run failed"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if ! printf '%s\n' "$setup_out" | grep -qF 'cros-alt-backspace-delete.conf'; then
+            echo "::error::setup.sh did not forward --backspace-delete=alt (alt conf missing from dry-run output)"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          test ! -e /etc/keyd/cros.conf
+          if ! setup_out=$(./setup.sh --backspace-delete=alt --keyboard --with-keyd --dry-run 2>&1); then
+            echo "::error::setup.sh --backspace-delete=alt --keyboard --with-keyd --dry-run failed"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if ! printf '%s\n' "$setup_out" | grep -qF 'cros-alt-backspace-delete.conf'; then
+            echo "::error::setup.sh did not forward --backspace-delete=alt in reversed argument order (alt conf missing from dry-run output)"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          test ! -e /etc/keyd/cros.conf
+          # Default (no explicit value): the search variant must be used.
+          if ! setup_out=$(./setup.sh --keyboard --with-keyd --dry-run 2>&1); then
+            echo "::error::setup.sh --keyboard --with-keyd --dry-run failed"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if ! printf '%s\n' "$setup_out" | grep -qF 'keyd/cros.conf'; then
+            echo "::error::setup.sh --keyboard --with-keyd --dry-run output lacks the default keyd/cros.conf"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if printf '%s\n' "$setup_out" | grep -qF 'cros-alt-backspace-delete.conf'; then
+            echo "::error::setup.sh --keyboard --with-keyd --dry-run unexpectedly mentioned the alt variant conf"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          test ! -e /etc/keyd/cros.conf
+          # Inapplicable mode: --backspace-delete is warned/dropped by
+          # setup.sh, never forwarded to a component that would reject it.
+          if ! setup_out=$(./setup.sh --audio --with-keyd --backspace-delete=alt --dry-run 2>&1); then
+            echo "::error::setup.sh --audio --with-keyd --backspace-delete=alt --dry-run failed"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if ! printf '%s\n' "$setup_out" | grep -qF -- '--backspace-delete'; then
+            echo "::error::setup.sh --audio mode did not warn about --backspace-delete"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if ! printf '%s\n' "$setup_out" | grep -qF 'only applies'; then
+            echo "::error::setup.sh --audio mode --backspace-delete warning lacks 'only applies'"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          if printf '%s\n' "$setup_out" | grep -qF 'cros-alt-backspace-delete.conf'; then
+            echo "::error::setup.sh --audio mode unexpectedly forwarded the alt variant conf"
+            printf '%s\n' "$setup_out"
+            exit 1
+          fi
+          test ! -e /etc/keyd/cros.conf
 
       - name: Install Keyboard (real root, simulates target system)
         run: |
@@ -273,14 +368,26 @@ jobs:
           fi
           # Deployed file must be byte-identical to the repo source.
           diff -u keyboard/keyd/cros.conf /etc/keyd/cros.conf
+          if ! ./keyboard/install-keyboard.sh --check 2>&1 | grep -qF 'backspace-delete mode: search'; then
+            echo "::error::--check did not report 'backspace-delete mode: search' after default deploy"
+            exit 1
+          fi
           # Alt backspace-delete variant deploys to the same path, then the
           # default search variant is restored so the uninstall assertions
           # below still see the default config.
           USER=smoketest ./keyboard/install-keyboard.sh --with-keyd --keyd-config-only --backspace-delete=alt
           diff -u keyboard/keyd/cros-alt-backspace-delete.conf /etc/keyd/cros.conf
           grep -qF '[alt:A]' /etc/keyd/cros.conf
+          if ! ./keyboard/install-keyboard.sh --check 2>&1 | grep -qF 'backspace-delete mode: alt'; then
+            echo "::error::--check did not report 'backspace-delete mode: alt' after alt deploy"
+            exit 1
+          fi
           USER=smoketest ./keyboard/install-keyboard.sh --with-keyd --keyd-config-only
           diff -u keyboard/keyd/cros.conf /etc/keyd/cros.conf
+          if ! ./keyboard/install-keyboard.sh --check 2>&1 | grep -qF 'backspace-delete mode: search'; then
+            echo "::error::--check did not report 'backspace-delete mode: search' after search restore"
+            exit 1
+          fi
           # Self-negative test: the new check must reject the old broken form
           # and accept the fixed form (temp files only, no repo changes).
           SELF_TEST=$(mktemp)
@@ -321,6 +428,28 @@ jobs:
           for key in ("records", "services", "groups"):
               if d.get(key):
                   print(f"::error::manifest {key} not empty after keyboard uninstall: {d[key]}")
+                  sys.exit(1)
+          '
+
+      - name: Uninstall From Alt Variant (keyboard)
+        run: |
+          set -euo pipefail
+          useradd -m smoketest || true
+          USER=smoketest ./keyboard/install-keyboard.sh --with-keyd --keyd-config-only --backspace-delete=alt
+          test -f /etc/keyd/cros.conf
+          diff -u keyboard/keyd/cros-alt-backspace-delete.conf /etc/keyd/cros.conf
+          if ! ./keyboard/install-keyboard.sh --check 2>&1 | grep -qF 'backspace-delete mode: alt'; then
+            echo "::error::--check did not report 'backspace-delete mode: alt' after alt deploy (pre-uninstall)"
+            exit 1
+          fi
+          USER=smoketest ./keyboard/install-keyboard.sh --uninstall
+          test ! -e /etc/keyd/cros.conf
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          for key in ("records", "services", "groups"):
+              if d.get(key):
+                  print(f"::error::manifest {key} not empty after alt-variant uninstall: {d[key]}")
                   sys.exit(1)
           '
 
