@@ -441,7 +441,9 @@ STUB
 
 # gsettings stub for the idle-dim observer: `get ... idle-dim` echoes
 # STUB_IDLE_DIM verbatim ("fail" exits 1), `idle-delay` echoes
-# "uint32 STUB_IDLE_DELAY" ("fail" exits 1, empty passes through unparsable).
+# "uint32 STUB_IDLE_DELAY" ("fail" exits 1, empty passes through unparsable),
+# and `idle-brightness` (Stage 2 corrective target) echoes
+# STUB_IDLE_BRIGHTNESS verbatim ("fail" exits 1), e.g. "30" or "int32 30".
 # Every call is logged so the disabled case can prove zero queries happened.
 cat > "$STUB_DIR/gsettings" << 'STUB'
 #!/bin/sh
@@ -462,6 +464,15 @@ case "$*" in
         # "-" (not ":-") so an explicit empty STUB_IDLE_DELAY echoes
         # "uint32 " unparsable instead of silently becoming the 300 default.
         printf 'uint32 %s\n' "${STUB_IDLE_DELAY-300}"
+        ;;
+    *"get org.gnome.settings-daemon.plugins.power idle-brightness"*)
+        if [ "${STUB_IDLE_BRIGHTNESS-30}" = "fail" ]; then
+            exit 1
+        fi
+        # "-" (not ":-") so an explicit empty STUB_IDLE_BRIGHTNESS echoes an
+        # empty line (unparsable) instead of silently becoming the 30 default,
+        # matching the idle-delay stub above.
+        printf '%s\n' "${STUB_IDLE_BRIGHTNESS-30}"
         ;;
     *) exit 1 ;;
 esac
@@ -484,6 +495,11 @@ cat > "$STUB_DIR/ectool" << 'STUB'
 #!/bin/sh
 printf 'ectool %s\n' "$*" >> "$STUB_ECTOOL_LOG"
 if [ "${1:-}" = "pwmgetkblight" ]; then
+    # STUB_ECTOOL_FAIL only models the SET leg failing; this separate flag
+    # models a failed GET leg (no output, rc 1) for read-failure cases.
+    if [ "${STUB_ECTOOL_GET_FAIL:-0}" = "1" ]; then
+        exit 1
+    fi
     printf '100\n'
 fi
 if [ "${1:-}" = "pwmsetkblight" ] && [ "${STUB_ECTOOL_FAIL:-0}" = "1" ]; then
@@ -756,6 +772,7 @@ export STUB_FDO_ACTIVE="false"
 export C640_KBD_ENABLE_IDLE_DIM="0"
 export STUB_IDLE_DIM="true"
 export STUB_IDLE_DELAY="300"
+export STUB_IDLE_BRIGHTNESS="30"
 export STUB_IDLETIME_MS="0"
 export STUB_SESSION_ACTIVE="true"
 export STUB_INHIBITED_ACTIONS="0"
@@ -763,6 +780,7 @@ export STUB_GSD_NOOP="0"
 export STUB_UPOWER_NOOP="0"
 export STUB_SYSFS_FILE="$FAKE_SYSFS"
 export STUB_ECTOOL_FAIL="0"
+export STUB_ECTOOL_GET_FAIL="0"
 # Guard interleaving controls (fast by default: all legacy cases stay instant).
 export STUB_SLEEP_MODE=fast
 export STUB_SLEEP_STARTED="$STUB_SLEEP_STARTED"
@@ -899,6 +917,9 @@ reset_case() {
     export C640_KBD_ENABLE_IDLE_DIM="0"
     export STUB_IDLE_DIM="true"
     export STUB_IDLE_DELAY="300"
+    # Stage 2: reset returns the idle-brightness stub to its 30 default so
+    # a garbled/failed value from one case cannot leak into the next.
+    export STUB_IDLE_BRIGHTNESS="30"
     export STUB_IDLETIME_MS="0"
     export STUB_SESSION_ACTIVE="true"
     export STUB_INHIBITED_ACTIONS="0"
@@ -907,6 +928,7 @@ reset_case() {
     export STUB_UPOWER_NOOP=0
     export STUB_SYSFS_FILE="$FAKE_SYSFS"
     export STUB_ECTOOL_FAIL=0
+    export STUB_ECTOOL_GET_FAIL=0
     export C640_KBD_RESUME_PROBE_MAX=0
     export C640_KBD_RESUME_ALLOW_UNKNOWN=0
     # log_warn_once now uses markers in the state dir so it also rate-limits
@@ -6766,6 +6788,9 @@ arm_idle_dim() {
     export C640_KBD_ENABLE_IDLE_DIM=1
     export STUB_IDLE_DIM=true
     export STUB_IDLE_DELAY=300
+    # Real gsettings prints the int32-prefixed form; the bare form is
+    # covered by the reset default exercised in IDIM-9c.
+    export STUB_IDLE_BRIGHTNESS="int32 30"
     export STUB_IDLETIME_MS=151000
     export STUB_SESSION_ACTIVE=true
     export STUB_INHIBITED_ACTIONS=0
@@ -6790,18 +6815,22 @@ assert_file "IDIM-1: disabled sampler records live value as before" "$LAST_USER_
 # The disabled tick may still issue the pre-existing GetActive/GetBrightness
 # traffic, but never a dim-observer query of any kind.
 assert_eq "IDIM-1: disabled sampler tick makes no dim gdbus query" "0" "$(grep -Ec 'SessionManager|GetIdletime|idle-dim|idle-delay' "$GDBUS_LOG" || true)"
-assert_eq "IDIM-1: disabled sampler tick makes no dim gsettings query" "0" "$(grep -Ec 'idle-dim|idle-delay' "$GSETTINGS_LOG" || true)"
+assert_eq "IDIM-1: disabled sampler tick makes no dim gsettings query" "0" "$(grep -Ec 'idle-dim|idle-delay|idle-brightness' "$GSETTINGS_LOG" || true)"
 
-# IDIM-2. Entry + freeze: pre_dim is captured once, then a gsd-dimmed live
-# value (30, then 0) never reaches last-user and never builds a zero-streak.
+# IDIM-2. Entry + freeze (rewritten for Stage 2 semantics): the entry tick
+# only creates the state file and never writes the LED; afterwards a
+# gsd-dimmed live value already at target (30) is likewise not rewritten,
+# and a dimmed value (30, then a pct-side 0) never reaches last-user and
+# never builds a zero-streak.  A gsd FAILED dim (live stays 50) is the
+# distinct Stage 2 corrective case IDIM-9a, which DOES write exactly once.
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
 printf '50\n' > "$FAKE_SYSFS"
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-2: entry tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
-assert_file "IDIM-2: dim entry saves pre_dim=50" "$IDLE_DIM_FILE" "50"
+assert_eq "IDIM-2 (stage2): entry tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-2 (stage2): dim entry saves '50 dim'" "$IDLE_DIM_FILE" "50 dim"
 assert_log_matches "IDIM-2: dim entry log carries threshold/idletime/pre_dim" "$DAEMON_ERR" 'idle-dim entered: threshold=150s idletime=151000ms pre_dim=50'
 assert_absent "IDIM-2: entry tick stays frozen (no last-user update)" "$LAST_USER_FILE"
 assert_eq "IDIM-2: entry tick leaves in-process last-user untouched" "" "$last_user_brightness"
@@ -6815,15 +6844,15 @@ printf '30\n' > "$RAW_FILE"
 printf '30\n' > "$FAKE_SYSFS"
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-2: dim tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_eq "IDIM-2 (stage2): gsd-success dim tick at target writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 assert_absent "IDIM-2: dimmed 30 is not recorded as last-user" "$LAST_USER_FILE"
-assert_file "IDIM-2: pre_dim preserved during dim" "$IDLE_DIM_FILE" "50"
+assert_file "IDIM-2 (stage2): pre_dim/phase preserved during dim" "$IDLE_DIM_FILE" "50 dim"
 printf '0\n' > "$RAW_FILE"
 printf '0\n' > "$PCT_FILE"
 _C640_ZERO_STREAK=1
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-2: dimmed-zero tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_eq "IDIM-2 (stage2): dimmed-zero tick at target writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 assert_eq "IDIM-2: dim freeze does not accumulate zero-streak" "0" "$_C640_ZERO_STREAK"
 assert_absent "IDIM-2: dimmed zero is not recorded as manual off" "$LAST_USER_FILE"
 
@@ -6857,26 +6886,38 @@ run_fn sample_brightness_once
 printf '30\n' > "$RAW_FILE"
 assert_eq "IDIM-3: pre_dim=50 beats cache 77 and live 30" "50" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
 
-# IDIM-4. Undim: idletime below threshold clears the state file and sampling
-# resumes (same tick records the undimmed live value).
+# IDIM-4. Undim under Stage 2 pending-exit semantics (changed from Stage 1,
+# which deleted the file and sampled on the same nodim tick): the first
+# nodim tick only flips phase dim->exit and stays frozen; the NEXT nodim
+# tick verifies the LED (here gsd already restored it to 50, so no write),
+# deletes the file and only then resumes sampling on that tick.
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-4: entry tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_eq "IDIM-4 (stage2): entry tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-4: dim tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_eq "IDIM-4 (stage2): gsd-success dim tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 export STUB_IDLETIME_MS=1000
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-4: undim tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
-assert_absent "IDIM-4: undim clears the dim state file" "$IDLE_DIM_FILE"
-assert_log_matches "IDIM-4: undim exit log pins threshold/idletime/pre_dim" "$DAEMON_ERR" 'idle-dim exited: threshold=150s idletime=1000ms pre_dim=50'
-assert_file "IDIM-4: sampler resumes recording on the undim tick" "$LAST_USER_FILE" "50"
+assert_eq "IDIM-4 (stage2): undim-edge tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-4 (stage2): undim edge flips phase to exit" "$IDLE_DIM_FILE" "50 exit"
+assert_log_matches "IDIM-4 (stage2): undim-edge log pins threshold/idletime/pre_dim" "$DAEMON_ERR" 'idle-dim exiting: threshold=150s idletime=1000ms pre_dim=50'
+assert_absent "IDIM-4 (stage2): undim-edge tick stays frozen (no last-user)" "$LAST_USER_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-4 (stage2): exit-completion tick writes no LED when already restored" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-4 (stage2): exit completion clears the dim state file" "$IDLE_DIM_FILE"
+assert_log_matches "IDIM-4 (stage2): exit log pins threshold/idletime/pre_dim" "$DAEMON_ERR" 'idle-dim exited: threshold=150s idletime=1000ms pre_dim=50'
+assert_file "IDIM-4 (stage2): sampler resumes recording on the exit-completion tick" "$LAST_USER_FILE" "50"
 printf '33\n' > "$RAW_FILE"
 run_fn sample_brightness_once
 assert_file "IDIM-4: sampler keeps recording after undim" "$LAST_USER_FILE" "33"
@@ -6901,6 +6942,10 @@ run_fn sample_brightness_once
 assert_absent "IDIM-5b: idle-dim=false creates no dim state" "$IDLE_DIM_FILE"
 assert_file "IDIM-5b: idle-dim=false sampler records live value" "$LAST_USER_FILE" "50"
 
+# NOTE (Stage 2 format change): from here on, dim-state content asserts
+# expect "<pre_dim> dim" instead of the Stage 1 bare number, because the
+# file now carries the phase.  The asserted pre_dim values are unchanged.
+
 # IDIM-5c. Guard: idle-delay=0 -> 60s threshold (61s enters, 59s does not).
 reset_case
 arm_idle_dim
@@ -6908,7 +6953,7 @@ export STUB_IDLE_DELAY=0
 export STUB_IDLETIME_MS=61000
 printf '50\n' > "$RAW_FILE"
 run_fn sample_brightness_once
-assert_file "IDIM-5c: idle-delay=0 at 61s enters dim (60s threshold)" "$IDLE_DIM_FILE" "50"
+assert_file "IDIM-5c: idle-delay=0 at 61s enters dim (60s threshold)" "$IDLE_DIM_FILE" "50 dim"
 reset_case
 arm_idle_dim
 export STUB_IDLE_DELAY=0
@@ -6963,12 +7008,12 @@ reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
 run_fn sample_brightness_once
-assert_file "IDIM-5f: dim entered before idletime failure" "$IDLE_DIM_FILE" "50"
+assert_file "IDIM-5f: dim entered before idletime failure" "$IDLE_DIM_FILE" "50 dim"
 export STUB_IDLETIME_MS=""
 printf '30\n' > "$RAW_FILE"
 _C640_ZERO_STREAK=1
 run_fn sample_brightness_once
-assert_file "IDIM-5f: unknown during dim retains pre_dim file" "$IDLE_DIM_FILE" "50"
+assert_file "IDIM-5f: unknown during dim retains pre_dim file" "$IDLE_DIM_FILE" "50 dim"
 assert_absent "IDIM-5f: unknown during dim records no last-user" "$LAST_USER_FILE"
 assert_eq "IDIM-5f: unknown during dim freezes zero-streak" "0" "$_C640_ZERO_STREAK"
 
@@ -7069,16 +7114,23 @@ reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
 run_fn sample_brightness_once
-assert_file "IDIM-6: sampler really entered dim" "$IDLE_DIM_FILE" "50"
+assert_file "IDIM-6: sampler really entered dim" "$IDLE_DIM_FILE" "50 dim"
 printf '3\n' > "$LAST_USER_FILE"
 export STUB_IDLETIME_MS=fail
 run_fn seed_last_user_from_current
 assert_file "IDIM-6: seed under unknown+file leaves last-user untouched" "$LAST_USER_FILE" "3"
 assert_absent "IDIM-6: seed under unknown+file writes no last-user meta" "$LAST_USER_META_FILE"
-# A nodim verdict at seed time clears the dim state file (M3-seed).
+# A nodim verdict at seed time with a VALID dim record skips the seed and
+# keeps the file (the sampler finishes the exit); stale cleanup deletes
+# only a file with no valid record.
 export STUB_IDLETIME_MS=1000
 run_fn seed_last_user_from_current
-assert_absent "IDIM-6: seed under nodim removes the dim state file" "$IDLE_DIM_FILE"
+assert_file "IDIM-6: seed under nodim keeps the valid dim record" "$IDLE_DIM_FILE" "50 dim"
+assert_file "IDIM-6: seed under nodim+valid-record leaves last-user untouched" "$LAST_USER_FILE" "3"
+assert_absent "IDIM-6: seed under nodim+valid-record writes no meta" "$LAST_USER_META_FILE"
+printf 'garbage\n' > "$IDLE_DIM_FILE"
+run_fn seed_last_user_from_current
+assert_absent "IDIM-6: seed under nodim removes a record-less dim file (stale cleanup)" "$IDLE_DIM_FILE"
 assert_file "IDIM-6: seed under nodim then records live value" "$LAST_USER_FILE" "50"
 
 # IDIM-7. Publish failure at entry freezes THIS tick (fail-closed, no
@@ -7099,10 +7151,12 @@ assert_eq "IDIM-7: failed publish resets zero-streak (frozen tick)" "0" "$_C640_
 assert_log_matches "IDIM-7: failed publish is logged" "$DAEMON_ERR" 'idle-dim entered but pre_dim capture/publish failed'
 printf '51\n' > "$RAW_FILE"
 run_fn sample_brightness_once
-assert_file "IDIM-7: retry tick publishes then-live pre_dim=51" "$IDLE_DIM_FILE" "51"
+assert_file "IDIM-7: retry tick publishes then-live pre_dim=51" "$IDLE_DIM_FILE" "51 dim"
 assert_file "IDIM-7: retry tick stays frozen (last-user still original)" "$LAST_USER_FILE" "9"
 
 # IDIM-8. --check status line mirrors the IdleMonitor line (enabled case).
+# Stage 2 adds phase= to the line, so the enabled/disabled patterns below
+# pin the new trailing field instead of the Stage 1 end-of-line pre_dim.
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
@@ -7110,13 +7164,730 @@ run_fn sample_brightness_once
 printf '30\n' > "$RAW_FILE"
 check_out="$(check_status 2> /dev/null || true)"
 printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
-assert_log_matches "IDIM-8: check line shows active dim with pre_dim" "$TMP_DIR/check.out" 'Idle dim enabled: 1 state=dim threshold=150 idletime=151000 active=yes pre_dim=50$'
+assert_log_matches "IDIM-8 (stage2): check line shows active dim with pre_dim and phase" "$TMP_DIR/check.out" 'Idle dim enabled: 1 state=dim threshold=150 idletime=151000 active=yes pre_dim=50 phase=dim$'
 reset_case
 printf '50\n' > "$IDLE_DIM_FILE"
 check_out="$(check_status 2> /dev/null || true)"
 printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
 assert_log_matches "IDIM-8: check line shows disabled dim by default" "$TMP_DIR/check.out" 'Idle dim enabled: 0 state=disabled .*active=no'
-assert_log_matches "IDIM-8: disabled check hides a stale dim file" "$TMP_DIR/check.out" 'active=no pre_dim=$'
+assert_log_matches "IDIM-8 (stage2): disabled check hides a stale dim file" "$TMP_DIR/check.out" 'active=no pre_dim= phase=$'
+reset_case
+arm_idle_dim
+printf '50 exit\n' > "$IDLE_DIM_FILE"
+check_out="$(check_status 2> /dev/null || true)"
+printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
+assert_log_matches "IDIM-8 (stage2): check line shows pending exit phase" "$TMP_DIR/check.out" 'active=yes pre_dim=50 phase=exit$'
+
+# --- Stage 2: idle-dim corrective writer (IDIM-9) ---------------------------
+# arm_idle_dim gives idle-delay 300 (threshold 150s), idletime 151s and
+# STUB_IDLE_BRIGHTNESS="int32 30" with max=100, so the corrective target
+# for pre_dim=50 is 30.  Corrective cases seed RESTORE_GEN_FILE=5 (the
+# existing restore-gen stub convention) so the sentinel is "<value>:5".
+
+# IDIM-9a. gsd FAILED to dim: entry tick writes nothing and creates
+# "50 dim"; the next tick still sees the LED at 50, so exactly one
+# corrective Properties.Set lands it at 30 with sentinel "30:5", while
+# last-user stays unpolluted.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_eq "IDIM-9a: entry tick writes no LED" "0" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-9a: entry saves '50 dim'" "$IDLE_DIM_FILE" "50 dim"
+run_fn sample_brightness_once
+assert_eq "IDIM-9a: failed gsd dim corrected with exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_eq "IDIM-9a: failed gsd dim corrected with exactly one total write" "1" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-9a: fake sysfs corrected to 30" "$FAKE_SYSFS" "30"
+assert_file "IDIM-9a: UPower raw corrected to 30" "$RAW_FILE" "30"
+assert_file "IDIM-9a: sentinel is '30:5'" "$SELF_WRITE_SENTINEL_FILE" "30:5"
+assert_log_matches "IDIM-9a: corrective log line" "$DAEMON_ERR" 'idle-dim corrective: sysfs=50 target=30 pre_dim=50'
+assert_absent "IDIM-9a: last-user not polluted by correction" "$LAST_USER_FILE"
+assert_file "IDIM-9a: dim state retained" "$IDLE_DIM_FILE" "50 dim"
+
+# IDIM-9b. gsd SUCCEEDED to dim: live is already at target 30 on the next
+# tick, so there is no corrective write at all (and no sentinel).
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9b: gsd-success dim tick makes no write" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9b: no sentinel without a corrective write" "$SELF_WRITE_SENTINEL_FILE"
+assert_absent "IDIM-9b: sampler stays frozen" "$LAST_USER_FILE"
+assert_file "IDIM-9b: dim state retained" "$IDLE_DIM_FILE" "50 dim"
+
+# IDIM-9c. pre_dim below idle-brightness: bare "30" stub form (no int32
+# prefix -- proves the bare integration path through the whole tick, not
+# just the parser), pre_dim=20, target=min(20,30)=20.  The LED sits at 25
+# (neither pre_dim nor the idle value), so exactly one corrective write
+# lands it on the min side, 20, with sentinel "20:5".
+reset_case
+arm_idle_dim
+export STUB_IDLE_BRIGHTNESS="30"
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '20\n' > "$RAW_FILE"
+printf '20\n' > "$FAKE_SYSFS"
+printf '20\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-9c: entry saves '20 dim'" "$IDLE_DIM_FILE" "20 dim"
+printf '25\n' > "$RAW_FILE"
+printf '25\n' > "$FAKE_SYSFS"
+printf '25\n' > "$PCT_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9c: bare idle-brightness integration writes exactly once" "$((_set_before + 1))" "$(grep -c . "$SET_LOG" || true)"
+assert_eq "IDIM-9c: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9c: fake sysfs corrected to min side 20" "$FAKE_SYSFS" "20"
+assert_file "IDIM-9c: sentinel is '20:5'" "$SELF_WRITE_SENTINEL_FILE" "20:5"
+assert_file "IDIM-9c: dim state retained" "$IDLE_DIM_FILE" "20 dim"
+
+# IDIM-9d. Undim corrective: the edge tick only flips to exit (frozen, no
+# write, no sample); the next tick finds the LED still at 30 < 50 with
+# ScreenSaver inactive, writes 50 back with sentinel "50:5", deletes the
+# state file and falls through to sampling the restored 50.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9d: undim-edge tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-9d: undim edge flips phase to exit" "$IDLE_DIM_FILE" "50 exit"
+assert_absent "IDIM-9d: undim-edge tick records no last-user" "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_eq "IDIM-9d: restore corrective makes exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9d: fake sysfs restored to 50" "$FAKE_SYSFS" "50"
+assert_file "IDIM-9d: sentinel is '50:5'" "$SELF_WRITE_SENTINEL_FILE" "50:5"
+assert_log_matches "IDIM-9d: restore corrective log line" "$DAEMON_ERR" 'idle-dim restore corrective: sysfs=30 pre_dim=50'
+assert_absent "IDIM-9d: dim file deleted after restore" "$IDLE_DIM_FILE"
+assert_file "IDIM-9d: fall-through sampling records restored 50" "$LAST_USER_FILE" "50"
+
+# IDIM-9e. Undim where gsd already restored: the exit tick finds the LED
+# at 50 >= pre_dim, so it deletes the file and samples without writing.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-9e: undim edge flips phase to exit" "$IDLE_DIM_FILE" "50 exit"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9e: already-restored exit tick writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9e: no sentinel without a restore write" "$SELF_WRITE_SENTINEL_FILE"
+assert_absent "IDIM-9e: dim file deleted" "$IDLE_DIM_FILE"
+assert_file "IDIM-9e: sampling records restored 50" "$LAST_USER_FILE" "50"
+
+# IDIM-9f. Exit pending while blank takes over: idle-dim=false still
+# yields a nodim verdict, but the fresh ScreenSaver tristate is active.
+# The pending state is dropped with no corrective write ONLY because the
+# blank path's saved STATE_FILE verifiably holds pre_dim (write_state 50
+# below stands in for handle_blank's save); the unblank path then owns
+# the restore.  Without a valid STATE_FILE the record is retained frozen
+# (the no-valid-state variant right after this case).
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9f: exit pending before blank" "$IDLE_DIM_FILE" "50 exit"
+write_state 50
+export STUB_IDLE_DIM=false
+export STUB_GNOME_ACTIVE=true
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9f: blank-takeover exit tick writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9f: blank-takeover deletes the dim file" "$IDLE_DIM_FILE"
+assert_absent "IDIM-9f: blank-takeover records no last-user" "$LAST_USER_FILE"
+assert_file "IDIM-9f: LED left at blank-side 30 (no write)" "$FAKE_SYSFS" "30"
+assert_absent "IDIM-9f: no sentinel" "$SELF_WRITE_SENTINEL_FILE"
+
+# IDIM-9f (no valid saved state).  Same blank takeover, but STATE_FILE is
+# missing/invalid: the exit-pending record must be RETAINED frozen (the
+# blank may never have saved, so pre_dim has no other copy).  Once a valid
+# STATE_FILE appears, the next active tick drops the record as above.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9f-no-state: exit pending before blank" "$IDLE_DIM_FILE" "50 exit"
+export STUB_IDLE_DIM=false
+export STUB_GNOME_ACTIVE=true
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9f-no-state: active tick without valid STATE_FILE writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-9f-no-state: exit pending retained frozen without saved state" "$IDLE_DIM_FILE" "50 exit"
+assert_absent "IDIM-9f-no-state: retained tick records no last-user" "$LAST_USER_FILE"
+printf 'garbage\n' > "$STATE_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-9f-no-state: exit pending retained with garbage STATE_FILE" "$IDLE_DIM_FILE" "50 exit"
+write_state 50
+run_fn sample_brightness_once
+assert_absent "IDIM-9f-no-state: valid STATE_FILE lets the next active tick drop the record" "$IDLE_DIM_FILE"
+
+# IDIM-9g. Restore generation PRESENT but invalid (garbage content here):
+# the corrective write is skipped (no SET_LOG traffic, no sentinel), a
+# warn-once is emitted and the dim state is retained for a later tick.
+# (A genuinely ABSENT gen file is the fresh-login channel and must NOT
+# skip -- see the fresh case below.)
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf 'garbage\n' > "$RESTORE_GEN_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9g: garbage gen skips the write" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9g: no sentinel with a garbage gen" "$SELF_WRITE_SENTINEL_FILE"
+assert_log_matches "IDIM-9g: garbage gen warns" "$DAEMON_ERR" 'restore generation unreadable'
+assert_file "IDIM-9g: dim state retained" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "IDIM-9g: sampler stays frozen" "$LAST_USER_FILE"
+
+# IDIM-9g (garbled variants): multi-line content, a directory and a
+# DANGLING symlink at the gen path are all present-but-invalid and skip
+# the write exactly like garbage.
+for _genbad in multi dir dangling-symlink; do
+    reset_case
+    arm_idle_dim
+    printf '5\n' > "$RESTORE_GEN_FILE"
+    printf '50\n' > "$RAW_FILE"
+    printf '50\n' > "$FAKE_SYSFS"
+    printf '50\n' > "$PCT_FILE"
+    run_fn sample_brightness_once
+    rm -f "$RESTORE_GEN_FILE"
+    case "$_genbad" in
+        multi) printf '5\n6\n' > "$RESTORE_GEN_FILE" ;;
+        dir) mkdir "$RESTORE_GEN_FILE" ;;
+        dangling-symlink) ln -s "$TMP_DIR/no-such-gen-target" "$RESTORE_GEN_FILE" ;;
+    esac
+    _set_before="$(grep -c . "$SET_LOG" || true)"
+    run_fn sample_brightness_once
+    assert_eq "IDIM-9g: $_genbad gen skips the write" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+    assert_absent "IDIM-9g: no sentinel with a $_genbad gen" "$SELF_WRITE_SENTINEL_FILE"
+    assert_log_matches "IDIM-9g: $_genbad gen warns" "$DAEMON_ERR" 'restore generation unreadable'
+    assert_file "IDIM-9g: dim state retained with $_genbad gen" "$IDLE_DIM_FILE" "50 dim"
+    rm -rf "$RESTORE_GEN_FILE"
+done
+unset _genbad
+
+# IDIM-9g (fresh login: gen file ABSENT).  reset_case removed the gen
+# file and this case never plants one: dim correction succeeds with
+# sentinel "30:0", and the undim exit also completes under the absent
+# gen (no freeze) with sentinel "50:0".
+reset_case
+arm_idle_dim
+assert_absent "IDIM-9g-fresh: gen file starts absent" "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-9g-fresh: entry saves '50 dim'" "$IDLE_DIM_FILE" "50 dim"
+run_fn sample_brightness_once
+assert_eq "IDIM-9g-fresh: absent gen still corrects exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9g-fresh: fake sysfs corrected to 30" "$FAKE_SYSFS" "30"
+assert_file "IDIM-9g-fresh: sentinel is '30:0'" "$SELF_WRITE_SENTINEL_FILE" "30:0"
+assert_file "IDIM-9g-fresh: dim state retained" "$IDLE_DIM_FILE" "50 dim"
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9g-fresh: undim edge flips phase to exit" "$IDLE_DIM_FILE" "50 exit"
+run_fn sample_brightness_once
+assert_eq "IDIM-9g-fresh: absent-gen exit restores exactly once more" "2" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9g-fresh: sentinel is '50:0'" "$SELF_WRITE_SENTINEL_FILE" "50:0"
+assert_file "IDIM-9g-fresh: fake sysfs restored to 50" "$FAKE_SYSFS" "50"
+assert_absent "IDIM-9g-fresh: absent-gen exit deletes the dim file (not frozen)" "$IDLE_DIM_FILE"
+assert_file "IDIM-9g-fresh: sampling resumes after absent-gen exit" "$LAST_USER_FILE" "50"
+
+# IDIM-9h. Garbled idle-brightness: correction is skipped with a
+# warn-once, but the Stage 1 observer freeze is unaffected.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLE_BRIGHTNESS="garbled"
+_C640_ZERO_STREAK=1
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9h: garbled idle-brightness skips the write" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9h: no sentinel" "$SELF_WRITE_SENTINEL_FILE"
+assert_log_matches "IDIM-9h: garbled idle-brightness warns" "$DAEMON_ERR" 'idle-brightness unreadable or out of range'
+assert_file "IDIM-9h: dim state retained" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "IDIM-9h: observer still frozen (no last-user)" "$LAST_USER_FILE"
+assert_eq "IDIM-9h: zero-streak stays reset while frozen" "0" "$_C640_ZERO_STREAK"
+
+# IDIM-9i. Physical value unreadable (sysfs removed + get_brightness
+# failing via FORCE_LEGACY + the ectool GET-fail stub, on top of the
+# gsd/UPower failure flags): correction is skipped and the state
+# retained; once the read path is back, the next tick corrects.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+rm -f "$FAKE_SYSFS"
+export C640_KBD_FORCE_LEGACY=1
+export STUB_ECTOOL_GET_FAIL=1 STUB_GSD_FAIL=1 STUB_UPOWER_FAIL=1 STUB_ECTOOL_FAIL=1
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9i: unreadable physical value skips the write" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9i: no sentinel" "$SELF_WRITE_SENTINEL_FILE"
+assert_log_matches "IDIM-9i: unreadable physical value warns" "$DAEMON_ERR" 'physical brightness unreadable'
+assert_file "IDIM-9i: dim state retained" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "IDIM-9i: sampler stays frozen" "$LAST_USER_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$PCT_FILE"
+export C640_KBD_FORCE_LEGACY=0
+export STUB_ECTOOL_GET_FAIL=0 STUB_GSD_FAIL=0 STUB_UPOWER_FAIL=0 STUB_ECTOOL_FAIL=0
+run_fn sample_brightness_once
+assert_eq "IDIM-9i: next readable tick corrects exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9i: fake sysfs corrected to 30" "$FAKE_SYSFS" "30"
+assert_file "IDIM-9i: sentinel is '30:5'" "$SELF_WRITE_SENTINEL_FILE" "30:5"
+assert_file "IDIM-9i: dim state still retained" "$IDLE_DIM_FILE" "50 dim"
+
+# IDIM-9j. Re-dim during pending exit: verdict returns to dim while
+# phase=exit, so the phase flips back to dim on the ORIGINAL pre_dim
+# and the normal in-dim correction applies on that same tick.  The live
+# value is moved to 45 at the re-dim tick so the state-file assertion
+# discriminates directly: a (wrong) re-capture would store "45 dim",
+# the flip must keep "50 dim".  (Artificial idletime jump -- see the
+# reachability note at the exit->dim flip in the daemon.)
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9j: exit pending before re-dim" "$IDLE_DIM_FILE" "50 exit"
+export STUB_IDLETIME_MS=151000
+printf '45\n' > "$RAW_FILE"
+printf '45\n' > "$FAKE_SYSFS"
+printf '45\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-9j: re-dim flips phase back to dim, pre_dim kept (not recaptured 45)" "$IDLE_DIM_FILE" "50 dim"
+assert_log_matches "IDIM-9j: re-dim log line" "$DAEMON_ERR" 'idle-dim re-entered during exit pending:.*pre_dim=50.*phase=exit->dim'
+assert_log_matches "IDIM-9j: same-tick correction targets 30 from live 45" "$DAEMON_ERR" 'idle-dim corrective: sysfs=45 target=30 pre_dim=50'
+assert_eq "IDIM-9j: re-dim tick corrects the failed dim exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9j: sentinel is '30:5'" "$SELF_WRITE_SENTINEL_FILE" "30:5"
+assert_absent "IDIM-9j: sampler stays frozen" "$LAST_USER_FILE"
+
+# IDIM-9k-internal-unknown. Exit pending hits the INTERNAL unknown
+# branch: idle-dim=false makes _dim_evaluate answer nodim immediately,
+# then the pending-exit ScreenSaver tristate itself is unknown (both
+# ScreenSaver queries fail).  The pending state is retained frozen with
+# no write and no last-user, and completes with exactly one restore once
+# evidence returns.  (The evaluate-level unknown -- ScreenSaver active
+# making _dim_evaluate itself unknown -- is covered separately by
+# IDIM-5f/IDIM-5a, so this case deliberately does not reuse it.)
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9k-internal-unknown: exit pending before unknown evidence" "$IDLE_DIM_FILE" "50 exit"
+export STUB_IDLE_DIM=false
+export STUB_GNOME_ACTIVE=fail
+export STUB_FDO_ACTIVE=fail
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9k-internal-unknown: unknown tick writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-9k-internal-unknown: exit pending retained under internal unknown" "$IDLE_DIM_FILE" "50 exit"
+assert_absent "IDIM-9k-internal-unknown: unknown tick records no last-user" "$LAST_USER_FILE"
+export STUB_GNOME_ACTIVE=false
+export STUB_FDO_ACTIVE=false
+run_fn sample_brightness_once
+assert_eq "IDIM-9k-internal-unknown: resumed exit tick restores exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9k-internal-unknown: sentinel is '50:5'" "$SELF_WRITE_SENTINEL_FILE" "50:5"
+assert_absent "IDIM-9k-internal-unknown: dim file deleted after restore" "$IDLE_DIM_FILE"
+assert_file "IDIM-9k-internal-unknown: sampling records restored 50" "$LAST_USER_FILE" "50"
+
+# IDIM-9l. Legacy Stage 1 bare-number state file: it reads as phase=dim,
+# so a continuing-dim tick corrects against pre_dim=50 and
+# compute_save_brightness still returns 50.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$IDLE_DIM_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_eq "IDIM-9l: legacy bare file corrects like phase=dim" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9l: sentinel is '30:5'" "$SELF_WRITE_SENTINEL_FILE" "30:5"
+assert_eq "IDIM-9l: compute_save_brightness reads legacy pre_dim" "50" "$(compute_save_brightness 2> /dev/null || true)"
+assert_absent "IDIM-9l: sampler stays frozen" "$LAST_USER_FILE"
+
+# IDIM-9m. Anchored parsers: idle-brightness accepts only a bare decimal
+# or the int32-prefixed form within 0..100, and the dim record reader
+# reports both fields (bare legacy file = phase dim).
+reset_case
+export STUB_IDLE_BRIGHTNESS="30"
+assert_eq "IDIM-9m: bare idle-brightness parses" "30" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="int32 30"
+assert_eq "IDIM-9m: int32 idle-brightness parses" "30" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="0"
+assert_eq "IDIM-9m: idle-brightness 0 parses" "0" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="100"
+assert_eq "IDIM-9m: idle-brightness 100 parses" "100" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="101"
+assert_eq "IDIM-9m: idle-brightness 101 is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="garbled"
+assert_eq "IDIM-9m: garbled idle-brightness is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="fail"
+assert_eq "IDIM-9m: failed idle-brightness query is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+# Anchored-parser negatives: junk suffix, trailing junk after the int32
+# form, the wrong type prefix (uint32), int32 out of range, an 11-digit
+# value, and the empty reply (the stub passes an explicit empty value
+# through since the ${...-30} change, so this is a real empty-reply test).
+export STUB_IDLE_BRIGHTNESS="30junk"
+assert_eq "IDIM-9m: idle-brightness 30junk is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="int32 30 x"
+assert_eq "IDIM-9m: idle-brightness 'int32 30 x' is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="uint32 30"
+assert_eq "IDIM-9m: idle-brightness 'uint32 30' is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="int32 101"
+assert_eq "IDIM-9m: idle-brightness 'int32 101' is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="12345678901"
+assert_eq "IDIM-9m: 11-digit idle-brightness is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS=""
+assert_eq "IDIM-9m: empty idle-brightness reply is rejected" "" "$(_idle_brightness_pct 2> /dev/null || true)"
+export STUB_IDLE_BRIGHTNESS="30"
+printf '50\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: legacy file pre_dim reads 50" "50" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: legacy file phase reads dim" "dim" "$(_read_idle_dim_phase)"
+printf '50 exit\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: exit file phase reads exit" "exit" "$(_read_idle_dim_phase)"
+assert_eq "IDIM-9m: exit file pre_dim still reads 50" "50" "$(_read_idle_dim_pre_dim)"
+# Record-reader negatives: BOTH readers (_read_idle_dim_pre_dim and
+# _read_idle_dim_phase) must return empty for every malformed file --
+# unknown phase, extra field, double space, empty file, garbled pre_dim,
+# a two-line file, and an over-long (11-digit) pre_dim even in an
+# otherwise well-formed record.
+printf '50 bogus\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: '50 bogus' pre_dim reads empty" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: '50 bogus' phase reads empty" "" "$(_read_idle_dim_phase)"
+printf '50 dim x\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: '50 dim x' pre_dim reads empty" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: '50 dim x' phase reads empty" "" "$(_read_idle_dim_phase)"
+printf '50  dim\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: double-space record pre_dim reads empty" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: double-space record phase reads empty" "" "$(_read_idle_dim_phase)"
+: > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: empty file pre_dim reads empty" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: empty file phase reads empty" "" "$(_read_idle_dim_phase)"
+printf 'junk dim\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: garbled pre_dim reads empty (pre_dim)" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: garbled pre_dim reads empty (phase)" "" "$(_read_idle_dim_phase)"
+printf '50 dim\n50 dim\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: two-line file pre_dim reads empty" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: two-line file phase reads empty" "" "$(_read_idle_dim_phase)"
+printf '12345678901 dim\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: 11-digit pre_dim record reads empty (pre_dim)" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: 11-digit pre_dim record reads empty (phase)" "" "$(_read_idle_dim_phase)"
+printf '12345678901\n' > "$IDLE_DIM_FILE"
+assert_eq "IDIM-9m: 11-digit bare pre_dim reads empty (pre_dim)" "" "$(_read_idle_dim_pre_dim)"
+assert_eq "IDIM-9m: 11-digit bare pre_dim reads empty (phase)" "" "$(_read_idle_dim_phase)"
+
+# IDIM-9n. Flip publish failure (dim->exit): an mv-noop injects a
+# readback mismatch on the idle-dim destination.  The old record must
+# SURVIVE (the gen-gate style invalidation would delete pre_dim), the
+# tick stays frozen, and the next tick flips successfully.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+export STUB_GEN_MV_NOOP=1 STUB_GEN_MV_NOOP_DEST="$IDLE_DIM_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_file "IDIM-9n: failed flip keeps the old '50 dim' record" "$IDLE_DIM_FILE" "50 dim"
+assert_eq "IDIM-9n: failed flip tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9n: failed flip tick stays frozen (no last-user)" "$LAST_USER_FILE"
+assert_log_matches "IDIM-9n: failed flip logs keep-on-mismatch readback" "$DAEMON_ERR" 'keeping previous destination for retry'
+assert_log_matches "IDIM-9n: failed flip logs exit-publish failure" "$DAEMON_ERR" 'phase=exit publish failed'
+export STUB_GEN_MV_NOOP=0 STUB_GEN_MV_NOOP_DEST=""
+run_fn sample_brightness_once
+assert_file "IDIM-9n: next tick flips phase to exit" "$IDLE_DIM_FILE" "50 exit"
+assert_absent "IDIM-9n: flip tick stays frozen (no last-user)" "$LAST_USER_FILE"
+
+# IDIM-9n2. Flip publish failure (exit->dim, the symmetric direction):
+# same mv-noop injection keeps the "50 exit" record, and the retry tick
+# both flips and applies the in-dim correction on that tick.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9n2: exit pending before re-dim" "$IDLE_DIM_FILE" "50 exit"
+export STUB_IDLETIME_MS=151000
+printf '45\n' > "$RAW_FILE"
+printf '45\n' > "$FAKE_SYSFS"
+printf '45\n' > "$PCT_FILE"
+export STUB_GEN_MV_NOOP=1 STUB_GEN_MV_NOOP_DEST="$IDLE_DIM_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_file "IDIM-9n2: failed re-dim flip keeps the old '50 exit' record" "$IDLE_DIM_FILE" "50 exit"
+assert_eq "IDIM-9n2: failed re-dim tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9n2: failed re-dim tick stays frozen (no last-user)" "$LAST_USER_FILE"
+export STUB_GEN_MV_NOOP=0 STUB_GEN_MV_NOOP_DEST=""
+run_fn sample_brightness_once
+assert_file "IDIM-9n2: retry flips back to dim on the original pre_dim" "$IDLE_DIM_FILE" "50 dim"
+assert_eq "IDIM-9n2: retry tick corrects exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9n2: sentinel is '30:5'" "$SELF_WRITE_SENTINEL_FILE" "30:5"
+assert_absent "IDIM-9n2: retry tick stays frozen (no last-user)" "$LAST_USER_FILE"
+
+# IDIM-9o. Corrective target formula with max != 100.  The direct
+# _idle_dim_target asserts pin the arithmetic; the full-chain assert
+# then proves the value lands in fake sysfs.  Stub conversion limit:
+# the gdbus stub models gsd-power as pct == raw (true only at max=100),
+# so at max=24000 its Properties.Set leg lands 30 -- not 7200 -- in the
+# fake sysfs, verification rejects it, and the UPower repair leg (which
+# writes the raw 7200) is what lands sysfs at 7200.  The helper asserts
+# are therefore the formula pin; the chain assert pins end-to-end
+# landing through the repair path.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+assert_eq "IDIM-9o: target helper min(12000, 30% of 24000)" "7200" "$(_idle_dim_target 12000 30 24000)"
+assert_eq "IDIM-9o: target helper min side pre_dim wins" "5000" "$(_idle_dim_target 5000 30 24000)"
+assert_eq "IDIM-9o: target helper at max=100" "30" "$(_idle_dim_target 50 30 100)"
+printf '12345678901\n' > "$FAKE_MAX"
+assert_eq "IDIM-9o: get_max falls back to 100 for 11-digit max" "100" "$(get_max)"
+printf 'junk\n' > "$FAKE_MAX"
+assert_eq "IDIM-9o: get_max falls back to 100 for garbage max" "100" "$(get_max)"
+printf '24000\n' > "$FAKE_MAX"
+assert_eq "IDIM-9o: get_max passes a 5-digit max through" "24000" "$(get_max)"
+printf '12000\n' > "$RAW_FILE"
+printf '12000\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-9o: entry saves '12000 dim'" "$IDLE_DIM_FILE" "12000 dim"
+run_fn sample_brightness_once
+assert_eq "IDIM-9o: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9o: fake sysfs lands at target 7200" "$FAKE_SYSFS" "7200"
+assert_file "IDIM-9o: UPower raw lands at 7200 via repair" "$RAW_FILE" "7200"
+assert_file "IDIM-9o: sentinel is '7200:5'" "$SELF_WRITE_SENTINEL_FILE" "7200:5"
+assert_file "IDIM-9o: dim state retained at original pre_dim" "$IDLE_DIM_FILE" "12000 dim"
+
+# IDIM-9p. Seed with a pending exit: seed_last_user_from_current under
+# nodim with a valid exit record skips the seed and keeps the file; the
+# sampler then completes the exit normally.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9p: exit pending before seed" "$IDLE_DIM_FILE" "50 exit"
+printf '3\n' > "$LAST_USER_FILE"
+run_fn seed_last_user_from_current
+assert_file "IDIM-9p: seed keeps the exit-pending record" "$IDLE_DIM_FILE" "50 exit"
+assert_file "IDIM-9p: seed leaves last-user unchanged" "$LAST_USER_FILE" "3"
+assert_absent "IDIM-9p: seed writes no last-user meta" "$LAST_USER_META_FILE"
+run_fn sample_brightness_once
+assert_eq "IDIM-9p: sampler completes the exit with one restore write" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_absent "IDIM-9p: sampler deletes the dim file after exit" "$IDLE_DIM_FILE"
+assert_file "IDIM-9p: sampler records restored 50 after seed-skip" "$LAST_USER_FILE" "50"
+
+# IDIM-9q. Pending-exit manual values.  phys >= pre_dim is kept as-is
+# (no write, sampled as-is); phys < pre_dim is overwritten back to
+# pre_dim -- the chosen semantics, since "gsd never restored" and
+# "user lowered it during the pending window" are indistinguishable.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9q: exit pending before manual-value tick" "$IDLE_DIM_FILE" "50 exit"
+printf '80\n' > "$RAW_FILE"
+printf '80\n' > "$FAKE_SYSFS"
+printf '80\n' > "$PCT_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9q: phys=80 >= pre_dim writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9q: no sentinel for the kept manual value" "$SELF_WRITE_SENTINEL_FILE"
+assert_absent "IDIM-9q: dim file deleted after kept manual value" "$IDLE_DIM_FILE"
+assert_file "IDIM-9q: manual value 80 is sampled as-is" "$LAST_USER_FILE" "80"
+
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9q-lowering: exit pending before manual lowering" "$IDLE_DIM_FILE" "50 exit"
+printf '40\n' > "$RAW_FILE"
+printf '40\n' > "$FAKE_SYSFS"
+printf '40\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_eq "IDIM-9q-lowering: phys=40 < pre_dim is overwritten with one write" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9q-lowering: sentinel is '50:5'" "$SELF_WRITE_SENTINEL_FILE" "50:5"
+assert_file "IDIM-9q-lowering: fake sysfs overwritten back to pre_dim 50" "$FAKE_SYSFS" "50"
+assert_absent "IDIM-9q-lowering: dim file deleted after overwrite" "$IDLE_DIM_FILE"
+assert_file "IDIM-9q-lowering: sampling records restored pre_dim" "$LAST_USER_FILE" "50"
+
+# IDIM-9r. Lock-held re-verification: the corrective helper receives the
+# decision snapshot (50); the fake sysfs then changes to 44 before the
+# call, so the under-WRITE_LOCK sysfs re-read mismatches the snapshot
+# and the write is abandoned -- no LED write, no sentinel.  A matching
+# snapshot control then writes normally, proving the recheck is a
+# comparison and not a blanket block.
+reset_case
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+printf '44\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc _dim_corrective_write 30 50)"
+assert_eq "IDIM-9r: snapshot mismatch abandons the write (rc=1)" "1" "$rc"
+assert_eq "IDIM-9r: snapshot mismatch makes no SET_LOG traffic" "0" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9r: snapshot mismatch publishes no sentinel" "$SELF_WRITE_SENTINEL_FILE"
+assert_file "IDIM-9r: fake sysfs untouched by abandoned write" "$FAKE_SYSFS" "44"
+assert_log_matches "IDIM-9r: snapshot mismatch warns" "$DAEMON_ERR" 'changed under WRITE_LOCK'
+printf '50\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc _dim_corrective_write 30 50)"
+assert_eq "IDIM-9r: matching snapshot writes (rc=0, control)" "0" "$rc"
+assert_file "IDIM-9r: control write lands fake sysfs at 30" "$FAKE_SYSFS" "30"
+assert_file "IDIM-9r: control sentinel is '30:5'" "$SELF_WRITE_SENTINEL_FILE" "30:5"
+
+# IDIM-9s. Exit corrective write failure retains the pending record:
+# the failing tick (nocache gsd/UPower legs + read-only fake sysfs +
+# failing ectool, so every set_brightness leg fails) keeps "50 exit"
+# frozen, and the recovery tick completes with exactly one write.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9s: exit pending before failing tick" "$IDLE_DIM_FILE" "50 exit"
+chmod 444 "$FAKE_SYSFS"
+export STUB_GSD_NOOP=1 STUB_UPOWER_NOOP=1 STUB_ECTOOL_FAIL=1
+run_fn sample_brightness_once
+assert_file "IDIM-9s: failed corrective retains '50 exit'" "$IDLE_DIM_FILE" "50 exit"
+assert_absent "IDIM-9s: failed corrective tick records no last-user" "$LAST_USER_FILE"
+assert_file "IDIM-9s: fake sysfs still at dimmed 30 after failure" "$FAKE_SYSFS" "30"
+assert_log_matches "IDIM-9s: failed corrective write warns" "$DAEMON_ERR" 'idle-dim corrective write of 50 failed'
+chmod 644 "$FAKE_SYSFS"
+export STUB_GSD_NOOP=0 STUB_UPOWER_NOOP=0 STUB_ECTOOL_FAIL=0
+_set_before="$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9s: recovery tick makes exactly one Properties.Set" "$((_set_before + 1))" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "IDIM-9s: sentinel is '50:5'" "$SELF_WRITE_SENTINEL_FILE" "50:5"
+assert_file "IDIM-9s: fake sysfs restored to 50" "$FAKE_SYSFS" "50"
+assert_absent "IDIM-9s: dim file deleted after recovery" "$IDLE_DIM_FILE"
+assert_file "IDIM-9s: sampling records restored 50" "$LAST_USER_FILE" "50"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
