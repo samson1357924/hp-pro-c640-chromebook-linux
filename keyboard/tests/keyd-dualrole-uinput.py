@@ -23,8 +23,18 @@ press the real one, then reads what keyd's virtual keyboard emits. It verifies:
                                            200ms tap timeout, which resolves
                                            overloadt2 as a hold via the
                                            intervening key); alt variant =
-                                           Alt+Backspace (Search+Backspace is
-                                           then deliberately not asserted)
+                                           Alt+Backspace. Mutual exclusion is
+                                           also asserted: the inactive
+                                           modifier's chord passes through as
+                                           KEY_BACKSPACE with that modifier held
+                                           (no KEY_DELETE, no CAPSLOCK) --
+                                           LeftAlt+Backspace in the search
+                                           variant, Search+Backspace in the
+                                           alt variant -- and
+                                           RightAlt+Backspace passes through
+                                           likewise in both variants (RightAlt
+                                           is the altgr layer, deliberately
+                                           unmapped in both variants)
   6. Backspace alone                  -> KEY_BACKSPACE (unchanged pass-through)
 
 The deployed variant is detected section-aware from the deployed config
@@ -171,6 +181,7 @@ def build_keys():
             e.KEY_BACKSPACE,
             e.KEY_DELETE,
             e.KEY_LEFTALT,
+            e.KEY_RIGHTALT,
         ]
     )
 
@@ -457,6 +468,53 @@ def check_hold(events, expected, allowed_modifiers=("KEY_LEFTMETA", "KEY_LEFTCTR
     )
     noise = [m for m in allowed if any(values_for(events, m))]
     return ok, {"values": exp_values, "names": held, "noise": noise}
+
+
+def check_chord_passthrough(events, modifier):
+    """Inactive `modifier` + Backspace -> real KEY_BACKSPACE chord, no Delete.
+
+    Contract: the chord passes through as a real chord with `modifier` (the
+    modifier that is NOT mapped to Delete in the deployed variant, or
+    RightAlt in both variants) still held when Backspace goes down:
+
+      * exactly one clean KEY_BACKSPACE down(1)/up(0) pair
+        (``clean_press(values_for(events, "KEY_BACKSPACE"))``);
+      * zero KEY_DELETE events with value != 0 (any Delete down fails);
+      * no KEY_CAPSLOCK with value != 0;
+      * the set of non-modifier keys with value != 0 is exactly
+        {"KEY_BACKSPACE"} (any stray key fails);
+      * `modifier` is held at the Backspace down
+        (``modifier_held_at_key_down(events, modifier, "KEY_BACKSPACE")``)
+        -- a bare Backspace without the modifier held is NOT preserved
+        chord behaviour (e.g. shell word-delete needs Alt held);
+      * `modifier` is balanced (``mod_balanced`` -- no stuck modifier);
+      * allowed modifiers are (`modifier`, "KEY_LEFTCTRL") only, as
+        guard-noise tolerance like check_hold(): keyd 2.5.0's clear_mod()
+        guard may emit a complete LEFTCTRL cycle around the chord.
+        Complete LEFTCTRL guard cycles are tolerated only entirely
+        before/after the BACKSPACE down (LEFTCTRL not down at that
+        moment); LEFTCTRL still down at the BACKSPACE down FAILs --
+        the delivered chord would include Ctrl (e.g. Ctrl+Alt+Backspace,
+        not the asserted Alt+Backspace), as in check_hold(). Both
+        allowed modifiers must be balanced, and any other modifier
+        (including the opposite side, or LEFTMETA when testing an Alt
+        negative) is unexpected via ``unexpected_mods()``.
+    """
+    all_names = names(events)
+    backspace_values = values_for(events, "KEY_BACKSPACE")
+    allowed = (modifier, "KEY_LEFTCTRL")
+    non_mods = [n for n, v in events if v != 0 and n not in MODIFIERS]
+    ok = (
+        clean_press(backspace_values)
+        and not any(v != 0 for n, v in events if n == "KEY_DELETE")
+        and not any(v != 0 for n, v in events if n == "KEY_CAPSLOCK")
+        and set(non_mods) == {"KEY_BACKSPACE"}
+        and modifier_held_at_key_down(events, modifier, "KEY_BACKSPACE")
+        and not modifier_held_at_key_down(events, "KEY_LEFTCTRL", "KEY_BACKSPACE")
+        and all(mod_balanced(values_for(events, m)) for m in allowed)
+        and not unexpected_mods(events, allowed=allowed)
+    )
+    return ok, {"values": backspace_values, "names": all_names}
 
 
 def check_media(events, own):
@@ -758,6 +816,51 @@ def run_self_test():
     expect("alt chord with LEFTMETA guard", alt_delete,
            seq("KEY_DELETE", [1, 2, 0]) + seq("KEY_LEFTMETA", [1, 0]), False)
 
+    # Inactive-modifier + Backspace passthrough negatives (run_checks §5):
+    # the modifier that is not mapped to Delete (LeftAlt in the search
+    # variant, LEFTMETA/Search in the alt variant) and RightAlt in both
+    # variants must pass through as a real KEY_BACKSPACE chord with the
+    # modifier held at the Backspace down -- no KEY_DELETE, no CAPSLOCK,
+    # no stray key, no stuck modifier. A complete LEFTCTRL guard cycle
+    # before the chord is tolerated, as in check_hold().
+    passthrough_leftalt = lambda ev: check_chord_passthrough(ev, "KEY_LEFTALT")
+    passthrough_leftmeta = lambda ev: check_chord_passthrough(ev, "KEY_LEFTMETA")
+    passthrough_rightalt = lambda ev: check_chord_passthrough(ev, "KEY_RIGHTALT")
+    expect("passthrough LeftAlt+Backspace (LEFTALT held)", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_LEFTALT", [0]), True)
+    expect("passthrough Search+Backspace (LEFTMETA held)", passthrough_leftmeta,
+           seq("KEY_LEFTMETA", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_LEFTMETA", [0]), True)
+    expect("passthrough RightAlt+Backspace (RIGHTALT held)", passthrough_rightalt,
+           seq("KEY_RIGHTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_RIGHTALT", [0]), True)
+    expect("passthrough with complete LEFTCTRL guard cycle before chord",
+           passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_LEFTCTRL", [1, 0])
+           + seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_LEFTALT", [0]), True)
+    expect("passthrough with LEFTCTRL held at BACKSPACE down (Ctrl+Alt+Backspace)",
+           passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_LEFTCTRL", [1])
+           + seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_LEFTCTRL", [0])
+           + seq("KEY_LEFTALT", [0]), False)
+    expect("passthrough with KEY_DELETE down", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_DELETE", [1, 0]) + seq("KEY_LEFTALT", [0]), False)
+    expect("passthrough bare Backspace, modifier after Backspace",
+           passthrough_leftalt,
+           seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_LEFTALT", [1, 0]), False)
+    expect("passthrough bare Backspace, no modifier at all", passthrough_leftalt,
+           seq("KEY_BACKSPACE", [1, 2, 0]), False)
+    expect("passthrough with CAPSLOCK present", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_CAPSLOCK", [1, 0]) + seq("KEY_LEFTALT", [0]), False)
+    expect("passthrough with stuck modifier (no up)", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0]), False)
+    expect("passthrough with stray KEY_F1 alongside", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_F1", [1, 0]) + seq("KEY_LEFTALT", [0]), False)
+
     # 6. Backspace alone -> KEY_BACKSPACE (unchanged pass-through).
     media_backspace = lambda ev: check_media(ev, "KEY_BACKSPACE")
     expect("Backspace alone [1] only down", media_backspace,
@@ -1027,11 +1130,28 @@ def run_checks(ui, kd, failures, config_path="/etc/keyd/cros.conf"):
         else:
             print(f"FAIL: fast Search + Backspace expected only KEY_DELETE (one down/up), got {detail}")
             failures.append("fast-key_delete")
+
+        # 5c. LeftAlt + Backspace passthrough negative (search variant):
+        # LeftAlt is not the Delete modifier here, so the chord must pass
+        # through as a real Alt+Backspace chord -- KEY_BACKSPACE with
+        # LEFTALT held, no KEY_DELETE. Quick chord (short sleep only).
+        ui.write(e.EV_KEY, e.KEY_LEFTALT, 1)
+        ui.syn()
+        time.sleep(0.05)
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTALT, 0)
+        ui.syn()
+        ok, detail = check_chord_passthrough(
+            collect_checked(kd, 0.7, "LeftAlt + Backspace (search variant passthrough)", failures),
+            "KEY_LEFTALT",
+        )
+        if ok:
+            print(f"PASS: LeftAlt + Backspace in search variant -> KEY_BACKSPACE with LEFTALT held (no KEY_DELETE) {detail}")
+        else:
+            print(f"FAIL: LeftAlt + Backspace in search variant expected KEY_BACKSPACE with LEFTALT held (no KEY_DELETE), got {detail}")
+            failures.append("search-leftalt-passthrough")
     else:
-        # Alt variant: Search+Backspace is deliberately NOT asserted as
-        # Delete here (that mapping lands on the alt modifier instead).
-        print("SKIP: Search + Backspace not asserted as Delete in the alt variant")
-        # 5c. Alt + Backspace -> KEY_DELETE via the [alt:A] layer. Quick
+        # 5d. Alt + Backspace -> KEY_DELETE via the [alt:A] layer. Quick
         # chord (short sleep only): leftalt activates the alt layer
         # immediately in keyd, so Backspace emits the bare Delete.
         ui.write(e.EV_KEY, e.KEY_LEFTALT, 1)
@@ -1052,6 +1172,48 @@ def run_checks(ui, kd, failures, config_path="/etc/keyd/cros.conf"):
         else:
             print(f"FAIL: Alt + Backspace expected only KEY_DELETE (one down/up), got {detail}")
             failures.append("alt-key_delete")
+
+        # 5e. Search + Backspace passthrough negative (alt variant):
+        # Search is not the Delete modifier here (that mapping lands on
+        # the alt modifier instead), so the chord must pass through as a
+        # real Search+Backspace chord -- KEY_BACKSPACE with LEFTMETA held,
+        # no KEY_DELETE. Long hold, like 5a, to enter the meta layer.
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 1)
+        ui.syn()
+        time.sleep(0.6)  # exceed the tap timeout and enter the meta layer
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 0)
+        ui.syn()
+        ok, detail = check_chord_passthrough(
+            collect_checked(kd, 0.7, "Search + Backspace (alt variant passthrough)", failures),
+            "KEY_LEFTMETA",
+        )
+        if ok:
+            print(f"PASS: Search + Backspace in alt variant -> KEY_BACKSPACE with LEFTMETA held (no KEY_DELETE) {detail}")
+        else:
+            print(f"FAIL: Search + Backspace in alt variant expected KEY_BACKSPACE with LEFTMETA held (no KEY_DELETE), got {detail}")
+            failures.append("alt-search-passthrough")
+
+    # 5f. RightAlt + Backspace passthrough negative (both variants):
+    # RightAlt is the altgr layer, deliberately unmapped in both variants
+    # (the alt variant maps LeftAlt only), so the chord must pass through
+    # as a real RightAlt+Backspace chord -- KEY_BACKSPACE with RIGHTALT
+    # held, no KEY_DELETE. Quick chord (short sleep only).
+    ui.write(e.EV_KEY, e.KEY_RIGHTALT, 1)
+    ui.syn()
+    time.sleep(0.05)
+    press(ui, e.KEY_BACKSPACE)
+    ui.write(e.EV_KEY, e.KEY_RIGHTALT, 0)
+    ui.syn()
+    ok, detail = check_chord_passthrough(
+        collect_checked(kd, 0.7, "RightAlt + Backspace passthrough", failures),
+        "KEY_RIGHTALT",
+    )
+    if ok:
+        print(f"PASS: RightAlt + Backspace -> KEY_BACKSPACE with RIGHTALT held (no KEY_DELETE) {detail}")
+    else:
+        print(f"FAIL: RightAlt + Backspace expected KEY_BACKSPACE with RIGHTALT held (no KEY_DELETE), got {detail}")
+        failures.append("rightalt-passthrough")
 
     # 6. Backspace alone -> KEY_BACKSPACE (pass-through; not remapped in [main]).
     press(ui, e.KEY_BACKSPACE)
