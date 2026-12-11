@@ -448,7 +448,7 @@ query_prebuilt_package_state() {
             out="$(LC_ALL=C rpm -q --queryformat '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' libfprint-crfpmoc 2> "$err_file")" || qrc=$?
             ;;
         arch)
-            out="$(LC_ALL=C pacman -Q libfprint-crfpmoc 2> "$err_file")" || qrc=$?
+            out="$(LC_ALL=C pacman -Qi libfprint-crfpmoc 2> "$err_file")" || qrc=$?
             ;;
     esac
     err="$(cat "$err_file" 2> /dev/null)" || err=""
@@ -624,18 +624,48 @@ query_prebuilt_package_state() {
             if [ "$qrc" -ne 0 ]; then
                 return 2
             fi
-            case "$out" in
-                "" | *$'\n'*)
-                    return 2
-                    ;;
-            esac
-            local arch_name="" arch_version="" arch_extra=""
-            read -r arch_name arch_version arch_extra <<< "$out" || true
-            if [ "$arch_name" != "libfprint-crfpmoc" ] || [ -z "$arch_version" ] || [ -n "$arch_extra" ]; then
+            # pacman -Qi prints padded "Key : value" lines (R2-P3); require
+            # Name, Version and Architecture exactly once each, with the
+            # name matching. Any unparseable rc-0 output is unknown, never
+            # a guessed identity. The strict absence rule above is
+            # unchanged (it applies to the -Qi invocation identically).
+            local arch_name="" arch_version="" arch_arch=""
+            local arch_name_count=0 arch_version_count=0 arch_arch_count=0
+            local arch_line="" arch_key="" arch_value=""
+            while IFS= read -r arch_line; do
+                arch_line="${arch_line%$'\r'}"
+                [ -n "$arch_line" ] || continue
+                case "$arch_line" in
+                    *:*)
+                        arch_key="${arch_line%%:*}"
+                        arch_value="${arch_line#*:}"
+                        while [ "$arch_key" != "${arch_key#[[:space:]]}" ]; do arch_key="${arch_key#[[:space:]]}"; done
+                        while [ "$arch_key" != "${arch_key%[[:space:]]}" ]; do arch_key="${arch_key%[[:space:]]}"; done
+                        while [ "$arch_value" != "${arch_value#[[:space:]]}" ]; do arch_value="${arch_value#[[:space:]]}"; done
+                        while [ "$arch_value" != "${arch_value%[[:space:]]}" ]; do arch_value="${arch_value%[[:space:]]}"; done
+                        case "$arch_key" in
+                            Name)
+                                arch_name_count=$((arch_name_count + 1))
+                                arch_name="$arch_value"
+                                ;;
+                            Version)
+                                arch_version_count=$((arch_version_count + 1))
+                                arch_version="$arch_value"
+                                ;;
+                            Architecture)
+                                arch_arch_count=$((arch_arch_count + 1))
+                                arch_arch="$arch_value"
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$out"
+            if [ "$arch_name_count" -ne 1 ] || [ "$arch_version_count" -ne 1 ] || [ "$arch_arch_count" -ne 1 ] \
+                || [ "$arch_name" != "libfprint-crfpmoc" ] || [ -z "$arch_version" ] || [ -z "$arch_arch" ]; then
                 return 2
             fi
             PREBUILT_QUERY_EVRA="$arch_version"
-            PREBUILT_QUERY_ARCH=""
+            PREBUILT_QUERY_ARCH="$arch_arch"
             PREBUILT_QUERY_CLASS="present-healthy"
             return 0
             ;;
@@ -827,9 +857,9 @@ validate_prebuilt_candidate_metadata() {
     # CANDIDATE_NAME/_EVRA/_ARCH from the package METADATA and fails
     # (return 1, candidate rejected, fail closed) on: missing tool, tool
     # rc != 0, unparseable output, Name != libfprint-crfpmoc, architecture
-    # mismatch (deb amd64, rpm x86_64; pacman -Qp carries no arch, so the
-    # basename x86_64 token enforced by candidate_filename_identity is
-    # the arch), or basename/metadata disagreement. Epoch handling:
+    # mismatch (deb amd64, rpm/arch x86_64; the arch metadata comes from
+    # pacman -Qip, never from the filename), or basename/metadata
+    # disagreement. Epoch handling:
     # rpm EVRA carries a nonzero epoch prefix (matching the state query)
     # while basename agreement compares the epoch-free VERSION-RELEASE;
     # deb/arch agreement tolerates an epoch omitted from the filename
@@ -873,7 +903,7 @@ validate_prebuilt_candidate_metadata() {
                 log_error "Prebuilt candidate $base rejected: pacman is unavailable to read the candidate metadata"
                 return 1
             fi
-            meta_out="$(pacman -Qp "$pkg_file" 2> /dev/null)" || meta_rc=$?
+            meta_out="$(LC_ALL=C pacman -Qip "$pkg_file" 2> /dev/null)" || meta_rc=$?
             ;;
         *)
             log_error "Prebuilt candidate $base rejected: unknown package type '$pkg_type'"
@@ -1022,24 +1052,55 @@ validate_prebuilt_candidate_metadata() {
             CANDIDATE_ARCH="$meta_arch"
             ;;
         arch)
-            case "$meta_out" in
-                "" | *$'\n'*)
-                    log_error "Prebuilt candidate $base rejected: unparseable pacman -Qp metadata"
-                    return 1
-                    ;;
-            esac
-            local meta_name="" meta_version="" meta_extra=""
-            read -r meta_name meta_version meta_extra <<< "$meta_out" || true
-            if [ -z "$meta_name" ] || [ -z "$meta_version" ] || [ -n "$meta_extra" ]; then
-                log_error "Prebuilt candidate $base rejected: unparseable pacman -Qp metadata"
+            # pacman -Qip prints padded "Key : value" lines; parse them
+            # tolerating spaces before the colon and require Name, Version
+            # and Architecture exactly once each. There is NO filename
+            # fallback for the architecture (R2-P3/R72-05): a renamed
+            # x86_64 filename is not architecture proof.
+            local meta_name="" meta_version="" meta_arch=""
+            local meta_name_count=0 meta_version_count=0 meta_arch_count=0
+            local meta_line="" meta_key="" meta_value=""
+            while IFS= read -r meta_line; do
+                meta_line="${meta_line%$'\r'}"
+                [ -n "$meta_line" ] || continue
+                case "$meta_line" in
+                    *:*)
+                        meta_key="${meta_line%%:*}"
+                        meta_value="${meta_line#*:}"
+                        while [ "$meta_key" != "${meta_key#[[:space:]]}" ]; do meta_key="${meta_key#[[:space:]]}"; done
+                        while [ "$meta_key" != "${meta_key%[[:space:]]}" ]; do meta_key="${meta_key%[[:space:]]}"; done
+                        while [ "$meta_value" != "${meta_value#[[:space:]]}" ]; do meta_value="${meta_value#[[:space:]]}"; done
+                        while [ "$meta_value" != "${meta_value%[[:space:]]}" ]; do meta_value="${meta_value%[[:space:]]}"; done
+                        case "$meta_key" in
+                            Name)
+                                meta_name_count=$((meta_name_count + 1))
+                                meta_name="$meta_value"
+                                ;;
+                            Version)
+                                meta_version_count=$((meta_version_count + 1))
+                                meta_version="$meta_value"
+                                ;;
+                            Architecture)
+                                meta_arch_count=$((meta_arch_count + 1))
+                                meta_arch="$meta_value"
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$meta_out"
+            if [ "$meta_name_count" -ne 1 ] || [ "$meta_version_count" -ne 1 ] || [ "$meta_arch_count" -ne 1 ] \
+                || [ -z "$meta_name" ] || [ -z "$meta_version" ] || [ -z "$meta_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: unparseable pacman -Qip metadata"
                 return 1
             fi
             if [ "$meta_name" != "libfprint-crfpmoc" ]; then
                 log_error "Prebuilt candidate $base rejected: metadata Name '$meta_name' is not libfprint-crfpmoc"
                 return 1
             fi
-            # pacman -Qp carries no architecture; the filename x86_64 token
-            # (already enforced by candidate_filename_identity) is the arch.
+            if [ "$meta_arch" != "$base_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Architecture '$meta_arch' != expected '$base_arch'"
+                return 1
+            fi
             local meta_version_stripped="$meta_version"
             case "$meta_version" in
                 *:*)
@@ -1052,7 +1113,7 @@ validate_prebuilt_candidate_metadata() {
             fi
             CANDIDATE_NAME="$meta_name"
             CANDIDATE_EVRA="$meta_version"
-            CANDIDATE_ARCH="$base_arch"
+            CANDIDATE_ARCH="$meta_arch"
             ;;
     esac
     log_info "Prebuilt candidate metadata verified: $CANDIDATE_NAME $CANDIDATE_EVRA ($CANDIDATE_ARCH) for $base"
@@ -1062,8 +1123,8 @@ validate_prebuilt_candidate_metadata() {
 verify_prebuilt_package_installed() {
     # $1 = pkg_type (deb|rpm|arch), $2 = candidate package file. Reimplemented
     # on the structured query helper: success requires a present-healthy
-    # record whose EVRA (and architecture, where the query carries one)
-    # exactly equals the metadata-derived candidate identity
+    # record whose EVRA and architecture exactly equal the
+    # metadata-derived candidate identity
     # (candidate_expected_identity; filename-derived only in DRY_RUN) —
     # no trailing-junk wildcard. Epochs compare as part of the full
     # EVRA string (deb Version, rpm epoch prefix, pacman version token).
@@ -1094,18 +1155,10 @@ verify_prebuilt_package_installed() {
         log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc identity '${PREBUILT_QUERY_EVRA}' != candidate identity '$expected_evra' (candidate $base)"
         return 1
     fi
-    case "$pkg_type" in
-        deb | rpm)
-            if [ "$PREBUILT_QUERY_ARCH" != "$expected_arch" ]; then
-                log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc architecture '${PREBUILT_QUERY_ARCH}' != candidate architecture '$expected_arch' (candidate $base)"
-                return 1
-            fi
-            ;;
-        arch)
-            # pacman -Q carries no architecture; name+EVRA exactness above
-            # (the query helper validates the name) is the identity check.
-            ;;
-    esac
+    if [ "$PREBUILT_QUERY_ARCH" != "$expected_arch" ]; then
+        log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc architecture '${PREBUILT_QUERY_ARCH}' != candidate architecture '$expected_arch' (candidate $base)"
+        return 1
+    fi
     return 0
 }
 
@@ -1678,17 +1731,8 @@ try_install_prebuilt_package() {
         if [ "$post_class" = "$PREBUILT_SNAP_CLASS" ] && [ "$post_evra" = "$PREBUILT_SNAP_EVRA" ] && [ "$post_arch" = "$PREBUILT_SNAP_ARCH" ]; then
             post_is_snapshot=1
         fi
-        if [ "$expected_ok" -eq 1 ] && [ "$post_class" = "present-healthy" ] && [ "$post_evra" = "$expected_evra" ]; then
-            case "$pkg_type" in
-                deb | rpm)
-                    if [ "$post_arch" = "$expected_arch" ]; then
-                        post_is_desired=1
-                    fi
-                    ;;
-                arch)
-                    post_is_desired=1
-                    ;;
-            esac
+        if [ "$expected_ok" -eq 1 ] && [ "$post_class" = "present-healthy" ] && [ "$post_evra" = "$expected_evra" ] && [ "$post_arch" = "$expected_arch" ]; then
+            post_is_desired=1
         fi
         # Triple (class+evra+arch) comparisons against the pre-candidate
         # snapshot P and, for deb with a failed dpkg, the post-dpkg

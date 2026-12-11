@@ -115,8 +115,12 @@ write_stubs() {
     #     fields, a TSV seed is passed through. Absent exits 1 with the
     #     "is not installed" line on STDOUT (real RPMLOG_NOTICE routing,
     #     R72-04), stderr empty. Forced via STUB_RPM_Q_RC/_ERR/_OUT.
-    #   pacman -Q: absent exits 1 with "was not found" stderr; forced via
-    #     STUB_PACMAN_Q_RC/_ERR/_OUT. Remove effects via *_REMOVE_EFFECT.
+    #   pacman -Qi (installed query) / -Q (legacy bare query): absent
+    #     exits 1 with "was not found" stderr; forced -Qi/-Q via
+    #     STUB_PACMAN_Q_RC/_ERR/_OUT (and *_POST marker variants). -Qi
+    #     emits padded Name/Version/Architecture lines parsed from
+    #     pacman.q + pacman.arch (default arch x86_64). Remove effects
+    #     via *_REMOVE_EFFECT.
     #   Forced *_OUT vars are emitted to stdout independently of *_ERR
     #   (stderr) in the forced branch; *_OUT_POST / *_ERR_POST /
     #   *_RC_POST do the same in the query-error-marker branch.
@@ -134,7 +138,8 @@ write_stubs() {
     #     default "install ok installed", +STUB_DEP_EFFECT_DEB_ARCH,
     #     default amd64) writes pkg.status/.version/.arch;
     #     STUB_DEP_EFFECT_RPM_Q writes rpm.q verbatim;
-    #     STUB_DEP_EFFECT_PACMAN_VERSION writes pacman.q only.
+    #     STUB_DEP_EFFECT_PACMAN_VERSION writes pacman.q only (-Qi stub
+    #     defaults arch to x86_64 without a pacman.arch seed).
     #   Query-error-after-manager/remove: manager stubs touch
     #     $STUB_SANDBOX/query-error.marker when STUB_QUERY_ERROR_AFTER_MANAGER
     #     / _AFTER_REMOVE is 1; query stubs then fail with a non-absent
@@ -143,7 +148,7 @@ write_stubs() {
     #     STUB_PACMAN_Q_RC_POST/_ERR_POST/_OUT_POST), simulating a database error
     #     that appears only after the install/remove attempt.
     #   Phase 3 (#60 candidate metadata, R72-05.2/.4): dpkg-deb / rpm -qp /
-    #     pacman -Qp stubs derive candidate metadata from the BASENAME
+    #     pacman -Qip stubs derive candidate metadata from the BASENAME
     #     (a well-formed package whose internal metadata matches its name,
     #     so name-seeded fixtures stay valid) unless overridden:
     #     STUB_META_NAME / STUB_META_VERSION / STUB_META_RELEASE /
@@ -670,6 +675,70 @@ EOF
 #!/usr/bin/env bash
 printf 'pacman %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *-Qip*)
+        # Candidate-metadata stub (R2-P3): padded Name/Version/
+        # Architecture lines derived from the basename unless STUB_META_*
+        # overrides apply. MUST precede the -Qi branch below ("-Qip ..."
+        # also matches *-Qi*) and the -Qp branch. NOT subject to the
+        # forced STUB_PACMAN_Q_* envs (metadata branch, like -Qp).
+        if [ -n "${STUB_METADATA_RC:-}" ] && [ "$STUB_METADATA_RC" != "0" ]; then
+            printf 'error: could not open package (stub)\n' >&2
+            exit "$STUB_METADATA_RC"
+        fi
+        _file=""
+        for _a in "$@"; do _file="$_a"; done
+        _base="${_file##*/}"
+        _name="${STUB_META_NAME:-libfprint-crfpmoc}"
+        if [ -z "${STUB_META_NAME:-}" ] && [ -n "${STUB_META_BAD_BASENAME_SUBSTR:-}" ]; then
+            case "$_base" in
+                *"$STUB_META_BAD_BASENAME_SUBSTR"*) _name="evil-libfprint" ;;
+            esac
+        fi
+        _rest="${_base#libfprint-crfpmoc-}"
+        _ver="${STUB_META_VERSION:-${_rest%%-x86_64*}}"
+        printf 'Name            : %s\n' "$_name"
+        printf 'Version         : %s\n' "$_ver"
+        printf 'Architecture    : %s\n' "${STUB_META_ARCH:-x86_64}"
+        exit 0
+        ;;
+    *-Qi*)
+        # Installed-query stub (R2-P3): padded Name/Version/Architecture
+        # lines parsed from the pacman.q seed ("name version") plus the
+        # pacman.arch seed (default x86_64 when the arch file is absent).
+        # Forced STUB_PACMAN_Q_* and the query-error marker apply exactly
+        # as in the bare -Q branch below.
+        if [ -n "${STUB_PACMAN_Q_RC:-}" ]; then
+            if [ -n "${STUB_PACMAN_Q_ERR:-}" ]; then
+                printf '%s\n' "$STUB_PACMAN_Q_ERR" >&2
+            fi
+            if [ -n "${STUB_PACMAN_Q_OUT:-}" ]; then
+                printf '%s\n' "$STUB_PACMAN_Q_OUT"
+            fi
+            exit "$STUB_PACMAN_Q_RC"
+        fi
+        if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
+            printf '%s\n' "${STUB_PACMAN_Q_ERR_POST:-error: could not open local database (stub)}" >&2
+            if [ -n "${STUB_PACMAN_Q_OUT_POST:-}" ]; then
+                printf '%s\n' "$STUB_PACMAN_Q_OUT_POST"
+            fi
+            exit "${STUB_PACMAN_Q_RC_POST:-1}"
+        fi
+        if [ -f "${STUB_PACMAN_Q_FILE:?}" ]; then
+            _content="$(cat "$STUB_PACMAN_Q_FILE")"
+            _qname="" _qver="" _qextra=""
+            read -r _qname _qver _qextra <<< "$_content" || true
+            _qarch="x86_64"
+            if [ -n "${STUB_PACMAN_ARCH_FILE:-}" ] && [ -f "$STUB_PACMAN_ARCH_FILE" ]; then
+                _qarch="$(cat "$STUB_PACMAN_ARCH_FILE")"
+            fi
+            printf 'Name            : %s\n' "$_qname"
+            printf 'Version         : %s\n' "$_qver"
+            printf 'Architecture    : %s\n' "$_qarch"
+            exit 0
+        fi
+        printf "error: package 'libfprint-crfpmoc' was not found\n" >&2
+        exit 1
+        ;;
     *-Qp*)
         # Candidate-metadata stub (Phase 3): "name ver-rel" derived from
         # the basename unless STUB_META_* overrides apply (see
@@ -695,6 +764,9 @@ case "$*" in
     *-U*)
         if [ "${STUB_PACMAN_EFFECT:-installed}" = "installed" ]; then
             printf 'libfprint-crfpmoc %s' "${STUB_PACMAN_VERSION:-1.94.10-2}" > "${STUB_PACMAN_Q_FILE:?}"
+            if [ -n "${STUB_PACMAN_ARCH_FILE:-}" ]; then
+                printf '%s' "${STUB_PACMAN_ARCH:-${STUB_META_ARCH:-x86_64}}" > "$STUB_PACMAN_ARCH_FILE"
+            fi
         fi
         if [ "${STUB_QUERY_ERROR_AFTER_MANAGER:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
             : > "$STUB_SANDBOX/query-error.marker"
@@ -704,6 +776,7 @@ case "$*" in
     *-R*)
         if [ "${STUB_PACMAN_REMOVE_EFFECT:-removed}" = "removed" ]; then
             rm -f "${STUB_PACMAN_Q_FILE:?}"
+            if [ -n "${STUB_PACMAN_ARCH_FILE:-}" ]; then rm -f "$STUB_PACMAN_ARCH_FILE"; fi
         fi
         if [ "${STUB_QUERY_ERROR_AFTER_REMOVE:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
             : > "$STUB_SANDBOX/query-error.marker"
@@ -823,6 +896,7 @@ export STUB_PKG_VERSION_FILE="$SANDBOX/pkg.version"
 export STUB_PKG_ARCH_FILE="$SANDBOX/pkg.arch"
 export STUB_RPM_Q_FILE="$SANDBOX/rpm.q"
 export STUB_PACMAN_Q_FILE="$SANDBOX/pacman.q"
+export STUB_PACMAN_ARCH_FILE="$SANDBOX/pacman.arch"
 cd "$SANDBOX"
 source "$SANDBOX/install-fp-sandbox.sh"
 # --clean-local-libfprint is CLI-only: opt-in snippets below assign the
@@ -841,7 +915,8 @@ install_packages() {
     #     .arch seed files via STUB_PKG_*_FILE.
     #   STUB_DEP_EFFECT_RPM_Q writes rpm.q (STUB_RPM_Q_FILE) verbatim.
     #   STUB_DEP_EFFECT_PACMAN_VERSION writes pacman.q
-    #     (STUB_PACMAN_Q_FILE) only (no pacman.arch seed exists yet).
+    #     (STUB_PACMAN_Q_FILE) only (no pacman.arch seed; the -Qi stub
+    #     then defaults the architecture to x86_64).
     if [ -n "${STUB_DEP_EFFECT_DEB_VERSION:-}" ]; then
         printf '%s' "${STUB_DEP_EFFECT_DEB_STATUS:-install ok installed}" > "$STUB_PKG_STATUS_FILE"
         printf '%s' "$STUB_DEP_EFFECT_DEB_VERSION" > "$STUB_PKG_VERSION_FILE"
@@ -1039,8 +1114,13 @@ seed_rpm_pkg() {
 }
 
 seed_arch_pkg() {
-    # $1 = sandbox, $2 = pacman version (e.g. 1.94.10-1)
+    # $1 = sandbox, $2 = pacman version (e.g. 1.94.10-1), $3 = optional
+    # Architecture written to pacman.arch (omit: no arch file is written
+    # and the -Qi stub defaults the architecture to x86_64).
     printf 'libfprint-crfpmoc %s' "$2" > "$1/pacman.q"
+    if [ "$#" -ge 3 ]; then
+        printf '%s' "$3" > "$1/pacman.arch"
+    fi
 }
 
 append_manifest_record() {
@@ -2419,7 +2499,8 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy arch: rc 0"
-    assert_contains "pacman -Q" "$(calls_log "$s")" "#60 happy arch: pacman -Q postcondition ran"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "#60 happy arch: pacman -Qip candidate metadata query ran"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "#60 happy arch: pacman -Qi installed query ran"
 
     setup_case_sandbox "pkg-arch-missing"
     s="$CASE_SANDBOX"
@@ -2436,6 +2517,8 @@ EOF
     run_try_prebuilt "$s"
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 arch manager ok but not recorded unchanged absent: rc 3 (attempted-absent, stops)"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 arch missing: attempted-transaction refusal logged"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "#60 arch missing: pacman -Qip candidate metadata query ran"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "#60 arch missing: pacman -Qi installed query ran"
     assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 arch missing: no manifest package record added"
 }
 
@@ -2498,6 +2581,8 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved arch: body rc 1 (fail, no fallback)"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "R72-01 preserved arch: pacman -Qip metadata query ran"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "R72-01 preserved arch: pacman -Qi snapshot query ran"
     assert_not_contains "pacman -R" "$(calls_log "$s")" "R72-01 preserved arch: NO removal of the healthy old package"
     assert_eq "libfprint-crfpmoc 1.94.10-1" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "R72-01 preserved arch: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved arch: source build NEVER invoked"
@@ -2767,6 +2852,8 @@ EOF
     run_snippet "$s"
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "pacman reinstall same-version arch: body rc 0"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "pacman reinstall same-version arch: pacman -Qip metadata query ran"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "pacman reinstall same-version arch: pacman -Qi installed query ran"
     assert_contains "pacman -U" "$(calls_log "$s")" "pacman reinstall same-version arch: pacman -U attempted rc0"
     assert_not_contains "pacman -R" "$(calls_log "$s")" "pacman reinstall same-version arch: NO removal attempted"
     assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "pacman reinstall same-version arch: seed intact"
@@ -4490,6 +4577,7 @@ EOF
     run_try_prebuilt "$s"
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch version mismatch: rc 1 (absent-clean disposition)"
     assert_contains "metadata version '9.9-9' disagrees" "$(run_log "$s")" "meta arch version mismatch: disagreement logged"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "meta arch version mismatch: pacman -Qip metadata query ran"
     assert_not_contains "install_packages" "$(calls_log "$s")" "meta arch version mismatch: deps NEVER installed"
     assert_not_contains "pacman -U" "$(calls_log "$s")" "meta arch version mismatch: manager NEVER called"
 }
@@ -4497,7 +4585,7 @@ EOF
 test_prebuilt_arch_epoch_accepted() {
     # Arch epoch: metadata version 1:1.94.10-2 (filename omits the
     # epoch) matches the epoch-stripped basename version, and the
-    # preseeded pacman -Q state carries the full epoch token, so
+    # preseeded pacman -Qi state carries the full epoch token, so
     # manager-ok (effect none) + unchanged desired => rc 0.
     setup_case_sandbox "pkg-meta-arch-epoch"
     local s="$CASE_SANDBOX"
@@ -4515,8 +4603,65 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch epoch: rc 0 (epoch version accepted via metadata)"
-    assert_contains "pacman -Qp" "$(calls_log "$s")" "meta arch epoch: pacman -Qp metadata query ran"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "meta arch epoch: pacman -Qip metadata query ran"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "meta arch epoch: pacman -Qi installed query ran"
     assert_contains "1:1.94.10-2" "$(run_log "$s")" "meta arch epoch: epoch identity logged"
+}
+
+test_prebuilt_arch_metadata_arch_mismatch_rejected() {
+    # R2-P3/R72-05: candidate METADATA architecture (pacman -Qip) must be
+    # x86_64; a renamed x86_64 filename is not architecture proof. With
+    # STUB_META_ARCH=arm64 the candidate is rejected before any deps or
+    # manager run (absent preseed => rc 1 disposition).
+    setup_case_sandbox "pkg-meta-arch-arch-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_META_ARCH=arm64
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch arch mismatch: rc 1 (absent-clean disposition)"
+    assert_contains "Architecture 'arm64'" "$(run_log "$s")" "meta arch arch mismatch: arch mismatch logged"
+    assert_contains "pacman -Qip" "$(calls_log "$s")" "meta arch arch mismatch: pacman -Qip metadata query ran"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta arch arch mismatch: deps NEVER installed"
+    assert_not_contains "pacman -U" "$(calls_log "$s")" "meta arch arch mismatch: manager NEVER called"
+}
+
+test_prebuilt_arch_installed_arch_mismatch_rc3() {
+    # R2-P3/R72-05: installed architecture (pacman -Qi) must equal the
+    # candidate architecture. A preseeded desired-EVRA package on the
+    # wrong architecture (armv7h) with a no-op manager rc 0 is NOT a
+    # successful install: verify fails, the state is not desired, and
+    # classification preserves it (F==P==I, row 6) with rc 3. Try-level
+    # pattern cf. the arch epoch test: no success log, and no manifest
+    # entry call (the "skipping manifest entry" warning is rc-0-only).
+    setup_case_sandbox "pkg-arch-installed-arch-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    seed_arch_pkg "$s" "1.94.10-2" "armv7h"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=none
+export STUB_PACMAN_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: rc 3 (preserved mismatched-arch preseed)"
+    assert_contains "architecture 'armv7h'" "$(run_log "$s")" "arch installed arch mismatch: installed arch mismatch logged"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "arch installed arch mismatch: pacman -Qi installed query ran"
+    assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed version intact"
+    assert_eq "armv7h" "$(cat "$s/pacman.arch" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed arch intact"
+    assert_not_contains "skipping manifest entry" "$(run_log "$s")" "arch installed arch mismatch: no rc0 manifest entry call"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "arch installed arch mismatch: no prebuilt success claim"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "arch installed arch mismatch: no final success banner (stderr, not log.txt)"
 }
 
 test_prebuilt_malformed_basename_rejected() {
@@ -5311,7 +5456,7 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_snippet "$s"
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail arch healthy: body rc 1 (try rc3 preserved, no fallback)"
-    assert_contains "pacman -Q" "$(calls_log "$s")" "dl unavail arch healthy: disposition snapshot query ran"
+    assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail arch healthy: disposition snapshot query ran"
     assert_not_contains "pacman -U" "$(calls_log "$s")" "dl unavail arch healthy: manager NEVER called"
     assert_not_contains "pacman -R" "$(calls_log "$s")" "dl unavail arch healthy: NO removal attempted"
     assert_eq "libfprint-crfpmoc 1.94.10-1" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "dl unavail arch healthy: seed intact"
@@ -5456,6 +5601,8 @@ test_source_temp_trap_late_guard_refusal_r205
 test_prebuilt_rpm_release_mismatch_rejected
 test_prebuilt_arch_version_mismatch_rejected
 test_prebuilt_arch_epoch_accepted
+test_prebuilt_arch_metadata_arch_mismatch_rejected
+test_prebuilt_arch_installed_arch_mismatch_rc3
 test_prebuilt_malformed_basename_rejected
 test_prebuilt_metadata_tool_missing_rejected
 test_auto_remote_all_invalid_disposition
