@@ -138,6 +138,21 @@ write_stubs() {
     #     download (STUB_CURL_RC / STUB_WGET_RC force failure;
     #     STUB_CURL_SIGNAL=INT|TERM signals the parent shell first,
     #     recording the target in $STUB_SANDBOX/curl-target.txt).
+    #   Phase 4b hooks (all sandbox-confined, env-gated, once-only where
+    #   stated): ninja build creates STUB_NINJA_BUILD_CREATE_FILE on a
+    #   non-install call; cp parent-swap (STUB_CP_MUTATE_PARENT_BASENAME +
+    #   _PARENT_TARGET symlinks the source dirname to TARGET after its
+    #   backup) and cp append (STUB_CP_MUTATE_APPEND_BASENAME appends bytes
+    #   in place after backup); dpkg-query fails call N (STUB_DPKG_QUERY_
+    #   FAIL_ON_CALL, counting only TSV queries in
+    #   $STUB_SANDBOX/dpkg-query.counter) with a transient non-absent
+    #   error; the sed stub fails only the targeted meson.build crfpmoc
+    #   patch (STUB_SED_RC) and otherwise passes through to /usr/bin/sed;
+    #   the git stub records the clone target (git-clone-target.txt),
+    #   optionally copies STUB_GIT_CLONE_TEMPLATE into it, and forces rc
+    #   via STUB_GIT_RC; meson STUB_MESON_FAKE_SETUP=1 materializes
+    #   build/build.ninja + a valid install plan on a successful setup
+    #   (a real meson would), STUB_MESON_RC forces failure before that.
     local sandbox="$1" stub="$1/stub"
     mkdir -p "$stub"
 
@@ -187,13 +202,47 @@ if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_SOURCE_B
     rm -f -- "$2"
     printf 'MUTATED-AFTER-BACKUP\n' > "$2"
 fi
+# TOCTOU parent-swap hook (Phase 4b): after a successful backup cp of
+# the named source basename, rename dirname(source) aside inside the
+# sandbox and symlink STUB_CP_MUTATE_PARENT_TARGET into its place
+# (exactly once), so the removal loop's canonical-parent revalidation
+# must abort instead of removing through the swapped parent.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_PARENT_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_MUTATE_PARENT_TARGET:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_PARENT_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-parent.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-parent.done"
+    _cp_parent="$(dirname -- "$2")"
+    mv -- "$_cp_parent" "$STUB_SANDBOX/cp-mutate-parent-aside"
+    ln -s -- "$STUB_CP_MUTATE_PARENT_TARGET" "$_cp_parent"
+fi
+# TOCTOU append hook (Phase 4b): after a successful backup cp of the
+# named basename, append bytes in place (same inode), so only the size
+# component of the captured identity differs at removal time.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_APPEND_BASENAME:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_APPEND_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-append.done" ]; then
+    : > "$STUB_SANDBOX/cp-append.done"
+    printf 'APPENDED-AFTER-BACKUP\n' >> "$2"
+fi
 exit "$_cp_rc"
 EOF
 
     cat > "$stub/meson" << 'EOF'
 #!/usr/bin/env bash
 printf 'meson %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
-exit "${STUB_MESON_RC:-0}"
+_meson_rc="${STUB_MESON_RC:-0}"
+# Fake-setup hook (Phase 4b): on a successful setup, materialize the
+# build.ninja + install plan a real meson setup would create (needed
+# by the fresh-setup branch, which rm -rf's any stale build dir first).
+# A forced meson failure exits before creating anything.
+if [ "$_meson_rc" -eq 0 ] && [ "${STUB_MESON_FAKE_SETUP:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+    mkdir -p build/meson-info
+    : > build/build.ninja
+    printf '{"libfprint.so": "%s/usr/lib/libfprint-2.so.2", "fprint.h": "%s/usr/include/libfprint-2/fprint.h"}\n' \
+        "$STUB_SANDBOX" "$STUB_SANDBOX" > build/meson-info/intro-installed.json
+fi
+exit "$_meson_rc"
 EOF
 
     cat > "$stub/ninja" << 'EOF'
@@ -205,7 +254,46 @@ case " $* " in
         exit "${STUB_NINJA_INSTALL_RC:-0}"
         ;;
 esac
+# Build-time creation hook (Phase 4b): a non-install ninja call creates
+# STUB_NINJA_BUILD_CREATE_FILE once (parent dir pre-created by the
+# fixture), simulating a conflict appearing during the build.
+if [ -n "${STUB_NINJA_BUILD_CREATE_FILE:-}" ] && [ ! -e "$STUB_NINJA_BUILD_CREATE_FILE" ]; then
+    printf 'CREATED-BY-NINJA-STUB\n' > "$STUB_NINJA_BUILD_CREATE_FILE"
+fi
 exit "${STUB_NINJA_BUILD_RC:-0}"
+EOF
+
+    cat > "$stub/git" << 'EOF'
+#!/usr/bin/env bash
+printf 'git %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+if [ "${1:-}" = "clone" ]; then
+    _git_last=""
+    for _git_a in "$@"; do _git_last="$_git_a"; done
+    if [ -n "${STUB_SANDBOX:-}" ]; then
+        printf '%s' "$_git_last" > "$STUB_SANDBOX/git-clone-target.txt"
+    fi
+    if [ -n "${STUB_GIT_CLONE_TEMPLATE:-}" ] && [ -d "$STUB_GIT_CLONE_TEMPLATE" ]; then
+        mkdir -p "$_git_last"
+        /usr/bin/cp -a "$STUB_GIT_CLONE_TEMPLATE/." "$_git_last/"
+    fi
+fi
+exit "${STUB_GIT_RC:-0}"
+EOF
+
+    cat > "$stub/sed" << 'EOF'
+#!/usr/bin/env bash
+printf 'sed %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+# Targeted failure only for the installer's meson.build crfpmoc patch
+# (sed -i + crfpmoc + meson.build); every other invocation passes
+# through to the real sed unchanged.
+case "$*" in
+    *"-i "*crfpmoc*meson.build*)
+        if [ -n "${STUB_SED_RC:-}" ]; then
+            exit "$STUB_SED_RC"
+        fi
+        ;;
+esac
+exec /usr/bin/sed "$@"
 EOF
 
     cat > "$stub/ldconfig" << 'EOF'
@@ -262,6 +350,26 @@ EOF
     cat > "$stub/dpkg-query" << 'EOF'
 #!/usr/bin/env bash
 printf 'dpkg-query %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+# Per-call failure hook (Phase 4b): count only TSV queries (the
+# Status/Version/Architecture one-call form) in a sandbox counter; the
+# Nth such call exits 2 with a transient non-absent error, all other
+# calls proceed normally.
+if [ -n "${STUB_DPKG_QUERY_FAIL_ON_CALL:-}" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+    case "$*" in
+        *'${Status}'*'${Version}'*'${Architecture}'*)
+            _dq_count=0
+            if [ -f "$STUB_SANDBOX/dpkg-query.counter" ]; then
+                _dq_count="$(cat "$STUB_SANDBOX/dpkg-query.counter")"
+            fi
+            _dq_count=$((_dq_count + 1))
+            printf '%s\n' "$_dq_count" > "$STUB_SANDBOX/dpkg-query.counter"
+            if [ "$_dq_count" -eq "$STUB_DPKG_QUERY_FAIL_ON_CALL" ]; then
+                printf 'dpkg-query: simulated transient failure (stub)\n' >&2
+                exit 2
+            fi
+            ;;
+    esac
+fi
 if [ -n "${STUB_DPKG_QUERY_RC:-}" ]; then
     if [ -n "${STUB_DPKG_QUERY_ERR:-}" ]; then
         printf '%s\n' "$STUB_DPKG_QUERY_ERR" >&2
@@ -2971,15 +3079,18 @@ EOF
     assert_contains "libfprint-crfpmoc_1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta remote skip: -2 candidate downloaded first"
     assert_contains "libfprint-crfpmoc_1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta remote skip: -1 candidate downloaded second"
     assert_contains "dpkg -i" "$(calls_log "$s")" "meta remote skip: manager install ran"
-    assert_contains "dpkg -i" "$(calls_log "$s")" "meta remote skip: manager argv present"
+    local dpkg_install_count=0
+    dpkg_install_count="$(grep -c '^dpkg -i ' "$s/calls.log" || true)"
+    assert_eq "1" "$dpkg_install_count" "meta remote skip: manager install invoked exactly once"
     assert_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta remote skip: manager installed the -1 file"
     assert_contains "rejected on metadata validation" "$(run_log "$s")" "meta remote skip: -2 rejection logged"
 }
 
 test_prebuilt_local_multiple_matches_skips_invalid() {
-    # Sorted enumeration: the invalid 0.0-1 candidate (sorts first) and
-    # the invalid 1.94.10-2 candidate are skipped; the valid -1 wins
-    # and the manager installs the -1 file.
+    # Highest-valid selection (Phase 4b): enumeration within a directory
+    # is version-descending, so with -1 and -2 both valid the -2 file
+    # wins and is the only one reaching the manager. The invalid 0.0-1
+    # match is never selected (it would enumerate last).
     setup_case_sandbox "pkg-meta-local-multi"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -2991,17 +3102,41 @@ DISTRO_FAMILY=debian
 export STUB_META_BAD_BASENAME_SUBSTR="_0.0-1_"
 export STUB_DPKG_RC=0
 export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta local multi: rc 0 (highest valid -2 selected)"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "meta local multi: manager install ran"
+    assert_contains "1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta local multi: manager installed the -2 file (highest valid)"
+    assert_not_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta local multi: -1 file never reached the manager"
+    assert_not_contains "0.0-1_amd64.deb" "$(calls_log "$s")" "meta local multi: invalid 0.0-1 file never reached the manager"
+
+    # Invalid-highest case: the highest version (-2) has bad metadata
+    # and must be skipped to the next valid candidate (-1).
+    setup_case_sandbox "pkg-meta-local-multi-invalid-highest"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    printf 'fake deb one\n' > "$s/fingerprint/packages/libfprint-crfpmoc_1.94.10-1_amd64.deb"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_BAD_BASENAME_SUBSTR="_1.94.10-2_"
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
 export STUB_PKG_VERSION=1.94.10-1
 rc=0
 try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta local multi: rc 0 (valid -1 selected)"
-    assert_contains "Rejected invalid local prebuilt candidate" "$(run_log "$s")" "meta local multi: invalid match rejected and skipped"
-    assert_contains "dpkg -i" "$(calls_log "$s")" "meta local multi: manager install ran"
-    assert_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta local multi: manager installed the -1 file"
-    assert_not_contains "1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta local multi: -2 file never reached the manager"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta local multi invalid-highest: rc 0 (next valid -1 selected)"
+    assert_contains "Rejected invalid local prebuilt candidate" "$(run_log "$s")" "meta local multi invalid-highest: -2 rejected and skipped"
+    assert_contains "1.94.10-2_amd64.deb" "$(run_log "$s")" "meta local multi invalid-highest: rejection names the -2 candidate"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "meta local multi invalid-highest: manager install ran"
+    assert_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta local multi invalid-highest: manager installed the -1 file"
 }
 
 test_prebuilt_dryrun_no_success_claim() {
@@ -3156,15 +3291,25 @@ test_cli_fp_force_source_env_ignored() {
     # by setup.sh's parse init; only an explicit --source forces source.
     assert_contains "FP_FORCE_SOURCE=0" "$(cat "$REPO_ROOT/setup.sh")" "FP_FORCE_SOURCE: setup.sh resets it at parse init"
 
+    # FRESH-07 hermetic CLI env: sandbox manifest/backup dirs (empty
+    # manifest dir => manifest_load stays in-memory) and scrubbed
+    # opt-in env leakage, except the deliberate FP_FORCE_SOURCE=1 preset
+    # in the first subprocess below.
+    local cli_manifest_dir="$SANDBOX_ROOT/cli-force-manifest" cli_backup_dir="$SANDBOX_ROOT/cli-force-backups"
+    mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
     local cli_rc=0
-    FP_FORCE_SOURCE=1 LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT FP_FORCE_SOURCE=1 \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
         --fingerprint --dry-run > "$SANDBOX_ROOT/cli-env-force.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "FP_FORCE_SOURCE env=1: rc 0 (auto dry-run)"
     assert_contains "Checking for prebuilt package" "$(cat "$SANDBOX_ROOT/cli-env-force.out")" "FP_FORCE_SOURCE env=1: prebuilt (auto) attempt shown, env ignored"
     assert_not_contains "Compiling crfpmoc libfprint from Source" "$(cat "$SANDBOX_ROOT/cli-env-force.out")" "FP_FORCE_SOURCE env=1: env did NOT force a source build"
 
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
         --source --dry-run > "$SANDBOX_ROOT/cli-explicit-source.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "FP_FORCE_SOURCE explicit --source: rc 0"
     assert_contains "Compiling crfpmoc libfprint from Source" "$(cat "$SANDBOX_ROOT/cli-explicit-source.out")" "FP_FORCE_SOURCE explicit --source: source marker shown (control)"
@@ -3175,6 +3320,11 @@ test_cli_fp_force_source_env_ignored() {
 # ---------------------------------------------------------------------------
 
 test_cli_surface() {
+    # FRESH-07 hermetic CLI env (see test_cli_fp_force_source_env_ignored):
+    # every dry-run/check subprocess below gets sandbox manifest/backup
+    # dirs and scrubbed CLEAN_LOCAL_LIBFPRINT/FP_FORCE_SOURCE leakage.
+    local cli_manifest_dir="$SANDBOX_ROOT/cli-surface-manifest" cli_backup_dir="$SANDBOX_ROOT/cli-surface-backups"
+    mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
     local out=""
     out="$(bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" --help 2>&1)"
     assert_contains "--clean-local-libfprint" "$out" "CLI: fingerprint --help lists --clean-local-libfprint"
@@ -3191,24 +3341,34 @@ test_cli_surface() {
     # a clean dry-run proves both entrypoints accept (and setup.sh forwards)
     # --clean-local-libfprint. Dry-run is side-effect free by design.
     local cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
         --source --clean-local-libfprint --dry-run > "$SANDBOX_ROOT/cli-fp.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: installer --source --clean-local-libfprint --dry-run rc 0 (flag parsed)"
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
         --source --clean-local-libfprint --dry-run > "$SANDBOX_ROOT/cli-setup.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: setup.sh --source --clean-local-libfprint --dry-run rc 0 (flag forwarded)"
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
         --clean-local-libfprint --source --dry-run > "$SANDBOX_ROOT/cli-fp-first.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: installer flag-first ordering rc 0"
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
         --clean-local-libfprint --source --dry-run > "$SANDBOX_ROOT/cli-setup-first.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: setup.sh flag-first ordering rc 0"
     # Inapplicable mode: setup.sh warns (and resets) instead of forwarding.
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
         --audio --clean-local-libfprint --dry-run > "$SANDBOX_ROOT/cli-setup-audio.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: setup.sh --audio --clean-local-libfprint --dry-run rc 0 (warn-and-ignore)"
     assert_contains "--clean-local-libfprint only applies with --fingerprint, --all, or --source; ignoring for mode 'audio'" \
@@ -3217,13 +3377,17 @@ test_cli_surface() {
     # flag is warned about and reset for check/uninstall/prebuilt. The
     # check action is read-only; the prebuilt dry-run makes no changes.
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" timeout 15 bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
         --check --clean-local-libfprint > "$SANDBOX_ROOT/cli-check-clean.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: installer --check --clean-local-libfprint rc 0 (warn-and-ignore)"
     assert_contains "--clean-local-libfprint only applies to a source install" \
         "$(cat "$SANDBOX_ROOT/cli-check-clean.out")" "CLI: installer warn text for --check"
     cli_rc=0
-    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+    env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
         --prebuilt --clean-local-libfprint --dry-run > "$SANDBOX_ROOT/cli-prebuilt-clean.out" 2>&1 || cli_rc=$?
     assert_eq "0" "$cli_rc" "CLI: installer --prebuilt --clean-local-libfprint --dry-run rc 0 (warn-and-ignore)"
     assert_contains "--clean-local-libfprint only applies to a source install" \
@@ -3235,6 +3399,1099 @@ test_cli_surface() {
     local cli_preview_lines=0
     cli_preview_lines="$(grep -cE 'meson setup build|ninja -C build' "$SANDBOX_ROOT/cli-fp.out" || true)"
     assert_eq "2" "$cli_preview_lines" "CLI: source dry-run still logs meson + ninja preview lines"
+}
+
+# ---------------------------------------------------------------------------
+# Phase 4b (#56/#60 deferrals): late-appearing conflicts, TOCTOU parent
+# swap / append, udev-body gate, pkgconfig/typelib parent aliases,
+# mixed-component guard, dry-run invalid preview, newline intermediate
+# dirs, legacy/relative guard shapes.
+# ---------------------------------------------------------------------------
+
+test_source_conflict_appearing_during_build_late_refusal() {
+    # G1: no conflicts at the early preflight; the ninja-build stub
+    # creates a late conflict during `ninja -C build`. Without opt-in
+    # the late preflight must refuse (rc 1): late file intact, no
+    # manifest backup record for it, no backup/removal attempt, no
+    # ninja-install marker. With opt-in the late file is backed up
+    # (record + bound backup), removed, and the install proceeds.
+    setup_case_sandbox "src-late-build-nooptin"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_NINJA_BUILD_CREATE_FILE="$SANDBOX/usrlocal/lib/libfprint-2.so.late"
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "G1 late conflict no-opt-in: rc 1 (late refusal)"
+    assert_eq "CREATED-BY-NINJA-STUB" "$(cat "$s/usrlocal/lib/libfprint-2.so.late" 2> /dev/null || echo MISSING)" "G1 late conflict: late file intact"
+    assert_absent "$s/ninja-install.called" "G1 late conflict: ninja install never invoked"
+    assert_not_contains "libfprint-2.so.late" "$(calls_log "$s")" "G1 late conflict: late file never backed up or removed (no cp/rm call)"
+    assert_contains "libfprint conflict re-validation" "$(run_log "$s")" "G1 late conflict: late refusal logged"
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/libfprint-2.so.late"; then
+        fail "G1 late conflict: no manifest backup record may exist for the late target"
+    else
+        ok
+    fi
+
+    setup_case_sandbox "src-late-build-optin"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_BUILD_CREATE_FILE="$SANDBOX/usrlocal/lib/libfprint-2.so.late"
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "G1 late conflict opt-in: rc 0"
+    assert_present "$s/ninja-install.called" "G1 late conflict opt-in: ninja install invoked"
+    assert_absent "$s/usrlocal/lib/libfprint-2.so.late" "G1 late conflict opt-in: late file removed"
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/libfprint-2.so.late"; then
+        ok
+    else
+        fail "G1 late conflict opt-in: manifest backup record for the late target"
+    fi
+}
+
+test_source_toctou_parent_swap_aborts() {
+    # G2: after the backup cp of FPrint-2.0.typelib (the last conflict
+    # under lib/<arch>; triggering on an earlier .so would abort at a
+    # later backup's pre-backup parent capture instead of in the
+    # removal loop), the cp stub renames dirname(source) -- the
+    # girepository-1.0 dir -- aside and symlinks an external dir
+    # containing a same-named FPrint-2.0.typelib into its place. Earlier
+    # conflicts (already backed up, parents untouched) are removed
+    # normally; the removal loop's canonical-parent revalidation must
+    # then abort (rc 1) at the typelib candidate, before removing
+    # anything through the swapped parent. External bytes and the
+    # renamed-aside original stay intact; no ninja install.
+    setup_case_sandbox "src-toctou-parent-swap"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    mkdir -p "$s/external-lib"
+    cp -a "$s/usrlocal/lib/x86_64-linux-gnu/." "$s/external-lib/"
+    printf 'EXTERNAL-SO\n' > "$s/external-lib/libfprint-2.so.2.0.0"
+    printf 'EXTERNAL-TYPELIB\n' > "$s/external-lib/FPrint-2.0.typelib"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_PARENT_BASENAME=FPrint-2.0.typelib
+export STUB_CP_MUTATE_PARENT_TARGET="$SANDBOX/external-lib"
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "G2 parent swap: rc 1 (removal-loop parent revalidation abort)"
+    assert_absent "$s/ninja-install.called" "G2 parent swap: ninja install never invoked"
+    assert_eq "EXTERNAL-SO" "$(cat "$s/external-lib/libfprint-2.so.2.0.0")" "G2 parent swap: external .so bytes intact"
+    assert_eq "EXTERNAL-TYPELIB" "$(cat "$s/external-lib/FPrint-2.0.typelib")" "G2 parent swap: external typelib bytes intact"
+    assert_eq "$s/external-lib" "$(readlink "$s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0" 2> /dev/null || echo MISSING)" "G2 parent swap: swapped symlink left in place"
+    assert_eq "MANUAL-TYPELIB" "$(cat "$s/cp-mutate-parent-aside/FPrint-2.0.typelib" 2> /dev/null || echo MISSING)" "G2 parent swap: renamed-aside original intact"
+    assert_contains "TOCTOU abort" "$(run_log "$s")" "G2 parent swap: TOCTOU abort logged"
+    assert_contains "canonical parent" "$(run_log "$s")" "G2 parent swap: canonical-parent reason logged"
+    assert_not_contains "rm -rf -- $s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0/FPrint-2.0.typelib" "$(calls_log "$s")" "G2 parent swap: swapped-parent candidate never rm-targeted"
+}
+
+test_install_fp_body_udev_failure_blocks_all() {
+    # G3: configure_udev_and_sleep_hook fails (tested-context body,
+    # source mode): rc 1 and neither source, prebuilt nor PAM markers.
+    setup_case_sandbox "body-udev-fail"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { return 1; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+try_install_prebuilt_package() { printf 'prebuilt\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "G3 udev fail: body rc 1"
+    assert_contains "udev/sleep-hook configuration failed" "$(run_log "$s")" "G3 udev fail: failure logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "G3 udev fail: source NEVER invoked"
+    assert_not_contains "prebuilt" "$(cat "$s/body.log")" "G3 udev fail: prebuilt NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "G3 udev fail: PAM NEVER invoked"
+}
+
+test_source_parent_symlink_external_pkgconfig_refuses() {
+    # G4: the pkgconfig parent dir is a symlink to an external dir;
+    # canonical parent containment must refuse (rc 1, external intact).
+    setup_case_sandbox "src-parent-alias-pkgconfig"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/external-pkgconfig" "$s/usrlocal/lib/x86_64-linux-gnu"
+    printf 'EXTERNAL-PC\n' > "$s/external-pkgconfig/libfprint-2.pc"
+    ln -s "$s/external-pkgconfig" "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "G4 parent alias pkgconfig: rc 1 (canonical parent escapes)"
+    assert_absent "$s/ninja-install.called" "G4 parent alias pkgconfig: ninja install never invoked"
+    assert_eq "EXTERNAL-PC" "$(cat "$s/external-pkgconfig/libfprint-2.pc")" "G4 parent alias pkgconfig: external bytes intact"
+    assert_contains "canonical parent" "$(run_log "$s")" "G4 parent alias pkgconfig: refusal reason logged"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/lib/x86_64-linux-gnu/pkgconfig" "$(calls_log "$s")" "G4 parent alias pkgconfig: external file never targeted for removal"
+    assert_absent "$s/manifest/install-manifest.json" "G4 parent alias pkgconfig: no plan records (early preflight)"
+}
+
+test_source_parent_symlink_external_typelib_refuses() {
+    # G4: the girepository-1.0 parent dir is a symlink to an external
+    # dir; canonical parent containment must refuse (rc 1, intact).
+    setup_case_sandbox "src-parent-alias-typelib"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/external-girepository" "$s/usrlocal/lib/x86_64-linux-gnu"
+    printf 'EXTERNAL-TYPELIB\n' > "$s/external-girepository/FPrint-2.0.typelib"
+    ln -s "$s/external-girepository" "$s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "G4 parent alias typelib: rc 1 (canonical parent escapes)"
+    assert_absent "$s/ninja-install.called" "G4 parent alias typelib: ninja install never invoked"
+    assert_eq "EXTERNAL-TYPELIB" "$(cat "$s/external-girepository/FPrint-2.0.typelib")" "G4 parent alias typelib: external bytes intact"
+    assert_contains "canonical parent" "$(run_log "$s")" "G4 parent alias typelib: refusal reason logged"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0" "$(calls_log "$s")" "G4 parent alias typelib: external file never targeted for removal"
+    assert_absent "$s/manifest/install-manifest.json" "G4 parent alias typelib: no plan records (early preflight)"
+}
+
+test_source_guard_mixed_other_component_valid_proceeds() {
+    # G5: the same target tracked under keyboard AND fingerprint, both
+    # with valid bound backups: the guard validates the fingerprint
+    # record and proceeds; a fingerprint rollback restores the FP bound
+    # bytes (component-filtered), not the keyboard ones.
+    setup_case_sandbox "src-guard-mixed-components"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local fp_bound="$s/backups/20260101_000000$target"
+    local kb_bound="$s/backups/20260101_000001$target"
+    mkdir -p "$(dirname "$fp_bound")" "$(dirname "$kb_bound")"
+    printf 'ORIGINAL-FP-BOUND\n' > "$fp_bound"
+    printf 'KB-BOUND\n' > "$kb_bound"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$fp_bound"
+    append_manifest_record "$s" "$target" "keyboard" "true" "$kb_bound"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "G5 mixed components: opt-in install rc 0 (valid FP record governs)"
+    assert_present "$s/ninja-install.called" "G5 mixed components: ninja install invoked"
+    assert_conflict_tree_removed "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "G5 mixed components: rollback rc 0"
+    assert_eq "ORIGINAL-FP-BOUND" "$(cat "$target")" "G5 mixed components: rollback restored the FP bound bytes"
+}
+
+test_source_dryrun_would_refuse_invalid_preview() {
+    # G7a: newline conflict only, source dry-run: the invalid set is
+    # previewed as would-refuse-invalid, rc 0, zero manifest writes.
+    setup_case_sandbox "src-dryrun-invalid-only"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    local newline_name=$'libfprint-2.so.2\ninjected'
+    printf 'NEWLINE-SO\n' > "$s/usrlocal/lib/$newline_name"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export DRY_RUN=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "G7a dry invalid-only: rc 0 (preview)"
+    assert_contains "would-refuse-invalid:" "$(run_log "$s")" "G7a dry invalid-only: would-refuse-invalid preview logged"
+    assert_not_contains "would-refuse:" "$(run_log "$s")" "G7a dry invalid-only: no plain would-refuse preview"
+    assert_eq "NEWLINE-SO" "$(cat "$s/usrlocal/lib/$newline_name")" "G7a dry invalid-only: newline conflict intact"
+    assert_absent "$s/manifest/install-manifest.json" "G7a dry invalid-only: zero manifest writes"
+    assert_absent "$s/ninja-install.called" "G7a dry invalid-only: no ninja install"
+}
+
+test_source_newline_intermediate_dir_refuses() {
+    # G7c: the control character is in an INTERMEDIATE directory
+    # component, not the leaf name: preflight refuses (rc 1) before
+    # any mutation; file intact, no manifest, no ninja.
+    setup_case_sandbox "src-newline-intermediate"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    local newline_dir=$'bad\ndir'
+    mkdir -p "$s/usrlocal/lib/$newline_dir"
+    printf 'NL-DIR-SO\n' > "$s/usrlocal/lib/$newline_dir/libfprint-2.so"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "G7c newline intermediate dir: rc 1 (preflight refusal)"
+    assert_absent "$s/ninja-install.called" "G7c newline intermediate dir: ninja install never invoked"
+    assert_eq "NL-DIR-SO" "$(cat "$s/usrlocal/lib/$newline_dir/libfprint-2.so")" "G7c newline intermediate dir: conflict intact"
+    assert_contains "control characters" "$(run_log "$s")" "G7c newline intermediate dir: control-character refusal logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "G7c newline intermediate dir: refused before build deps"
+    assert_not_contains "sudo rm" "$(calls_log "$s")" "G7c newline intermediate dir: no removal attempted"
+    assert_absent "$s/manifest/install-manifest.json" "G7c newline intermediate dir: no manifest records written"
+}
+
+test_source_guard_legacy_parent_escape_refuses() {
+    # G7d: legacy (unbound) record whose sole <backup_base>/<ts>/ match
+    # reaches its file through a <ts> symlink to an external dir: the
+    # contained-in-base check on the match's real parent must refuse.
+    setup_case_sandbox "src-guard-legacy-escape"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local ext_ts="$s/external-backup/20260101_000009"
+    mkdir -p "$(dirname "$ext_ts$target")"
+    printf 'LEGACY-ESCAPED\n' > "$ext_ts$target"
+    ln -s "$ext_ts" "$s/backups/20260101_000009"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "-"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "G7d guard legacy parent-escape"
+    assert_eq "LEGACY-ESCAPED" "$(cat "$ext_ts$target")" "G7d guard legacy parent-escape: external backup bytes intact"
+}
+
+test_source_guard_relative_bound_refuses() {
+    # G7e: a bound backup stored as a RELATIVE path (even though that
+    # file exists relative to the sandbox cwd) is not a valid bound
+    # shape: guard refusal, everything intact.
+    setup_case_sandbox "src-guard-relative-bound"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    mkdir -p "$s/relative"
+    printf 'RELATIVE-BOUND\n' > "$s/relative/path.so"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "relative/path.so"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "G7e guard relative bound shape"
+    assert_eq "RELATIVE-BOUND" "$(cat "$s/relative/path.so")" "G7e guard relative bound: relative file intact"
+}
+
+test_source_toctou_append_mutation_aborts() {
+    # Phase 3 size-only TOCTOU: the cp stub appends to the source file
+    # in place after its backup (same inode, larger size). The captured
+    # identity includes size, so removal aborts; the mutated content
+    # (original + appended bytes) stays intact and the inode is the
+    # original one.
+    setup_case_sandbox "src-toctou-append"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local inode_before=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_APPEND_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU append: rc 1 (removal loop aborts on size change)"
+    assert_absent "$s/ninja-install.called" "TOCTOU append: ninja install never invoked"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "TOCTOU append: inode unchanged (in-place append)"
+    assert_eq "$(printf 'MANUAL-SO-2.0.0\nAPPENDED-AFTER-BACKUP')" "$(cat "$target")" "TOCTOU append: mutated content intact with appended bytes"
+    assert_contains "TOCTOU abort" "$(run_log "$s")" "TOCTOU append: abort logged"
+    assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU append: mutated target never rm-targeted"
+}
+
+# ---------------------------------------------------------------------------
+# Phase 4b (continued): fresh meson setup branch, Phase 1 query-flap and
+# config-files transitions, R2-05 tested-context failures, dry preview
+# exactly-once through the body, temp-trap cleanup on a late refusal.
+# ---------------------------------------------------------------------------
+
+test_source_fresh_setup_branch() {
+    # G7f: fixture WITHOUT build/build.ninja takes the fresh
+    # `meson setup build` branch (not --reconfigure). The meson stub's
+    # fake-setup hook materializes build.ninja + a valid install plan
+    # (as a real meson would; the branch rm -rf's any stale build dir
+    # first), so the opt-in happy path reaches the install marker.
+    setup_case_sandbox "src-fresh-setup-happy"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    rm -f "$s/crfpmoc/build/build.ninja"
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_MESON_FAKE_SETUP=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "G7f fresh setup: rc 0 (opt-in happy)"
+    assert_present "$s/ninja-install.called" "G7f fresh setup: ninja install invoked"
+    assert_contains "meson setup build --prefix" "$(calls_log "$s")" "G7f fresh setup: meson setup attempted"
+    assert_not_contains "meson setup build --reconfigure" "$(calls_log "$s")" "G7f fresh setup: NOT the reconfigure branch"
+    assert_conflict_tree_removed "$s"
+    assert_conflicts_backed_up "$s"
+
+    # Same fresh branch with a failing meson: rc 1, ninja-build never
+    # called.
+    setup_case_sandbox "src-fresh-setup-meson-fail"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    rm -f "$s/crfpmoc/build/build.ninja"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_MESON_FAKE_SETUP=1
+export STUB_MESON_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "G7f fresh setup meson fail: rc 1"
+    assert_not_contains "meson setup build --reconfigure" "$(calls_log "$s")" "G7f fresh setup meson fail: NOT the reconfigure branch"
+    assert_not_contains "ninja -C" "$(calls_log "$s")" "G7f fresh setup meson fail: ninja-build NEVER invoked"
+    assert_absent "$s/ninja-install.called" "G7f fresh setup meson fail: ninja install never invoked"
+}
+
+test_prebuilt_deb_query_flap_rc3_not_cleanup() {
+    # Phase 1 query flap: snapshot absent-clean (call 1), manager
+    # installs the desired package, the VERIFY query (call 2) fails
+    # transiently, the POST query (call 3) shows the desired healthy
+    # package => inconsistent reads => try rc 3 (flap guard), body
+    # rc 1, NO cleanup removal (rc 3 never removes), files intact,
+    # no source fallback, no PAM, no success banner.
+    setup_case_sandbox "pkg-deb-query-flap"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+export STUB_DPKG_QUERY_FAIL_ON_CALL=2
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "query flap: body rc 1 (try rc 3, no fallback)"
+    local dq_count=0
+    dq_count="$(grep -c '^dpkg-query ' "$s/calls.log" || true)"
+    if [ "$dq_count" -ge 3 ]; then
+        ok
+    else
+        fail "query flap: dpkg-query post query ran (calls: $dq_count, expected >= 3: snapshot=1 verify=2 post=3)"
+    fi
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "query flap: NO cleanup removal attempted"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "query flap: installed status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "query flap: installed version intact"
+    assert_contains "inconsistent libfprint-crfpmoc package-state reads" "$(run_log "$s")" "query flap: flap-guard refusal logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "query flap: no verified-absence claim"
+    assert_not_contains "source" "$(cat "$s/body.log")" "query flap: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "query flap: PAM configuration NEVER invoked"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "query flap: no success banner"
+}
+
+test_auto_deb_configfiles_snapshot_to_absent_rc1_fallback() {
+    # Phase 1 deb transition: snapshot is deinstall/ok/config-files
+    # (absent-clean, EVR cleared); dpkg -i fails unchanged and the
+    # apt-get install -f repair removes the remnant (rc 0). Post ==
+    # snapshot absent-clean => try rc 1, so auto MAY fall back: the
+    # source stub marker distinguishes this from any rc-2 cleanup
+    # messaging (no "absence verified", no removal, no partial-
+    # mutation guidance).
+    setup_case_sandbox "pkg-deb-configfiles-transition"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=removed
+export STUB_APT_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "config-files transition: body rc 0 via source fallback (rc 1 disposition)"
+    assert_contains "source" "$(cat "$s/body.log")" "config-files transition: source fallback invoked (rc1, not rc2)"
+    assert_contains "pam" "$(cat "$s/body.log")" "config-files transition: PAM configuration invoked after fallback"
+    assert_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "config-files transition: rc 1 disposition logged"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "config-files transition: NO cleanup removal attempted"
+    assert_not_contains "absence verified" "$(run_log "$s")" "config-files transition: no rc2 cleanup verified-absence messaging"
+    assert_not_contains "partially mutated" "$(run_log "$s")" "config-files transition: no rc2 partial-mutation messaging"
+    assert_absent "$s/pkg.status" "config-files transition: repair removed the remnant files"
+}
+
+test_source_r205_clone_sed_ninja_install_failures() {
+    # R2-05 tested-context failures through the REAL source function
+    # (`install_fp_from_source || rc=$?`): clone rc, meson-patch sed
+    # rc, and ninja-install rc must each stop the flow at that step.
+    setup_case_sandbox "src-r205-clone-fail"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+ROOT_DIR="$SANDBOX/fake-root"
+export STUB_GIT_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R2-05 clone fail: source rc 1"
+    assert_contains "git clone" "$(calls_log "$s")" "R2-05 clone fail: git clone attempted"
+    assert_not_contains "meson setup" "$(calls_log "$s")" "R2-05 clone fail: meson NEVER invoked"
+    assert_contains "Failed to clone" "$(run_log "$s")" "R2-05 clone fail: failure logged"
+
+    setup_case_sandbox "src-r205-sed-fail"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_SED_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R2-05 sed fail: source rc 1"
+    assert_contains "sed -i" "$(calls_log "$s")" "R2-05 sed fail: meson.build patch sed attempted"
+    assert_not_contains "meson setup" "$(calls_log "$s")" "R2-05 sed fail: meson NEVER invoked"
+    assert_absent "$s/ninja-install.called" "R2-05 sed fail: ninja install never invoked"
+    assert_contains "Failed to patch" "$(run_log "$s")" "R2-05 sed fail: failure logged"
+
+    setup_case_sandbox "src-r205-ninja-install-fail"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_NINJA_INSTALL_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R2-05 ninja-install fail: source rc 1"
+    assert_present "$s/ninja-install.called" "R2-05 ninja-install fail: ninja install attempted"
+    assert_not_contains "ldconfig" "$(calls_log "$s")" "R2-05 ninja-install fail: ldconfig NEVER invoked"
+}
+
+test_install_fp_body_dryrun_preview_once_r205() {
+    # R2-05: _install_fp_body (explicit source) and
+    # install_fp_from_source both run the conflict preflight in
+    # DRY_RUN; the preview lines must appear exactly once per
+    # conflict across both calls (LOCAL_CONFLICT_DRY_PREVIEW_LOGGED).
+    setup_case_sandbox "src-dryrun-preview-once"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    printf 'SO-A\n' > "$s/usrlocal/lib/libfprint-2.so"
+    printf 'SO-B\n' > "$s/usrlocal/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export DRY_RUN=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dry preview-once: body rc 0 (preview)"
+    local count_a=0 count_b=0 count_total=0
+    count_a="$(grep -cF "would-refuse: conflict $s/usrlocal/lib/libfprint-2.so (" "$s/log.txt" || true)"
+    count_b="$(grep -cF "would-refuse: conflict $s/usrlocal/lib/libfprint-2.so.2 (" "$s/log.txt" || true)"
+    count_total="$(grep -c "would-refuse:" "$s/log.txt" || true)"
+    assert_eq "1" "$count_a" "dry preview-once: libfprint-2.so previewed exactly once"
+    assert_eq "1" "$count_b" "dry preview-once: libfprint-2.so.2 previewed exactly once"
+    assert_eq "2" "$count_total" "dry preview-once: exactly two would-refuse lines total"
+    assert_absent "$s/manifest/install-manifest.json" "dry preview-once: zero manifest writes"
+    assert_absent "$s/ninja-install.called" "dry preview-once: no ninja install"
+}
+
+test_source_temp_trap_late_guard_refusal_r205() {
+    # R2-05 temp trap on a LATE guard refusal: the build tree comes
+    # from the git stub's clone template (build/build.ninja present,
+    # so the reconfigure branch keeps the valid install plan); the
+    # ninja-build stub creates a conflict whose path is already
+    # tracked legacy-0 (no matching backup). The late opt-in guard
+    # refuses (rc 1) and the RETURN trap must remove the recorded
+    # crfpmoc-build-* temp tree; the late file stays intact.
+    setup_case_sandbox "src-temp-late-guard-refusal"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    # The template must NOT sit at $SANDBOX/crfpmoc: that is exactly the
+    # sibling-tree path the source function would adopt instead of
+    # cloning into a mktemp tree.
+    mv "$s/crfpmoc" "$s/clone-template"
+    mkdir -p "$s/usrlocal/lib"
+    local late_target="$s/usrlocal/lib/libfprint-2.so.late"
+    append_manifest_record "$s" "$late_target" "fingerprint" "true" "-"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+ROOT_DIR="$SANDBOX/fake-root"
+export STUB_GIT_CLONE_TEMPLATE="$SANDBOX/clone-template"
+export STUB_NINJA_BUILD_CREATE_FILE="$SANDBOX/usrlocal/lib/libfprint-2.so.late"
+CLEAN_LOCAL_LIBFPRINT=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R2-05 temp late refusal: source rc 1 (late guard refusal)"
+    assert_eq "CREATED-BY-NINJA-STUB" "$(cat "$late_target" 2> /dev/null || echo MISSING)" "R2-05 temp late refusal: late file intact"
+    assert_absent "$s/ninja-install.called" "R2-05 temp late refusal: ninja install never invoked"
+    assert_contains "already-tracked conflict" "$(run_log "$s")" "R2-05 temp late refusal: guard refusal logged"
+    assert_contains "git clone" "$(calls_log "$s")" "R2-05 temp late refusal: clone from template attempted"
+    local temp_dir=""
+    temp_dir="$(cat "$s/git-clone-target.txt" 2> /dev/null || echo MISSING)"
+    case "$(basename -- "$temp_dir")" in
+        crfpmoc-build-*) ok ;;
+        *) fail "R2-05 temp late refusal: recorded target is a crfpmoc-build-* mktemp dir (got: $temp_dir)" ;;
+    esac
+    assert_absent "$temp_dir" "R2-05 temp late refusal: RETURN trap removed the mktemp tree"
+}
+
+# ---------------------------------------------------------------------------
+# Phase 4b (continued): Phase 3 metadata rejection shapes (release /
+# arch-version mismatch, arch epoch, malformed basename, missing
+# metadata tool, remote all-invalid, pure download failure, local
+# none-valid no-curl), TERM download trap, rc2-cleanup symmetry for
+# fedora/arch plus suse preservation, CLI --uninstall warn, setup
+# dry-run banner gate, PAM success chain.
+# ---------------------------------------------------------------------------
+
+test_prebuilt_rpm_release_mismatch_rejected() {
+    setup_case_sandbox "pkg-meta-rpm-release-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_META_RELEASE=9.fc99
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta rpm release mismatch: rc 1 (absent-clean disposition)"
+    assert_contains "VERSION-RELEASE '1.94.10-9.fc99' disagrees" "$(run_log "$s")" "meta rpm release mismatch: disagreement logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta rpm release mismatch: deps NEVER installed"
+    assert_not_contains "dnf install" "$(calls_log "$s")" "meta rpm release mismatch: manager NEVER called"
+}
+
+test_prebuilt_arch_version_mismatch_rejected() {
+    setup_case_sandbox "pkg-meta-arch-version-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_META_VERSION=9.9-9
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch version mismatch: rc 1 (absent-clean disposition)"
+    assert_contains "metadata version '9.9-9' disagrees" "$(run_log "$s")" "meta arch version mismatch: disagreement logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta arch version mismatch: deps NEVER installed"
+    assert_not_contains "pacman -U" "$(calls_log "$s")" "meta arch version mismatch: manager NEVER called"
+}
+
+test_prebuilt_arch_epoch_accepted() {
+    # Arch epoch: metadata version 1:1.94.10-2 (filename omits the
+    # epoch) matches the epoch-stripped basename version, and the
+    # preseeded pacman -Q state carries the full epoch token, so
+    # manager-ok (effect none) + unchanged desired => rc 0.
+    setup_case_sandbox "pkg-meta-arch-epoch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    seed_arch_pkg "$s" "1:1.94.10-2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_META_VERSION="1:1.94.10-2"
+export STUB_PACMAN_EFFECT=none
+export STUB_PACMAN_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch epoch: rc 0 (epoch version accepted via metadata)"
+    assert_contains "pacman -Qp" "$(calls_log "$s")" "meta arch epoch: pacman -Qp metadata query ran"
+    assert_contains "1:1.94.10-2" "$(run_log "$s")" "meta arch epoch: epoch identity logged"
+}
+
+test_prebuilt_malformed_basename_rejected() {
+    # libfprint-crfpmoc__amd64.deb matches the local glob but parses
+    # to an empty version core: rejected by filename identity BEFORE
+    # any metadata-tool call, deps or manager.
+    setup_case_sandbox "pkg-meta-malformed-basename"
+    local s="$CASE_SANDBOX"
+    mkdir -p "$s/fingerprint/packages"
+    printf 'fake deb\n' > "$s/fingerprint/packages/libfprint-crfpmoc__amd64.deb"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta malformed basename: rc 1 (absent-clean disposition)"
+    assert_contains "unrecognized candidate filename" "$(run_log "$s")" "meta malformed basename: rejection reason logged"
+    assert_not_contains "dpkg-deb" "$(calls_log "$s")" "meta malformed basename: metadata tool NEVER called"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta malformed basename: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta malformed basename: manager NEVER called"
+}
+
+test_prebuilt_metadata_tool_missing_rejected() {
+    # dpkg-deb genuinely unavailable: stub removed AND PATH restricted
+    # to a sandbox nobin dir (symlinks to every /usr/bin tool EXCEPT
+    # dpkg-deb; /bin omitted because merged-usr links it to /usr/bin).
+    # Validation fails closed ("dpkg-deb is unavailable") => rc 1
+    # disposition, no deps, no manager.
+    setup_case_sandbox "pkg-meta-tool-missing"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    mkdir -p "$s/nobin"
+    local _tool=""
+    for _tool in /usr/bin/*; do
+        [ -e "$_tool" ] || continue
+        if [ "${_tool##*/}" = "dpkg-deb" ]; then
+            continue
+        fi
+        ln -s "$_tool" "$s/nobin/${_tool##*/}"
+    done
+    assert_absent "$s/nobin/dpkg-deb" "meta tool missing: nobin dir has no dpkg-deb"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+rm -f "$SANDBOX/stub/dpkg-deb"
+export PATH="$SANDBOX/stub:$SANDBOX/nobin"
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta tool missing: rc 1 (absent-clean disposition)"
+    assert_contains "dpkg-deb is unavailable" "$(run_log "$s")" "meta tool missing: unavailable rejection logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta tool missing: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta tool missing: manager NEVER called"
+}
+
+test_auto_remote_all_invalid_disposition() {
+    # Every remote candidate downloads but has evil metadata name:
+    # both are rejected and removed, then the query-only disposition
+    # (absent preseed) returns rc 1 so auto falls back to source.
+    setup_case_sandbox "pkg-remote-all-invalid"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_META_NAME=evil-libfprint
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "remote all-invalid: body rc 0 via source fallback (rc1 disposition)"
+    assert_contains "libfprint-crfpmoc_1.94.10-2_amd64.deb" "$(calls_log "$s")" "remote all-invalid: -2 candidate downloaded"
+    assert_contains "libfprint-crfpmoc_1.94.10-1_amd64.deb" "$(calls_log "$s")" "remote all-invalid: -1 candidate downloaded"
+    local reject_count=0
+    reject_count="$(grep -c "rejected on metadata validation" "$s/log.txt" || true)"
+    assert_eq "2" "$reject_count" "remote all-invalid: both candidates rejected on metadata"
+    assert_contains "source" "$(cat "$s/body.log")" "remote all-invalid: source fallback invoked"
+    assert_contains "pam" "$(cat "$s/body.log")" "remote all-invalid: PAM configuration invoked after fallback"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "remote all-invalid: manager NEVER called"
+}
+
+test_prebuilt_download_failure_rc1() {
+    # Pure download failure for every remote candidate (curl rc 22):
+    # plain rc-1 not-available return; no snapshot taken, no metadata
+    # query, no deps, no manager.
+    setup_case_sandbox "pkg-download-failure"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_RC=22
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "download failure: try rc 1 (not available)"
+    assert_contains "not available from GitHub Releases" "$(run_log "$s")" "download failure: not-available logged"
+    assert_contains "curl " "$(calls_log "$s")" "download failure: curl attempted"
+    assert_not_contains "dpkg-deb" "$(calls_log "$s")" "download failure: metadata NEVER queried"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "download failure: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "download failure: manager NEVER called"
+}
+
+test_prebuilt_local_none_valid_no_curl() {
+    # Local matches exist but none validate: disposition returns
+    # BEFORE any remote download attempt (no curl call at all).
+    setup_case_sandbox "pkg-local-none-valid"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_META_NAME=evil-libfprint
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "local none-valid: rc 1 (absent-clean disposition)"
+    assert_contains "Rejected invalid local prebuilt candidate" "$(run_log "$s")" "local none-valid: rejection logged"
+    assert_not_contains "curl " "$(calls_log "$s")" "local none-valid: curl NEVER attempted (no remote fall-through)"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "local none-valid: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "local none-valid: manager NEVER called"
+}
+
+test_download_trap_term_exit143() {
+    # TERM mirror of the INT trap test: the curl stub SIGTERMs the
+    # snippet shell mid-download; the trap cleans the temp dir and
+    # exits 143 without ever reaching the package manager.
+    setup_case_sandbox "pkg-trap-term"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_SIGNAL=TERM
+try_install_prebuilt_package
+EOF
+    local trap_rc=0
+    timeout 20 env -u DRY_RUN -u CLEAN_LOCAL_LIBFPRINT bash "$s/run.sh" "$REPO_ROOT" "$s" \
+        > "$s/run.stdout" 2>&1 || trap_rc=$?
+    assert_eq "143" "$trap_rc" "trap TERM: snippet exit 143"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "trap TERM: manager NEVER called"
+    local curl_target=""
+    curl_target="$(cat "$s/curl-target.txt" 2> /dev/null || echo MISSING)"
+    if [ "$curl_target" != "MISSING" ] && [ -n "$curl_target" ]; then
+        assert_absent "$(dirname -- "$curl_target")" "trap TERM: download temp dir cleaned up"
+    else
+        fail "trap TERM: curl stub recorded its target (got: $curl_target)"
+    fi
+}
+
+test_auto_preserved_healthy_old_suse() {
+    # Suse symmetry of the R72-01 preserved cases: preseeded healthy
+    # 1.94.10-1.fc42, -2 candidate fails unchanged via zypper => rc 3
+    # preserved, NO zypper removal, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-preserved-suse"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=suse
+export STUB_DNF_EFFECT=none
+export STUB_DNF_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "preserved suse: body rc 1 (rc3, no fallback)"
+    assert_contains "zypper" "$(calls_log "$s")" "preserved suse: zypper install attempted"
+    assert_not_contains "zypper --non-interactive remove" "$(calls_log "$s")" "preserved suse: NO zypper removal of the healthy old package"
+    assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "preserved suse: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "preserved suse: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "preserved suse: PAM configuration NEVER invoked"
+    assert_contains "preserved" "$(run_log "$s")" "preserved suse: preserved guidance logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "preserved suse: no verified-absence claim"
+}
+
+test_auto_rc2_cleanup_still_installed_fedora() {
+    # Fedora rc2 symmetry (cleanup fails): absent snapshot, dnf
+    # install records a WRONG version (partial mutation => rc 2),
+    # dnf remove leaves it unchanged => cleanup rc 1 guidance, no
+    # verified-absence claim, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-rc2-cleanup-fail-fedora"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=installed
+export STUB_RPM_Q="libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+export STUB_DNF_RC=0
+export STUB_DNF_REMOVE_EFFECT=unchanged
+export STUB_DNF_REMOVE_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup fails: body rc 1 (no fallback)"
+    assert_contains "dnf remove" "$(calls_log "$s")" "fedora rc2 cleanup fails: removal attempted"
+    assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup fails: partial package still present"
+    assert_not_contains "absence verified" "$(run_log "$s")" "fedora rc2 cleanup fails: no verified-absence claim"
+    assert_contains "still present" "$(run_log "$s")" "fedora rc2 cleanup fails: still-present guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "fedora rc2 cleanup fails: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "fedora rc2 cleanup fails: PAM configuration NEVER invoked"
+}
+
+test_auto_rc2_cleanup_still_installed_arch() {
+    # Arch rc2 symmetry (cleanup fails): absent snapshot, pacman -U
+    # records a WRONG version (partial mutation => rc 2), pacman -R
+    # leaves it unchanged => cleanup rc 1 guidance, no verified
+    # claim, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-rc2-cleanup-fail-arch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=installed
+export STUB_PACMAN_VERSION=1.94.10-1
+export STUB_PACMAN_RC=0
+export STUB_PACMAN_REMOVE_EFFECT=unchanged
+export STUB_PACMAN_REMOVE_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "arch rc2 cleanup fails: body rc 1 (no fallback)"
+    assert_contains "pacman -R" "$(calls_log "$s")" "arch rc2 cleanup fails: removal attempted"
+    assert_eq "libfprint-crfpmoc 1.94.10-1" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "arch rc2 cleanup fails: partial package still present"
+    assert_not_contains "absence verified" "$(run_log "$s")" "arch rc2 cleanup fails: no verified-absence claim"
+    assert_contains "still present" "$(run_log "$s")" "arch rc2 cleanup fails: still-present guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "arch rc2 cleanup fails: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "arch rc2 cleanup fails: PAM configuration NEVER invoked"
+}
+
+test_auto_rc2_cleanup_removes_verified_fedora() {
+    # Fedora cleanup-success symmetry of the deb absent+half case:
+    # absent snapshot, wrong-version partial (rc 2), dnf remove
+    # succeeds and the final query proves absent => verified-absence
+    # guidance, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-rc2-cleanup-ok-fedora"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=installed
+export STUB_RPM_Q="libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+export STUB_DNF_RC=0
+export STUB_DNF_REMOVE_EFFECT=removed
+export STUB_DNF_REMOVE_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup ok: body rc 1 (no fallback)"
+    assert_contains "dnf remove" "$(calls_log "$s")" "fedora rc2 cleanup ok: removal attempted"
+    assert_absent "$s/rpm.q" "fedora rc2 cleanup ok: package files removed"
+    assert_contains "absence verified" "$(run_log "$s")" "fedora rc2 cleanup ok: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "fedora rc2 cleanup ok: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "fedora rc2 cleanup ok: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "fedora rc2 cleanup ok: no prebuilt success log"
+}
+
+test_cli_uninstall_clean_local_warns() {
+    # G7b real-subprocess --uninstall warn coverage. Safety audit
+    # (why DRY is provably no-write here, and non-dry is NEVER run):
+    # run_manifest_operation returns before the manifest lock in
+    # DRY_RUN; with an empty sandbox manifest dir rollback_component
+    # finds no manifest file and returns 0 without loading anything;
+    # manifest_add_entry and remove_group_membership are dry-run
+    # loggers; _uninstall_fp_body's manager/udev/PAM/ldconfig steps
+    # exist only in its non-dry branch (dry branch is log-only).
+    # Hermetic FRESH-07 envs + LOG_FILE land in the sandbox; timeout
+    # bounds any hang. Expected: warn-and-ignore text, rc 0, the dry
+    # preview lines, and still no manifest file afterwards.
+    local cli_manifest_dir="$SANDBOX_ROOT/cli-uninstall-manifest" cli_backup_dir="$SANDBOX_ROOT/cli-uninstall-backups"
+    mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
+    local cli_rc=0
+    timeout 15 env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+        CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+        LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+        --uninstall --clean-local-libfprint --dry-run > "$SANDBOX_ROOT/cli-uninstall-clean.out" 2>&1 || cli_rc=$?
+    assert_eq "0" "$cli_rc" "CLI uninstall warn: rc 0 (dry-run warn-and-ignore)"
+    assert_contains "--clean-local-libfprint only applies to a source install" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: warn text logged"
+    assert_contains "ACTION=uninstall" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: warn names the uninstall action"
+    assert_contains "Remove package libfprint-crfpmoc if present" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: dry uninstall preview logged"
+    assert_absent "$cli_manifest_dir/install-manifest.json" "CLI uninstall warn: dry run wrote no manifest"
+}
+
+test_setup_dryrun_all_no_success_banner() {
+    # N2/R4a-03 setup banner, STATIC fallback (safety first): a real
+    # `setup.sh --all --dry-run` subprocess would spawn the keyboard,
+    # audio and power child installers plus the hardware check under
+    # this root test process; those children run outside this
+    # harness's stub confinement (only manifest/backup dirs could be
+    # sandboxed via FRESH-07 envs, not their other host paths/tools),
+    # so any unguarded dry-path write would hit the real host.
+    # Instead assert the gate directly in setup.sh: inside the `all`
+    # case, the success line is reachable only from the post-dry-run
+    # else branch, and the fingerprint child's own dry banner is
+    # likewise gated (behaviorally covered by the dry-run tests).
+    local setup_text=""
+    setup_text="$(cat "$REPO_ROOT/setup.sh")"
+    assert_contains 'log_dryrun "Dry-run preview complete; no setup was performed"' "$setup_text" "setup dry banner: dry-run gate line present"
+    assert_contains 'log_success "Complete setup finished successfully' "$setup_text" "setup dry banner: success line present (else-gated, proven below)"
+    assert_contains 'log_dryrun "Dry-run preview complete; no fingerprint setup was performed"' \
+        "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "setup dry banner: fingerprint child dry banner gated"
+    local gate_rc=0
+    python3 - "$REPO_ROOT/setup.sh" << 'PY' || gate_rc=$?
+import sys
+text = open(sys.argv[1]).read()
+dry = text.index('log_dryrun "Dry-run preview complete; no setup was performed"')
+else_idx = text.index("else", dry)
+success = text.index('log_success "Complete setup finished successfully')
+sys.exit(0 if dry < else_idx < success else 1)
+PY
+    assert_eq "0" "$gate_rc" "setup dry banner: success statement gated in the post-dry else branch"
+}
+
+test_configure_service_and_pam_success_banner() {
+    # PAM success chain: the real configure_service_and_pam with the
+    # PAM helper stubbed to rc 0 must reach fprintd-list (stubbed,
+    # rc 0) and the terminal success banner.
+    setup_case_sandbox "pkg-pam-success"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_pam_fingerprint() { printf 'pam\n' >> "$SANDBOX/body.log"; return 0; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "pam success: body rc 0"
+    assert_contains "pam" "$(cat "$s/body.log")" "pam success: PAM helper invoked"
+    assert_contains "systemctl daemon-reload" "$(calls_log "$s")" "pam success: daemon-reload ran first"
+    assert_contains "fprintd-list" "$(calls_log "$s")" "pam success: fprintd-list probe ran (stub success path)"
+    assert_contains "Prebuilt package installed successfully" "$(run_log "$s")" "pam success: prebuilt success log"
+    assert_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "pam success: success banner present (stdout)"
 }
 
 # ---------------------------------------------------------------------------
@@ -3319,6 +4576,39 @@ test_configure_service_and_pam_failure_blocks_success_banner
 test_download_trap_int_exit130
 test_cli_fp_force_source_env_ignored
 test_cli_surface
+test_source_conflict_appearing_during_build_late_refusal
+test_source_toctou_parent_swap_aborts
+test_install_fp_body_udev_failure_blocks_all
+test_source_parent_symlink_external_pkgconfig_refuses
+test_source_parent_symlink_external_typelib_refuses
+test_source_guard_mixed_other_component_valid_proceeds
+test_source_dryrun_would_refuse_invalid_preview
+test_source_newline_intermediate_dir_refuses
+test_source_guard_legacy_parent_escape_refuses
+test_source_guard_relative_bound_refuses
+test_source_toctou_append_mutation_aborts
+test_source_fresh_setup_branch
+test_prebuilt_deb_query_flap_rc3_not_cleanup
+test_auto_deb_configfiles_snapshot_to_absent_rc1_fallback
+test_source_r205_clone_sed_ninja_install_failures
+test_install_fp_body_dryrun_preview_once_r205
+test_source_temp_trap_late_guard_refusal_r205
+test_prebuilt_rpm_release_mismatch_rejected
+test_prebuilt_arch_version_mismatch_rejected
+test_prebuilt_arch_epoch_accepted
+test_prebuilt_malformed_basename_rejected
+test_prebuilt_metadata_tool_missing_rejected
+test_auto_remote_all_invalid_disposition
+test_prebuilt_download_failure_rc1
+test_prebuilt_local_none_valid_no_curl
+test_download_trap_term_exit143
+test_auto_preserved_healthy_old_suse
+test_auto_rc2_cleanup_still_installed_fedora
+test_auto_rc2_cleanup_still_installed_arch
+test_auto_rc2_cleanup_removes_verified_fedora
+test_cli_uninstall_clean_local_warns
+test_setup_dryrun_all_no_success_banner
+test_configure_service_and_pam_success_banner
 
 printf 'fingerprint-install-test: %s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

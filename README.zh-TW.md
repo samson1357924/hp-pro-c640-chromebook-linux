@@ -113,7 +113,7 @@ chmod +x setup.sh
 HP Pro c640 搭載 FPC1025 Match-on-Chip 感應器，透過 ChromeOS EC 控制器
 (`/dev/cros_fp`) 溝通。本專案整合了經過深度審計與修復的 **`crfpmoc`** 驅動，並支援 **混合 A+C 架構**：
 
-* **混合快速安裝**：自動自 GitHub Releases 下載對應發行版預編譯包（`.deb`、`.rpm`、`.pkg.tar.zst`），秒級安裝；離線或無套件時自動無縫切換為本地源碼編譯（Plan A）。
+* **混合快速安裝**：自動自 GitHub Releases 下載對應發行版預編譯包（`.deb`、`.rpm`、`.pkg.tar.zst`），秒級安裝；離線或無套件時自動切換為本地源碼編譯（Plan A）。
 * 採用 50ms 延遲狀態機輪詢，徹底解決 Linux 核心缺少中斷導致的 epoll 飢餓問題。
 * 弱指標記憶體守護，杜絕 Use-After-Free 隱患。
 * `/var/lib/fprint/crfpmoc.key` 獨立隨機加密種子（權限 `0600`）。

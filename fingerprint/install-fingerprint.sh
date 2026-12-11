@@ -1181,12 +1181,14 @@ try_install_prebuilt_package() {
     PREBUILT_SNAP_TAKEN=0
 
     # 1. Search local directories first, in the existing directory priority
-    # order; within a directory every match is enumerated sorted by name
-    # and validated against its package METADATA (Phase 3): the first
-    # VALID candidate wins. Enumeration is NUL-delimited in the current
-    # shell (no pipeline), so unusual filenames cannot split or vanish.
-    # In DRY_RUN no file metadata exists to read, so the first match is
-    # previewed as-is (expected identity then comes from the filename).
+    # order; within a directory every match is enumerated version-descending
+    # (highest version first, GNU sort -V probed once; plain lexical
+    # ascending is the fallback where sort -V is unavailable) and validated
+    # against its package METADATA (Phase 3): the first VALID candidate
+    # wins. Enumeration is NUL-delimited in the current shell (no pipeline),
+    # so unusual filenames cannot split or vanish. In DRY_RUN no file
+    # metadata exists to read, so the first match is previewed as-is
+    # (expected identity then comes from the filename).
     local search_dirs=("$SCRIPT_DIR/packages" "$SCRIPT_DIR/packaging/output" "$ROOT_DIR/packages" "$PWD")
     local local_pattern="" local_label=""
     case "$DISTRO_FAMILY" in
@@ -1207,6 +1209,10 @@ try_install_prebuilt_package() {
             ;;
     esac
     local local_matches_seen=0
+    local -a local_sort_args=()
+    if LC_ALL=C sort -V --version > /dev/null 2>&1; then
+        local_sort_args=(-V -r)
+    fi
     if [ -n "$pkg_type" ]; then
         local d="" local_match=""
         for d in "${search_dirs[@]}"; do
@@ -1222,7 +1228,7 @@ try_install_prebuilt_package() {
                     break 2
                 fi
                 log_error "Rejected invalid local prebuilt candidate $local_match; trying the next match"
-            done < <(find "$d" -maxdepth 1 -name "$local_pattern" -print0 2> /dev/null | LC_ALL=C sort -z)
+            done < <(find "$d" -maxdepth 1 -name "$local_pattern" -print0 2> /dev/null | LC_ALL=C sort -z "${local_sort_args[@]}")
         done
     fi
     if [ -n "$pkg_file" ]; then

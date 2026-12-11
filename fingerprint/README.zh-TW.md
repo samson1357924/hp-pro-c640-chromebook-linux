@@ -41,7 +41,7 @@ HP Pro c640 上的指紋感測器透過專屬 SPI 連接至 ChromeOS 指紋微�
 優先從 GitHub Releases 取得快速的**預編譯安裝包（Plan C）**，並在沒有可用預編譯包時
 （例如離線或不受支援）切換為**本地源碼編譯（Plan A）**。若預編譯安裝嘗試留下部分套件
 狀態或未知狀態（rc2/rc3），腳本會停止並顯示復原指引，絕不盲目 fallback，且只在
-安裝經驗證成功後才設定 PAM：
+通過驗證後才設定 PAM：
 
 ```bash
 chmod +x install-fingerprint.sh
