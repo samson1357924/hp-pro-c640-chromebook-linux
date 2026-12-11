@@ -1854,10 +1854,14 @@ EOF
     # Anti-vacuous #65 guard: extract the embedded python snippet from
     # scripts/backup-restore.sh (between the python3 -c ' opener and the
     # closing ' "$MANIFEST_FILE" line) and assert it parses under the
-    # Python 3.11 grammar. Extraction failure fails loudly (rc != 0),
+    # Python 3.11 grammar and contains no f-string. F-strings are 3.12+
+    # syntax in the tokenize sense (PEP 701 changed their tokenisation, and
+    # embedded snippets must stay <=3.11-safe), so detect them via
+    # tokenize.FSTRING_START where available (3.12+) and fall back to a
+    # regex on older interpreters. Extraction failure fails loudly (rc != 0),
     # never silently passes.
     cat > "$sandbox/extract-snippet.py" << 'PY'
-import ast, sys
+import ast, io, re, sys, tokenize
 path = sys.argv[1]
 text = open(path, "r").read()
 start_marker = "python3 -c '"
@@ -1878,6 +1882,23 @@ except SyntaxError as e:
     print("AST-PARSE-FAIL (py3.11 grammar): %s" % e, file=sys.stderr)
     sys.exit(4)
 print("ast-parse-3.11-ok")
+fstring_start = getattr(tokenize, "FSTRING_START", None)
+if fstring_start is not None:
+    has_fstring = any(
+        tok.type == fstring_start
+        for tok in tokenize.generate_tokens(io.StringIO(snippet).readline))
+else:
+    # Regex fallback (pre-3.12 interpreters without FSTRING_START). It is
+    # a heuristic, so its false-positive direction is deliberately
+    # fail-loud: a spurious match exits 5 and the assert_eq on the
+    # extraction rc fails, rather than silently passing an f-string.
+    has_fstring = re.search(r"(?<![A-Za-z0-9_])(?:rf|fr|f)['\"]", snippet,
+                            re.IGNORECASE) is not None
+if has_fstring:
+    print("FSTRING-FAIL: embedded python uses an f-string (must stay <=3.11-safe)",
+          file=sys.stderr)
+    sys.exit(5)
+print("no-fstring-ok")
 PY
     local extract_out="" extract_rc=0
     extract_out="$(python3 "$sandbox/extract-snippet.py" "$REPO_ROOT/scripts/backup-restore.sh" 2>&1)" || extract_rc=$?
@@ -1885,6 +1906,8 @@ PY
         "backup-restore --list: embedded python extraction succeeds (markers must not move silently)"
     assert_contains "ast-parse-3.11-ok" "$extract_out" \
         "backup-restore --list: embedded python parses under Python 3.11 grammar (#65)"
+    assert_contains "no-fstring-ok" "$extract_out" \
+        "backup-restore --list: embedded python has no f-string (<=3.11-safe)"
 }
 
 # ---------------------------------------------------------------------------
@@ -4783,6 +4806,347 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# 23c. Shared resolver: keyboard _find_rollback_backup() delegates to
+#      lib/backup.sh manifest_resolve_backup_path() scoped to
+#      component=keyboard. Direct units go through a prepared-script
+#      snippet echoing the result to a file; placeholder cases go through
+#      the existing _prepare_keyd_link_for_rollback flow. All KEYD_LINK
+#      records below use component=keyboard manifests.
+# ---------------------------------------------------------------------------
+test_keyd_find_rollback_backup_shared_resolver() {
+    local sandbox="" manifest="" target="" cand="" decoy="" count="" expected="" before=""
+
+    # (a) Nested-only legacy candidate: the old recursive find matched at
+    #     any depth; the literal scandir resolver only matches exactly one
+    #     level below the backup base, so _find is empty, no placeholder is
+    #     created, and rollback retains the record with rc 1.
+    sandbox="/tmp/rollback-test-keyd-resolver-nested"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    mkdir -p "$sandbox/backups/20260101_000000000000000/nested$sandbox/etc/keyd" \
+        "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    ln -s cros.conf "$sandbox/backups/20260101_000000000000000/nested$sandbox/etc/keyd/default.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    if [ -L "$sandbox/backups/20260101_000000000000000/nested$sandbox/etc/keyd/default.conf" ]; then
+        ok
+    else
+        fail "resolver nested-only setup: nested candidate must exist"
+    fi
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+        _prepare_keyd_link_for_rollback
+        rc=0; rollback_component "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver nested-only: _find empty (no recursive-depth match)"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        ok
+    else
+        fail "resolver nested-only: no placeholder must be created"
+    fi
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "resolver nested-only: rollback rc 1"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "resolver nested-only: record retained"
+
+    # (b) Legacy direct units: 0 candidates -> "", 1 -> that exact path,
+    #     2 -> "" (ambiguous).
+    for count in 0 1 2; do
+        sandbox="/tmp/rollback-test-keyd-resolver-legacy-$count"
+        rm -rf "$sandbox"
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/keyd/default.conf"
+        cand="$sandbox/backups/20260101_000000000000000$sandbox/etc/keyd/default.conf"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc/keyd"
+        prepare_keyd_sandbox_script "$sandbox"
+        setup_keyd_stubs "$sandbox" valid
+        if [ "$count" != "0" ]; then
+            mkdir -p "$(dirname "$cand")"
+            ln -s cros.conf "$cand"
+        fi
+        if [ "$count" = "2" ]; then
+            decoy="$sandbox/backups/20250101_000000000000000$sandbox/etc/keyd/default.conf"
+            mkdir -p "$(dirname "$decoy")"
+            ln -s cros.conf "$decoy"
+        fi
+        printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+            > "$manifest"
+        before=""
+        if [ "$count" = "1" ]; then
+            before="$(file_hex "$manifest")"
+        fi
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH"
+            source "$2/install-keyboard-sandbox.sh"
+            _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+        '
+        if [ "$count" = "1" ]; then
+            expected="$cand"
+            assert_eq "$before" "$(file_hex "$manifest")" \
+                "resolver legacy-1: manifest unchanged by _find"
+        else
+            expected=""
+        fi
+        assert_eq "$expected" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+            "resolver legacy-$count: _find exact"
+    done
+
+    # (c) Metachar target: a literal [1] directory must be found literally;
+    #     a decoy-only tree (keyd1, which a [1] glob pattern would match)
+    #     must not be claimed.
+    sandbox="/tmp/rollback-test-keyd-resolver-meta-target"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd[1]/default.conf"
+    cand="$sandbox/backups/20260101_000000000000000$sandbox/etc/keyd[1]/default.conf"
+    mkdir -p "$(dirname "$cand")" "$sandbox/manifest"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    printf 'ORIGINAL\n' > "$cand"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _find_rollback_backup "$3" > "$2/find-backup.txt"
+    ' "$target"
+    assert_eq "$cand" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver meta-target: literal [1] candidate returned"
+    decoy="$sandbox/backups/20260101_000000000000000$sandbox/etc/keyd1/default.conf"
+    rm -rf "$sandbox/backups/20260101_000000000000000"
+    mkdir -p "$(dirname "$decoy")"
+    printf 'DECOY\n' > "$decoy"
+    if [ -f "$decoy" ] && [ ! -e "$cand" ]; then
+        ok
+    else
+        fail "resolver meta-target decoy setup: decoy must exist and real candidate must be gone"
+    fi
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _find_rollback_backup "$3" > "$2/find-backup.txt"
+    ' "$target"
+    assert_eq "" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver meta-target decoy-only: _find empty"
+
+    # (d) Metachar backup base: brackets in BACKUP_BASE_DIR are literal, so
+    #     a legacy sole candidate under backups[1] is returned.
+    sandbox="/tmp/rollback-test-keyd-resolver-meta-base"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    cand="$sandbox/backups[1]/20260101_000000000000000$sandbox/etc/keyd/default.conf"
+    mkdir -p "$(dirname "$cand")" "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    printf 'ORIGINAL\n' > "$cand"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        BACKUP_BASE_DIR="$3"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+    ' "$sandbox/backups[1]"
+    assert_eq "$cand" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver meta-base: legacy candidate under backups[1] returned"
+
+    # (e) Trailing-slash backup base with a bound record: the bound path is
+    #     returned (normpath in the resolver, unlike the old shell prefix
+    #     case that required a double slash). The override base is a
+    #     DISTINCT directory (backups-alt/, not a trailing-slash spelling
+    #     of the default backups/), so a resolver that ignored the
+    #     BACKUP_BASE_DIR override would fail the bound shape check and
+    #     return "" instead of mistakenly passing.
+    sandbox="/tmp/rollback-test-keyd-resolver-bound-slash"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    cand="$sandbox/backups-alt/20260101_000000000000000$sandbox/etc/keyd/default.conf"
+    mkdir -p "$(dirname "$cand")" "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    ln -s cros.conf "$cand"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true,\"backup\":\"$cand\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        BACKUP_BASE_DIR="$2/backups-alt/"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+    '
+    assert_eq "$cand" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver bound trailing-slash distinct base: bound path returned"
+
+    # (f) Dotfile timestamp component as sole candidate: skipped by the
+    #     resolver, so _find is empty and no placeholder is created.
+    sandbox="/tmp/rollback-test-keyd-resolver-dotts"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    cand="$sandbox/backups/.20260101_000000000000000$sandbox/etc/keyd/default.conf"
+    mkdir -p "$(dirname "$cand")" "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    printf 'ORIGINAL\n' > "$cand"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    if [ -e "$cand" ]; then
+        ok
+    else
+        fail "resolver dotfile-TS setup: dotfile candidate must exist"
+    fi
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+        _prepare_keyd_link_for_rollback
+        rc=0; rollback_component "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver dotfile-TS: _find empty"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        ok
+    else
+        fail "resolver dotfile-TS: no placeholder must be created"
+    fi
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "resolver dotfile-TS: rollback rc 1"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "resolver dotfile-TS: record retained"
+
+    # (g) Duplicate records for the target in ANY component refuse, even
+    #     when the keyboard record's bound backup is valid.
+    sandbox="/tmp/rollback-test-keyd-resolver-dup"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    cand="$sandbox/backups/20260101_000000000000000$sandbox/etc/keyd/default.conf"
+    mkdir -p "$(dirname "$cand")" "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    ln -s cros.conf "$cand"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true,\"backup\":\"$cand\"},{\"target\":\"$target\",\"component\":\"audio\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "resolver dup setup: two records for the target (anti-vacuous)"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+        rc=0; rollback_component "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver dup any-component: _find refuses despite valid bound keyboard record"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "resolver dup any-component: rollback rc 1"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "resolver dup any-component: both records retained"
+
+    # (h) Backup base is a regular file: scandir fails, the resolver
+    #     surfaces its error and _find is empty with no placeholder. (A
+    #     chmod-unreadable directory cannot simulate this as root, which
+    #     ignores permission bits; a regular-file base exercises the same
+    #     scandir OSError path.)
+    sandbox="/tmp/rollback-test-keyd-resolver-base-file"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    mkdir -p "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    printf 'NOT-A-DIR\n' > "$sandbox/backups-file"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        BACKUP_BASE_DIR="$2/backups-file"
+        rrc=0; out="$(manifest_resolve_backup_path "$KEYD_LINK" keyboard 2>/dev/null)" || rrc=$?
+        printf "rc=%s out=[%s]\n" "$rrc" "$out" > "$2/resolve-direct.txt"
+        _find_rollback_backup "$KEYD_LINK" > "$2/find-backup.txt"
+        _prepare_keyd_link_for_rollback
+        exit 0
+    '
+    assert_eq "rc=2 out=[]" "$(cat "$sandbox/resolve-direct.txt" 2> /dev/null || echo MISSING)" \
+        "resolver base-is-regular-file: direct manifest_resolve_backup_path rc 2, no output"
+    assert_eq "" "$(cat "$sandbox/find-backup.txt" 2> /dev/null || echo MISSING)" \
+        "resolver base-is-regular-file: _find empty"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        ok
+    else
+        fail "resolver base-is-regular-file: no placeholder must be created"
+    fi
+
+    # (i) Direct _manifest_was_existing units (prepared keyboard script):
+    #     exact stdout for true/keyboard, wrong-component, was_false,
+    #     corrupt-manifest and validator-invalid was_existing cases.
+    sandbox="/tmp/rollback-test-keyd-resolver-was-existing"
+    rm -rf "$sandbox"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/keyd/default.conf"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc/keyd"
+    prepare_keyd_sandbox_script "$sandbox"
+    setup_keyd_stubs "$sandbox" valid
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _manifest_was_existing "$MANIFEST_FILE" "$KEYD_LINK" keyboard > "$2/was-existing.txt" 2> /dev/null
+    '
+    assert_eq "1" "$(cat "$sandbox/was-existing.txt" 2> /dev/null || echo MISSING)" \
+        "was_existing direct: true/keyboard record prints 1"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"audio\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _manifest_was_existing "$MANIFEST_FILE" "$KEYD_LINK" keyboard > "$2/was-existing.txt" 2> /dev/null
+    '
+    assert_eq "0" "$(cat "$sandbox/was-existing.txt" 2> /dev/null || echo MISSING)" \
+        "was_existing direct: wrong-component record prints 0"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _manifest_was_existing "$MANIFEST_FILE" "$KEYD_LINK" keyboard > "$2/was-existing.txt" 2> /dev/null
+    '
+    assert_eq "0" "$(cat "$sandbox/was-existing.txt" 2> /dev/null || echo MISSING)" \
+        "was_existing direct: was_false record prints 0"
+    printf 'not json' > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _manifest_was_existing "$MANIFEST_FILE" "$KEYD_LINK" keyboard > "$2/was-existing.txt" 2> /dev/null
+    '
+    assert_eq "0" "$(cat "$sandbox/was-existing.txt" 2> /dev/null || echo MISSING)" \
+        "was_existing direct: corrupt manifest prints 0"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"keyboard\",\"was_existing\":\"yes\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$2/install-keyboard-sandbox.sh"
+        _manifest_was_existing "$MANIFEST_FILE" "$KEYD_LINK" keyboard > "$2/was-existing.txt" 2> /dev/null
+    '
+    assert_eq "0" "$(cat "$sandbox/was-existing.txt" 2> /dev/null || echo MISSING)" \
+        "was_existing direct: string was_existing (validator-invalid) prints 0"
+}
+
+# ---------------------------------------------------------------------------
 # 24. unrecoverable restart: step returns 1, caller sets KEYD_DEPLOYED=0 and
 #     never prints the keyd success line
 # ---------------------------------------------------------------------------
@@ -5601,8 +5965,8 @@ test_keyd_manifest_write_failure_fails_closed() {
     : > "$sandbox/systemctl.log"
 
     # manifest_add_entry() calls python3 -c with 8 args (#58 bound backup);
-    # allow the 4/5-arg readers (manifest_has_target, _manifest_was_existing,
-    # normalize).
+    # allow the low-arg readers (manifest_has_target, _manifest_was_existing,
+    # manifest_resolve_backup_path, normalize).
     cat > "$sandbox/stub/python3" << 'EOF'
 #!/usr/bin/env bash
 if [ "$1" = "-c" ] && [ "$#" -ge 6 ]; then
@@ -11986,6 +12350,7 @@ test_with_keyd_source_missing_returns_failure
 test_without_with_keyd_stays_zero
 test_keyd_prepare_link_without_backup
 test_keyd_prepare_link_bound_missing_no_placeholder
+test_keyd_find_rollback_backup_shared_resolver
 test_keyd_restart_unrecoverable_returns_failure
 test_keyd_was_existing_false_removes_new_link
 test_keyd_legacy_manifest_without_component

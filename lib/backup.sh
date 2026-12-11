@@ -957,6 +957,124 @@ sys.exit(3)
     return 2
 }
 
+manifest_resolve_backup_path() {
+    # $1=target $2=component ("" or "all" = any component); prints the exact
+    # backup path rollback would use for this scoped record, or nothing:
+    #   rc 0 = resolved (stdout is the non-empty backup path)
+    #   rc 1 = no usable backup for this scoped record (untracked, duplicate
+    #          records for the target in ANY component, no scoped record,
+    #          was_existing=false meaning no backup is needed, or a scoped
+    #          record with a non-canonical target spelling)
+    #   rc 2 = corrupt manifest, was_existing not a bool, backup-lookup
+    #          error, or python3 unavailable/crashed (fail closed; a
+    #          MISSING manifest is rc 1 via the MANIFEST_CREATED shortcut
+    #          below, reached before python3 is consulted at all)
+    # Duplicate keying is precise, not a full copy of rollback grouping:
+    # every record is grouped by scope_key(target) -- normpath lex with
+    # the parent realpath resolved and the final component appended
+    # verbatim (realpath(lex) when the basename is degenerate), falling
+    # back to normpath(target) when scope_key is None -- and the group
+    # for the queried target's scope_key refuses (rc 1) when it holds
+    # more than one record in ANY component, so kernel-equal alias
+    # spellings (e.g. parent-symlink twins) count as duplicates here
+    # just as they group together under rollback's scope_cand keying.
+    # A scoped record whose target is non-canonical (target !=
+    # normpath(target), or a leading "//") also refuses rc 1: rollback
+    # retains such records untouched, so the resolver must not hand out
+    # a path for them.
+    # Keyboard caller contract (_find_rollback_backup): prints the result
+    # only on rc 0 and nothing otherwise, so any non-zero rc means "no
+    # placeholder / no claim" and the caller still returns 0.
+    # Root/sudo assumption (as manifest_target_state): the supported
+    # invocation is the whole installer process running as root via sudo,
+    # so this probe and the sudo rollback python share one filesystem view
+    # of backup_base. A non-sudo probe may undercount candidates under
+    # unreadable timestamp dirs; for this resolver the fail-safe direction
+    # is no-placeholder (an undercount yields rc 1/2, and the keyboard
+    # caller creates nothing), never a guessed backup path.
+    # The python argv is deliberately low (target + backup_base +
+    # component; sys.argv length 4), below every writer-stub threshold in
+    # the suite, and the embedded python is Python <=3.11-safe (no
+    # f-strings).
+    local target="${1:-}" component="${2:-}"
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        # No manifest exists yet: there is no record to resolve.
+        return 1
+    fi
+    local rc=0 out=""
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c "$_BACKUP_RESOLVER_PY"'import json, os, sys
+backup_base = sys.argv[2]
+target = sys.argv[1]
+component = sys.argv[3] if len(sys.argv) > 3 else ""
+data = json.load(sys.stdin)
+
+def scope_key(t):
+    if not isinstance(t, str) or not t:
+        return None
+    lex = os.path.normpath(t)
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
+
+def group_key(t):
+    k = scope_key(t)
+    if k is None:
+        return os.path.normpath(t) if isinstance(t, str) else None
+    return k
+
+groups = {}
+for rec in data.get("records", []):
+    if not isinstance(rec, dict) or not isinstance(rec.get("target"), str):
+        continue
+    groups.setdefault(group_key(rec["target"]), []).append(rec)
+all_matches = groups.get(group_key(target), [])
+if len(all_matches) > 1:
+    sys.exit(1)
+scoped = [r for r in all_matches
+          if component in ("", "all") or r.get("component") == component]
+if not scoped:
+    sys.exit(1)
+was_existing = scoped[0].get("was_existing")
+if not isinstance(was_existing, bool):
+    sys.exit(2)
+if was_existing is False:
+    sys.exit(1)
+scoped_target = scoped[0].get("target")
+if (not isinstance(scoped_target, str)
+        or scoped_target != os.path.normpath(scoped_target)
+        or scoped_target.startswith("//")):
+    sys.exit(1)
+outcome, path, _count = resolve_record_backup(scoped[0])
+if outcome == "ok":
+    print(path)
+    sys.exit(0)
+if outcome == "error":
+    sys.exit(2)
+sys.exit(1)
+' "$target" "$BACKUP_BASE_DIR" "$component" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            # A resolved path is only trustworthy with non-empty stdout.
+            if [ -n "$out" ]; then
+                printf '%s\n' "$out"
+                return 0
+            fi
+            return 2
+            ;;
+        1 | 2)
+            return "$rc"
+            ;;
+        *)
+            # python3 missing/crashed or an unexpected rc: fail closed.
+            return 2
+            ;;
+    esac
+}
+
 manifest_has_group() {
     # $1=group $2=user $3=component
     # 0 = a record already exists (first-wins: it must never be rolled back by

@@ -43,27 +43,42 @@ KEYD_SNAPSHOT_DIR=""
 # Echo 1 when the manifest records $2 (optionally restricted to component $3)
 # as a pre-existing target, otherwise 0. Centralises the JSON probing used by
 # both install-time recovery and uninstall-time rollback preparation.
+# $1 (the manifest path) is retained for caller compatibility; the validated
+# manifest_load() reads $MANIFEST_FILE, which is what every caller passes.
+# Matching stays exact-target + first-match + component filter, and
+# was_existing must be bool true, so semantics are identical to the former
+# direct-json.load probe on every valid manifest. A missing/corrupt manifest,
+# a non-bool was_existing, or an unavailable python3 all yield 0 (the former
+# probe printed nothing on a parse exception, which the sole caller already
+# treated as not-1/0).
 _manifest_was_existing() {
-    local manifest="$1" target="$2" component="${3:-}"
-    [ -f "$manifest" ] || {
+    local target="${2:-}" component="${3:-}"
+    if ! manifest_load; then
         echo 0
         return 0
-    }
-    python3 - "$manifest" "$target" "$component" << 'PY' 2> /dev/null || echo 0
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        echo 0
+        return 0
+    fi
+    # shellcheck disable=SC2154 # MANIFEST_JSON is defined in lib/backup.sh
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
 import json, sys
-
-manifest, target, component = sys.argv[1:4]
-try:
-    for record in json.load(open(manifest)).get("records", []):
-        if record.get("target") != target:
-            continue
-        if component and record.get("component") != component:
-            continue
-        print(1 if record.get("was_existing") else 0)
-        break
-except Exception:
-    pass
-PY
+target = sys.argv[1]
+component = sys.argv[2] if len(sys.argv) > 2 else ""
+data = json.load(sys.stdin)
+for record in data.get("records", []) or []:
+    if not isinstance(record, dict):
+        continue
+    if record.get("target") != target:
+        continue
+    if component and record.get("component") != component:
+        continue
+    print(1 if record.get("was_existing") is True else 0)
+    break
+else:
+    print(0)
+' "$target" "$component" 2> /dev/null || echo 0
 }
 
 # Echo 1 when the manifest explicitly tracks a keyboard-scoped, system-scope
@@ -110,92 +125,21 @@ else:
 ' 2> /dev/null || echo 0
 }
 
-# Mirror lib/backup.sh rollback's resolution (#58): a record's bound
-# "backup" path wins exactly (and only when it passes the same shape +
-# parent-realpath binding rollback applies and still exists); a legacy
-# unbound record resolves only when exactly one backup matches
-# "$BACKUP_BASE_DIR/*/<target without leading slash>".
-# Used before creating any placeholder so we never leave behind a file
-# that rollback cannot replace. Prints the backup path, or nothing when
-# rollback would not be able to use one.
+# Resolve the backup lib/backup.sh rollback would use for $1 via the shared
+# manifest_resolve_backup_path() resolver, scoped to component=keyboard: a
+# bound record's exact backup wins, a legacy record resolves only on exactly
+# one literal-scandir candidate, and records sharing the target's
+# scope_key in ANY component refuse. Used before
+# creating any placeholder so we never leave behind a file that rollback
+# cannot replace. Prints the backup path on rc 0 only, or nothing otherwise;
+# this helper itself always returns 0. lib/backup.sh is sourced at the top
+# of this file, before any call site runs.
 _find_rollback_backup() {
     local target="$1"
     [ -n "$target" ] || return 0
-    # shellcheck disable=SC2154 # BACKUP_BASE_DIR is defined in lib/backup.sh
-    local bound=""
-    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
-    if [ -f "$MANIFEST_FILE" ] && command -v python3 > /dev/null 2>&1; then
-        bound="$(
-            python3 - "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR" << 'PY' 2> /dev/null || true
-import json, os, sys
-manifest, target, backup_base = sys.argv[1:4]
-
-def bound_ok(bound):
-    # Identical binding to lib/backup.sh rollback bound_backup_ok():
-    # writer shape (base + one timestamp component + target, all
-    # normalized) AND realpath(dirname) inside realpath(base). The final
-    # component may be a symlink; intermediate escapes are rejected.
-    if not isinstance(bound, str) or not bound or "\x00" in bound:
-        return False
-    if not os.path.isabs(bound) or not os.path.isabs(target):
-        return False
-    base_norm = os.path.normpath(os.path.abspath(backup_base))
-    bound_norm = os.path.normpath(os.path.abspath(bound))
-    target_norm = os.path.normpath(os.path.abspath(target))
-    prefix = base_norm + "/" if base_norm != "/" else "/"
-    if not bound_norm.startswith(prefix):
-        return False
-    rel = bound_norm[len(prefix):]
-    ts_component, sep, rest = rel.partition("/")
-    if not sep or not ts_component:
-        return False
-    if rest != target_norm.lstrip("/"):
-        return False
-    base_real = os.path.realpath(backup_base)
-    parent_real = os.path.realpath(os.path.dirname(bound_norm))
-    try:
-        if os.path.commonpath([base_real, parent_real]) != base_real:
-            return False
-    except ValueError:
-        return False
-    return os.path.lexists(bound_norm)
-
-try:
-    for record in json.load(open(manifest)).get("records", []):
-        if record.get("target") != target:
-            continue
-        if "backup" in record:
-            backup = record.get("backup")
-            # Print the normalized bound only when it passes the same
-            # binding rollback applies. A present-but-unusable bound
-            # value prints a space so the shell treats the record as
-            # bound (no legacy fallback), mirroring rollback.
-            if bound_ok(backup):
-                print(os.path.normpath(os.path.abspath(backup)))
-            else:
-                print(" ")
-        break
-except Exception:
-    pass
-PY
-        )"
-    fi
-    if [ -n "$bound" ]; then
-        case "$bound" in
-            "$BACKUP_BASE_DIR"/*)
-                if [ -e "$bound" ] || [ -L "$bound" ]; then
-                    printf '%s\n' "$bound"
-                fi
-                ;;
-        esac
-        return 0
-    fi
-    local matches=""
-    matches="$(find "$BACKUP_BASE_DIR" -path "$BACKUP_BASE_DIR/*/${target#/}" -print 2> /dev/null \
-        | LC_ALL=C sort || true)"
-    if [ -n "$matches" ] \
-        && [ "$(printf '%s\n' "$matches" | wc -l | tr -d '[:space:]')" = "1" ]; then
-        printf '%s\n' "$matches"
+    local found=""
+    if found="$(manifest_resolve_backup_path "$target" keyboard)"; then
+        printf '%s\n' "$found"
     fi
     return 0
 }
@@ -798,13 +742,20 @@ _restore_keyd_after_failed_restart() {
     return 1
 }
 
-# lib/backup.sh only restores a pre-existing target when it still exists at
-# rollback time. The installer removes our legacy default.conf symlink, so
-# recreate a placeholder for that manifest record before rollback: rollback
-# still performs the actual restoration, replacing the placeholder with the
-# original symlink. A placeholder is created ONLY when a matching backup is
-# actually present; otherwise rollback would keep the record ([NOTE] Left
-# intact) and permanently leave a 0-byte regular file where the symlink was.
+# Current lib/backup.sh rollback restores a was_existing=true target from
+# its backup even when the target is absent at rollback time (finding #2:
+# the backup is resolved regardless of target existence and
+# restore_original creates the parent and atomically creates/replaces the
+# entry), so this placeholder is not required for rollback to recreate the
+# removed legacy default.conf symlink. It is retained so the link entry
+# exists before rollback (the pre-finding-#2 / legacy rollback behaviour
+# this helper was written for, and any tooling that expects the entry to be
+# present); rollback then atomically replaces the placeholder with the
+# original symlink from the backup. A placeholder is created ONLY when
+# _find_rollback_backup() (the shared resolver, component=keyboard)
+# resolves a usable backup; otherwise rollback would retain the record and
+# a placeholder would permanently leave a 0-byte regular file where the
+# symlink was, masking the still-unrestored original.
 _prepare_keyd_link_for_rollback() {
     [ "${DRY_RUN:-0}" != "1" ] || return 0
     [ ! -e "$KEYD_LINK" ] && [ ! -L "$KEYD_LINK" ] || return 0
@@ -1325,9 +1276,12 @@ _uninstall_keyboard_body() {
         fi
     fi
 
-    # The installer deletes our legacy default.conf symlink; prepare the
-    # manifest target so rollback can restore the original symlink. There is
-    # deliberately no post-rollback deletion of default.conf here.
+    # The installer deletes our legacy default.conf symlink. Rollback
+    # restores an absent was_existing=true target from its backup, so the
+    # placeholder _prepare_keyd_link_for_rollback() may create is
+    # vestigial-but-harmless (it only ensures the link entry exists before
+    # rollback); rollback performs the actual restoration either way.
+    # There is deliberately no post-rollback deletion of default.conf here.
     _prepare_keyd_link_for_rollback
     # rollback_component now returns non-zero when a service/file could not be
     # restored (its record is retained for a later retry). With `set -e` an
