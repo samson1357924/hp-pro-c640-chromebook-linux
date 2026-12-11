@@ -15,6 +15,35 @@ press the real one, then reads what keyd's virtual keyboard emits. It verifies:
   4. hold Search, release alone       -> lone META down/up, NO LEFTCTRL guard
                                           (this is what lets Mutter open the
                                           GNOME overview)
+  5. Backspace-as-Delete chord        -> KEY_DELETE (forward Delete), in the
+                                           variant deployed in /etc/keyd/cros.conf
+                                           (see --config): search variant =
+                                           hold Search + Backspace (including a
+                                           fast chord pressed well within the
+                                           200ms tap timeout, which resolves
+                                           overloadt2 as a hold via the
+                                           intervening key); alt variant =
+                                           Alt+Backspace. Mutual exclusion is
+                                           also asserted: the inactive
+                                           modifier's chord passes through as
+                                           KEY_BACKSPACE with that modifier held
+                                           (no KEY_DELETE, no CAPSLOCK) --
+                                           LeftAlt+Backspace in the search
+                                           variant, Search+Backspace in the
+                                           alt variant -- and
+                                           RightAlt+Backspace passes through
+                                           likewise in both variants (RightAlt
+                                           is the altgr layer, deliberately
+                                           unmapped in both variants)
+  6. Backspace alone                  -> KEY_BACKSPACE (unchanged pass-through)
+
+The deployed variant is detected section-aware from the deployed config
+(--config, default /etc/keyd/cros.conf): `backspace = delete` under
+[meta:M] only = search, under [alt:A] only = alt. Both or neither mapping
+fails the run before any chord is asserted; a config the detector cannot
+classify confidently (malformed lines, conflicting or non-`delete`
+backspace assignments, includes/aliases) yields "unknown" and likewise
+fails the run.
 
 VALUE 1/0 PAIRING IS A PASS REQUIREMENT:
   Merely seeing a key's *name* was not enough: a stuck press with no release
@@ -55,8 +84,10 @@ SIDE EFFECTS / SAFETY:
   The virtual keyboard we inject into is the device the desktop actually
   listens to, so injected events reach the real compositor. During the run
   CapsLock is toggled, brightness/volume may change, and the GNOME overview is
-  opened ~11 times. Do not touch the keyboard while running. CapsLock state is
-  toggled — re-toggle it afterwards if needed.
+  opened ~11 times. The deployed Backspace-as-Delete chord (Search+Backspace
+  in the search variant, Alt+Backspace in the alt variant) also emits Delete
+  (Backspace alone passes through unchanged). Do not touch the keyboard while running.
+  CapsLock state is toggled — re-toggle it afterwards if needed.
 
 Requirements (live run only):
   * root (needs /dev/uinput, read-only /dev/input/event*, systemctl)
@@ -105,7 +136,18 @@ TEST_DEVICE_NAME = "c640-dualrole-test"
 # The tap assertion additionally requires that no META/CTRL pair appears at all:
 # keyd's old plain overload() emitted a LEFTCTRL guard around the tap, which
 # made Mutter treat it as Meta+Ctrl.
-MODIFIERS = ("KEY_LEFTMETA", "KEY_LEFTCTRL", "KEY_RIGHTMETA", "KEY_RIGHTCTRL")
+# NOTE (strict, pinned by --self-test): unexpected_mods() is value-blind, so
+# even a reset-0 KEY_LEFTALT/KEY_RIGHTALT alone FAILs tap/meta-hold checks —
+# ALT reset-0 noise is treated strictly, unlike reset-0 tolerance for
+# non-modifier keys.
+MODIFIERS = (
+    "KEY_LEFTMETA",
+    "KEY_LEFTCTRL",
+    "KEY_RIGHTMETA",
+    "KEY_RIGHTCTRL",
+    "KEY_LEFTALT",
+    "KEY_RIGHTALT",
+)
 
 # EV_KEY autorepeat value. values_for() drops these so a held key does not
 # break the down/up pairing assertion.
@@ -136,6 +178,10 @@ def build_keys():
             e.KEY_MUTE,
             e.KEY_VOLUMEDOWN,
             e.KEY_VOLUMEUP,
+            e.KEY_BACKSPACE,
+            e.KEY_DELETE,
+            e.KEY_LEFTALT,
+            e.KEY_RIGHTALT,
         ]
     )
 
@@ -154,6 +200,113 @@ def build_top_row():
         ("VolumeDown", e.KEY_VOLUMEDOWN, "KEY_F9"),
         ("VolumeUp", e.KEY_VOLUMEUP, "KEY_F10"),
     )
+
+
+def detect_backspace_delete_variant(text):
+    r"""Section-aware variant of a keyd config's backspace-delete mapping.
+
+    Conservative parsing contract shared by both Python parsers in this
+    repository: trim space/tab from both ends of each line; a blank line is
+    OK and a full-line comment is a trimmed line starting with '#'; any other
+    '#' on a line is malformed (inline comments are unsupported); a header
+    line is a trimmed line starting with '[' and must match exactly
+    '^\[[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)?\]$' (no spaces inside, no
+    trailing junk); any other non-blank, non-comment line is a binding/entry
+    line belonging to the current section (empty before the first header); its
+    key is the trimmed text before the first '=', if any; collect every
+    'backspace' assignment per section in order -- more than one in a section
+    is a conflict (keyd is last-wins, so an earlier 'delete' is not effective);
+    an 'include' line or an '[aliases]' header is unsupported and yields
+    unknown/FAIL closed, never followed and never silently ignored.
+
+    Returns "search" (exactly one backspace assignment in total:
+    `backspace = delete` under [meta:M]), "alt" (the same under [alt:A]
+    only), "both" (one such assignment under each of [meta:M] and [alt:A]
+    and nowhere else), "none" (no backspace assignment at all), or
+    "unknown" for everything else involving a backspace assignment
+    (duplicate/conflicting assignments in a section, an RHS other than
+    exactly 'delete' -- including dotted chords and trailing junk -- or a
+    'delete' assignment under any other section) and for any malformed,
+    include, or [aliases] line. The live caller already FAILs on any
+    return value other than "search"/"alt", so "unknown" never proceeds
+    with a guessed variant.
+    """
+    def header_name(trimmed):
+        # Manual equivalent of ^\[[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)?\]$
+        # (no `re` import in this file; keep the check exactly in sync).
+        if len(trimmed) < 3 or not trimmed.endswith("]"):
+            return None
+        inner = trimmed[1:-1]
+        head, sep, tail = inner.partition(":")
+        if sep and (":" in tail or not tail):
+            return None
+        def word_ok(word, allow_digit_first):
+            if not word:
+                return False
+            first = word[0]
+            if not allow_digit_first and not (
+                "A" <= first <= "Z" or "a" <= first <= "z"
+            ):
+                return False
+            return all(
+                "A" <= c <= "Z" or "a" <= c <= "z" or "0" <= c <= "9"
+                or c == "_" or c == "-"
+                for c in word
+            )
+        if not word_ok(head, allow_digit_first=False):
+            return None
+        if sep and not word_ok(tail, allow_digit_first=True):
+            return None
+        return inner
+
+    section = ""
+    assignments = []
+    per_section = {}
+    unknown = False
+    for raw in text.splitlines():
+        trimmed = raw.strip(" \t")
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        if "#" in trimmed:
+            unknown = True
+            continue
+        if (
+            trimmed == "include"
+            or trimmed.startswith("include ")
+            or trimmed.startswith("include\t")
+        ):
+            unknown = True
+            continue
+        if trimmed.startswith("["):
+            name = header_name(trimmed)
+            if name is None:
+                unknown = True
+                continue
+            if name == "aliases":
+                unknown = True
+            section = name
+            continue
+        if "=" in trimmed:
+            key, rhs = (part.strip(" \t") for part in trimmed.split("=", 1))
+            if key == "backspace":
+                assignments.append((section, rhs))
+                per_section[section] = per_section.get(section, 0) + 1
+                if per_section[section] > 1:
+                    unknown = True
+    if unknown:
+        return "unknown"
+    if not assignments:
+        return "none"
+    if any(rhs != "delete" for _sec, rhs in assignments):
+        return "unknown"
+    sections = [sec for sec, _rhs in assignments]
+    if sections == ["meta:M"]:
+        return "search"
+    if sections == ["alt:A"]:
+        return "alt"
+    if len(sections) == 2 and sorted(sections) == ["alt:A", "meta:M"]:
+        return "both"
+    return "unknown"
 
 
 def key_name(code):
@@ -197,7 +350,8 @@ def unexpected_mods(events, allowed=()):
 
     Checking the full MODIFIERS tuple (not just the two left-side names) also
     covers RIGHTCTRL/RIGHTMETA. Filtering modifiers out of ``non_mods`` alone
-    would silently hide a stray right-side guard.
+    would silently hide a stray right-side guard. Value-blind by design: a
+    reset-0 ALT also counts here (strict — see the MODIFIERS note above).
     """
     return sorted({n for n in names(events) if n in MODIFIERS and n not in allowed})
 
@@ -270,8 +424,9 @@ def meta_held_at_fkey_down(events, expected="KEY_F1"):
     return modifier_held_at_key_down(events, "KEY_LEFTMETA", expected)
 
 
-def check_hold(events, expected):
-    """hold Search + key -> one clean down/up of `expected`; guards are noise.
+def check_hold(events, expected, allowed_modifiers=("KEY_LEFTMETA", "KEY_LEFTCTRL"),
+               held_modifiers=None):
+    """hold modifier + key -> one clean down/up of `expected`; guards are noise.
 
     Only the chord key itself is asserted: exactly one clean down(1)/up(0)
     pair with no stray non-modifier key. The `[meta:M]` layer legitimately
@@ -281,14 +436,23 @@ def check_hold(events, expected):
     release). Both are known keyd-2.5.0 noise on this path: their presence is
     reported in ``detail["noise"]`` for a WARN line. Their presence is
     WARN-only, but malformed guards (a stuck modifier with no matching up,
-    or LEFTCTRL held when the F-key is emitted) FAIL the trace. RIGHTCTRL,
-    RIGHTMETA and any other modifier are still forbidden, as is any stray
-    non-modifier key (check_lone() keeps forbidding LEFTCTRL on the
-    lone-hold path, where it would break Mutter).
+    or an allowed modifier held when the chord key is emitted) FAIL the
+    trace. RIGHTCTRL, RIGHTMETA and any other modifier are still forbidden,
+    as is any stray non-modifier key (check_lone() keeps forbidding LEFTCTRL
+    on the lone-hold path, where it would break Mutter).
+
+    ``allowed_modifiers`` defaults to the meta-layer pair above; the alt
+    Backspace-as-Delete chord passes ("KEY_LEFTALT", "KEY_LEFTCTRL") so the
+    same guard-noise tolerance applies there while LEFTMETA and right-side
+    modifiers stay forbidden. ``held_modifiers`` defaults to
+    ``allowed_modifiers``: any of those still down when `expected` first
+    goes down FAILs (a held modifier would change the chord's semantics).
     """
     held = names(events)
     exp_values = values_for(events, expected)
-    allowed = ("KEY_LEFTMETA", "KEY_LEFTCTRL")
+    allowed = tuple(allowed_modifiers)
+    if held_modifiers is None:
+        held_modifiers = allowed
     # Tolerate reset 0s of non-target keys, just like clean_press() does for
     # the target key's leading/trailing resets.
     held_non_mods = [n for n, v in events if v != 0 and n not in MODIFIERS]
@@ -297,11 +461,60 @@ def check_hold(events, expected):
         and set(held_non_mods) == {expected}
         and not unexpected_mods(events, allowed=allowed)
         and all(mod_balanced(values_for(events, m)) for m in allowed)
-        and not ctrl_held_at_fkey_down(events, expected)
-        and not meta_held_at_fkey_down(events, expected)
+        and not any(
+            modifier_held_at_key_down(events, modifier, expected)
+            for modifier in held_modifiers
+        )
     )
     noise = [m for m in allowed if any(values_for(events, m))]
     return ok, {"values": exp_values, "names": held, "noise": noise}
+
+
+def check_chord_passthrough(events, modifier):
+    """Inactive `modifier` + Backspace -> real KEY_BACKSPACE chord, no Delete.
+
+    Contract: the chord passes through as a real chord with `modifier` (the
+    modifier that is NOT mapped to Delete in the deployed variant, or
+    RightAlt in both variants) still held when Backspace goes down:
+
+      * exactly one clean KEY_BACKSPACE down(1)/up(0) pair
+        (``clean_press(values_for(events, "KEY_BACKSPACE"))``);
+      * zero KEY_DELETE events with value != 0 (any Delete down fails);
+      * no KEY_CAPSLOCK with value != 0;
+      * the set of non-modifier keys with value != 0 is exactly
+        {"KEY_BACKSPACE"} (any stray key fails);
+      * `modifier` is held at the Backspace down
+        (``modifier_held_at_key_down(events, modifier, "KEY_BACKSPACE")``)
+        -- a bare Backspace without the modifier held is NOT preserved
+        chord behaviour (e.g. shell word-delete needs Alt held);
+      * `modifier` is balanced (``mod_balanced`` -- no stuck modifier);
+      * allowed modifiers are (`modifier`, "KEY_LEFTCTRL") only, as
+        guard-noise tolerance like check_hold(): keyd 2.5.0's clear_mod()
+        guard may emit a complete LEFTCTRL cycle around the chord.
+        Complete LEFTCTRL guard cycles are tolerated only entirely
+        before/after the BACKSPACE down (LEFTCTRL not down at that
+        moment); LEFTCTRL still down at the BACKSPACE down FAILs --
+        the delivered chord would include Ctrl (e.g. Ctrl+Alt+Backspace,
+        not the asserted Alt+Backspace), as in check_hold(). Both
+        allowed modifiers must be balanced, and any other modifier
+        (including the opposite side, or LEFTMETA when testing an Alt
+        negative) is unexpected via ``unexpected_mods()``.
+    """
+    all_names = names(events)
+    backspace_values = values_for(events, "KEY_BACKSPACE")
+    allowed = (modifier, "KEY_LEFTCTRL")
+    non_mods = [n for n, v in events if v != 0 and n not in MODIFIERS]
+    ok = (
+        clean_press(backspace_values)
+        and not any(v != 0 for n, v in events if n == "KEY_DELETE")
+        and not any(v != 0 for n, v in events if n == "KEY_CAPSLOCK")
+        and set(non_mods) == {"KEY_BACKSPACE"}
+        and modifier_held_at_key_down(events, modifier, "KEY_BACKSPACE")
+        and not modifier_held_at_key_down(events, "KEY_LEFTCTRL", "KEY_BACKSPACE")
+        and all(mod_balanced(values_for(events, m)) for m in allowed)
+        and not unexpected_mods(events, allowed=allowed)
+    )
+    return ok, {"values": backspace_values, "names": all_names}
 
 
 def check_media(events, own):
@@ -493,6 +706,10 @@ def run_self_test():
            seq("KEY_CAPSLOCK", [1, 2, 0]) + seq("KEY_RIGHTMETA", [1, 0]), False)
     expect("tap with non-target reset 0", check_tap,
            seq("KEY_CAPSLOCK", [1, 2, 0]) + [("KEY_BACK", 0)], True)
+    # Strict by design (see MODIFIERS note): a reset-0 ALT is NOT tolerated
+    # like a non-modifier reset 0 — unexpected_mods() is value-blind.
+    expect("tap with KEY_LEFTALT reset 0 only (strict)", check_tap,
+           seq("KEY_CAPSLOCK", [1, 2, 0]) + [("KEY_LEFTALT", 0)], False)
 
     # 2. hold Search + top-row key -> expected F-key. The meta layer holds
     # LEFTMETA and its clear_mod() guard inserts LEFTCTRL around chord presses;
@@ -538,6 +755,8 @@ def run_self_test():
            + seq("KEY_RIGHTMETA", [1, 0]), False)
     expect("hold with non-target reset 0", hold_f1,
            seq("KEY_F1", [1, 2, 0]) + [("KEY_BACK", 0)], True)
+    expect("hold with KEY_LEFTALT reset 0 only (strict)", hold_f1,
+           seq("KEY_F1", [1, 2, 0]) + [("KEY_LEFTALT", 0)], False)
 
     # 3. top-row key alone -> its own media key.
     media_back = lambda ev: check_media(ev, "KEY_BACK")
@@ -559,7 +778,101 @@ def run_self_test():
            seq("KEY_LEFTMETA", [1, 2, 0]) + seq("KEY_RIGHTCTRL", [1, 0]), False)
     expect("lone [1,2,0]", check_lone, seq("KEY_LEFTMETA", [1, 2, 0]), True)
 
-    # 5. Composite verdict: assertion health (RESULT=) and keyd restore health
+    # 5. hold Search + Backspace -> KEY_DELETE (forward Delete).
+    hold_delete = lambda ev: check_hold(ev, "KEY_DELETE")
+    expect("hold Search+Backspace [1] only down", hold_delete,
+           seq("KEY_DELETE", [1]), False)
+    expect("hold Search+Backspace [1,2,0]", hold_delete,
+           seq("KEY_DELETE", [1, 2, 0]), True)
+    expect("hold Search+Backspace with LEFTMETA held at DELETE down", hold_delete,
+           seq("KEY_LEFTMETA", [1]) + seq("KEY_DELETE", [1, 2, 0])
+           + seq("KEY_LEFTMETA", [0]), False)
+    expect("hold Search+Backspace with LEFTCTRL held at DELETE down", hold_delete,
+           seq("KEY_LEFTCTRL", [1]) + seq("KEY_DELETE", [1, 2, 0])
+           + seq("KEY_LEFTCTRL", [0]), False)
+    expect("hold Search+Backspace with stuck LEFTCTRL", hold_delete,
+           seq("KEY_DELETE", [1, 2, 0]) + seq("KEY_LEFTCTRL", [1]), False)
+
+    # 5b. Alt+Backspace -> KEY_DELETE (alt variant). LEFTALT/LEFTCTRL guard
+    # noise is tolerated like the meta chord guards above, but a held or
+    # stuck LEFTALT (or any right-side / META modifier) still FAILs.
+    alt_delete = lambda ev: check_hold(
+        ev, "KEY_DELETE", allowed_modifiers=("KEY_LEFTALT", "KEY_LEFTCTRL")
+    )
+    expect("alt chord DELETE [1,2,0]", alt_delete,
+           seq("KEY_DELETE", [1, 2, 0]), True)
+    expect("alt chord DELETE with LEFTALT guard noise", alt_delete,
+           seq("KEY_DELETE", [1, 2, 0]) + seq("KEY_LEFTALT", [1, 0]), True)
+    expect("alt chord DELETE with LEFTALT/LEFTCTRL guard noise", alt_delete,
+           seq("KEY_LEFTALT", [1, 0]) + seq("KEY_LEFTCTRL", [1, 0])
+           + seq("KEY_DELETE", [1, 2, 0]), True)
+    expect("alt chord LEFTALT held at DELETE down", alt_delete,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_DELETE", [1, 2, 0])
+           + seq("KEY_LEFTALT", [0]), False)
+    expect("alt chord with stuck LEFTALT", alt_delete,
+           seq("KEY_DELETE", [1, 2, 0]) + seq("KEY_LEFTALT", [1]), False)
+    expect("alt chord with RIGHTALT guard", alt_delete,
+           seq("KEY_DELETE", [1, 2, 0]) + seq("KEY_RIGHTALT", [1, 0]), False)
+    expect("alt chord with LEFTMETA guard", alt_delete,
+           seq("KEY_DELETE", [1, 2, 0]) + seq("KEY_LEFTMETA", [1, 0]), False)
+
+    # Inactive-modifier + Backspace passthrough negatives (run_checks §5):
+    # the modifier that is not mapped to Delete (LeftAlt in the search
+    # variant, LEFTMETA/Search in the alt variant) and RightAlt in both
+    # variants must pass through as a real KEY_BACKSPACE chord with the
+    # modifier held at the Backspace down -- no KEY_DELETE, no CAPSLOCK,
+    # no stray key, no stuck modifier. A complete LEFTCTRL guard cycle
+    # before the chord is tolerated, as in check_hold().
+    passthrough_leftalt = lambda ev: check_chord_passthrough(ev, "KEY_LEFTALT")
+    passthrough_leftmeta = lambda ev: check_chord_passthrough(ev, "KEY_LEFTMETA")
+    passthrough_rightalt = lambda ev: check_chord_passthrough(ev, "KEY_RIGHTALT")
+    expect("passthrough LeftAlt+Backspace (LEFTALT held)", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_LEFTALT", [0]), True)
+    expect("passthrough Search+Backspace (LEFTMETA held)", passthrough_leftmeta,
+           seq("KEY_LEFTMETA", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_LEFTMETA", [0]), True)
+    expect("passthrough RightAlt+Backspace (RIGHTALT held)", passthrough_rightalt,
+           seq("KEY_RIGHTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_RIGHTALT", [0]), True)
+    expect("passthrough with complete LEFTCTRL guard cycle before chord",
+           passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_LEFTCTRL", [1, 0])
+           + seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_LEFTALT", [0]), True)
+    expect("passthrough with LEFTCTRL held at BACKSPACE down (Ctrl+Alt+Backspace)",
+           passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_LEFTCTRL", [1])
+           + seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_LEFTCTRL", [0])
+           + seq("KEY_LEFTALT", [0]), False)
+    expect("passthrough with KEY_DELETE down", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_DELETE", [1, 0]) + seq("KEY_LEFTALT", [0]), False)
+    expect("passthrough bare Backspace, modifier after Backspace",
+           passthrough_leftalt,
+           seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_LEFTALT", [1, 0]), False)
+    expect("passthrough bare Backspace, no modifier at all", passthrough_leftalt,
+           seq("KEY_BACKSPACE", [1, 2, 0]), False)
+    expect("passthrough with CAPSLOCK present", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_CAPSLOCK", [1, 0]) + seq("KEY_LEFTALT", [0]), False)
+    expect("passthrough with stuck modifier (no up)", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0]), False)
+    expect("passthrough with stray KEY_F1 alongside", passthrough_leftalt,
+           seq("KEY_LEFTALT", [1]) + seq("KEY_BACKSPACE", [1, 2, 0])
+           + seq("KEY_F1", [1, 0]) + seq("KEY_LEFTALT", [0]), False)
+
+    # 6. Backspace alone -> KEY_BACKSPACE (unchanged pass-through).
+    media_backspace = lambda ev: check_media(ev, "KEY_BACKSPACE")
+    expect("Backspace alone [1] only down", media_backspace,
+           seq("KEY_BACKSPACE", [1]), False)
+    expect("Backspace alone [1,2,0]", media_backspace,
+           seq("KEY_BACKSPACE", [1, 2, 0]), True)
+    expect("Backspace alone stray non-mod down", media_backspace,
+           seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_DELETE", [1, 0]), False)
+    expect("Backspace alone with modifier guard", media_backspace,
+           seq("KEY_BACKSPACE", [1, 2, 0]) + seq("KEY_RIGHTCTRL", [1, 0]), False)
+
+    # 7. Composite verdict: assertion health (RESULT=) and keyd restore health
     #    (SERVICE_RESTORE=) are independent, with distinct exit codes.
     for label, assertions, restore_in, want_code, want_lines in (
         ("verdict pass + restore pass", [], True, 0, ("SERVICE_RESTORE=PASS", "RESULT=PASS")),
@@ -582,6 +895,52 @@ def run_self_test():
         failures.append("clean_press() must tolerate leading/trailing resets and repeat")
     if not keyd_restore_ok(0) or keyd_restore_ok(1):
         failures.append("keyd_restore_ok() must be True only for returncode 0")
+    for label, text, want in (
+        ("detect search variant", "[meta:M]\nbackspace = delete\n", "search"),
+        ("detect alt variant", "[meta:M]\nvolumeup = f10\n[alt:A]\nbackspace = delete\n", "alt"),
+        ("detect both variants",
+         "[meta:M]\nbackspace = delete\n[alt:A]\nbackspace = delete\n", "both"),
+        ("detect no variant", "[meta:M]\nvolumeup = f10\n", "none"),
+        ("detect ignores commented mapping",
+         "[meta:M]\n# backspace = delete\n", "none"),
+        ("detect trailing comments on mapping/header are unknown",
+         "[meta:M] # search layer\nbackspace = delete # forward Delete\n", "unknown"),
+        ("detect alt trailing comments on mapping/header are unknown",
+         "[meta:M]\nvolumeup = f10\n[alt:A] # alt layer\nbackspace = delete # fwd\n", "unknown"),
+        ("detect inline comment on mapping is unknown",
+         "[meta:M]\nbackspace = delete # note\n", "unknown"),
+        ("detect inline comment on alt header is unknown",
+         "[alt:A] # alt layer\nbackspace = delete\n", "unknown"),
+        ("detect trailing junk after delete is unknown",
+         "[meta:M]\nbackspace = delete garbage\n", "unknown"),
+        ("detect delete#x is unknown",
+         "[meta:M]\nbackspace = delete#x\n", "unknown"),
+        ("detect dotted chord RHS is unknown",
+         "[meta:M]\nbackspace = meta.delete\n", "unknown"),
+        ("detect conflicting duplicate delete-then-backspace is unknown",
+         "[meta:M]\nbackspace = delete\nbackspace = backspace\n", "unknown"),
+        ("detect conflicting duplicate backspace-then-delete is unknown",
+         "[meta:M]\nbackspace = backspace\nbackspace = delete\n", "unknown"),
+        ("detect duplicate delete in one section is unknown",
+         "[meta:M]\nbackspace = delete\nbackspace = delete\n", "unknown"),
+        ("detect malformed header with inline comment is unknown",
+         "[meta:M] # search layer\nbackspace = delete\n", "unknown"),
+        ("detect spaced header is unknown",
+         "[ meta:M ]\nbackspace = delete\n", "unknown"),
+        ("detect header with trailing junk is unknown",
+         "[meta:M] junk\nbackspace = delete\n", "unknown"),
+        ("detect delete in main is unknown",
+         "[main]\nbackspace = delete\n", "unknown"),
+        ("detect include line is unknown",
+         "include extra.conf\n[meta:M]\nbackspace = delete\n", "unknown"),
+        ("detect aliases header is unknown",
+         "[aliases]\nfoo = bar\n[meta:M]\nbackspace = delete\n", "unknown"),
+    ):
+        got = detect_backspace_delete_variant(text)
+        ok = got == want
+        results.append((label, ok, f"variant={got}"))
+        if not ok:
+            failures.append(f"{label}: expected {want}, got {got}")
     # An assertion failure stays exit 1 even when restore also fails.
     lines, code = final_verdict(["tap"], False)
     if code != 1 or not any("RESULT=FAIL" in line for line in lines):
@@ -613,10 +972,15 @@ def parse_args(argv=None):
         "--self-test", action="store_true",
         help="run a synthetic-event self-test (no root, evdev or device needed) and exit",
     )
+    parser.add_argument(
+        "--config", default="/etc/keyd/cros.conf",
+        help="deployed keyd config used to detect the backspace-delete variant "
+             "(default: /etc/keyd/cros.conf; unreadable in live mode is a FAIL)",
+    )
     return parser.parse_args(argv)
 
 
-def run_checks(ui, kd, failures):
+def run_checks(ui, kd, failures, config_path="/etc/keyd/cros.conf"):
     """Run the assertion body against the live keyd virtual keyboard.
 
     ``failures`` is the single source of truth for assertion failures. This
@@ -625,6 +989,21 @@ def run_checks(ui, kd, failures):
     """
     top_row = build_top_row()
     print(f"started {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    try:
+        with open(config_path) as cfg:
+            config_text = cfg.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"FAIL: cannot read deployed keyd config {config_path} ({exc}); "
+              "cannot detect the backspace-delete variant")
+        failures.append("config-unreadable")
+        return
+    variant = detect_backspace_delete_variant(config_text)
+    print(f"backspace-delete variant from {config_path}: {variant}")
+    if variant not in ("search", "alt"):
+        print(f"FAIL: deployed config must map backspace = delete under exactly "
+              f"one of [meta:M] (search) or [alt:A] (alt), detected '{variant}'")
+        failures.append(f"backspace-delete-variant-{variant}")
+        return
     if kd is None:
         print("FAIL: keyd virtual keyboard not found (is keyd running?)")
         failures.append("keyd-not-found")
@@ -706,6 +1085,147 @@ def run_checks(ui, kd, failures):
         print(f"FAIL: hold Search alone expected a META release without LEFTCTRL guard, got {detail}")
         failures.append("hold-meta-clean")
 
+    # 5. Backspace-as-Delete chord -> KEY_DELETE, in the detected variant.
+    if variant == "search":
+        # 5a. hold Search + Backspace -> KEY_DELETE (forward Delete). Same
+        # pattern as the hold Search + top-row checks above: pressing
+        # Backspace while Search is down resolves overloadt2 as a hold, so
+        # the [meta:M] layer mapping (backspace = delete) applies.
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 1)
+        ui.syn()
+        time.sleep(0.6)  # exceed the tap timeout and enter the meta layer
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 0)
+        ui.syn()
+        ok, detail = check_hold(
+            collect_checked(kd, 0.7, "hold Search + Backspace", failures), "KEY_DELETE"
+        )
+        if ok:
+            print(f"PASS: hold Search + Backspace -> KEY_DELETE {detail}")
+            if detail.get("noise"):
+                print(f"WARN: hold Search + Backspace: known keyd-2.5.0 chord-guard "
+                      f"noise ({', '.join(detail['noise'])}); DELETE verdict unaffected")
+        else:
+            print(f"FAIL: hold Search + Backspace expected only KEY_DELETE (one down/up), got {detail}")
+            failures.append("hold-key_delete")
+
+        # 5b. Fast chord: Backspace pressed ~50ms after Search (well under
+        # the 200ms tap timeout, NO long sleep). The intervening key must
+        # still resolve overloadt2 as a hold, so the bare KEY_DELETE comes
+        # out even for a quick chord.
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 1)
+        ui.syn()
+        time.sleep(0.05)
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 0)
+        ui.syn()
+        ok, detail = check_hold(
+            collect_checked(kd, 0.7, "fast Search + Backspace", failures), "KEY_DELETE"
+        )
+        if ok:
+            print(f"PASS: fast Search + Backspace -> KEY_DELETE {detail}")
+            if detail.get("noise"):
+                print(f"WARN: fast Search + Backspace: known keyd-2.5.0 chord-guard "
+                      f"noise ({', '.join(detail['noise'])}); DELETE verdict unaffected")
+        else:
+            print(f"FAIL: fast Search + Backspace expected only KEY_DELETE (one down/up), got {detail}")
+            failures.append("fast-key_delete")
+
+        # 5c. LeftAlt + Backspace passthrough negative (search variant):
+        # LeftAlt is not the Delete modifier here, so the chord must pass
+        # through as a real Alt+Backspace chord -- KEY_BACKSPACE with
+        # LEFTALT held, no KEY_DELETE. Quick chord (short sleep only).
+        ui.write(e.EV_KEY, e.KEY_LEFTALT, 1)
+        ui.syn()
+        time.sleep(0.05)
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTALT, 0)
+        ui.syn()
+        ok, detail = check_chord_passthrough(
+            collect_checked(kd, 0.7, "LeftAlt + Backspace (search variant passthrough)", failures),
+            "KEY_LEFTALT",
+        )
+        if ok:
+            print(f"PASS: LeftAlt + Backspace in search variant -> KEY_BACKSPACE with LEFTALT held (no KEY_DELETE) {detail}")
+        else:
+            print(f"FAIL: LeftAlt + Backspace in search variant expected KEY_BACKSPACE with LEFTALT held (no KEY_DELETE), got {detail}")
+            failures.append("search-leftalt-passthrough")
+    else:
+        # 5d. Alt + Backspace -> KEY_DELETE via the [alt:A] layer. Quick
+        # chord (short sleep only): leftalt activates the alt layer
+        # immediately in keyd, so Backspace emits the bare Delete.
+        ui.write(e.EV_KEY, e.KEY_LEFTALT, 1)
+        ui.syn()
+        time.sleep(0.05)
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTALT, 0)
+        ui.syn()
+        ok, detail = check_hold(
+            collect_checked(kd, 0.7, "Alt + Backspace", failures), "KEY_DELETE",
+            allowed_modifiers=("KEY_LEFTALT", "KEY_LEFTCTRL"),
+        )
+        if ok:
+            print(f"PASS: Alt + Backspace -> KEY_DELETE {detail}")
+            if detail.get("noise"):
+                print(f"WARN: Alt + Backspace: known keyd-2.5.0 chord-guard "
+                      f"noise ({', '.join(detail['noise'])}); DELETE verdict unaffected")
+        else:
+            print(f"FAIL: Alt + Backspace expected only KEY_DELETE (one down/up), got {detail}")
+            failures.append("alt-key_delete")
+
+        # 5e. Search + Backspace passthrough negative (alt variant):
+        # Search is not the Delete modifier here (that mapping lands on
+        # the alt modifier instead), so the chord must pass through as a
+        # real Search+Backspace chord -- KEY_BACKSPACE with LEFTMETA held,
+        # no KEY_DELETE. Long hold, like 5a, to enter the meta layer.
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 1)
+        ui.syn()
+        time.sleep(0.6)  # exceed the tap timeout and enter the meta layer
+        press(ui, e.KEY_BACKSPACE)
+        ui.write(e.EV_KEY, e.KEY_LEFTMETA, 0)
+        ui.syn()
+        ok, detail = check_chord_passthrough(
+            collect_checked(kd, 0.7, "Search + Backspace (alt variant passthrough)", failures),
+            "KEY_LEFTMETA",
+        )
+        if ok:
+            print(f"PASS: Search + Backspace in alt variant -> KEY_BACKSPACE with LEFTMETA held (no KEY_DELETE) {detail}")
+        else:
+            print(f"FAIL: Search + Backspace in alt variant expected KEY_BACKSPACE with LEFTMETA held (no KEY_DELETE), got {detail}")
+            failures.append("alt-search-passthrough")
+
+    # 5f. RightAlt + Backspace passthrough negative (both variants):
+    # RightAlt is the altgr layer, deliberately unmapped in both variants
+    # (the alt variant maps LeftAlt only), so the chord must pass through
+    # as a real RightAlt+Backspace chord -- KEY_BACKSPACE with RIGHTALT
+    # held, no KEY_DELETE. Quick chord (short sleep only).
+    ui.write(e.EV_KEY, e.KEY_RIGHTALT, 1)
+    ui.syn()
+    time.sleep(0.05)
+    press(ui, e.KEY_BACKSPACE)
+    ui.write(e.EV_KEY, e.KEY_RIGHTALT, 0)
+    ui.syn()
+    ok, detail = check_chord_passthrough(
+        collect_checked(kd, 0.7, "RightAlt + Backspace passthrough", failures),
+        "KEY_RIGHTALT",
+    )
+    if ok:
+        print(f"PASS: RightAlt + Backspace -> KEY_BACKSPACE with RIGHTALT held (no KEY_DELETE) {detail}")
+    else:
+        print(f"FAIL: RightAlt + Backspace expected KEY_BACKSPACE with RIGHTALT held (no KEY_DELETE), got {detail}")
+        failures.append("rightalt-passthrough")
+
+    # 6. Backspace alone -> KEY_BACKSPACE (pass-through; not remapped in [main]).
+    press(ui, e.KEY_BACKSPACE)
+    ok, detail = check_media(
+        collect_checked(kd, 0.6, "Backspace alone", failures), "KEY_BACKSPACE"
+    )
+    if ok:
+        print(f"PASS: Backspace alone -> KEY_BACKSPACE {detail}")
+    else:
+        print(f"FAIL: Backspace alone expected KEY_BACKSPACE (one down/up, no stray down), got {detail}")
+        failures.append("media-backspace")
+
 
 def main(argv=None):
     args = parse_args(argv)
@@ -751,7 +1271,7 @@ def main(argv=None):
     restore_ok = False
     try:
         kd = find_keyd()
-        run_checks(ui, kd, failures)
+        run_checks(ui, kd, failures, config_path=args.config)
     finally:
         # Close devices on every path (including exceptions), using a quiet
         # close so cleanup errors cannot mask the real result. Close order is

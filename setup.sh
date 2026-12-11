@@ -56,6 +56,8 @@ show_help() {
     echo "  --source, --build    Force building fingerprint driver from source (Plan A)"
     echo "  --keyboard, -k       Install Chromebook top-row mapping + kbd backlight sync (ScreenBlank)"
     echo "  --with-keyd          With --keyboard/--all, also install keyd dual-role (Search tap=CapsLock hold=Super)"
+    echo "  --backspace-delete=<search|alt>  With --keyboard/--all --with-keyd, Backspace-as-Delete chord (default: search)"
+    echo "                                   search = Search+Backspace -> Delete; alt = LeftAlt+Backspace -> Delete (replaces LeftAlt+Backspace word-delete; RightAlt/AltGr unchanged)"
     echo "  --power, -p          Install power management & S0ix modern standby tuning"
     echo "  --ec                 Install ChromeOS EC control utility (c640-ec-control)"
     echo "  --check, -c          Run full hardware diagnostic check"
@@ -64,6 +66,23 @@ show_help() {
     echo "  --dry-run, -n        Preview all actions without modifying the system"
     echo "  --help, -h           Show this help message"
     echo ""
+}
+
+# Warn and reset --backspace-delete when it cannot apply to the resolved
+# mode. Follows the --with-keyd precedent below: setup.sh never forwards a
+# flag the keyboard installer would reject (it fails closed without
+# --with-keyd), so inapplicable explicit values are dropped here with a warn.
+validate_backspace_delete_applicability() {
+    if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" != "1" ]; then
+        return 0
+    fi
+    if [ -n "${MODE:-}" ] && [ "$MODE" != "keyboard" ] && [ "$MODE" != "all" ]; then
+        log_warn "--backspace-delete only applies with --keyboard or --all; ignoring for mode '$MODE'"
+        BACKSPACE_DELETE_EXPLICIT=0
+    elif [ "${WITH_KEYD:-0}" != "1" ] && { [ "${MODE:-}" = "keyboard" ] || [ "${MODE:-}" = "all" ]; }; then
+        log_warn "--backspace-delete=$BACKSPACE_DELETE_MODE is ignored without --with-keyd (requires --keyboard/--all --with-keyd)"
+        BACKSPACE_DELETE_EXPLICIT=0
+    fi
 }
 
 make_executable() {
@@ -77,7 +96,13 @@ make_executable() {
 run_keyboard() {
     make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh"
     if [ "${WITH_KEYD:-0}" = "1" ]; then
-        "$SCRIPT_DIR/keyboard/install-keyboard.sh" --install --with-keyd
+        # Forward --backspace-delete only when explicitly given, so the
+        # default command line stays byte-identical to earlier releases.
+        if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ]; then
+            "$SCRIPT_DIR/keyboard/install-keyboard.sh" --install --with-keyd --backspace-delete="$BACKSPACE_DELETE_MODE"
+        else
+            "$SCRIPT_DIR/keyboard/install-keyboard.sh" --install --with-keyd
+        fi
     else
         "$SCRIPT_DIR/keyboard/install-keyboard.sh" --install
     fi
@@ -142,6 +167,8 @@ run_uninstall() {
 # Parse CLI flags
 MODE=""
 WITH_KEYD=0
+BACKSPACE_DELETE_MODE="search"
+BACKSPACE_DELETE_EXPLICIT=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --all | -a | 1)
@@ -168,6 +195,30 @@ while [ $# -gt 0 ]; do
         --with-keyd | --keyd | --enable-keyd)
             WITH_KEYD=1
             export WITH_KEYD
+            shift
+            ;;
+        --backspace-delete)
+            log_error "--backspace-delete requires a value: --backspace-delete=<search|alt>"
+            show_help
+            exit 1
+            ;;
+        --backspace-delete=*)
+            new_backspace_delete_mode="${1#--backspace-delete=}"
+            case "$new_backspace_delete_mode" in
+                search | alt) ;;
+                *)
+                    log_error "Invalid --backspace-delete value '$new_backspace_delete_mode' (expected search or alt)"
+                    show_help
+                    exit 1
+                    ;;
+            esac
+            if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ] && [ "$new_backspace_delete_mode" != "$BACKSPACE_DELETE_MODE" ]; then
+                log_error "conflicting --backspace-delete values ($BACKSPACE_DELETE_MODE then $new_backspace_delete_mode); refusing to guess which variant to deploy"
+                show_help
+                exit 1
+            fi
+            BACKSPACE_DELETE_MODE="$new_backspace_delete_mode"
+            BACKSPACE_DELETE_EXPLICIT=1
             shift
             ;;
         --power | -p | 5)
@@ -211,6 +262,7 @@ if [ "${WITH_KEYD:-0}" = "1" ] && [ -n "$MODE" ] && [ "$MODE" != "keyboard" ] &&
     WITH_KEYD=0
     export WITH_KEYD
 fi
+validate_backspace_delete_applicability
 
 if [ -z "$MODE" ]; then
     show_menu
@@ -235,6 +287,12 @@ if [ -z "$MODE" ]; then
             exit 1
             ;;
     esac
+    if [ "${WITH_KEYD:-0}" = "1" ] && [ "$MODE" != "keyboard" ] && [ "$MODE" != "all" ]; then
+        log_warn "--with-keyd only applies with --keyboard or --all; ignoring for mode '$MODE'"
+        WITH_KEYD=0
+        export WITH_KEYD
+    fi
+    validate_backspace_delete_applicability
 fi
 
 case "$MODE" in
