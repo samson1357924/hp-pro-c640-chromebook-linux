@@ -125,6 +125,19 @@ write_stubs() {
     #     error (STUB_DPKG_QUERY_RC_POST/_ERR_POST, STUB_RPM_Q_RC_POST/_ERR_POST,
     #     STUB_PACMAN_Q_RC_POST/_ERR_POST), simulating a database error
     #     that appears only after the install/remove attempt.
+    #   Phase 3 (#60 candidate metadata, R72-05.2/.4): dpkg-deb / rpm -qp /
+    #     pacman -Qp stubs derive candidate metadata from the BASENAME
+    #     (a well-formed package whose internal metadata matches its name,
+    #     so name-seeded fixtures stay valid) unless overridden:
+    #     STUB_META_NAME / STUB_META_VERSION / STUB_META_RELEASE /
+    #     STUB_META_EPOCH / STUB_META_ARCH force fields,
+    #     STUB_META_BAD_BASENAME_SUBSTR forces a wrong Name for candidates
+    #     whose basename contains the substring (remote/local -2 vs -1),
+    #     and STUB_METADATA_RC (unified, all three tools) forces a
+    #     metadata-tool failure rc. curl/wget stubs serve a non-empty
+    #     download (STUB_CURL_RC / STUB_WGET_RC force failure;
+    #     STUB_CURL_SIGNAL=INT|TERM signals the parent shell first,
+    #     recording the target in $STUB_SANDBOX/curl-target.txt).
     local sandbox="$1" stub="$1/stub"
     mkdir -p "$stub"
 
@@ -204,7 +217,16 @@ EOF
     cat > "$stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+case "$*" in
+    *daemon-reload*) exit "${STUB_DAEMON_RELOAD_RC:-0}" ;;
+esac
 exit 0
+EOF
+
+    cat > "$stub/fprintd-list" << 'EOF'
+#!/usr/bin/env bash
+printf 'fprintd-list %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+exit "${STUB_FPRINTD_LIST_RC:-0}"
 EOF
 
     cat > "$stub/dpkg" << 'EOF'
@@ -277,6 +299,41 @@ case "$*" in
         ;;
     *) printf 'libfprint-crfpmoc\t%s\n' "$(cat "${STUB_PKG_VERSION_FILE:?}")" ;;
 esac
+exit 0
+EOF
+
+    cat > "$stub/dpkg-deb" << 'EOF'
+#!/usr/bin/env bash
+# Candidate-metadata stub (Phase 3): emits "Field: value" lines like
+# modern dpkg-deb -f. Fields derive from the basename unless the
+# STUB_META_* overrides (see write_stubs header) say otherwise.
+printf 'dpkg-deb %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+if [ -n "${STUB_METADATA_RC:-}" ] && [ "$STUB_METADATA_RC" != "0" ]; then
+    printf 'dpkg-deb: error: corrupt control area (stub)\n' >&2
+    exit "$STUB_METADATA_RC"
+fi
+_file="" _prev=""
+for _a in "$@"; do
+    if [ "$_prev" = "-f" ] || [ "$_prev" = "--field" ]; then
+        _file="$_a"
+        break
+    fi
+    _prev="$_a"
+done
+_base="${_file##*/}"
+_name="${STUB_META_NAME:-libfprint-crfpmoc}"
+if [ -z "${STUB_META_NAME:-}" ] && [ -n "${STUB_META_BAD_BASENAME_SUBSTR:-}" ]; then
+    case "$_base" in
+        *"$STUB_META_BAD_BASENAME_SUBSTR"*) _name="evil-libfprint" ;;
+    esac
+fi
+if [ -n "${STUB_META_VERSION:-}" ]; then
+    _version="$STUB_META_VERSION"
+else
+    _version="${_base#libfprint-crfpmoc_}"
+    _version="${_version%_amd64.deb}"
+fi
+printf 'Package: %s\nVersion: %s\nArchitecture: %s\n' "$_name" "$_version" "${STUB_META_ARCH:-amd64}"
 exit 0
 EOF
 
@@ -401,6 +458,32 @@ EOF
 #!/usr/bin/env bash
 printf 'rpm %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "${1:-}" in
+    -qp)
+        # Candidate-metadata stub (Phase 3): TSV from the basename
+        # unless STUB_META_* overrides apply (see write_stubs header).
+        if [ -n "${STUB_METADATA_RC:-}" ] && [ "$STUB_METADATA_RC" != "0" ]; then
+            printf 'rpm: error: corrupt package (stub)\n' >&2
+            exit "$STUB_METADATA_RC"
+        fi
+        _file=""
+        for _a in "$@"; do _file="$_a"; done
+        _base="${_file##*/}"
+        _name="${STUB_META_NAME:-libfprint-crfpmoc}"
+        if [ -z "${STUB_META_NAME:-}" ] && [ -n "${STUB_META_BAD_BASENAME_SUBSTR:-}" ]; then
+            case "$_base" in
+                *"$STUB_META_BAD_BASENAME_SUBSTR"*) _name="evil-libfprint" ;;
+            esac
+        fi
+        _rest="${_base#libfprint-crfpmoc-}"
+        _rest="${_rest%.x86_64.rpm}"
+        _ver="${STUB_META_VERSION:-${_rest%%-*}}"
+        _rel="${_rest#*-}"
+        if [ "$_rel" = "$_rest" ]; then _rel=""; fi
+        _rel="${STUB_META_RELEASE:-$_rel}"
+        _epoch="${STUB_META_EPOCH:-(none)}"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$_name" "$_epoch" "$_ver" "$_rel" "${STUB_META_ARCH:-x86_64}"
+        exit 0
+        ;;
     -q)
         if [ -n "${STUB_RPM_Q_RC:-}" ]; then
             if [ -n "${STUB_RPM_Q_ERR:-}" ]; then
@@ -450,6 +533,28 @@ EOF
 #!/usr/bin/env bash
 printf 'pacman %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *-Qp*)
+        # Candidate-metadata stub (Phase 3): "name ver-rel" derived from
+        # the basename unless STUB_META_* overrides apply (see
+        # write_stubs header). Must precede the -Q branch below.
+        if [ -n "${STUB_METADATA_RC:-}" ] && [ "$STUB_METADATA_RC" != "0" ]; then
+            printf 'error: could not open package (stub)\n' >&2
+            exit "$STUB_METADATA_RC"
+        fi
+        _file=""
+        for _a in "$@"; do _file="$_a"; done
+        _base="${_file##*/}"
+        _name="${STUB_META_NAME:-libfprint-crfpmoc}"
+        if [ -z "${STUB_META_NAME:-}" ] && [ -n "${STUB_META_BAD_BASENAME_SUBSTR:-}" ]; then
+            case "$_base" in
+                *"$STUB_META_BAD_BASENAME_SUBSTR"*) _name="evil-libfprint" ;;
+            esac
+        fi
+        _rest="${_base#libfprint-crfpmoc-}"
+        _ver="${STUB_META_VERSION:-${_rest%%-x86_64*}}"
+        printf '%s %s\n' "$_name" "$_ver"
+        exit 0
+        ;;
     *-U*)
         if [ "${STUB_PACMAN_EFFECT:-installed}" = "installed" ]; then
             printf 'libfprint-crfpmoc %s' "${STUB_PACMAN_VERSION:-1.94.10-2}" > "${STUB_PACMAN_Q_FILE:?}"
@@ -494,6 +599,44 @@ case "$*" in
         exit 1
         ;;
 esac
+EOF
+
+    cat > "$stub/curl" << 'EOF'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+_out="" _prev=""
+for _a in "$@"; do
+    if [ "$_prev" = "-o" ]; then _out="$_a"; fi
+    _prev="$_a"
+done
+if [ -n "${STUB_CURL_SIGNAL:-}" ]; then
+    # Behavioral trap test (Phase 3, FRESH-04): signal the parent shell
+    # (the snippet running try_install_prebuilt_package), record the
+    # download target for cleanup assertions, then fail the download.
+    printf '%s' "$_out" > "${STUB_SANDBOX:?}/curl-target.txt"
+    kill -"$STUB_CURL_SIGNAL" "$PPID" 2> /dev/null
+    exit 22
+fi
+if [ -n "${STUB_CURL_RC:-}" ] && [ "$STUB_CURL_RC" != "0" ]; then
+    exit "$STUB_CURL_RC"
+fi
+printf 'fake downloaded package\n' > "$_out"
+exit 0
+EOF
+
+    cat > "$stub/wget" << 'EOF'
+#!/usr/bin/env bash
+printf 'wget %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+_out="" _prev=""
+for _a in "$@"; do
+    if [ "$_prev" = "-O" ]; then _out="$_a"; fi
+    _prev="$_a"
+done
+if [ -n "${STUB_WGET_RC:-}" ] && [ "$STUB_WGET_RC" != "0" ]; then
+    exit "$STUB_WGET_RC"
+fi
+printf 'fake downloaded package\n' > "$_out"
+exit 0
 EOF
 
     chmod +x "$stub/"*
@@ -2601,6 +2744,433 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Phase 3 (#60 candidate metadata R72-05.2/.4 + NEW-4, dry-run honesty
+# NEW-6/R2-03b, PAM capture R2-01, download trap FRESH-04, FP_FORCE_SOURCE
+# FRESH-06, guard pass-code, TOCTOU size)
+# ---------------------------------------------------------------------------
+
+test_prebuilt_metadata_name_mismatch_per_family() {
+    # Wrong internal Name for a well-named local candidate: rejected
+    # pre-deps, pre-manager; absent-clean snapshot => try rc 1.
+    setup_case_sandbox "pkg-meta-name-deb"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_NAME=evil-libfprint
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta name deb: rc 1 (absent-clean disposition)"
+    assert_contains "metadata Name 'evil-libfprint'" "$(run_log "$s")" "meta name deb: rejection reason logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta name deb: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta name deb: manager NEVER called"
+
+    setup_case_sandbox "pkg-meta-name-rpm"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_META_NAME=evil-libfprint
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta name rpm: rc 1 (absent-clean disposition)"
+    assert_contains "metadata Name 'evil-libfprint'" "$(run_log "$s")" "meta name rpm: rejection reason logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta name rpm: deps NEVER installed"
+    assert_not_contains "dnf install" "$(calls_log "$s")" "meta name rpm: manager NEVER called"
+
+    setup_case_sandbox "pkg-meta-name-arch"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_META_NAME=evil-libfprint
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta name arch: rc 1 (absent-clean disposition)"
+    assert_contains "metadata Name 'evil-libfprint'" "$(run_log "$s")" "meta name arch: rejection reason logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta name arch: deps NEVER installed"
+    assert_not_contains "pacman -U" "$(calls_log "$s")" "meta name arch: manager NEVER called"
+}
+
+test_prebuilt_metadata_version_and_arch_mismatch() {
+    # Metadata Version disagreeing with the basename core is invalid.
+    setup_case_sandbox "pkg-meta-version-deb"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_VERSION=9.9.9-9
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta version deb: rc 1 (basename disagreement rejected)"
+    assert_contains "disagrees with filename version" "$(run_log "$s")" "meta version deb: disagreement logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta version deb: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta version deb: manager NEVER called"
+
+    # Metadata Architecture mismatch (deb amd64 required).
+    setup_case_sandbox "pkg-meta-arch-deb"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_ARCH=arm64
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch deb: rc 1 (arch mismatch rejected)"
+    assert_contains "Architecture 'arm64'" "$(run_log "$s")" "meta arch deb: arch mismatch logged"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta arch deb: manager NEVER called"
+
+    # Metadata ARCH mismatch (rpm x86_64 required).
+    setup_case_sandbox "pkg-meta-arch-rpm"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_META_ARCH=noarch
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta arch rpm: rc 1 (arch mismatch rejected)"
+    assert_contains "ARCH 'noarch'" "$(run_log "$s")" "meta arch rpm: arch mismatch logged"
+    assert_not_contains "dnf install" "$(calls_log "$s")" "meta arch rpm: manager NEVER called"
+
+    # Metadata tool failure is fail-closed invalid, never a guess.
+    setup_case_sandbox "pkg-meta-tool-fail"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_METADATA_RC=2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta tool rc2: rc 1 (fail closed, absent-clean)"
+    assert_contains "metadata query failed" "$(run_log "$s")" "meta tool rc2: failure logged"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta tool rc2: manager NEVER called"
+}
+
+test_prebuilt_metadata_invalid_preserves_healthy_rc3() {
+    # Same metadata rejection with a preseeded healthy old package:
+    # rc 3 (preserved), seed intact, no deps/manager/remove.
+    setup_case_sandbox "pkg-meta-invalid-preserved"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_NAME=evil-libfprint
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta invalid preserved: rc 3"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "meta invalid preserved: seed status intact"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "meta invalid preserved: seed version intact"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "meta invalid preserved: deps NEVER installed"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta invalid preserved: manager NEVER called"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "meta invalid preserved: NO removal attempted"
+}
+
+test_prebuilt_rpm_epoch_candidate_accepted() {
+    # Discriminating epoch case: the basename carries no epoch, the
+    # metadata EVRA does (1:...) and the preseeded state matches it, so
+    # manager-ok + unchanged desired => rc 0. A filename-derived
+    # expected identity (Phase 1) would mismatch the epoch EVRA.
+    setup_case_sandbox "pkg-meta-rpm-epoch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" $'libfprint-crfpmoc\t1\t1.94.10\t2.fc42\tx86_64'
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_META_EPOCH=1
+export STUB_DNF_EFFECT=none
+export STUB_DNF_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta rpm epoch: rc 0 (epoch EVRA accepted via metadata)"
+    assert_contains "rpm -qp" "$(calls_log "$s")" "meta rpm epoch: rpm -qp metadata query ran"
+    assert_contains "1:1.94.10-2.fc42.x86_64" "$(run_log "$s")" "meta rpm epoch: epoch EVRA logged"
+}
+
+test_prebuilt_deb_epoch_candidate_accepted() {
+    # Deb Version with an epoch (1:1.94.10-2) whose filename omits the
+    # epoch: accepted via metadata, verified against the full version.
+    setup_case_sandbox "pkg-meta-deb-epoch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_VERSION="1:1.94.10-2"
+export STUB_PKG_VERSION="1:1.94.10-2"
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta deb epoch: rc 0 (epoch Version accepted via metadata)"
+    assert_contains "dpkg-deb" "$(calls_log "$s")" "meta deb epoch: dpkg-deb metadata query ran"
+}
+
+test_prebuilt_remote_invalid_first_then_valid() {
+    # Remote preference order is -2 then -1; the -2 download has evil
+    # metadata (STUB_META_BAD_BASENAME_SUBSTR) and must be removed, the
+    # -1 download validated and installed.
+    setup_case_sandbox "pkg-meta-remote-skip"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_META_BAD_BASENAME_SUBSTR="_1.94.10-2_"
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-1
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta remote skip: rc 0 (second candidate installed)"
+    assert_contains "libfprint-crfpmoc_1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta remote skip: -2 candidate downloaded first"
+    assert_contains "libfprint-crfpmoc_1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta remote skip: -1 candidate downloaded second"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "meta remote skip: manager install ran"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "meta remote skip: manager argv present"
+    assert_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta remote skip: manager installed the -1 file"
+    assert_contains "rejected on metadata validation" "$(run_log "$s")" "meta remote skip: -2 rejection logged"
+}
+
+test_prebuilt_local_multiple_matches_skips_invalid() {
+    # Sorted enumeration: the invalid 0.0-1 candidate (sorts first) and
+    # the invalid 1.94.10-2 candidate are skipped; the valid -1 wins
+    # and the manager installs the -1 file.
+    setup_case_sandbox "pkg-meta-local-multi"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    printf 'fake deb zero\n' > "$s/fingerprint/packages/libfprint-crfpmoc_0.0-1_amd64.deb"
+    printf 'fake deb one\n' > "$s/fingerprint/packages/libfprint-crfpmoc_1.94.10-1_amd64.deb"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_META_BAD_BASENAME_SUBSTR="_0.0-1_"
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-1
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta local multi: rc 0 (valid -1 selected)"
+    assert_contains "Rejected invalid local prebuilt candidate" "$(run_log "$s")" "meta local multi: invalid match rejected and skipped"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "meta local multi: manager install ran"
+    assert_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta local multi: manager installed the -1 file"
+    assert_not_contains "1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta local multi: -2 file never reached the manager"
+}
+
+test_prebuilt_dryrun_no_success_claim() {
+    # NEW-6: a dry-run prebuilt preview returns 0 but must never read
+    # as an install that happened (no Plan C success banner, no
+    # "installed successfully" anywhere, no manager call).
+    setup_case_sandbox "pkg-dryrun-honesty"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export DRY_RUN=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { return 0; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dry prebuilt: body rc 0 (preview semantics)"
+    assert_contains "Would install prebuilt package" "$(run_log "$s")" "dry prebuilt: would-install wording logged"
+    assert_contains "would verify" "$(run_log "$s")" "dry prebuilt: would-verify wording logged"
+    assert_not_contains "installed successfully" "$(run_log "$s")" "dry prebuilt: no installed-successfully claim in log"
+    assert_not_contains "installed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "dry prebuilt: no installed-successfully claim in stdout"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "dry prebuilt: no Plan C success banner in log"
+    assert_not_contains "Prebuilt package installed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "dry prebuilt: no Plan C success banner in stdout"
+    assert_not_contains "Fingerprint setup completed successfully" "$(run_log "$s")" "dry prebuilt: no terminal success banner in log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "dry prebuilt: no terminal success banner in stdout"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "dry prebuilt: manager NEVER called"
+}
+
+test_source_dryrun_mixed_preview_invalid_and_valid() {
+    # R2-03b: one invalid (newline) + one valid conflict, no flag:
+    # the preview must show BOTH would-refuse-invalid AND would-refuse.
+    setup_case_sandbox "src-dryrun-mixed"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    printf 'NORMAL-SO\n' > "$s/usrlocal/lib/libfprint-2.so"
+    local newline_name=$'libfprint-2.so.2\ninjected'
+    printf 'NEWLINE-SO\n' > "$s/usrlocal/lib/$newline_name"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export DRY_RUN=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "dry mixed: rc 0 (preview)"
+    assert_contains "would-refuse-invalid:" "$(run_log "$s")" "dry mixed: invalid set previewed as would-refuse-invalid"
+    assert_contains "would-refuse:" "$(run_log "$s")" "dry mixed: valid set previewed as would-refuse"
+    assert_contains "usrlocal/lib/libfprint-2.so" "$(run_log "$s")" "dry mixed: valid conflict listed"
+    assert_eq "NORMAL-SO" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "dry mixed: valid conflict intact"
+    assert_absent "$s/manifest/install-manifest.json" "dry mixed: zero manifest writes"
+}
+
+test_configure_service_and_pam_failure_blocks_success_banner() {
+    # R2-01: configure_pam_fingerprint failure (tested context) must
+    # make the body return 1 with no success banner.
+    setup_case_sandbox "pkg-pam-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_pam_fingerprint() { return 1; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "pam fail: body rc 1"
+    assert_contains "PAM fingerprint configuration failed" "$(run_log "$s")" "pam fail: PAM failure logged"
+    assert_contains "systemctl daemon-reload" "$(calls_log "$s")" "pam fail: daemon-reload attempted first"
+    assert_not_contains "fprintd-list" "$(calls_log "$s")" "pam fail: fprintd-list never reached after PAM failure"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "pam fail: no success banner (stdout)"
+
+    # daemon-reload failure variant: PAM must never be reached.
+    setup_case_sandbox "pkg-daemonreload-fail"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+export STUB_DAEMON_RELOAD_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_pam_fingerprint() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "daemon-reload fail: body rc 1"
+    assert_contains "daemon-reload failed" "$(run_log "$s")" "daemon-reload fail: failure logged"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "daemon-reload fail: PAM NEVER reached"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "daemon-reload fail: no success banner (stdout)"
+}
+
+test_download_trap_int_exit130() {
+    # FRESH-04 static: INT/TERM traps exit 130/143; guard pass-code 10.
+    assert_contains "exit 130" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "trap static: INT trap exits 130"
+    assert_contains "exit 143" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "trap static: TERM trap exits 143"
+    assert_contains "sys.exit(10)" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "guard static: python usable pass-code is 10"
+    assert_contains '[ "$guard_rc" -eq 10 ]' "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "guard static: bash wrapper accepts only rc 10 as usable"
+
+    # Behavioral: the curl stub SIGINTs the snippet shell mid-download;
+    # the download trap must clean the temp dir and exit 130 without
+    # ever reaching the package manager. Timeout guards any hang.
+    setup_case_sandbox "pkg-trap-int"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO="example/repo"
+RELEASE_TAG="latest"
+PKG_BASE=1.94.10
+export STUB_CURL_SIGNAL=INT
+try_install_prebuilt_package
+EOF
+    local trap_rc=0
+    timeout 20 env -u DRY_RUN -u CLEAN_LOCAL_LIBFPRINT bash "$s/run.sh" "$REPO_ROOT" "$s" \
+        > "$s/run.stdout" 2>&1 || trap_rc=$?
+    assert_eq "130" "$trap_rc" "trap INT: snippet exit 130"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "trap INT: manager NEVER called"
+    local curl_target=""
+    curl_target="$(cat "$s/curl-target.txt" 2> /dev/null || echo MISSING)"
+    if [ "$curl_target" != "MISSING" ] && [ -n "$curl_target" ]; then
+        assert_absent "$(dirname -- "$curl_target")" "trap INT: download temp dir cleaned up"
+    else
+        fail "trap INT: curl stub recorded its target (got: $curl_target)"
+    fi
+}
+
+test_cli_fp_force_source_env_ignored() {
+    # FRESH-06: FP_FORCE_SOURCE preset in the environment must be reset
+    # by setup.sh's parse init; only an explicit --source forces source.
+    assert_contains "FP_FORCE_SOURCE=0" "$(cat "$REPO_ROOT/setup.sh")" "FP_FORCE_SOURCE: setup.sh resets it at parse init"
+
+    local cli_rc=0
+    FP_FORCE_SOURCE=1 LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+        --fingerprint --dry-run > "$SANDBOX_ROOT/cli-env-force.out" 2>&1 || cli_rc=$?
+    assert_eq "0" "$cli_rc" "FP_FORCE_SOURCE env=1: rc 0 (auto dry-run)"
+    assert_contains "Checking for prebuilt package" "$(cat "$SANDBOX_ROOT/cli-env-force.out")" "FP_FORCE_SOURCE env=1: prebuilt (auto) attempt shown, env ignored"
+    assert_not_contains "Compiling crfpmoc libfprint from Source" "$(cat "$SANDBOX_ROOT/cli-env-force.out")" "FP_FORCE_SOURCE env=1: env did NOT force a source build"
+
+    cli_rc=0
+    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/setup.sh" \
+        --source --dry-run > "$SANDBOX_ROOT/cli-explicit-source.out" 2>&1 || cli_rc=$?
+    assert_eq "0" "$cli_rc" "FP_FORCE_SOURCE explicit --source: rc 0"
+    assert_contains "Compiling crfpmoc libfprint from Source" "$(cat "$SANDBOX_ROOT/cli-explicit-source.out")" "FP_FORCE_SOURCE explicit --source: source marker shown (control)"
+}
+
+# ---------------------------------------------------------------------------
 # CLI surface
 # ---------------------------------------------------------------------------
 
@@ -2658,6 +3228,13 @@ test_cli_surface() {
     assert_eq "0" "$cli_rc" "CLI: installer --prebuilt --clean-local-libfprint --dry-run rc 0 (warn-and-ignore)"
     assert_contains "--clean-local-libfprint only applies to a source install" \
         "$(cat "$SANDBOX_ROOT/cli-prebuilt-clean.out")" "CLI: installer warn text for --prebuilt"
+    # R3-01: a real-subprocess source dry-run must not print the terminal
+    # success banner, while still logging its meson/ninja preview lines.
+    assert_not_contains "Fingerprint setup completed successfully" \
+        "$(cat "$SANDBOX_ROOT/cli-fp.out")" "CLI: source dry-run has no terminal success banner"
+    local cli_preview_lines=0
+    cli_preview_lines="$(grep -cE 'meson setup build|ninja -C build' "$SANDBOX_ROOT/cli-fp.out" || true)"
+    assert_eq "2" "$cli_preview_lines" "CLI: source dry-run still logs meson + ninja preview lines"
 }
 
 # ---------------------------------------------------------------------------
@@ -2729,6 +3306,18 @@ test_prebuilt_snapshot_unknown_rc3
 test_prebuilt_rpm_tsv_seed_happy
 test_auto_rc3_changed_state_not_preserved
 test_auto_post_manager_query_error_rc3
+test_prebuilt_metadata_name_mismatch_per_family
+test_prebuilt_metadata_version_and_arch_mismatch
+test_prebuilt_metadata_invalid_preserves_healthy_rc3
+test_prebuilt_rpm_epoch_candidate_accepted
+test_prebuilt_deb_epoch_candidate_accepted
+test_prebuilt_remote_invalid_first_then_valid
+test_prebuilt_local_multiple_matches_skips_invalid
+test_prebuilt_dryrun_no_success_claim
+test_source_dryrun_mixed_preview_invalid_and_valid
+test_configure_service_and_pam_failure_blocks_success_banner
+test_download_trap_int_exit130
+test_cli_fp_force_source_env_ignored
 test_cli_surface
 
 printf 'fingerprint-install-test: %s passed, %s failed\n' "$PASS" "$FAIL"
