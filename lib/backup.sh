@@ -789,6 +789,10 @@ for key in ("records", "services", "groups"):
 if "version" in data:
     check(data, "version", "str", "manifest")
 
+# Downgrade note (A7): schema-wise, older readers preserve the unknown
+# "backup" field (unknown keys are ignored), but an old rollback ignores
+# the binding and picks the oldest glob match instead. Do not downgrade
+# between install and uninstall of a bound lifecycle.
 for i, rec in enumerate(data["records"]):
     where = "records[%d]" % i
     check(rec, "target",       "abspath", where, required=True)
@@ -1106,20 +1110,47 @@ sys.exit(1)
     return "$rc"
 }
 
+_path_inside_backup_base() {
+    # $1 = candidate path. rc 0 iff realpath(dirname($1) or "/") is
+    # inside-or-equal realpath($BACKUP_BASE_DIR) (commonpath). realpath()
+    # resolves ".." and symlinks in existing components and the missing
+    # tail lexically, so a traversal spelling such as
+    # "$BACKUP_BASE_DIR/<ts>/../../../etc/passwd" is judged by where it
+    # would actually land. A python3 error exits 1; a missing python3
+    # makes the shell return 127. Either way the result is nonzero:
+    # fail closed, and callers log the refusal.
+    python3 -c '
+# R70_PHASE4_CONTAINMENT
+import os, sys
+path, base = sys.argv[1:3]
+try:
+    base_real = os.path.realpath(base)
+    parent_real = os.path.realpath(os.path.dirname(path) or "/")
+    inside = os.path.commonpath([base_real, parent_real]) == base_real
+except (OSError, ValueError):
+    inside = False
+sys.exit(0 if inside else 1)
+' "$1" "$BACKUP_BASE_DIR" 2> /dev/null
+}
+
 _remove_created_backup_orphan() {
     # $1 = backup path created by THIS call, $2 = target (for the log).
-    # Only ever removes paths under our own backup base; a no-op otherwise.
+    # Only ever removes paths contained in our own backup base (realpath
+    # containment, not a lexical prefix); a no-op otherwise.
     local created_backup="$1" target="$2"
+    # Defense in depth: never invoke python containment or sudo rm in a
+    # dry run (unreachable today: dry-run callers pass an empty path).
+    [ "${DRY_RUN:-0}" = "1" ] && return 0
     [ -n "$created_backup" ] || return 0
-    case "$created_backup" in
-        "$BACKUP_BASE_DIR"/*)
-            if sudo rm -rf -- "$created_backup"; then
-                log_warn "Removed orphaned backup $created_backup for $target"
-            else
-                log_warn "Could not remove orphaned backup $created_backup for $target"
-            fi
-            ;;
-    esac
+    if _path_inside_backup_base "$created_backup"; then
+        if sudo rm -rf -- "$created_backup"; then
+            log_warn "Removed orphaned backup $created_backup for $target"
+        else
+            log_warn "Could not remove orphaned backup $created_backup for $target"
+        fi
+    else
+        log_warn "Not removing backup $created_backup for $target: path is outside the backup base"
+    fi
     return 0
 }
 
@@ -1168,7 +1199,6 @@ _backup_file_manifest_aware_body() {
             ;;
     esac
     local existed=0
-    [ -e "$target" ] || [ -L "$target" ] && existed=1
     BACKUP_FILE_LAST_PATH=""
     if ! backup_file "$target"; then
         log_error "Backup of $target failed; NOT recording a manifest entry (rollback coverage must never be claimed without a real backup)"
@@ -1177,6 +1207,13 @@ _backup_file_manifest_aware_body() {
     # Bind the exact file backup_file() just created (#58). Empty when the
     # target did not exist (nothing to restore; rollback only deletes).
     local created_backup="$BACKUP_FILE_LAST_PATH"
+    # Derive was_existing from the OUTCOME, not a pre-backup snapshot (A3):
+    # a target created concurrently during backup_file() was captured by
+    # that backup, so created non-empty means it existed; a target that
+    # lexists afterwards with no captured backup was NOT captured, so
+    # recording was_existing=false would delete a user's file on rollback.
+    # DRY_RUN derives existed from lexists for log fidelity only (its
+    # manifest_add_entry is a no-op logger) and never raises bind_error.
     # Fail closed before recording (#58 review): a non-absolute target must
     # never be treated as success just because manifest_add_entry skips
     # such records with rc 0, and an existing target whose backup produced
@@ -1186,11 +1223,22 @@ _backup_file_manifest_aware_body() {
     # be represented in a bash variable; the manifest writer's python
     # abspath/NUL check remains the authoritative guard for stored paths.)
     local bind_error=""
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            existed=1
+        fi
+    elif [ -n "$created_backup" ]; then
+        existed=1
+        if [[ "$created_backup" != /* ]]; then
+            bind_error="backup_file succeeded for an existing target but produced no absolute backup path"
+        fi
+    elif [ -e "$target" ] || [ -L "$target" ]; then
+        bind_error="backup_file succeeded for an existing target but produced no absolute backup path"
+    else
+        existed=0
+    fi
     if [ -z "$target" ] || [[ "$target" != /* ]]; then
         bind_error="target is not an absolute path"
-    elif [ "$existed" = "1" ] \
-        && { [ -z "$created_backup" ] || [[ "$created_backup" != /* ]]; }; then
-        bind_error="backup_file succeeded for an existing target but produced no absolute backup path"
     fi
     if [ "${DRY_RUN:-0}" != "1" ] && [ -n "$bind_error" ]; then
         _remove_created_backup_orphan "$created_backup" "$target"
@@ -1404,14 +1452,22 @@ backup_meson_install_plan() {
     # failure returns 1 BEFORE the caller runs a privileged install. The
     # only destinations not backed up are the intentional installed-tests
     # skips, which are counted and logged. Every return code is checked
-    # explicitly: callers may invoke this in an `if !` context, where bash
-    # suppresses errexit inside the function.
+    # explicitly (temporary-file cleanup and best-effort logging excepted):
+    # callers may invoke this in an `if !` context, where bash suppresses
+    # errexit inside the function.
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
     # Re-stage guard: a prior unfinished stage is abandoned (its staged
     # backups deleted) before a new plan stages anything.
     if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ]; then
         backup_meson_install_plan_abort
+    fi
+    # A symlinked plan path is never followed: the introspect write below
+    # (and the parser's read) must not be redirected through a preplanted
+    # link to a victim file.
+    if [ -L "$plan" ]; then
+        log_error "Meson install plan at $plan is a symlink; refusing to install $component without a validated install plan"
+        return 1
     fi
     if [ ! -f "$plan" ]; then
         if ! command -v meson > /dev/null 2>&1; then
@@ -1438,8 +1494,23 @@ backup_meson_install_plan() {
             log_error "meson introspect failed for $builddir (rc=$intro_rc): $intro_err_head; refusing to install $component without a validated install plan"
             return 1
         fi
-        if ! mkdir -p "$(dirname "$plan")" || ! cat "$introspect_tmp" > "$plan"; then
+        if ! mkdir -p "$(dirname "$plan")"; then
             rm -f -- "$introspect_tmp" "$introspect_err"
+            log_error "Could not store the meson install plan at $plan; refusing to install $component"
+            return 1
+        fi
+        # Same-directory temp + rename: the plan path is published
+        # atomically and never written through (cat > would follow a
+        # swapped-in symlink; the -L check above covers the path as
+        # found, and the rename replaces the entry itself).
+        local plan_tmp=""
+        plan_tmp="$(mktemp "$(dirname "$plan")/.meson-plan.XXXXXX")" || {
+            rm -f -- "$introspect_tmp" "$introspect_err"
+            log_error "Could not store the meson install plan at $plan; refusing to install $component"
+            return 1
+        }
+        if ! cat "$introspect_tmp" > "$plan_tmp" || ! mv -- "$plan_tmp" "$plan"; then
+            rm -f -- "$introspect_tmp" "$introspect_err" "$plan_tmp"
             log_error "Could not store the meson install plan at $plan; refusing to install $component"
             return 1
         fi
@@ -1638,8 +1709,18 @@ with open(summary_path, "w") as f:
                 return 1
             fi
             created_backup="$BACKUP_FILE_LAST_PATH"
-            if [ -n "$created_backup" ]; then
+            if [ -n "$created_backup" ] && [[ "$created_backup" == /* ]]; then
                 existed=1
+            elif [ -n "$created_backup" ]; then
+                # Non-absolute captured path: staging it would poison the
+                # manifest validator (aligns with the aware bind guard).
+                # The orphan helper's containment check refuses relative
+                # paths, so nothing is deleted here; abort anyway.
+                _remove_created_backup_orphan "$created_backup" "$dest"
+                log_error "Meson destination $dest backup path $created_backup is not absolute; aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
             elif [ -e "$dest" ] || [ -L "$dest" ]; then
                 # Existing destination but backup_file captured nothing:
                 # staging it as was_existing=false would delete a user's
@@ -2306,8 +2387,22 @@ backup_file() {
 
     if [ -e "$target" ] || [ -L "$target" ]; then
         local timestamp
-        timestamp="$(date '+%Y%m%d_%H%M%S%N')"
+        timestamp="$(date '+%Y%m%d_%H%M%S%N')" || {
+            log_error "Could not generate a timestamp to back up $target; refusing to continue"
+            return 1
+        }
+        if [ -z "$timestamp" ]; then
+            log_error "Generated an empty timestamp to back up $target; refusing to continue"
+            return 1
+        fi
         local backup_path="$BACKUP_BASE_DIR/$timestamp$target"
+        # Containment BEFORE any mkdir/cp (N1): a target spelling with
+        # ".." components (or a symlinked backup parent) must never let
+        # the backup land outside our own backup base.
+        if ! _path_inside_backup_base "$backup_path"; then
+            log_error "Backup path $backup_path for $target escapes the backup base $BACKUP_BASE_DIR; refusing to continue"
+            return 1
+        fi
         if ! sudo mkdir -p "$(dirname "$backup_path")"; then
             log_error "Could not create backup directory for $target; refusing to continue"
             return 1
@@ -2315,11 +2410,51 @@ backup_file() {
         if ! sudo cp -a "$target" "$backup_path"; then
             log_error "Could not back up $target -> $backup_path; refusing to continue"
             # Remove a possible partial copy so a failed backup is never
-            # mistaken for a complete one by rollback. Keep the guard: only
-            # ever delete paths under our own backup base.
-            case "$backup_path" in
-                "$BACKUP_BASE_DIR"/*) sudo rm -rf -- "$backup_path" ;;
-            esac
+            # mistaken for a complete one by rollback. Keep the guard:
+            # only ever delete paths contained in our own backup base
+            # (realpath containment, not a lexical prefix).
+            if _path_inside_backup_base "$backup_path"; then
+                sudo rm -rf -- "$backup_path"
+            fi
+            return 1
+        fi
+        # Durability (N6): fsync the copied file (symlink backups skip the
+        # file fsync) and every directory from its parent up to and
+        # including the backup base, BEFORE the path is published in
+        # BACKUP_FILE_LAST_PATH. On failure the partial backup is removed
+        # under the same containment guard and LAST_PATH stays empty.
+        if ! sudo python3 -c '
+# R70_PHASE4_FSYNC
+import os, sys
+p, base = sys.argv[1:3]
+try:
+    if not os.path.islink(p):
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    base_real = os.path.realpath(base)
+    d = os.path.realpath(os.path.dirname(p) or "/")
+    while True:
+        fd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if d == base_real or d == "/":
+            break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+except (OSError, ValueError):
+    sys.exit(1)
+' "$backup_path" "$BACKUP_BASE_DIR"; then
+            log_error "Could not fsync backup $backup_path for $target; refusing to continue"
+            if _path_inside_backup_base "$backup_path"; then
+                sudo rm -rf -- "$backup_path"
+            fi
             return 1
         fi
         BACKUP_FILE_LAST_PATH="$backup_path"
@@ -2481,7 +2616,7 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, sys, shutil, glob, fnmatch, subprocess
+        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -2554,7 +2689,9 @@ for svc in services:
         remaining_services.append(svc)
         continue
     name = svc.get("name")
-    if not name:
+    if not isinstance(name, str) or name == "":
+        problem("SERVICE_NAME_INVALID",
+                "name=%r component=%s; record kept" % (name, svc.get("component")))
         remaining_services.append(svc)
         continue
 
@@ -2652,12 +2789,20 @@ def restore_original(target, backup):
     path aside (and move it back on failure), because os.replace() cannot
     replace a non-empty dir nor cross the file <-> directory type boundary.
     """
-    stage = target + ".cros-rollback-tmp-%d" % os.getpid()
+    # Random suffixes (A9): predictable pid-based stage/old names can be
+    # preplanted (e.g. as symlinks to a victim) by anyone who can write
+    # the target directory; secrets tokens make collision/preplanting
+    # practically impossible, and the lexists checks below fail closed
+    # on the residual collision instead of following/writing through it.
+    stage = target + ".cros-rollback-tmp-" + secrets.token_hex(8)
     old = None
     try:
         parent = os.path.dirname(target)
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
+
+        if os.path.lexists(stage):
+            raise OSError("rollback stage already exists")
 
         # islink FIRST: os.path.isdir() is also true for a symlink to a dir.
         if os.path.islink(backup):
@@ -2684,7 +2829,9 @@ def restore_original(target, backup):
         stage_is_dir = os.path.isdir(stage) and not os.path.islink(stage)
         target_is_dir = os.path.isdir(target) and not os.path.islink(target)
         if (stage_is_dir or target_is_dir) and os.path.lexists(target):
-            old = target + ".cros-rollback-old-%d" % os.getpid()
+            old = target + ".cros-rollback-old-" + secrets.token_hex(8)
+            if os.path.lexists(old):
+                raise OSError("rollback old already exists")
             os.rename(target, old)
         try:
             os.replace(stage, target)

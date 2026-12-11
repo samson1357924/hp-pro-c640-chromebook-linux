@@ -23106,6 +23106,547 @@ test_pam_179_target_blank_line_during_handler_tool_is_conflict() {
         "PAM-179: no false success claim after the added blank line"
 }
 
+# ---------------------------------------------------------------------------
+# Phase 4 hardening: backup containment (N1), date guard (N2), fsync (N6),
+# outcome-derived existed (A3), random rollback stage names (A9), meson
+# plan symlink refusal (N4) and empty service names (A8).
+# ---------------------------------------------------------------------------
+test_p4_traversal_target_containment() {
+    local sandbox="/tmp/rollback-test-p4trav-$$"
+    local outside="/tmp/rollback-test-p4trav-outside-$$"
+    local escape_parent="" target="" records=0
+    rm -rf "$sandbox" "$outside"
+    mkdir -p "$sandbox/root/etc" "$sandbox/backups" "$sandbox/manifest" "$outside"
+    echo "VICTIM" > "$outside/victim.conf"
+    # Kernel resolution: the ".." run climbs past "/" (extra ups stay at
+    # "/") and descends tmp/... to the outside victim, so the target
+    # itself lexists. The backup_path parent, however, escapes the
+    # backup base: containment must refuse BEFORE any mkdir/cp.
+    target="$sandbox/root/etc/../../../../../../tmp/rollback-test-p4trav-outside-$$/victim.conf"
+    assert_eq "VICTIM" "$(cat "$target" 2> /dev/null || echo MISSING)" \
+        "P4 traversal setup: target spelling kernel-resolves to the outside victim"
+    # True would-be escape parent: realpath(dirname(backup_path)) for
+    # backup_path = $BACKUP_BASE_DIR/<ts>$target. Component walk:
+    # tmp,S,backups,<ts>,tmp,S,root,etc (8) minus 6 ups = /tmp/S, then
+    # tmp/O -> $sandbox/tmp/<outside>. Old code's mkdir -p of the
+    # dirname spelling would have created exactly this path (kernel
+    # resolution collapsed the ".." run) plus the $sandbox/tmp prefix.
+    escape_parent="$(python3 -c 'import os,sys; print(os.path.realpath(os.path.dirname(sys.argv[1])))' "$sandbox/backups/20260101_000000000000000$target")"
+    assert_eq "$sandbox/tmp/rollback-test-p4trav-outside-$$" "$escape_parent" \
+        "P4 traversal setup: computed escape parent pins to \$sandbox/tmp/<outside>"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$3" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' "$target"
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 traversal: aware rc 1 (backup_path escapes the backup base)"
+    assert_eq "VICTIM" "$(cat "$outside/victim.conf" 2> /dev/null || echo MISSING)" \
+        "P4 traversal: outside victim untouched"
+    if [ ! -e "$escape_parent" ]; then
+        ok
+    else
+        fail "P4 traversal: no directory created at the would-be escape parent"
+    fi
+    if [ ! -e "$sandbox/tmp" ]; then
+        ok
+    else
+        fail "P4 traversal: mkdir -p intermediates outside the base must not appear"
+    fi
+    assert_eq "1" "$(find "$outside" -mindepth 1 | wc -l)" \
+        "P4 traversal: sentinel outside dir listing unchanged (victim only)"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        records="$(manifest_count "$sandbox/manifest/install-manifest.json" records)"
+    fi
+    assert_eq "0" "$records" "P4 traversal: no manifest record"
+    assert_contains "escapes the backup base" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 traversal: containment refusal logged"
+
+    # Control: a normal target in the same sandbox still backs up.
+    echo "ORIGINAL" > "$sandbox/root/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/root/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 traversal control: normal target aware rc 0"
+    assert_eq "1" "$(find "$sandbox/backups" -name demo.conf -type f 2> /dev/null | wc -l)" \
+        "P4 traversal control: backup file created under the base"
+
+    # Orphan helper: a path that lexically starts under the backup base
+    # ($BACKUP_BASE_DIR/../victimdir) but realpaths OUTSIDE it must be
+    # refused (log_warn, rc 0, victim dir + sentinel intact). The helper
+    # only ever calls sudo rm when containment passes.
+    mkdir -p "$sandbox/victimdir"
+    echo "SENTINEL" > "$sandbox/victimdir/sentinel.txt"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _remove_created_backup_orphan "$BACKUP_BASE_DIR/../victimdir" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/orphan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/orphan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 orphan: helper rc 0 on refused outside path"
+    assert_eq "SENTINEL" "$(cat "$sandbox/victimdir/sentinel.txt" 2> /dev/null || echo MISSING)" \
+        "P4 orphan: victim dir sentinel intact"
+    assert_contains "Not removing backup" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 orphan: refusal logged"
+    rm -rf "$sandbox" "$outside"
+}
+
+test_p4_date_failure_refuses_backup() {
+    local sandbox="/tmp/rollback-test-p4date-$$"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        date() { return 1; }
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        printf "%s\n" "${BACKUP_FILE_LAST_PATH:-}" > "$2/last.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 date: aware rc 1 when date fails"
+    assert_eq "" "$(cat "$sandbox/last.txt" 2> /dev/null || echo MISSING)" \
+        "P4 date: BACKUP_FILE_LAST_PATH stays empty"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" \
+        "P4 date: no backup file created"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+            "P4 date: no manifest record"
+    else
+        ok
+    fi
+    assert_contains "Could not generate a timestamp" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 date: timestamp failure is the refusal reason"
+
+    # Empty-timestamp variant: date succeeds but prints nothing.
+    rm -rf "$sandbox/backups" "$sandbox/manifest"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        date() { printf ""; return 0; }
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        printf "%s\n" "${BACKUP_FILE_LAST_PATH:-}" > "$2/last.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 date-empty: aware rc 1 when date prints an empty timestamp"
+    assert_eq "" "$(cat "$sandbox/last.txt" 2> /dev/null || echo MISSING)" \
+        "P4 date-empty: BACKUP_FILE_LAST_PATH stays empty"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" \
+        "P4 date-empty: no backup file created"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+            "P4 date-empty: no manifest record"
+    else
+        ok
+    fi
+    assert_contains "empty timestamp" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 date-empty: empty-timestamp refusal logged"
+    rm -rf "$sandbox"
+}
+
+test_p4_fsync_failure_removes_partial() {
+    local sandbox="/tmp/rollback-test-p4fsync-$$"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    # Sudo stub: fail ONLY the fsync python (matched by its unique
+    # marker) when STUB_FAIL_FSYNC=1; delegate everything else to the
+    # real command, mirroring the suite's sudo-exec stub pattern.
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${STUB_FAIL_FSYNC:-0}" = "1" ]; then
+    case "$*" in
+        *R70_PHASE4_FSYNC*) exit 1 ;;
+    esac
+fi
+[ "${1:-}" = "-u" ] && shift 2
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    if grep -q 'R70_PHASE4_FSYNC' "$sandbox/stub/sudo"; then
+        ok
+    else
+        fail "P4 fsync setup: sudo stub matches the fsync marker"
+    fi
+
+    # Control (fsync delegated to real python3): backup succeeds.
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_FAIL_FSYNC=0
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 fsync control: aware rc 0 with real fsync"
+    assert_eq "1" "$(find "$sandbox/backups" -name demo.conf -type f 2> /dev/null | wc -l)" \
+        "P4 fsync control: backup file exists"
+
+    # Fault injected: fsync fails after cp; partial backup removed.
+    rm -rf "$sandbox/backups" "$sandbox/manifest"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_FAIL_FSYNC=1
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        printf "%s\n" "${BACKUP_FILE_LAST_PATH:-}" > "$2/last.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 fsync: aware rc 1 when fsync fails"
+    assert_eq "" "$(cat "$sandbox/last.txt" 2> /dev/null || echo MISSING)" \
+        "P4 fsync: BACKUP_FILE_LAST_PATH stays empty"
+    assert_eq "0" "$(find "$sandbox/backups" -name demo.conf 2> /dev/null | wc -l)" \
+        "P4 fsync: partial backup removed"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+            "P4 fsync: no manifest record"
+    else
+        ok
+    fi
+    assert_contains "Could not fsync backup" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 fsync: fsync failure is the refusal reason (cp really ran first)"
+    rm -rf "$sandbox"
+}
+
+test_p4_aware_existed_from_outcome() {
+    local sandbox="/tmp/rollback-test-p4a3i-$$"
+    local was_existing="" bound=""
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    # (i) Target absent at entry, created DURING backup_file together
+    # with a real captured backup: outcome derivation records
+    # was_existing=true (the captured bytes are the mid-call bytes).
+    run_sandboxed "$sandbox" '
+        SB="$2"
+        source "$1/lib/backup.sh"
+        backup_file() {
+            local t="$1" bp=""
+            printf "MIDCALL\n" > "$t"
+            bp="$SB/backups/20260101_000000000000000$t"
+            mkdir -p "$(dirname "$bp")"
+            printf "MIDCALL\n" > "$bp"
+            BACKUP_FILE_LAST_PATH="$bp"
+            return 0
+        }
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 A3(i): aware rc 0 for mid-call-created captured target"
+    was_existing="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["was_existing"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    assert_eq "True" "$was_existing" \
+        "P4 A3(i): was_existing=true derived from the captured backup outcome"
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    assert_contains "/backups/20260101_000000000000000$sandbox/etc/demo.conf" "$bound" \
+        "P4 A3(i): bound backup is the file created mid-call"
+    rm -rf "$sandbox"
+
+    # (ii) Target created during backup_file but NOTHING captured and
+    # LAST_PATH empty: recording it as new would delete a user's file
+    # on rollback, so aware must refuse with no record.
+    sandbox="/tmp/rollback-test-p4a3ii-$$"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file() {
+            printf "MIDCALL\n" > "$1"
+            BACKUP_FILE_LAST_PATH=""
+            return 0
+        }
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 A3(ii): aware rc 1 for existing target with no captured backup"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+            "P4 A3(ii): no manifest record"
+    else
+        ok
+    fi
+    assert_eq "MIDCALL" "$(cat "$sandbox/etc/demo.conf" 2> /dev/null || echo MISSING)" \
+        "P4 A3(ii): mid-call target left untouched"
+    rm -rf "$sandbox"
+}
+
+test_p4_rollback_random_stage_names() {
+    local sandbox="/tmp/rollback-test-p4stage-$$"
+    local victim="" cycle=0
+    local plant_out="" plant_rc=0 plant_mode="" plant_count=0 pid_base=0
+    local sentinel_file="" first_link=""
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    victim="$sandbox/victim.txt"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    echo "VICTIM" > "$victim"
+    # Two consecutive successful restore cycles leave no stage/old
+    # leftovers in the target directory.
+    for cycle in 1 2; do
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        '
+        echo "CUSTOM-$cycle" > "$sandbox/etc/demo.conf"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0; rollback_component "demo" || rc=$?
+            printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+            exit 0
+        '
+        assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+            "P4 A9 cycle $cycle: rollback rc 0"
+        assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf" 2> /dev/null || echo MISSING)" \
+            "P4 A9 cycle $cycle: original restored"
+    done
+    assert_eq "0" "$(find "$sandbox/etc" -name '*cros-rollback-tmp-*' -o -name '*cros-rollback-old-*' 2> /dev/null | wc -l)" \
+        "P4 A9: no tmp/old leftovers after two restores"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM-3" > "$sandbox/etc/demo.conf"
+
+    # Preplant the OLD pid scheme across the NEXT 2048 pids, read from
+    # /proc/sys/kernel/ns_last_pid (the last pid allocated in this
+    # namespace). The rollback python's pid lands inside
+    # (base, base+2048] unless more than 2048 forks intervene between
+    # planting and that process starting, so this window discriminates
+    # the old getpid() naming near-deterministically: old code would
+    # stage onto a planted symlink (copy2 follows it and clobbers the
+    # victim) or rename onto a planted old-dir. Random-suffix names
+    # miss every plant, and every plant must survive untouched.
+    plant_out="$(
+        python3 - "$sandbox/etc/demo.conf" "$victim" << 'PY'
+import os, sys
+target, victim = sys.argv[1:3]
+try:
+    base = int(open("/proc/sys/kernel/ns_last_pid").read())
+    mode = "ns"
+    count = 2048
+    pids = range(base + 1, base + count + 1)
+except Exception:
+    # Fallback window around this process (the caller asserts
+    # mode == "ns", so an unreadable ns_last_pid fails loud instead of
+    # silently weakening the discrimination).
+    base = os.getpid()
+    mode = "fallback"
+    count = 8
+    pids = range(base - 2, base + 6)
+for pid in pids:
+    os.symlink(victim, "%s.cros-rollback-tmp-%d" % (target, pid))
+    d = "%s.cros-rollback-old-%d" % (target, pid)
+    os.mkdir(d)
+    with open(os.path.join(d, "sentinel.txt"), "w") as f:
+        f.write("SENTINEL\n")
+print("%s %d %d" % (mode, base, count))
+PY
+    )" || plant_rc=$?
+    assert_eq "0" "$plant_rc" \
+        "P4 A9 preplant: planting snippet succeeded (ns_last_pid read or fallback)"
+    read -r plant_mode pid_base plant_count <<< "$plant_out"
+    assert_eq "ns" "$plant_mode" \
+        "P4 A9 preplant: ns_last_pid readable (fail loud if not)"
+    assert_eq "2048" "$plant_count" "P4 A9 preplant: planted the next 2048 pids"
+    if [ -L "$sandbox/etc/demo.conf.cros-rollback-tmp-$((pid_base + 1))" ]; then
+        ok
+    else
+        fail "P4 A9 preplant: first window pid (base+1) symlink planted"
+    fi
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 A9 preplant: rollback rc 0 despite pid-scheme preplants"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf" 2> /dev/null || echo MISSING)" \
+        "P4 A9 preplant: original restored"
+    assert_eq "VICTIM" "$(cat "$victim" 2> /dev/null || echo MISSING)" \
+        "P4 A9 preplant: victim bytes intact"
+    assert_eq "2048" "$(find "$sandbox/etc" -maxdepth 1 -type l -name 'demo.conf.cros-rollback-tmp-*' 2> /dev/null | wc -l)" \
+        "P4 A9 preplant: all 2048 planted tmp symlinks remain"
+    assert_eq "2048" "$(find "$sandbox/etc" -maxdepth 1 -type d -name 'demo.conf.cros-rollback-old-*' 2> /dev/null | wc -l)" \
+        "P4 A9 preplant: all 2048 planted old dirs remain"
+    assert_eq "2048" "$(find "$sandbox/etc" -name sentinel.txt 2> /dev/null | wc -l)" \
+        "P4 A9 preplant: all 2048 sentinels remain"
+    sentinel_file="$(find "$sandbox/etc" -name sentinel.txt 2> /dev/null | head -n 1)"
+    assert_eq "SENTINEL" "$(cat "$sentinel_file" 2> /dev/null || echo MISSING)" \
+        "P4 A9 preplant: sentinel content intact"
+    first_link="$(find "$sandbox/etc" -maxdepth 1 -type l -name 'demo.conf.cros-rollback-tmp-*' 2> /dev/null | head -n 1)"
+    assert_eq "$victim" "$(readlink "$first_link" 2> /dev/null || echo MISSING)" \
+        "P4 A9 preplant: planted symlinks still point at the victim"
+    assert_eq "4096" "$(find "$sandbox/etc" -name '*cros-rollback-*' 2> /dev/null | wc -l)" \
+        "P4 A9 preplant: total stage-pattern entries == planted total (no non-planted leftovers)"
+    rm -rf "$sandbox"
+}
+
+test_p4_meson_plan_symlink_refused() {
+    local sandbox="/tmp/rollback-test-p4planlink-$$"
+    local victim="" plan="" expected_plan=""
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    victim="$sandbox/victim.txt"
+    # Victim content is a VALID plan JSON: pre-fix code would happily
+    # stage through the symlink (rc 0), so rc 1 + the symlink log line
+    # below discriminate the fix rather than a parse failure.
+    printf '{"src.c":"%s/root/usr/lib/foo.so"}' "$sandbox" > "$victim"
+    expected_plan="$(cat "$victim")"
+    echo "ORIGINAL" > "$sandbox/root/usr/lib/foo.so"
+    plan="$sandbox/build/meson-info/intro-installed.json"
+    ln -s "$victim" "$plan"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 N4(a): stage rc 1 for plan symlink to existing victim"
+    assert_eq "$expected_plan" "$(cat "$victim" 2> /dev/null || echo MISSING)" \
+        "P4 N4(a): victim file unchanged (valid plan JSON bytes)"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+            "P4 N4(a): no manifest records"
+    else
+        ok
+    fi
+    assert_contains "is a symlink" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 N4(a): symlink refusal logged"
+    rm -rf "$sandbox"
+
+    # Dangling symlink variant: same refusal, link itself left in place.
+    sandbox="/tmp/rollback-test-p4plandangle-$$"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    plan="$sandbox/build/meson-info/intro-installed.json"
+    ln -s "$sandbox/nonexistent-target" "$plan"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 N4(b): stage rc 1 for dangling plan symlink"
+    if [ -L "$plan" ] && [ "$(readlink "$plan")" = "$sandbox/nonexistent-target" ]; then
+        ok
+    else
+        fail "P4 N4(b): dangling plan symlink left in place (never written through)"
+    fi
+    if [ -e "$sandbox/nonexistent-target" ]; then
+        fail "P4 N4(b): dangling symlink target must not be created"
+    else
+        ok
+    fi
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+            "P4 N4(b): no manifest records"
+    else
+        ok
+    fi
+    assert_contains "is a symlink" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "P4 N4(b): symlink refusal logged"
+    rm -rf "$sandbox"
+
+    # (c) Introspect success: plan absent, meson stub prints a valid
+    # plan JSON to stdout. Stage must publish it atomically (regular
+    # file, exact stub bytes, no temp leftovers) and commit records.
+    sandbox="/tmp/rollback-test-p4intro-$$"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    echo "ORIGINAL" > "$sandbox/root/usr/lib/foo.so"
+    expected_plan="$(printf '{"src.c":"%s/root/usr/lib/foo.so"}' "$sandbox")"
+    run_sandboxed "$sandbox" '
+        SBV="$2"
+        source "$1/lib/backup.sh"
+        meson() { printf "%s\n" "{\"src.c\":\"$SBV/root/usr/lib/foo.so\"}"; }
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 N4(c): stage rc 0 for introspect-published plan"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 N4(c): commit rc 0"
+    plan="$sandbox/build/meson-info/intro-installed.json"
+    if [ -f "$plan" ] && [ ! -L "$plan" ]; then
+        ok
+    else
+        fail "P4 N4(c): plan published as a regular file"
+    fi
+    assert_eq "$expected_plan" "$(cat "$plan" 2> /dev/null || echo MISSING)" \
+        "P4 N4(c): published plan bytes == meson stub output"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "P4 N4(c): commit records present"
+    assert_eq "0" "$(find "$sandbox/build/meson-info" -name '.meson-plan.*' 2> /dev/null | wc -l)" \
+        "P4 N4(c): no .meson-plan.* temp leftovers"
+    assert_eq "0" "$(find "$sandbox/build/meson-info" -name '.intro-installed.*' 2> /dev/null | wc -l)" \
+        "P4 N4(c): no .intro-installed.* temp leftovers"
+    rm -rf "$sandbox"
+}
+
+test_p4_empty_service_name_invalid() {
+    local sandbox="/tmp/rollback-test-p4svcname-$$"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$sandbox/stub"
+    # Working systemctl stub for the good records; the empty-name
+    # service must be refused BEFORE any systemctl call for it.
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "${STUB_SYSTEMCTL_LOG:?}"\nexit 0\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/systemctl"
+    : > "$sandbox/systemctl.log"
+    echo "NEW" > "$sandbox/etc/new.conf"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"","component":"demo","was_enabled":true,"was_active":false}]' \
+        "[{\"target\":\"$sandbox/etc/new.conf\",\"component\":\"demo\",\"was_existing\":false}]"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P4 A8: rollback rc 1 for empty service name"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services)" \
+        "P4 A8: empty-name service record retained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "P4 A8: sibling file record consumed"
+    if [ ! -e "$sandbox/etc/new.conf" ]; then
+        ok
+    else
+        fail "P4 A8: sibling file removed on rollback"
+    fi
+    assert_contains "SERVICE_NAME_INVALID" "$(cat "$sandbox/rollback.log" 2> /dev/null || echo '')" \
+        "P4 A8: SERVICE_NAME_INVALID reported"
+    if [ ! -s "$sandbox/systemctl.log" ]; then
+        ok
+    else
+        fail "P4 A8: systemctl stub log must be empty (no call for the empty-name service)"
+    fi
+    rm -rf "$sandbox"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -23172,6 +23713,13 @@ test_pam_176_target_comment_during_handler_tool_is_conflict
 test_pam_177_nonroot_0700_savedir_classifies
 test_pam_178_nonroot_root_only_sudo_postcondition
 test_pam_179_target_blank_line_during_handler_tool_is_conflict
+test_p4_traversal_target_containment
+test_p4_date_failure_refuses_backup
+test_p4_fsync_failure_removes_partial
+test_p4_aware_existed_from_outcome
+test_p4_rollback_random_stage_names
+test_p4_meson_plan_symlink_refused
+test_p4_empty_service_name_invalid
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
