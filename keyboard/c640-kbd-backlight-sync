@@ -1433,6 +1433,41 @@ _idle_dim_corrective_in_dim() {
     return 0
 }
 
+# Blank-period enforcer (one sampler tick): while the screen is
+# explicitly blank the physical LED must be 0.  guard_blank only checks
+# at +0.25s/+1.0s after a blank event, so a writer outside this daemon
+# -- a concurrently running test suite, or any other sysfs/UPower
+# writer that bypasses the daemon -- can relight the LED during a long
+# blank and nothing would turn it off again until unblank.  This
+# periodic check is maintenance of the "blank = off" invariant, not
+# detection of any particular writer: on the next sampler tick (<=5s)
+# plus the guard's own 0.25s/1.0s revalidation delays, guard_blank is
+# re-armed and forces 0 again.  Only an explicit screensaver_tristate
+# "active" acts (unknown/inactive/disabled never do, and the idle-dim
+# enable flag does not gate this: blank=off is the primary blank
+# path's semantics).  The read is sysfs-first via
+# _dim_physical_brightness (a stale UPower cache of 0 must not mask a
+# lit LED; the generic get_brightness() chain is only the fallback
+# when sysfs yields no numeric value).  The write itself always goes
+# through guard_blank's gen/epoch revalidation and WRITE_LOCK, never
+# a direct set_brightness here.  This helper bumps no generation and
+# touches neither STATE_FILE nor the idle-dim file; a physically-off
+# LED (0) leaves the tick's existing freeze behaviour untouched.
+_blank_periodic_enforce() {
+    local ss phys
+    ss="$(screensaver_tristate)"
+    [ "$ss" = "active" ] || return 0
+    if ! phys="$(_dim_physical_brightness)"; then
+        return 0
+    fi
+    if [ "$(_normalize_uint "$phys")" = "0" ]; then
+        return 0
+    fi
+    log "blank enforcer: ss active but LED=$phys; arming guard"
+    guard_blank || true
+    return 0
+}
+
 # One sampler tick, kept separate from the infinite loop so it is unit
 # testable. Only observations made while the screen is ON count as user
 # intent; a blank-side transient 0 is ignored.
@@ -1450,6 +1485,15 @@ sample_brightness_once() {
         # sampler failure.  `|| true` is required under set -e.
         handle_resume || true
     fi
+    # Blank-period enforcer: AFTER the resume-flag probe above (a thaw
+    # restore must not be starved) but BEFORE _dim_evaluate and every
+    # dim/ss-active early return below, so it also runs when no dim
+    # file exists, while a dim file is retained by the unknown TTL, on
+    # the TTL-expiry tick itself, and while the screen is blank -- the
+    # exact states a later placement (after the dim machine's returns)
+    # would skip for many ticks.  It never gates the rest of the tick:
+    # sampling/freeze behaviour below is unchanged either way.
+    _blank_periodic_enforce
     # Idle-dim state machine: evaluate AFTER the resume-flag probe (a thaw
     # restore must not be starved by a frozen tick, and idletime resets on
     # resume) but BEFORE sampling, so a value gsd-power already dimmed to
@@ -3444,7 +3488,13 @@ guard_blank() {
                 exit 0
             fi
             local cur
-            cur="$(get_brightness)"
+            # Sysfs-first (via _dim_physical_brightness): sysfs is the
+            # physical LED, authoritative over any cache, so a stale
+            # UPower value of 0 must not mask a lit LED here (the old
+            # UPower-first get_brightness() read missed exactly that
+            # desync).  The generic chain remains only as the fallback
+            # when sysfs yields no numeric value.
+            cur="$(_dim_physical_brightness 2> /dev/null || echo "")"
             if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -ne 0 ]; then
                 log_warn "blank guard +${delay}s: brightness=$cur while ScreenSaver active; forcing 0"
                 if ! _acquire_write_lock; then

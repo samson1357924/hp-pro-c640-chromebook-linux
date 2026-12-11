@@ -4694,12 +4694,18 @@ fi
 
 # G3-21. Blank guard, gate inside WRITE_LOCK (1970): epoch rotates at the
 # LED read after the probe, before the guard takes the write lock.
+# The guard now reads the LED sysfs-first, so the sysfs fixture is made
+# non-numeric here: the read then falls back to the UPower
+# GetBrightness chain, which is where the epoch-on-get injection seam
+# lives.  The witness under test (the inside-WRITE_LOCK epoch gate) is
+# unchanged.
 g3_setup
 export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=true
 printf '5\n' > "$RESTORE_GEN_FILE"
 printf '1\n' > "$RESTORE_RETRY_EPOCH_FILE"
 printf '30\n' > "$RAW_FILE"
 printf '30\n' > "$PCT_FILE"
+printf 'garbage\n' > "$FAKE_SYSFS"
 : > "$SET_LOG"
 start_gated_guard guard_blank
 assert_eq "G3-21: both blank guards gated" "0.25,1.0," "$GUARD_STARTED"
@@ -7452,6 +7458,11 @@ assert_file "IDIM-9e: sampling records restored 50" "$LAST_USER_FILE" "50"
 # below stands in for handle_blank's save); the unblank path then owns
 # the restore.  Without a valid STATE_FILE the record is retained frozen
 # (the no-valid-state variant right after this case).
+# Blank-period enforcer note: the tick now also arms guard_blank
+# (ss active + sysfs=30), whose guard write forces the LED to 0.  That
+# is a blank-guard write, not a dim corrective write (no sentinel);
+# the asserts below wait for it and pin it separately from the dim
+# file deletion this case is about.
 reset_case
 arm_idle_dim
 printf '5\n' > "$RESTORE_GEN_FILE"
@@ -7471,11 +7482,16 @@ export STUB_IDLE_DIM=false
 export STUB_GNOME_ACTIVE=true
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-9f: blank-takeover exit tick writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+wait 2> /dev/null || true
+if [ "$(grep -c . "$SET_LOG" || true)" -gt "$_set_before" ]; then
+    ok "IDIM-9f: blank enforcer guard wrote on the takeover tick"
+else
+    bad "IDIM-9f: blank enforcer guard wrote nothing on the takeover tick"
+fi
 assert_absent "IDIM-9f: blank-takeover deletes the dim file" "$IDLE_DIM_FILE"
 assert_absent "IDIM-9f: blank-takeover records no last-user" "$LAST_USER_FILE"
-assert_file "IDIM-9f: LED left at blank-side 30 (no write)" "$FAKE_SYSFS" "30"
-assert_absent "IDIM-9f: no sentinel" "$SELF_WRITE_SENTINEL_FILE"
+assert_file "IDIM-9f: blank enforcer forced LED from 30 to 0" "$FAKE_SYSFS" "0"
+assert_absent "IDIM-9f: no sentinel (guard write is no dim corrective)" "$SELF_WRITE_SENTINEL_FILE"
 
 # IDIM-9f (known limitation, negative pin): a VALID but unequal STATE_FILE
 # (30 != pre_dim 50) still lets the blank-takeover tick drop the dim file,
@@ -7501,9 +7517,15 @@ export STUB_IDLE_DIM=false
 export STUB_GNOME_ACTIVE=true
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-9f-known-limitation: unequal-but-valid state still drops dim file (only validity is checked)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+wait 2> /dev/null || true
+if [ "$(grep -c . "$SET_LOG" || true)" -gt "$_set_before" ]; then
+    ok "IDIM-9f-known-limitation: blank enforcer guard wrote on the takeover tick"
+else
+    bad "IDIM-9f-known-limitation: blank enforcer guard wrote nothing"
+fi
 assert_absent "IDIM-9f-known-limitation: dim file dropped despite STATE 30 != pre_dim 50" "$IDLE_DIM_FILE"
 assert_file "IDIM-9f-known-limitation: STATE left at unequal 30" "$STATE_FILE" "30"
+assert_file "IDIM-9f-known-limitation: blank enforcer forced LED to 0" "$FAKE_SYSFS" "0"
 
 # IDIM-9f (no valid saved state).  Same blank takeover, but STATE_FILE is
 # missing/invalid: the exit-pending record must be RETAINED frozen (the
@@ -7527,14 +7549,25 @@ export STUB_IDLE_DIM=false
 export STUB_GNOME_ACTIVE=true
 _set_before="$(grep -c . "$SET_LOG" || true)"
 run_fn sample_brightness_once
-assert_eq "IDIM-9f-no-state: active tick without valid STATE_FILE writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+wait 2> /dev/null || true
+if [ "$(grep -c . "$SET_LOG" || true)" -gt "$_set_before" ]; then
+    ok "IDIM-9f-no-state: blank enforcer guard wrote despite the missing STATE_FILE"
+else
+    bad "IDIM-9f-no-state: blank enforcer guard wrote nothing despite ss active"
+fi
+assert_file "IDIM-9f-no-state: blank enforcer forced LED to 0" "$FAKE_SYSFS" "0"
 assert_file "IDIM-9f-no-state: exit pending retained frozen without saved state" "$IDLE_DIM_FILE" "50 exit"
 assert_absent "IDIM-9f-no-state: retained tick records no last-user" "$LAST_USER_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
 printf 'garbage\n' > "$STATE_FILE"
 run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_eq "IDIM-9f-no-state: enforcer idle at sysfs=0 writes nothing extra" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 assert_file "IDIM-9f-no-state: exit pending retained with garbage STATE_FILE" "$IDLE_DIM_FILE" "50 exit"
 write_state 50
 run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_eq "IDIM-9f-no-state: valid-state tick writes nothing extra (enforcer idle at 0)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 assert_absent "IDIM-9f-no-state: valid STATE_FILE lets the next active tick drop the record" "$IDLE_DIM_FILE"
 
 # IDIM-9g. Restore generation PRESENT but invalid (garbage content here):
@@ -8700,6 +8733,155 @@ if grep -Fq 'idle-dim dim during evidence re-probe' "$GUARD_ERR"; then
 else
     ok "S3-RG4-nodim: no re-probe dim block logged"
 fi
+
+# --- Blank-period enforcer (BE): sampler re-arms guard_blank while blank --
+# Release the gated blank guards one delay at a time: the +0.25s worker's
+# write must land (sysfs==0) before +1.0s is released, so the second
+# worker observes sysfs==0 and writes nothing.  A common release would
+# race the two workers and make the total write count nondeterministic.
+release_blank_guards_in_order() {
+    : > "${STUB_SLEEP_RELEASE}.0.25"
+    if wait_for_file_content "$FAKE_SYSFS" "0"; then
+        ok "blank enforcer harness: +0.25s guard landed sysfs=0"
+    else
+        bad "blank enforcer harness: +0.25s guard never landed sysfs=0"
+    fi
+    : > "${STUB_SLEEP_RELEASE}.1.0"
+    wait 2> /dev/null || true
+    export STUB_SLEEP_MODE=fast
+}
+
+# BE-1. Sampler enforcer under a UPower desync: ss explicitly active,
+# sysfs=50 while the UPower cache still reads 0.  One tick must notice
+# the lit LED via the sysfs-first read, arm guard_blank and land the
+# fake LED at 0 with exactly one write, while the blank tick still
+# records no last-user (freeze preserved).
+reset_case
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=true
+printf '50\n' > "$FAKE_SYSFS"
+printf '0\n' > "$RAW_FILE"
+printf '0\n' > "$PCT_FILE"
+start_gated_guard sample_brightness_once
+assert_eq "BE-1: both blank guard delays gated" "0.25,1.0," "$GUARD_STARTED"
+if grep -Fq 'blank enforcer: ss active but LED=50; arming guard' "$GUARD_ERR"; then
+    ok "BE-1: enforcer log records the lit LED and the arming"
+else
+    bad "BE-1: no enforcer log (stderr: $(cat "$GUARD_ERR"))"
+fi
+release_blank_guards_in_order
+assert_file "BE-1: sysfs forced to 0 despite UPower cache 0" "$FAKE_SYSFS" "0"
+assert_eq "BE-1: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_eq "BE-1: exactly one total LED write" "1" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "BE-1: blank tick still records no last-user" "$LAST_USER_FILE"
+export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false
+
+# BE-2. ss active but the LED is already off (sysfs=0): the tick must
+# issue no write at all and keep the existing freeze behaviour.
+reset_case
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=true
+printf '0\n' > "$FAKE_SYSFS"
+printf '0\n' > "$RAW_FILE"
+printf '0\n' > "$PCT_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_eq "BE-2: active tick with sysfs=0 writes nothing" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "BE-2: sysfs stays 0" "$FAKE_SYSFS" "0"
+assert_absent "BE-2: blank tick records no last-user" "$LAST_USER_FILE"
+if grep -Fq 'blank enforcer' "$DAEMON_ERR"; then
+    bad "BE-2: enforcer armed on an already-off LED (stderr: $(cat "$DAEMON_ERR"))"
+else
+    ok "BE-2: no enforcer log when the LED is already off"
+fi
+export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false
+
+# BE-3. Relight during a long blank: tick 1 sees ss active with
+# sysfs=0 (no write); an external writer then relights sysfs to 50
+# (UPower cache left at 0); tick 2's enforcer must turn it back off.
+reset_case
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=true
+printf '0\n' > "$FAKE_SYSFS"
+printf '0\n' > "$RAW_FILE"
+printf '0\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_eq "BE-3: first tick with sysfs=0 writes nothing" "0" "$(grep -c . "$SET_LOG" || true)"
+assert_file "BE-3: sysfs still 0 after first tick" "$FAKE_SYSFS" "0"
+printf '50\n' > "$FAKE_SYSFS"
+start_gated_guard sample_brightness_once
+assert_eq "BE-3: relight tick arms both blank guard delays" "0.25,1.0," "$GUARD_STARTED"
+release_blank_guards_in_order
+assert_file "BE-3: relit sysfs forced back to 0 on the next tick" "$FAKE_SYSFS" "0"
+assert_eq "BE-3: exactly one Properties.Set for the relight" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+if grep -Fq 'blank enforcer: ss active but LED=50; arming guard' "$GUARD_ERR"; then
+    ok "BE-3: enforcer log records the relit LED"
+else
+    bad "BE-3: no enforcer log on the relight tick (stderr: $(cat "$GUARD_ERR"))"
+fi
+assert_absent "BE-3: blank ticks record no last-user" "$LAST_USER_FILE"
+export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false
+
+# BE-4. ss unknown (both ScreenSaver interfaces fail): the enforcer
+# must not act even with sysfs=50, and the tick keeps its existing
+# frozen behaviour (unknown verdict with a dim file present: sample
+# skipped, dim record retained, zero LED writes).
+reset_case
+arm_idle_dim
+export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_eq "BE-4: unknown ss tick issues zero LED writes" "0" "$(grep -c . "$SET_LOG" || true)"
+assert_file "BE-4: sysfs left at 50 under unknown ss" "$FAKE_SYSFS" "50"
+assert_file "BE-4: dim record retained frozen under unknown" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "BE-4: unknown tick records no last-user (sampling skipped)" "$LAST_USER_FILE"
+if grep -Fq 'blank enforcer' "$DAEMON_ERR"; then
+    bad "BE-4: enforcer armed on an unknown ss answer (stderr: $(cat "$DAEMON_ERR"))"
+else
+    ok "BE-4: no enforcer log on an unknown ss answer"
+fi
+
+# BE-5. ss inactive: the enforcer never intervenes; the tick samples
+# and records the live value exactly as before, with no LED write.
+reset_case
+export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_file "BE-5: inactive tick records live value as before" "$LAST_USER_FILE" "50"
+assert_eq "BE-5: inactive tick issues no LED write" "0" "$(grep -c . "$SET_LOG" || true)"
+assert_file "BE-5: sysfs left at 50 while inactive" "$FAKE_SYSFS" "50"
+if grep -Fq 'blank enforcer' "$DAEMON_ERR"; then
+    bad "BE-5: enforcer armed while ss inactive (stderr: $(cat "$DAEMON_ERR"))"
+else
+    ok "BE-5: no enforcer log while ss inactive"
+fi
+
+# BE-6. guard_blank directly, UPower cache stale at 0 with sysfs=50
+# and ss active: the sysfs-first read must still catch the lit LED
+# (the old UPower-first read saw 0 and wrote nothing) and force 0.
+reset_case
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=true
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '0\n' > "$RAW_FILE"
+printf '0\n' > "$PCT_FILE"
+start_gated_guard guard_blank
+assert_eq "BE-6: both blank guard delays gated" "0.25,1.0," "$GUARD_STARTED"
+release_blank_guards_in_order
+assert_file "BE-6: sysfs forced to 0 despite UPower cache 0" "$FAKE_SYSFS" "0"
+assert_eq "BE-6: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+if grep -Fq 'blank guard +0.25s: brightness=50 while ScreenSaver active; forcing 0' "$GUARD_ERR"; then
+    ok "BE-6: guard logged the sysfs brightness=50 it forced off"
+else
+    bad "BE-6: no sysfs-first forcing log (stderr: $(cat "$GUARD_ERR"))"
+fi
+export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
