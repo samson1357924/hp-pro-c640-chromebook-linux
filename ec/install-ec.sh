@@ -156,12 +156,48 @@ enable_battery_service() {
 
 _uninstall_ec_tools_body() {
     log_section "Uninstalling ChromeOS EC Utilities"
+    # Ownership gate (#55) BEFORE executing anything: the installed
+    # c640-ec-control binary is only executed when the manifest proves
+    # this project installed the EC component — mere -x existence could
+    # be a foreign binary. A corrupt manifest fails closed with zero
+    # side effects; an absent component is a no-op.
+    local probe_rc=0
+    manifest_component_state "ec" || probe_rc=$?
+    case "$probe_rc" in
+        0) ;;
+        1)
+            log_info "EC component was not installed by this project; nothing to do (no ec records in the manifest)."
+            return 0
+            ;;
+        *)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall EC utilities (no side effects performed)."
+            return 1
+            ;;
+    esac
+    # Hardware resets + service disable for the tracked component. Every
+    # rc is captured and folded into the final result below (no more
+    # `|| true` false success); both resets run even if the first fails.
+    local ec_rc=0 reset_rc=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
         if [ -x "/usr/local/bin/c640-ec-control" ]; then
-            /usr/local/bin/c640-ec-control battery-full 2> /dev/null || true
-            /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || true
+            /usr/local/bin/c640-ec-control battery-full 2> /dev/null || reset_rc=$?
+            if [ "$reset_rc" -ne 0 ]; then
+                log_error "c640-ec-control battery-full failed (rc=$reset_rc); EC battery state may not have been reset."
+                ec_rc="$reset_rc"
+            fi
+            reset_rc=0
+            /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || reset_rc=$?
+            if [ "$reset_rc" -ne 0 ]; then
+                log_error "c640-ec-control fan-auto failed (rc=$reset_rc); EC fan state may not have been reset."
+                ec_rc="$reset_rc"
+            fi
         fi
-        sudo systemctl disable --now c640-battery-limit.service 2> /dev/null || true
+        reset_rc=0
+        sudo systemctl disable --now c640-battery-limit.service 2> /dev/null || reset_rc=$?
+        if [ "$reset_rc" -ne 0 ]; then
+            log_error "Failed to disable c640-battery-limit.service (rc=$reset_rc)."
+            ec_rc="$reset_rc"
+        fi
     fi
 
     # rollback_component now returns non-zero when a service/file could not be
@@ -179,6 +215,8 @@ _uninstall_ec_tools_body() {
     if [ "${DRY_RUN:-0}" != "1" ]; then
         sudo systemctl daemon-reload
     fi
+    # Fold the hardware-reset/service-disable failures captured above.
+    [ "$ec_rc" -eq 0 ] || rollback_rc="$ec_rc"
     # Only report success when rollback fully succeeded. A failed rollback
     # retains state for a later retry, so a SUCCESS line here
     # would mislead both users and log parsers (see docs/UNINSTALL.md).

@@ -501,9 +501,14 @@
     `pam-auth-update --package` 會從當前的 `common-*` 內容推導 profile 清單，若不處理便會
     永久丟失 fprintd，安裝時會把 selection 與 `/var/lib/pam/*` 快照到 first-wins sidecar，
     並自行執行一次 `pam-auth-update --package` 收斂到穩定的「無 fprintd」狀態（日後套件
-    觸發的執行即為 no-op）。uninstall 只有在 rollback 完成後才從該快照還原。Fedora 的
-    `authselect` 與 openSUSE 的 `pam-config` profile 狀態不在 manifest 內，請依警告手動
-    還原原本的 profile。
+    觸發的執行即為 no-op）。uninstall 只有在 rollback 完成後才從該快照還原。Fedora 與
+    openSUSE 在 manifest 旁以相同方式擷取成 first-wins baseline（`pam-fedora-baseline`：
+    authselect profile 與完整啟用 feature 清單，依真實 `authselect current` 格式；
+    `pam-suse-baseline`：`pam-config -q --fprintd` 是否回報 fprintd 已啟用——`auth:` 行
+    （可帶 `debug` 等選項）代表 enabled、空白輸出代表 disabled），且只在 baseline 存在
+    且 rollback 完成時於 uninstall 還原（authselect 以 diff-replay feature 清單並重新
+    讀取驗證）；沒有 baseline 時絕不呼叫該 distro 工具。若 `authselect current` 無法解析
+    （例如未選定任何 profile），configure 會在變更 authselect 狀態前 fail closed。
   * `Snapshotted the PAM profile selection to <path>` / `Keeping the existing PAM selection
     snapshot at <path> (first-wins).` 是安裝時的 sidecar 日誌。sidecar
     （`<manifest-dir>/pam-selection`）存放原始 debconf `libpam-runtime/profiles` multiselect；

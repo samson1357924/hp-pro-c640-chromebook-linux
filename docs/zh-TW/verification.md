@@ -797,7 +797,8 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   快照，安裝器自行以 `pam-auth-update --package` 收斂，uninstall 則在 rollback 確認
   完成後才還原。唯讀的 rollback 後檢查會在 manifest 仍有紀錄或損毀時警告，
   但絕不修改檔案；Fedora 的
-  `authselect` 與 openSUSE 的 `pam-config` profile 狀態列為已知限制（僅警告）。
+  `authselect` 與 openSUSE 的 `pam-config` 狀態在 configure 時以 first-wins 擷取，
+  並只在 baseline 存在且 rollback 完成時於 uninstall 還原（#55，取代先前的僅警告限制）。
   PAM-1..8 驗證原始 sudo PAM 已有該行時，安裝→解除安裝後位元組完全相同。
 * **鎖的父目錄是 root 控管的信任邊界。** 只接受 root 擁有的父目錄（移除 EUID/UID 分支），
   每一層祖先目錄都檢查（非 root 擁有或群組/其他可寫但無 sticky 即 fail closed；root 擁有
@@ -849,7 +850,7 @@ Commits: `6b56b0e`, `883d9c7`, `783a035`.
   `pam-auth-update --package` 會從當前的 `common-*` 內容推導 profile 清單，安裝器還會
   先做 selection 與 `/var/lib/pam` 的 first-wins 快照、自行以 `--package` 收斂，並在
   uninstall 時於 rollback 完成後還原。Fedora `authselect` / openSUSE `pam-config` 的
-  profile 狀態警告保留。
+  狀態同樣以 first-wins 擷取並於 uninstall 還原（#55，取代先前的警告文字）。
 
 #### 第十三次 re-review 修復（2026-11-24，僅單元測試）
 

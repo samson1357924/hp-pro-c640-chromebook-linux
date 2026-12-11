@@ -60,6 +60,22 @@ check_power_status() {
 
 _uninstall_power_body() {
     log_section "Uninstalling Power Optimization Profiles"
+    # Ownership gate (#55): a corrupt manifest fails closed, and a
+    # manifest with no power records (or none at all) is a clean no-op
+    # instead of a misleading rollback warn.
+    local probe_rc=0
+    manifest_component_state "power" || probe_rc=$?
+    case "$probe_rc" in
+        0) ;;
+        1)
+            log_info "Power component was not installed by this project; nothing to do (no power records in the manifest)."
+            return 0
+            ;;
+        *)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall power profiles (no side effects performed)."
+            return 1
+            ;;
+    esac
     # rollback_component now returns non-zero when a service/file could not be
     # restored. With `set -e` an unguarded call would abort here and SKIP the
     # remaining uninstall steps. Capture the rc, finish the cleanup below, and

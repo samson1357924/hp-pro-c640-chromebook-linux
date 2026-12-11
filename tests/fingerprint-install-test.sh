@@ -1307,6 +1307,22 @@ assert_manifest_unchanged() {
     fi
 }
 
+# True iff the manifest's packages[] section records libfprint-crfpmoc
+# ownership for the fingerprint component (#55).
+manifest_package_record_ok() {
+    python3 - "$1/manifest/install-manifest.json" << 'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+for p in data.get("packages", []) or []:
+    if p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 assert_conflicts_backed_up() {
     # $1 = sandbox
     local sandbox="$1" base="$1/usrlocal"
@@ -1561,6 +1577,12 @@ EOF
 
     assert_eq "0" "$(cat "$s/run.rc")" "#56 no conflicts: install proceeds rc 0"
     assert_present "$s/ninja-install.called" "#56 no conflicts: ninja install invoked"
+    # #55: a source install records NO package ownership.
+    if manifest_package_record_ok "$s"; then
+        fail "#55 source install: no package record may be written"
+    else
+        ok
+    fi
 }
 
 test_source_invalid_plan_blocks_everything() {
@@ -4059,6 +4081,12 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy deb: rc 0"
     assert_contains "Status" "$(calls_log "$s")" "#60 happy deb: dpkg-query Status postcondition ran"
+    # #55: the postcondition-verified install records real package ownership.
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy deb: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
 }
 
 test_prebuilt_rpm_happy() {
@@ -4080,6 +4108,11 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy rpm: rc 0"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 happy rpm: rpm -q postcondition ran"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy rpm: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
 }
 
 test_prebuilt_rpm_not_installed_stops_no_fallback() {
@@ -4123,6 +4156,11 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy arch: rc 0"
     assert_contains "pacman -Qip" "$(calls_log "$s")" "#60 happy arch: pacman -Qip candidate metadata query ran"
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "#60 happy arch: pacman -Qi installed query ran"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy arch: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
 
     setup_case_sandbox "pkg-arch-missing"
     s="$CASE_SANDBOX"
@@ -6417,8 +6455,8 @@ test_prebuilt_arch_installed_arch_mismatch_rc3() {
     # wrong architecture (armv7h) with a no-op manager rc 0 is NOT a
     # successful install: verify fails, the state is not desired, and
     # classification preserves it (F==P==I, row 6) with rc 3. Try-level
-    # pattern cf. the arch epoch test: no success log, and no manifest
-    # entry call (the "skipping manifest entry" warning is rc-0-only).
+    # pattern cf. the arch epoch test: no success log, and no
+    # packages[] ownership record (that write is row-2-success-only).
     setup_case_sandbox "pkg-arch-installed-arch-mismatch"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
@@ -6438,7 +6476,11 @@ EOF
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "arch installed arch mismatch: pacman -Qi installed query ran"
     assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed version intact"
     assert_eq "armv7h" "$(cat "$s/pacman.arch" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed arch intact"
-    assert_not_contains "skipping manifest entry" "$(run_log "$s")" "arch installed arch mismatch: no rc0 manifest entry call"
+    if manifest_package_record_ok "$s"; then
+        fail "arch installed arch mismatch: packages[] must NOT record libfprint-crfpmoc/fingerprint"
+    else
+        ok
+    fi
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "arch installed arch mismatch: no prebuilt success claim"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "arch installed arch mismatch: no final success banner (stderr, not log.txt)"
 }
@@ -6778,8 +6820,11 @@ test_cli_uninstall_clean_local_warns() {
     # loggers; _uninstall_fp_body's manager/udev/PAM/ldconfig steps
     # exist only in its non-dry branch (dry branch is log-only).
     # Hermetic FRESH-07 envs + LOG_FILE land in the sandbox; timeout
-    # bounds any hang. Expected: warn-and-ignore text, rc 0, the dry
-    # preview lines, and still no manifest file afterwards.
+    # bounds any hang. Expected: warn-and-ignore text, rc 0, and still
+    # no manifest file afterwards. Since #55 the empty manifest dir is
+    # an ABSENT component for the ownership probe, so the uninstaller
+    # is a logged no-op BEFORE any dry preview lines (no package
+    # removal is previewed for a component this project never tracked).
     local cli_manifest_dir="$SANDBOX_ROOT/cli-uninstall-manifest" cli_backup_dir="$SANDBOX_ROOT/cli-uninstall-backups"
     mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
     local cli_rc=0
@@ -6792,8 +6837,10 @@ test_cli_uninstall_clean_local_warns() {
         "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: warn text logged"
     assert_contains "ACTION=uninstall" \
         "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: warn names the uninstall action"
-    assert_contains "Remove package libfprint-crfpmoc if present" \
-        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: dry uninstall preview logged"
+    assert_contains "Fingerprint component was not installed by this project; nothing to do" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: absent-component no-op logged (#55 ownership gate)"
+    assert_not_contains "Remove package libfprint-crfpmoc if present" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: no package-removal preview for absent component"
     assert_absent "$cli_manifest_dir/install-manifest.json" "CLI uninstall warn: dry run wrote no manifest"
 }
 
@@ -6955,11 +7002,17 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb apt repair positive: try rc 0 (genuine repair applied)"
     assert_contains "install_packages" "$(calls_log "$s")" "deb apt repair positive: dependency transaction ran"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb apt repair positive: apt repair attempted"
-    # Row 2 is the ONLY classification row that calls manifest_add_entry;
-    # lib/backup.sh deliberately skips the non-absolute pseudo-target
-    # with this warning instead of writing an invalid record, so the
-    # warning is the observable proof the manifest call happened.
-    assert_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" "$(run_log "$s")" "deb apt repair positive: manifest record call reached (row 2 only)"
+    # Row 2 is the ONLY classification row that records package
+    # ownership; since #55 that is a real packages[] entry via
+    # manifest_add_package (the old non-absolute pseudo-record that
+    # manifest_add_entry silently skipped is gone), so the entry
+    # itself is the observable proof the row-2 call happened.
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "deb apt repair positive: packages[] must contain libfprint-crfpmoc/fingerprint (row 2 only)"
+    fi
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb apt repair positive: no legacy pseudo-record"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb apt repair positive: repaired status installed"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb apt repair positive: candidate version recorded"
 }
