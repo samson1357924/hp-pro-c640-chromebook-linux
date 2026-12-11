@@ -22,6 +22,12 @@ PKG_VERSION="${PKG_VERSION:-1.94.10}"
 RELEASE_REPO="${RELEASE_REPO:-samson1357924/hp-pro-c640-chromebook-linux}"
 RELEASE_TAG="${RELEASE_TAG:-latest}"
 INSTALL_MODE="auto" # "auto" (Hybrid), "source" (Plan A), "prebuilt" (Plan C)
+# #56 opt-in: when 1, a source install backs up (manifest-aware) and removes
+# conflicting pre-existing /usr/local libfprint artifacts instead of refusing.
+# CLI-only by design (parser below): an inherited environment value must
+# never silently opt in to deleting /usr/local artifacts, so this is reset
+# unconditionally here rather than defaulted from the environment.
+CLEAN_LOCAL_LIBFPRINT=0
 
 # Validate PKG_VERSION format (e.g. 1.94.10 or 1.94.10-2) to prevent path traversal
 if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
@@ -52,6 +58,7 @@ show_help() {
     echo "  --release-repo <REPO>   GitHub repository for releases (default: samson1357924/hp-pro-c640-chromebook-linux)"
     echo "  --check, -c             Check fingerprint hardware, node, and driver status"
     echo "  --uninstall, -u         Uninstall custom libfprint driver & restore system package"
+    echo "  --clean-local-libfprint Back up and remove conflicting /usr/local libfprint artifacts before a source install (explicit opt-in, #56)"
     echo "  --dry-run, -n           Preview steps without executing commands"
     echo "  --help, -h              Show this help message"
 }
@@ -241,6 +248,141 @@ configure_service_and_pam() {
     fi
 }
 
+# Prebuilt-install return-code contract (#60). try_install_prebuilt_package()
+# is invoked from _install_fp_body() in a tested context (`cmd || rc=$?`),
+# which suppresses errexit throughout the function, so every failure below
+# is checked explicitly instead of relying on set -e:
+#   rc 0  package manager records libfprint-crfpmoc installed at the version
+#         encoded in the candidate filename (postcondition verified);
+#   rc 1  not available / not attempted — no libfprint-crfpmoc package-manager
+#         mutation happened, so the auto-mode source fallback stays safe.
+#         This includes runtime-dependency failure: the crfpmoc package
+#         itself was never attempted (only distro deps may be partial, and
+#         the source path re-runs its own build-dependency install);
+#   rc 2  partial mutation — a package-manager install/repair was attempted
+#         and the postcondition failed (package absent, half-configured, or
+#         a different version than the candidate file). The dpkg/rpm/pacman
+#         state may be dirty, so callers must NEVER fall back blindly.
+verify_prebuilt_package_installed() {
+    # $1 = pkg_type (deb|rpm|arch), $2 = candidate package file. The expected
+    # version is derived from the candidate filename itself, so an arbitrary
+    # local candidate picked by `find|head -n1` (A7) must prove that exactly
+    # that file's version is recorded installed — a manager command's exit
+    # status alone is never install proof (#60).
+    local pkg_type="$1" pkg_file="$2"
+    local base="${pkg_file##*/}" core=""
+    case "$pkg_type" in
+        deb)
+            core="${base#libfprint-crfpmoc_}"
+            core="${core%_amd64.deb}"
+            [ -n "$core" ] || return 1
+            local status=""
+            if ! status="$(dpkg-query -W -f='${Status}' libfprint-crfpmoc 2> /dev/null)"; then
+                log_error "Prebuilt postcondition failed: dpkg-query cannot find libfprint-crfpmoc (candidate $base)"
+                return 1
+            fi
+            if [ "$status" != "install ok installed" ]; then
+                log_error "Prebuilt postcondition failed: libfprint-crfpmoc dpkg status is '$status', expected 'install ok installed' (candidate $base)"
+                return 1
+            fi
+            local version=""
+            if ! version="$(dpkg-query -W -f='${Version}' libfprint-crfpmoc 2> /dev/null)"; then
+                log_error "Prebuilt postcondition failed: dpkg-query cannot read libfprint-crfpmoc version (candidate $base)"
+                return 1
+            fi
+            if [ "$version" != "$core" ]; then
+                log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc version '$version' != candidate version '$core' (candidate $base)"
+                return 1
+            fi
+            ;;
+        rpm)
+            core="${base#libfprint-crfpmoc-}"
+            core="${core%.x86_64.rpm}"
+            [ -n "$core" ] || return 1
+            local queried=""
+            if ! queried="$(rpm -q libfprint-crfpmoc 2> /dev/null)"; then
+                log_error "Prebuilt postcondition failed: rpm -q cannot find libfprint-crfpmoc (candidate $base)"
+                return 1
+            fi
+            case "$queried" in
+                "libfprint-crfpmoc-${core}".* | "libfprint-crfpmoc-${core}") ;;
+                *)
+                    log_error "Prebuilt postcondition failed: rpm -q reports '$queried', expected libfprint-crfpmoc-$core (candidate $base)"
+                    return 1
+                    ;;
+            esac
+            ;;
+        arch)
+            core="${base#libfprint-crfpmoc-}"
+            core="${core%%-x86_64*}"
+            [ -n "$core" ] || return 1
+            local queried="" queried_version=""
+            if ! queried="$(pacman -Q libfprint-crfpmoc 2> /dev/null)"; then
+                log_error "Prebuilt postcondition failed: pacman -Q cannot find libfprint-crfpmoc (candidate $base)"
+                return 1
+            fi
+            queried_version="${queried#libfprint-crfpmoc }"
+            if [ "$queried_version" != "$core" ]; then
+                log_error "Prebuilt postcondition failed: pacman -Q reports '$queried', expected 'libfprint-crfpmoc $core' (candidate $base)"
+                return 1
+            fi
+            ;;
+        *)
+            log_error "Prebuilt postcondition failed: unknown package type '$pkg_type'"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+cleanup_failed_prebuilt_package() {
+    # Best-effort removal of libfprint-crfpmoc after an rc-2 postcondition
+    # failure (#60). Returns 0 only when the package manager confirms the
+    # package is no longer installed; called from a tested context, so every
+    # rc is captured explicitly rather than relying on errexit.
+    local remove_rc=0
+    case "$DISTRO_FAMILY" in
+        debian)
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
+            local status=""
+            status="$(dpkg-query -W -f='${Status}' libfprint-crfpmoc 2> /dev/null)" || status=""
+            if [ "$status" = "install ok installed" ]; then
+                log_error "Cleanup failed: libfprint-crfpmoc is still installed after apt-get remove"
+                return 1
+            fi
+            ;;
+        fedora)
+            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
+            if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
+                log_error "Cleanup failed: libfprint-crfpmoc is still installed after dnf remove"
+                return 1
+            fi
+            ;;
+        suse)
+            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
+            if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
+                log_error "Cleanup failed: libfprint-crfpmoc is still installed after zypper remove"
+                return 1
+            fi
+            ;;
+        arch)
+            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
+            if pacman -Q libfprint-crfpmoc > /dev/null 2>&1; then
+                log_error "Cleanup failed: libfprint-crfpmoc is still installed after pacman -R"
+                return 1
+            fi
+            ;;
+        *)
+            log_warn "Cleanup skipped: unknown distro family '$DISTRO_FAMILY' (no removal command known)"
+            return 1
+            ;;
+    esac
+    if [ "$remove_rc" -ne 0 ]; then
+        log_warn "Cleanup removal command exited rc=$remove_rc, but the package-manager query confirms libfprint-crfpmoc is no longer installed"
+    fi
+    return 0
+}
+
 try_install_prebuilt_package() {
     log_info "Checking for prebuilt package for $DISTRO_FAMILY ($DISTRO_NAME)..."
     local arch_name
@@ -391,56 +533,78 @@ try_install_prebuilt_package() {
         fi
     fi
 
-    # 3. Install runtime dependencies
+    # 3. Install runtime dependencies. Explicit rc check: this function runs
+    # in an errexit-suppressed context at the call site, so a bare
+    # install_packages call would let execution continue into the package
+    # install after a dependency failure (#60). No libfprint-crfpmoc
+    # mutation has been attempted yet, so this maps to rc 1 (see contract
+    # above verify_prebuilt_package_installed).
     log_info "Installing runtime dependencies for $DISTRO_FAMILY..."
     read -r -a runtime_deps <<< "$(get_fingerprint_runtime_deps)"
-    install_packages "${runtime_deps[@]}"
+    if ! install_packages "${runtime_deps[@]}"; then
+        log_error "Runtime dependency installation failed for $DISTRO_FAMILY; refusing to attempt installing $pkg_file"
+        return 1
+    fi
 
     # 4. Install native package
     log_info "Installing package ($pkg_type): $pkg_file..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install prebuilt package ($pkg_type): $pkg_file"
     else
+        # Every branch below captures the manager rc explicitly and then
+        # requires the postcondition (see verify_prebuilt_package_installed)
+        # before claiming success: a zero manager rc is not proof (apt-get
+        # install -f can "succeed" by REMOVING a package dpkg -i rejected),
+        # and a non-zero manager rc does not prove absence either. Success
+        # is exactly "postcondition passed"; postcondition failure after an
+        # attempted mutation is rc 2 (partial mutation, never a clean
+        # fallback — see contract above).
         case "$pkg_type" in
             deb)
-                local deb_ok=0
-                if sudo dpkg -i "$pkg_file"; then
-                    deb_ok=1
-                else
-                    log_info "Resolving deb dependencies with apt-get..."
-                    if sudo env DEBIAN_FRONTEND=noninteractive apt-get install -f -y; then
-                        deb_ok=1
+                local dpkg_rc=0 apt_rc=0
+                sudo dpkg -i "$pkg_file" || dpkg_rc=$?
+                if [ "$dpkg_rc" -ne 0 ]; then
+                    log_info "dpkg -i failed (rc=$dpkg_rc); attempting dependency repair with apt-get install -f (repair success alone is NOT install proof — the postcondition below decides)..."
+                    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -f -y || apt_rc=$?
+                    if [ "$apt_rc" -ne 0 ]; then
+                        log_warn "apt-get install -f repair also failed (rc=$apt_rc)"
                     fi
                 fi
-                if [ "$deb_ok" = "1" ]; then
+                if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
                     manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
                 else
-                    log_error "Failed to install deb package: $pkg_file"
-                    return 1
+                    log_error "Failed to install deb package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
+                    return 2
                 fi
                 ;;
             rpm)
-                local rpm_ok=0
+                local rpm_rc=0
                 if [ "$DISTRO_FAMILY" = "fedora" ]; then
-                    if sudo dnf install -y "$pkg_file"; then rpm_ok=1; fi
+                    sudo dnf install -y "$pkg_file" || rpm_rc=$?
                 else
-                    if sudo zypper --non-interactive install --allow-unsigned-rpm "$pkg_file"; then rpm_ok=1; fi
+                    sudo zypper --non-interactive install --allow-unsigned-rpm "$pkg_file" || rpm_rc=$?
                 fi
-                if [ "$rpm_ok" = "1" ]; then
+                if [ "$rpm_rc" -ne 0 ]; then
+                    log_warn "rpm manager install exited rc=$rpm_rc; checking the recorded package state before deciding"
+                fi
+                if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
                     manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
                 else
-                    log_error "Failed to install rpm package: $pkg_file"
-                    return 1
+                    log_error "Failed to install rpm package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
+                    return 2
                 fi
                 ;;
             arch)
-                local arch_ok=0
-                if sudo pacman -U --noconfirm --overwrite='*' "$pkg_file"; then arch_ok=1; fi
-                if [ "$arch_ok" = "1" ]; then
+                local arch_rc=0
+                sudo pacman -U --noconfirm --overwrite='*' "$pkg_file" || arch_rc=$?
+                if [ "$arch_rc" -ne 0 ]; then
+                    log_warn "pacman -U exited rc=$arch_rc; checking the recorded package state before deciding"
+                fi
+                if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
                     manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
                 else
-                    log_error "Failed to install arch package: $pkg_file"
-                    return 1
+                    log_error "Failed to install arch package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
+                    return 2
                 fi
                 ;;
         esac
@@ -451,6 +615,70 @@ try_install_prebuilt_package() {
     fi
 
     return 0
+}
+
+# Echo, one per line, the pre-existing /usr/local libfprint artifacts a
+# source install would conflict with (#56). This is exactly the path set the
+# old unconditional `sudo rm` block deleted: libraries + soname symlinks,
+# pkgconfig, GIR/typelib, and the headers directory. An unmatched glob stays
+# literal and is filtered out by the existence test; a dangling symlink
+# still counts (-L), because removing/replacing it would destroy it.
+enumerate_local_libfprint_conflicts() {
+    local candidate
+    for candidate in \
+        /usr/local/lib/*/libfprint-2.so* \
+        /usr/local/lib/libfprint-2.so* \
+        /usr/local/lib/*/pkgconfig/libfprint-2.pc \
+        /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
+        /usr/local/share/gir-1.0/FPrint-2.0.gir \
+        /usr/local/include/libfprint-2; do
+        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+            printf '%s\n' "$candidate"
+        fi
+    done
+}
+
+# A#1 first-wins guard for #56 opt-in removals. Returns 0 when $1 is
+# already tracked in the manifest with an unusable bound backup: a
+# record carrying a "backup" path that no longer exists (or is not a
+# usable path string), or a manifest/python3 read failure (fail
+# closed). backup_file_manifest_aware would reuse such a missing
+# bound backup without creating a new one (first-wins), so removing
+# the artifact would be unrecoverable. Returns 1 when the target is
+# untracked, its bound backup still exists, or the record is a legacy
+# unbound record (no "backup" key — rollback's legacy resolution is
+# out of scope here, mirroring keyboard/_find_rollback_backup).
+tracked_conflict_has_unusable_bound_backup() {
+    # $1 = target. Python exit codes: 0 = bound backup unusable,
+    # 1 = usable / untracked / legacy unbound, 2 = read/parse failure.
+    local target="$1" guard_rc=0
+    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
+    [ -f "$MANIFEST_FILE" ] || return 1
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_error "Cannot verify the tracked backup for $target (python3 unavailable); refusing to remove it"
+        return 0
+    fi
+    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
+    python3 - "$MANIFEST_FILE" "$target" << 'PY' || guard_rc=$?
+import json, os, sys
+manifest, target = sys.argv[1:3]
+try:
+    records = json.load(open(manifest)).get("records", [])
+except Exception:
+    sys.exit(2)
+for record in records:
+    if not isinstance(record, dict) or record.get("target") != target:
+        continue
+    if "backup" in record:
+        bound = record.get("backup")
+        sys.exit(1 if isinstance(bound, str) and bound and os.path.lexists(bound) else 0)
+    sys.exit(1)
+sys.exit(1)
+PY
+    if [ "$guard_rc" -eq 0 ] || [ "$guard_rc" -gt 1 ]; then
+        return 0
+    fi
+    return 1
 }
 
 install_fp_from_source() {
@@ -496,7 +724,12 @@ install_fp_from_source() {
         log_dryrun "Patch meson.build: add crfpmoc-proto.c to crfpmoc sources (if not already listed)"
     elif [ -d "$SCRIPT_DIR/driver" ] && [ -d "$crfpmoc_dir/libfprint/drivers/crfpmoc" ]; then
         log_info "Syncing local audited driver source files to build tree..."
-        cp -f "$SCRIPT_DIR"/driver/crfpmoc* "$crfpmoc_dir/libfprint/drivers/crfpmoc/" 2> /dev/null || true
+        # A4: a failed sync must not silently build with a stale/partial
+        # driver overlay — fail the install instead.
+        if ! cp -f "$SCRIPT_DIR"/driver/crfpmoc* "$crfpmoc_dir/libfprint/drivers/crfpmoc/" 2> /dev/null; then
+            log_error "Failed to sync bundled crfpmoc driver sources into the build tree; refusing to build with a stale or partial driver overlay"
+            return 1
+        fi
 
         # Upstream meson.build only lists crfpmoc.c + crfpmoc-ec-transfer.c;
         # the audited driver also ships crfpmoc-proto.c (pure protocol
@@ -536,21 +769,88 @@ install_fp_from_source() {
         # soname symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev
         # rules) from meson's install plan, so uninstall can restore or
         # remove all of them — not just libfprint-2.so*. The plan must
-        # validate before ANY privileged mutation below; the /usr/local
-        # cleanup's removal/refusal is #56/PR2, but it must not run ahead
-        # of a failed plan check either.
+        # validate before ANY privileged mutation below, including the
+        # /usr/local conflict handling (#56).
         if ! backup_meson_install_plan "$crfpmoc_dir/build" "fingerprint"; then
             log_error "Meson install-plan backup failed; refusing to run privileged 'ninja install' without rollback coverage"
             return 1
         fi
 
-        # Clean any stale /usr/local artifacts
-        sudo rm -f /usr/local/lib/*/libfprint-2.so* \
-            /usr/local/lib/libfprint-2.so* \
-            /usr/local/lib/*/pkgconfig/libfprint-2.pc \
-            /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
-            /usr/local/share/gir-1.0/FPrint-2.0.gir || true
-        sudo rm -rf /usr/local/include/libfprint-2 || true
+        # #56: pre-existing /usr/local libfprint artifacts are outside the
+        # /usr install plan above and may be a manually installed libfprint.
+        # Never delete them unconditionally: without the explicit
+        # --clean-local-libfprint opt-in, refuse (deleting nothing, running
+        # no install) and list every conflicting path. With the opt-in,
+        # back up each conflict first via backup_file_manifest_aware
+        # (regular files, symlinks via cp -a, and the headers directory;
+        # rollback restores all three), only then remove exactly the
+        # enumerated paths. Already-tracked conflicts are NOT re-backed-up:
+        # first-wins keeps (and rollback reuses) the pre-existing original
+        # backup, so a tracked conflict whose bound backup no longer exists
+        # is refused outright below — removal would be unrecoverable. (The
+        # resulting stale-content delta — rollback restores the first-wins
+        # bytes, not today's — is PR1 first-wins semantics, documented here,
+        # not redesigned in PR2.) Any backup/removal failure aborts before
+        # `ninja install`.
+        local -a local_conflicts=()
+        local conflict_path=""
+        while IFS= read -r conflict_path; do
+            if [ -n "$conflict_path" ]; then
+                local_conflicts+=("$conflict_path")
+            fi
+        done < <(enumerate_local_libfprint_conflicts)
+        # A#2 (warning only, installer-side): a conflict symlink resolving
+        # outside /usr/local may fall outside rollback's restore scope, so
+        # auto-restore can refuse it even though its backup is preserved.
+        # Redesigning that scope check is a PR1-owned follow-up; here we
+        # only warn so the opt-in removal is never a silent surprise.
+        for conflict_path in "${local_conflicts[@]}"; do
+            if [ -L "$conflict_path" ]; then
+                local resolved_link=""
+                resolved_link="$(realpath -m -- "$conflict_path" 2> /dev/null)" || resolved_link=""
+                if [ -n "$resolved_link" ]; then
+                    case "$resolved_link" in
+                        /usr/local/* | /usr/local) ;;
+                        *)
+                            log_warn "conflict $conflict_path is a symlink resolving outside /usr/local (to $resolved_link): rollback scope-check may refuse auto-restore of such absolute links, although the backup itself is preserved"
+                            ;;
+                    esac
+                fi
+            fi
+        done
+        if [ "${#local_conflicts[@]}" -gt 0 ] && [ "${CLEAN_LOCAL_LIBFPRINT}" != "1" ]; then
+            log_error "Refusing to install from source: conflicting libfprint artifacts already exist under /usr/local (outside the /usr install plan; they may be a manually installed libfprint):"
+            for conflict_path in "${local_conflicts[@]}"; do
+                log_error "  conflict: $conflict_path"
+            done
+            log_error "Nothing was deleted and no install was run. Re-run with --clean-local-libfprint to back up each untracked conflict and remove these /usr/local artifacts (already-tracked artifacts reuse their original first-wins backup; uninstall/rollback restores from it), or remove them manually and re-run."
+            return 1
+        fi
+        if [ "${#local_conflicts[@]}" -gt 0 ]; then
+            log_warn "--clean-local-libfprint given: backing up each untracked conflict (already-tracked artifacts reuse their first-wins backup) and removing ${#local_conflicts[@]} conflicting /usr/local libfprint artifact(s) (rollback can restore them)"
+            # A#1: refuse before ANY removal (and before any new backup)
+            # when an already-tracked conflict's bound backup is missing:
+            # first-wins would reuse that missing backup, so removal
+            # would be unrecoverable.
+            for conflict_path in "${local_conflicts[@]}"; do
+                if tracked_conflict_has_unusable_bound_backup "$conflict_path"; then
+                    log_error "Refusing to remove already-tracked conflict $conflict_path: its manifest-bound backup is missing or unusable, so removal would be unrecoverable (restore the bound backup, or remove the artifact manually)"
+                    return 1
+                fi
+            done
+            for conflict_path in "${local_conflicts[@]}"; do
+                if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then
+                    log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
+                    return 1
+                fi
+            done
+            for conflict_path in "${local_conflicts[@]}"; do
+                if ! sudo rm -rf -- "$conflict_path"; then
+                    log_error "Failed to remove conflicting artifact $conflict_path (a backup is recorded for it; rollback can restore it); refusing to run 'ninja install'"
+                    return 1
+                fi
+            done
+        fi
 
         sudo ninja -C build install
         sudo ldconfig
@@ -577,13 +877,22 @@ _install_fp_body() {
     # Configure udev & sleep hook first
     configure_udev_and_sleep_hook
 
-    # Select installation path (Hybrid A+C)
+    # Select installation path (Hybrid A+C). The prebuilt rc is captured
+    # explicitly (`|| rc=$?`): try_install_prebuilt_package runs in an
+    # errexit-suppressed context, and its rc contract (see
+    # verify_prebuilt_package_installed) decides what may happen next —
+    # rc 0 only reaches the success log and PAM setup below; rc 1 is the
+    # clean, mutation-free case that may fall back to source; rc 2 means
+    # the package-manager state may be mutated and must never fall back
+    # blindly (#60).
     local installed_ok=0
+    local prebuilt_rc=0
     if [ "$INSTALL_MODE" = "prebuilt" ]; then
-        if try_install_prebuilt_package; then
+        try_install_prebuilt_package || prebuilt_rc=$?
+        if [ "$prebuilt_rc" -eq 0 ]; then
             installed_ok=1
         else
-            log_error "Prebuilt package installation requested, but no matching package could be installed."
+            log_error "Prebuilt package installation requested, but no matching package could be installed (rc=$prebuilt_rc)."
             return 1
         fi
     elif [ "$INSTALL_MODE" = "source" ]; then
@@ -591,13 +900,31 @@ _install_fp_body() {
         installed_ok=1
     else
         # "auto" (Hybrid): try prebuilt package first, fallback to source
-        if try_install_prebuilt_package; then
+        try_install_prebuilt_package || prebuilt_rc=$?
+        if [ "$prebuilt_rc" -eq 0 ]; then
             log_success "Prebuilt package installed successfully! (Plan C)"
             installed_ok=1
-        else
+        elif [ "$prebuilt_rc" -eq 2 ]; then
+            # Partial mutation: attempt verified cleanup, then fail with
+            # instructions instead of silently starting a source build on
+            # top of dirty package-manager state. The user can re-run with
+            # --source explicitly once the state is known-clean.
+            if cleanup_failed_prebuilt_package; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package has been removed and its absence verified. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
+            else
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup could not verify a clean package state. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            fi
+            return 1
+        elif [ "$prebuilt_rc" -eq 1 ]; then
             log_info "No prebuilt package available or download failed; falling back to source compilation (Plan A)..."
             install_fp_from_source
             installed_ok=1
+        else
+            # Fail closed: rc outside the documented 0/1/2 contract means
+            # the package-manager state is unknown — never fall back to a
+            # source build on top of it, and never configure PAM.
+            log_error "Prebuilt package installation returned unexpected rc=$prebuilt_rc (expected 0, 1 or 2); refusing to fall back to a source build or configure PAM on unknown package state"
+            return 1
         fi
     fi
 
@@ -640,6 +967,10 @@ while [ $# -gt 0 ]; do
         --prebuilt | --pkg)
             ACTION="install"
             INSTALL_MODE="prebuilt"
+            shift
+            ;;
+        --clean-local-libfprint)
+            CLEAN_LOCAL_LIBFPRINT=1
             shift
             ;;
         --release-tag)

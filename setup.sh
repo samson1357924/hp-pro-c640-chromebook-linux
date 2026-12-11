@@ -54,6 +54,7 @@ show_help() {
     echo "  --audio, -u          Install ALSA UCM2 audio profiles"
     echo "  --fingerprint, -f    Install crfpmoc libfprint driver (Hybrid: prebuilt package with source fallback)"
     echo "  --source, --build    Force building fingerprint driver from source (Plan A)"
+    echo "  --clean-local-libfprint  With --fingerprint/--all/--source: back up and remove conflicting /usr/local libfprint artifacts before a source fingerprint install (explicit opt-in, #56)"
     echo "  --keyboard, -k       Install Chromebook top-row mapping + kbd backlight sync (ScreenBlank)"
     echo "  --with-keyd          With --keyboard/--all, also install keyd dual-role (Search tap=CapsLock hold=Super)"
     echo "  --backspace-delete=<search|alt>  With --keyboard/--all --with-keyd, Backspace-as-Delete chord (default: search)"
@@ -85,6 +86,19 @@ validate_backspace_delete_applicability() {
     fi
 }
 
+# Warn and reset --clean-local-libfprint when fingerprint install does not
+# run in the resolved mode (same precedent as --with-keyd below).
+validate_clean_local_libfprint_applicability() {
+    if [ "${CLEAN_LOCAL_LIBFPRINT:-0}" != "1" ]; then
+        return 0
+    fi
+    if [ -n "${MODE:-}" ] && [ "$MODE" != "fingerprint" ] && [ "$MODE" != "all" ]; then
+        log_warn "--clean-local-libfprint only applies with --fingerprint, --all, or --source; ignoring for mode '$MODE'"
+        CLEAN_LOCAL_LIBFPRINT=0
+        export CLEAN_LOCAL_LIBFPRINT
+    fi
+}
+
 make_executable() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "chmod +x $*"
@@ -110,11 +124,18 @@ run_keyboard() {
 
 run_fingerprint() {
     make_executable "$SCRIPT_DIR/fingerprint/install-fingerprint.sh"
+    local -a fp_args=()
     if [ "${FP_FORCE_SOURCE:-0}" = "1" ]; then
-        "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" --source
+        fp_args+=(--source)
     else
-        "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" --install
+        fp_args+=(--install)
     fi
+    # Forward the #56 opt-in only when explicitly given, mirroring the
+    # --backspace-delete forwarding in run_keyboard().
+    if [ "${CLEAN_LOCAL_LIBFPRINT:-0}" = "1" ]; then
+        fp_args+=(--clean-local-libfprint)
+    fi
+    "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" "${fp_args[@]}"
 }
 
 run_audio() {
@@ -167,6 +188,7 @@ run_uninstall() {
 # Parse CLI flags
 MODE=""
 WITH_KEYD=0
+CLEAN_LOCAL_LIBFPRINT=0
 BACKSPACE_DELETE_MODE="search"
 BACKSPACE_DELETE_EXPLICIT=0
 while [ $# -gt 0 ]; do
@@ -186,6 +208,11 @@ while [ $# -gt 0 ]; do
         --source | --build | --build-from-source)
             MODE="fingerprint"
             export FP_FORCE_SOURCE=1
+            shift
+            ;;
+        --clean-local-libfprint)
+            CLEAN_LOCAL_LIBFPRINT=1
+            export CLEAN_LOCAL_LIBFPRINT
             shift
             ;;
         --keyboard | -k | --kbd | 4)
@@ -263,6 +290,7 @@ if [ "${WITH_KEYD:-0}" = "1" ] && [ -n "$MODE" ] && [ "$MODE" != "keyboard" ] &&
     export WITH_KEYD
 fi
 validate_backspace_delete_applicability
+validate_clean_local_libfprint_applicability
 
 if [ -z "$MODE" ]; then
     show_menu
@@ -293,6 +321,7 @@ if [ -z "$MODE" ]; then
         export WITH_KEYD
     fi
     validate_backspace_delete_applicability
+    validate_clean_local_libfprint_applicability
 fi
 
 case "$MODE" in

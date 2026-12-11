@@ -62,6 +62,10 @@ chmod +x install-fingerprint.sh
 
 * `./install-fingerprint.sh --install` (or `-i`): Default hybrid installation.
 * `./install-fingerprint.sh --source` (or `--build`): Force building from source.
+* `./install-fingerprint.sh --clean-local-libfprint`: With `--source`, clean
+  pre-existing `/usr/local` libfprint artifacts: a source install refuses to
+  delete them unless this flag is given; with it, each conflict is backed up
+  (rollback-restorable) and removed before install.
 * `./install-fingerprint.sh --prebuilt` (or `--pkg`): Force prebuilt package only.
 * `./install-fingerprint.sh --release-tag <TAG>`: Specify release tag to fetch from.
 * `./install-fingerprint.sh --check` (or `-c`): Inspect fingerprint device status and list registered prints.
