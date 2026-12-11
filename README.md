@@ -60,7 +60,7 @@ chmod +x setup.sh
 | **Install audio UCM configuration only** | `./setup.sh --audio` (or `./audio/install-audio.sh`) |
 | **Install fingerprint driver and PAM (Hybrid A+C)** | `./setup.sh --fingerprint` (or `./fingerprint/install-fingerprint.sh`) |
 | **Force compile fingerprint driver from source (Plan A)** | `./setup.sh --source` (or `./fingerprint/install-fingerprint.sh --source`) |
-| **Clean pre-existing /usr/local libfprint artifacts on source install (explicit opt-in)** | `./setup.sh --source --clean-local-libfprint` (or `./fingerprint/install-fingerprint.sh --source --clean-local-libfprint`) |
+| **Clean pre-existing /usr/local libfprint artifacts on source install (explicit opt-in)** — by default a source install refuses (deletes nothing) when /usr/local libfprint conflicts exist; with `--clean-local-libfprint` they are backed up first (rollback-restorable), then removed | `./setup.sh --source --clean-local-libfprint` (or `./fingerprint/install-fingerprint.sh --source --clean-local-libfprint`) |
 | **Install top-row keyboard mapping + backlight sync** | `./setup.sh --keyboard` (or `./keyboard/install-keyboard.sh`, add `--with-keyd` for Search dual-role) |
 | **Run system hardware comprehensive diagnostics** | `./setup.sh --check` (or `./scripts/detect-hardware.sh`) |
 | **Preview mode (no system files modified)** | `./setup.sh --all --dry-run` |

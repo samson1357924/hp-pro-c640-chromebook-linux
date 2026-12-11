@@ -38,8 +38,10 @@ HP Pro c640 上的指紋感測器透過專屬 SPI 連接至 ChromeOS 指紋微�
 ### 自動化安裝（混合 A+C 架構）
 
 內建的安裝腳本會自動偵測您的 Linux 發行版（Ubuntu/Debian、Fedora、Arch Linux、openSUSE），
-優先從 GitHub Releases 取得快速的**預編譯安裝包（Plan C）**，並在離線或未提供預編譯包的系統上
-自動無縫切換為**本地源碼編譯（Plan A）**：
+優先從 GitHub Releases 取得快速的**預編譯安裝包（Plan C）**，並在沒有可用預編譯包時
+（例如離線或不受支援）切換為**本地源碼編譯（Plan A）**。若預編譯安裝嘗試留下部分套件
+狀態或未知狀態（rc2/rc3），腳本會停止並顯示復原指引，絕不盲目 fallback，且只在
+安裝經驗證成功後才設定 PAM：
 
 ```bash
 chmod +x install-fingerprint.sh
@@ -54,10 +56,15 @@ chmod +x install-fingerprint.sh
 
 * `./install-fingerprint.sh --install`（或 `-i`）：預設混合安裝模式。
 * `./install-fingerprint.sh --source`（或 `--build`）：強制從原始碼編譯安裝（Plan A）。
-* `./install-fingerprint.sh --clean-local-libfprint`：搭配 `--source` 使用時，允許清理
-  既有的 `/usr/local` libfprint 檔案；未給此旗標時源碼安裝會拒絕刪除它們，給予時則先備份
-  （可 rollback 還原）再移除後安裝。
-* `./install-fingerprint.sh --prebuilt`（或 `--pkg`）：強制僅使用預編譯安裝包（Plan C）。
+* `./install-fingerprint.sh --clean-local-libfprint`：適用於實際執行源碼安裝的情況——
+  使用 `--source` 時，或混合安裝 fallback 至源碼編譯時（直接執行安裝腳本，或透過
+  `setup.sh --fingerprint`/`--all`）；用於清理既有的 `/usr/local` libfprint 檔案。
+  未給此旗標時源碼安裝會拒絕刪除它們，給予時則先備份（可 rollback 還原）再移除後安裝；
+  無效或無法還原的衝突檔案則會被拒絕且不予更動（不會刪除任何檔案）。此旗標僅適用於
+  CLI（環境變數 `CLEAN_LOCAL_LIBFPRINT` 會被忽略），直接執行安裝腳本時若搭配
+  `--check`、`--uninstall` 或 `--prebuilt`，腳本會警告並忽略此旗標。
+* `./install-fingerprint.sh --prebuilt`（或 `--pkg`）：強制僅使用預編譯安裝包（Plan C）
+  （部分安裝失敗不會自動 fallback 至源碼編譯；詳見上方說明）。
 * `./install-fingerprint.sh --release-tag <TAG>`：指定下載預編譯包的 GitHub Release 版本標籤。
 * `./install-fingerprint.sh --check`（或 `-c`）：檢查指紋硬體節點、驅動與已註冊指紋狀態。
 * `./install-fingerprint.sh --dry-run`（或 `-n`）：預覽安裝流程，不改動系統檔案。

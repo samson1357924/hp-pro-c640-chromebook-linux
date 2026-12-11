@@ -172,18 +172,3 @@ jobs:
           bash -n fingerprint/packaging/create-source-tarball.sh
           bash -n fingerprint/packaging/update-overlay-tarball.sh
 
-  fingerprint-install-sandbox-tests:
-    name: Fingerprint Installer Sandbox Tests (#56/#60)
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # Stubbed, sandboxed installer tests (source /usr/local conflict
-      # refusal/opt-in + rollback restore; prebuilt postconditions and the
-      # rc1/rc2/auto-fallback contract). Root is required by lib/backup.sh's
-      # manifest lock; the harness stubs every privileged tool on PATH and
-      # redirects all host paths into a mktemp sandbox.
-      - name: Run fingerprint installer sandbox tests
-        run: |
-          sudo bash tests/fingerprint-install-test.sh

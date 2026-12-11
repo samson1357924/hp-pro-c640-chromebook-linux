@@ -46,8 +46,11 @@ character device interface.
 
 The included installation script automatically detects your distribution
 (Ubuntu/Debian, Fedora, Arch, openSUSE), checks for fast prebuilt packages from
-GitHub Releases, and seamlessly falls back to building from source (Plan A) if
-offline or unsupported:
+GitHub Releases, and falls back to building from source (Plan A) when no prebuilt
+package is available (e.g. offline or unsupported). If a prebuilt install attempt
+leaves a partial or unknown package state (rc2/rc3), it stops with recovery
+guidance instead of falling back blindly, and PAM is only configured after a
+verified install:
 
 ```bash
 chmod +x install-fingerprint.sh
@@ -62,11 +65,18 @@ chmod +x install-fingerprint.sh
 
 * `./install-fingerprint.sh --install` (or `-i`): Default hybrid installation.
 * `./install-fingerprint.sh --source` (or `--build`): Force building from source.
-* `./install-fingerprint.sh --clean-local-libfprint`: With `--source`, clean
-  pre-existing `/usr/local` libfprint artifacts: a source install refuses to
+* `./install-fingerprint.sh --clean-local-libfprint`: Applies when a source
+  install runs — with `--source`, or when the hybrid install falls back to
+  source (directly, or via `setup.sh --fingerprint`/`--all`): clean
+  pre-existing `/usr/local` libfprint artifacts. A source install refuses to
   delete them unless this flag is given; with it, each conflict is backed up
-  (rollback-restorable) and removed before install.
-* `./install-fingerprint.sh --prebuilt` (or `--pkg`): Force prebuilt package only.
+  (rollback-restorable) and removed before install, while invalid or
+  unrestorable conflicts are refused untouched (nothing is deleted). The flag
+  is CLI-only (a `CLEAN_LOCAL_LIBFPRINT` environment variable is ignored),
+  and the direct installer warns and ignores it with `--check`,
+  `--uninstall`, or `--prebuilt`.
+* `./install-fingerprint.sh --prebuilt` (or `--pkg`): Force prebuilt package only
+  (partial-install failures do not auto-fallback to source; see above).
 * `./install-fingerprint.sh --release-tag <TAG>`: Specify release tag to fetch from.
 * `./install-fingerprint.sh --check` (or `-c`): Inspect fingerprint device status and list registered prints.
 * `./install-fingerprint.sh --dry-run` (or `-n`): Preview installation steps without making system changes.

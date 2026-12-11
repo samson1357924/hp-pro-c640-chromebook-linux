@@ -59,7 +59,7 @@ chmod +x setup.sh
 | **僅安裝音訊 UCM 設定檔** | `./setup.sh --audio` (或 `./audio/install-audio.sh`) |
 | **僅安裝指紋驅動與 PAM（混合 A+C 模式）** | `./setup.sh --fingerprint` (或 `./fingerprint/install-fingerprint.sh`) |
 | **強制從源碼編譯安裝指紋驅動（Plan A）** | `./setup.sh --source` (或 `./fingerprint/install-fingerprint.sh --source`) |
-| **源碼安裝時清理既有的 /usr/local libfprint 檔案（明確選擇加入）** | `./setup.sh --source --clean-local-libfprint`（或 `./fingerprint/install-fingerprint.sh --source --clean-local-libfprint`） |
+| **源碼安裝時清理既有的 /usr/local libfprint 檔案（明確選擇加入）** — 預設源碼安裝在存在 /usr/local libfprint 衝突時會拒絕（不刪除任何檔案）；加上 `--clean-local-libfprint` 時，衝突會先備份（可 rollback 還原）再移除 | `./setup.sh --source --clean-local-libfprint`（或 `./fingerprint/install-fingerprint.sh --source --clean-local-libfprint`） |
 | **僅安裝頂排鍵盤映射＋背光同步** | `./setup.sh --keyboard` (或 `./keyboard/install-keyboard.sh`，加 `--with-keyd` 啟用雙重角色) |
 | **執行系統硬體綜合診斷** | `./setup.sh --check` (或 `./scripts/detect-hardware.sh`) |
 | **預覽模式（不改動系統檔案）** | `./setup.sh --all --dry-run` |
