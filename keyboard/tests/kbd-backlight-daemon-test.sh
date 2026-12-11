@@ -6877,6 +6877,113 @@ assert_eq "IDIM-2 (stage2): dimmed-zero tick at target writes no LED" "$_set_bef
 assert_eq "IDIM-2: dim freeze does not accumulate zero-streak" "0" "$_C640_ZERO_STREAK"
 assert_absent "IDIM-2: dimmed zero is not recorded as manual off" "$LAST_USER_FILE"
 
+# IDIM-R1..R7. Entry race: gsd-power dims at idle-delay/2 on the same
+# timeline the 5s sampler polls, so the entry tick can capture the
+# ALREADY-dimmed value.  When (and only when) that capture equals the
+# idle target (idle-brightness% of max), entry falls back to the
+# sampler's last recorded undimmed value (last-user) as pre_dim.
+# reset_case removes last-user and its meta, so each case seeds the
+# bare-number legacy fixture (as IDIM-6/7 do); arm_idle_dim gives
+# idle-brightness 30 with reset max=100, i.e. idle_abs=30, unless a
+# case overrides one of them.  Live values are set on all three read
+# sources (UPower raw, fake sysfs, gsd pct -- pct equals raw at
+# max=100, and is on the pct scale in R7 per IDIM-9o).
+# IDIM-R1. gsd dims first: entry capture is already the 30 target on
+# every source, last-user is the user's 50 -> pre_dim is corrected to
+# 50, and a save at the still-dimmed live 30 returns 50.
+reset_case
+arm_idle_dim
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+printf '50\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R1: gsd-first entry records last-user as pre_dim" "$IDLE_DIM_FILE" "50 dim"
+assert_log_matches "IDIM-R1: entered log carries corrected pre_dim=50" "$DAEMON_ERR" 'idle-dim entered: threshold=150s idletime=151000ms pre_dim=50'
+assert_log_matches "IDIM-R1: correction log explains the fallback" "$DAEMON_ERR" 'idle-dim entry: captured dimmed value 30, using last-user pre_dim 50'
+assert_eq "IDIM-R1: compute_save at live 30 returns corrected pre_dim" "50" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
+
+# IDIM-R2. User was already at the target: last-user == idle_abs, so
+# the capture stands (30) and no correction is logged.
+reset_case
+arm_idle_dim
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+printf '30\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R2: user already at target keeps capture as pre_dim" "$IDLE_DIM_FILE" "30 dim"
+if grep -q 'idle-dim entry: captured dimmed value' "$DAEMON_ERR"; then
+    bad "IDIM-R2: no correction logged when last-user equals the target"
+else
+    ok "IDIM-R2: no correction logged when last-user equals the target"
+fi
+
+# IDIM-R3. gsd has not dimmed yet: capture (50) != target, so the
+# capture is the true pre-dim and a stale last-user (99) never wins.
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+printf '99\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R3: pre-dim capture wins over stale last-user" "$IDLE_DIM_FILE" "50 dim"
+
+# IDIM-R4. Capture below the target (20 < 30): the capture stands;
+# entry never raises pre_dim to last-user from below the target.
+reset_case
+arm_idle_dim
+printf '20\n' > "$RAW_FILE"
+printf '20\n' > "$FAKE_SYSFS"
+printf '20\n' > "$PCT_FILE"
+printf '50\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R4: below-target capture stands as pre_dim" "$IDLE_DIM_FILE" "20 dim"
+
+# IDIM-R5. idle-brightness garbled: the target is unreadable, so no
+# correction is attempted and the capture (30) stands.
+reset_case
+arm_idle_dim
+export STUB_IDLE_BRIGHTNESS="garbled"
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+printf '50\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R5: unreadable target keeps the capture as pre_dim" "$IDLE_DIM_FILE" "30 dim"
+
+# IDIM-R6. last-user missing, then garbage: neither can correct the
+# capture (30) at the target.
+reset_case
+arm_idle_dim
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R6: missing last-user keeps the capture as pre_dim" "$IDLE_DIM_FILE" "30 dim"
+reset_case
+arm_idle_dim
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+printf 'garbage\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R6: garbage last-user keeps the capture as pre_dim" "$IDLE_DIM_FILE" "30 dim"
+
+# IDIM-R7. max != 100: idle_abs scales with max (30% of 24000 = 7200),
+# the capture at 7200 is corrected to last-user 12000.
+reset_case
+arm_idle_dim
+printf '24000\n' > "$FAKE_MAX"
+printf '7200\n' > "$RAW_FILE"
+printf '7200\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+printf '12000\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R7: scaled target entry records last-user as pre_dim" "$IDLE_DIM_FILE" "12000 dim"
+assert_log_matches "IDIM-R7: correction log carries the scaled target" "$DAEMON_ERR" 'idle-dim entry: captured dimmed value 7200, using last-user pre_dim 12000'
+
 # IDIM-3. Save during dim: compute_save_brightness and save_state persist the
 # pre-dim value while live is already dimmed to 30.  Opting out afterwards
 # makes the same live value win again (stale file gated by the switch).

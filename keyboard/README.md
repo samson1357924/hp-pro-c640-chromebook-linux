@@ -688,10 +688,13 @@ is treated as nodim), and any failed or unparsable query degrades to `unknown` a
 makes no idle-dim corrective LED write (with no dim record it falls through to
 the normal last-user sampling, as before). On entering dim the sampler freezes
 last-user and records `pre_dim` with `phase=dim` (the entry tick itself never
-corrects the LED — it still writes the dim-state file); while dimmed it
-corrects a missed gsd write through the single `set_brightness()` chain so the LED
-sits at `min(pre_dim, idle-brightness)` (writing the self-write sentinel under
-`WRITE_LOCK` first). On the undim edge the phase flips to `exit` and the sampler
+corrects the LED — it still writes the dim-state file). If the entry capture
+already reads the dim target (`idle-brightness` of max), the sampler instead
+records the sampler's last recorded brightness (the last-user value) as
+`pre_dim` when a valid last-user value differing from the dim target exists. While
+dimmed it corrects a missed gsd write through the single `set_brightness()` chain
+so the LED sits at `min(pre_dim, idle-brightness)` (writing the self-write sentinel
+under `WRITE_LOCK` first). On the undim edge the phase flips to `exit` and the sampler
 stays frozen while a pending restore is verified/corrected back to `pre_dim`
 (exit writes still require ScreenSaver explicitly inactive); a manual value at or
 above `pre_dim` is kept. A stored dim record under a persistent `unknown` verdict
@@ -790,7 +793,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 1708 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 1721 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -832,7 +835,7 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1708 cases
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1721 cases
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
 sudo bash tests/rollback-test.sh                       # 3271 cases (root)

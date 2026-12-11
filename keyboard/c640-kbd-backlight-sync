@@ -1456,8 +1456,14 @@ sample_brightness_once() {
     # immediately with no queries, leaving the tick exactly as before.
     _dim_evaluate
     local dim_pre_dim dim_phase dim_record entry_val dim_ss dim_phys unknown_ttl
+    local entry_pre_dim entry_idle_pct entry_idle_max entry_idle_abs entry_last_user
     dim_pre_dim=""
     dim_phase=""
+    entry_pre_dim=""
+    entry_idle_pct=""
+    entry_idle_max=""
+    entry_idle_abs=""
+    entry_last_user=""
     if [ "$_C640_IDLE_DIM_STATE" != "disabled" ]; then
         dim_record="$(_read_idle_dim_record)"
         if [ -n "$dim_record" ]; then
@@ -1503,12 +1509,48 @@ sample_brightness_once() {
                 return 0
             fi
             # Entry edge: capture the brightness visible right now and
-            # create the state file.  gsd-power may already have lowered it
-            # (known race window).  The entry tick itself never corrects;
-            # correction starts on the following tick.
+            # create the state file.  The entry tick itself never corrects
+            # the LED; correction starts on the following tick.
+            # gsd-first race: gsd-power dims at idle-delay/2 on the same
+            # timeline the sampler polls (5s), so by this tick gsd may
+            # ALREADY have lowered the LED to idle-brightness -- and a
+            # capture taken then reads the dim target, not the user's
+            # value, poisoning pre_dim (and every save/restore from it).
+            # When the capture is exactly that target
+            # (idle-brightness% of max, via the validated
+            # _idle_brightness_pct()/get_max() inputs; <=10-digit max and
+            # <=100 pct, so the product cannot overflow) and the
+            # last-user record holds a valid, <=10-digit value different
+            # from the target, record last-user as pre_dim instead.  Every
+            # other case keeps the capture: a capture != target means gsd
+            # has not dimmed yet (or its target sits above the current
+            # value), so the capture IS the true pre-dim, and
+            # last-user == target means the user was already there.
+            # Residual windows, honestly: last-user is only the sampler's
+            # most recent pre-entry observation, with no age check here.
+            # A manual change made <5s before this tick (after the last
+            # sample, before/while gsd dims) is invisible to it, and a
+            # last-user surviving a restart with no intervening nodim
+            # sample can be stale; in the indistinguishable case (user
+            # manually set the target value just before entry) this
+            # correction likewise takes last-user over the capture.
             entry_val="$(get_brightness 2> /dev/null || echo "")"
-            if _is_brightness_value "$entry_val" && _write_idle_dim_pre_dim "$entry_val"; then
-                log "idle-dim entered: threshold=${_C640_IDLE_DIM_THRESHOLD_S}s idletime=${_C640_IDLE_DIM_IDLETIME_MS}ms pre_dim=$entry_val (sampler frozen)"
+            entry_pre_dim="$entry_val"
+            if _is_brightness_value "$entry_val" \
+                && entry_idle_pct="$(_idle_brightness_pct)"; then
+                entry_idle_max="$(get_max)"
+                entry_idle_abs=$((10#$entry_idle_pct * 10#$entry_idle_max / 100))
+                entry_last_user="$(read_last_user_brightness)" || true
+                if [ "$(_normalize_uint "$entry_val")" = "$entry_idle_abs" ] \
+                    && _is_brightness_value "$entry_last_user" \
+                    && [ "${#entry_last_user}" -le 10 ] \
+                    && [ "$(_normalize_uint "$entry_last_user")" != "$entry_idle_abs" ]; then
+                    entry_pre_dim="$entry_last_user"
+                    log "idle-dim entry: captured dimmed value $entry_idle_abs, using last-user pre_dim $entry_last_user"
+                fi
+            fi
+            if _is_brightness_value "$entry_pre_dim" && _write_idle_dim_pre_dim "$entry_pre_dim"; then
+                log "idle-dim entered: threshold=${_C640_IDLE_DIM_THRESHOLD_S}s idletime=${_C640_IDLE_DIM_IDLETIME_MS}ms pre_dim=$entry_pre_dim (sampler frozen)"
                 # L2: a successful publish clears the capture-failure
                 # warn-once marker so a later, distinct failure warns again.
                 rm -f "$STATE_DIR/.warned.idle-dim-capture" 2> /dev/null || true
