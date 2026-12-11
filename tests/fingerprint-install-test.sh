@@ -165,7 +165,13 @@ write_stubs() {
     #   non-install call; cp parent-swap (STUB_CP_MUTATE_PARENT_BASENAME +
     #   _PARENT_TARGET symlinks the source dirname to TARGET after its
     #   backup) and cp append (STUB_CP_MUTATE_APPEND_BASENAME appends bytes
-    #   in place after backup); dpkg-query fails call N (STUB_DPKG_QUERY_
+    #   in place after backup); R2-P5 cp hooks (all once-only via
+    #   marker files in $STUB_SANDBOX): same-size in-place rewrite
+    #   (STUB_CP_MUTATE_SAMESIZE_BASENAME), nested same-size rewrite
+    #   (STUB_CP_MUTATE_NESTED_BASENAME + _INNER), dir-add
+    #   (STUB_CP_MUTATE_DIR_ADD_BASENAME + _NAME), and symlink retarget
+    #   (STUB_CP_MUTATE_SYMLINK_BASENAME + _TARGET); dpkg-query fails
+    #   call N (STUB_DPKG_QUERY_
     #   FAIL_ON_CALL, counting only TSV queries in
     #   $STUB_SANDBOX/dpkg-query.counter) with a transient non-absent
     #   error; the sed stub fails only the targeted meson.build crfpmoc
@@ -246,6 +252,52 @@ if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_APPEND_B
     && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-append.done" ]; then
     : > "$STUB_SANDBOX/cp-append.done"
     printf 'APPENDED-AFTER-BACKUP\n' >> "$2"
+fi
+# TOCTOU same-size hook (R2-P5): after a successful backup cp of the
+# named basename, rewrite the source in place with different bytes of
+# exactly the same size (same inode, redirection truncates in place),
+# so only the content hash (and mtime) of the captured identity differ.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_SAMESIZE_BASENAME:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_SAMESIZE_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-samesize.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-samesize.done"
+    _cp_sz="$(stat -c %s -- "$2")"
+    head -c "$_cp_sz" /dev/zero | tr '\0' 'X' > "$2"
+fi
+# TOCTOU nested same-size hook (R2-P5): after a successful backup cp of
+# a directory whose basename matches, rewrite "$2/$INNER" in place
+# with same-size different bytes (same inode), so only the directory
+# manifest's content hash for that entry differs.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_NESTED_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_MUTATE_NESTED_INNER:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_NESTED_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-nested.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-nested.done"
+    _cp_sz="$(stat -c %s -- "$2/$STUB_CP_MUTATE_NESTED_INNER")"
+    head -c "$_cp_sz" /dev/zero | tr '\0' 'X' > "$2/$STUB_CP_MUTATE_NESTED_INNER"
+fi
+# TOCTOU dir-add hook (R2-P5): after a successful backup cp of a
+# directory whose basename matches, create a new file "$2/$NAME"
+# inside the source directory, so the source manifest gains an entry
+# the backup copy does not have.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_DIR_ADD_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_MUTATE_DIR_ADD_NAME:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_DIR_ADD_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-dir-add.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-dir-add.done"
+    printf 'ADDED-AFTER-BACKUP\n' > "$2/$STUB_CP_MUTATE_DIR_ADD_NAME"
+fi
+# TOCTOU symlink-retarget hook (R2-P5): after a successful backup cp
+# of the named symlink basename, replace the link with one pointing at
+# STUB_CP_MUTATE_SYMLINK_TARGET (tests supply a same-length target, so
+# link size is unchanged and only the target hash differs).
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_SYMLINK_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_MUTATE_SYMLINK_TARGET:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_SYMLINK_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-symlink.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-symlink.done"
+    rm -f -- "$2"
+    ln -s -- "$STUB_CP_MUTATE_SYMLINK_TARGET" "$2"
 fi
 exit "$_cp_rc"
 EOF
@@ -1883,8 +1935,10 @@ EOF
 
 test_source_toctou_mutation_aborts() {
     # cp stub replaces libfprint-2.so.2.0.0 (new inode) after its backup
-    # cp; the identity captured at backup time must mismatch in the
-    # removal loop: abort, mutated file intact, no ninja install.
+    # cp; the backup copy (old bytes) no longer matches the current
+    # source, so the torn-copy compare aborts at the backup stage
+    # (the captured full identity would also mismatch at removal):
+    # mutated file intact, no ninja install.
     setup_case_sandbox "src-toctou-mutate"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
@@ -1899,12 +1953,21 @@ install_fp_from_source
 EOF
     run_snippet "$s"
 
-    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU mutation: rc 1 (removal loop aborts)"
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU mutation: rc 1 (backup-stage torn abort)"
     assert_absent "$s/ninja-install.called" "TOCTOU mutation: ninja install never invoked"
     assert_eq "MUTATED-AFTER-BACKUP" "$(cat "$target")" "TOCTOU mutation: mutated file intact (not removed)"
     assert_contains "TOCTOU abort" "$(run_log "$s")" "TOCTOU mutation: abort logged"
     assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU mutation: mutated target never rm-targeted"
-    assert_conflicts_backed_up "$s"
+    # R2-P5: the torn-copy compare now aborts at the backup stage for
+    # this candidate (second in enumeration order), so only the
+    # candidates backed up up to it have manifest backup records;
+    # later conflicts are simply not reached (and not removed).
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2" \
+        && manifest_record_backup_ok "$s" "$target"; then
+        ok
+    else
+        fail "TOCTOU mutation: backups up to the mutated candidate recorded"
+    fi
     assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "TOCTOU mutation: later conflicts intact"
 }
 
@@ -1980,7 +2043,8 @@ test_source_mount_boundary_refuses() {
     # with a non-/ root, refuses; the candidate mounted with root /
     # (plus unrelated mountpoints) proceeds; an unreadable mountinfo
     # refuses a directory conflict but not a file-only conflict set;
-    # a malformed mountinfo line refuses a directory conflict.
+    # a malformed mountinfo line refuses a directory conflict, as
+    # does an empty (zero-line) mountinfo.
     # Fixture mountpoints use the realpath-resolved sandbox candidate
     # path, matching canonical mountinfo paths.
     setup_case_sandbox "src-mount-nested"
@@ -2116,6 +2180,27 @@ EOF
     assert_absent "$s/ninja-install.called" "mountinfo malformed: ninja install never invoked"
     assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mountinfo malformed: headers intact"
     assert_contains "malformed mountinfo" "$(run_log "$s")" "mountinfo malformed: malformed reason logged"
+
+    # Empty mountinfo (zero lines): malformed/refuse for a directory
+    # conflict, tree intact (R2-P4 review P3).
+    setup_case_sandbox "src-mountinfo-empty"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    : > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mountinfo empty: rc 1 (fail-closed refusal)"
+    assert_absent "$s/ninja-install.called" "mountinfo empty: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mountinfo empty: headers intact"
+    assert_eq "MANUAL-HDR-SUB" "$(cat "$s/usrlocal/include/libfprint-2/sub/extra.h")" "mountinfo empty: nested headers intact"
+    assert_contains "malformed mountinfo" "$(run_log "$s")" "mountinfo empty: malformed mountinfo reason logged"
 }
 
 test_source_nested_ordinary_tree_proceeds_rollback_restores() {
@@ -4514,12 +4599,144 @@ install_fp_from_source
 EOF
     run_snippet "$s"
 
-    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU append: rc 1 (removal loop aborts on size change)"
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU append: rc 1 (torn abort on size/content change)"
     assert_absent "$s/ninja-install.called" "TOCTOU append: ninja install never invoked"
     assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "TOCTOU append: inode unchanged (in-place append)"
     assert_eq "$(printf 'MANUAL-SO-2.0.0\nAPPENDED-AFTER-BACKUP')" "$(cat "$target")" "TOCTOU append: mutated content intact with appended bytes"
     assert_contains "TOCTOU abort" "$(run_log "$s")" "TOCTOU append: abort logged"
     assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU append: mutated target never rm-targeted"
+}
+
+test_source_toctou_samesize_mutation_aborts() {
+    # R72-12/R2-P5: the cp stub rewrites libfprint-2.so.2.0.0 in place
+    # after its backup with different bytes of exactly the same size
+    # (same inode). Stat dev/inode/size alone cannot see this; the
+    # content hash (torn-copy compare at the backup stage, and the
+    # full identity at removal) must abort: rc 1, X-filled file intact
+    # at the original inode/size, never rm-targeted, no ninja install.
+    setup_case_sandbox "src-toctou-samesize"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local inode_before="" size_before="" xfill=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    size_before="$(stat -c '%s' -- "$target")"
+    xfill="$(head -c "$size_before" /dev/zero | tr '\0' 'X')"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$target")" "TOCTOU samesize: pre-run content is the seeded bytes"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_SAMESIZE_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU samesize: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "TOCTOU samesize: ninja install never invoked"
+    assert_contains "backup copy does not match captured source (TOCTOU abort)" "$(run_log "$s")" "TOCTOU samesize: torn-copy abort logged"
+    assert_eq "$xfill" "$(cat "$target")" "TOCTOU samesize: X-filled content intact (not removed)"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "TOCTOU samesize: inode unchanged (in-place rewrite)"
+    assert_eq "$size_before" "$(stat -c '%s' -- "$target" 2> /dev/null || echo MISSING)" "TOCTOU samesize: size unchanged (same-size rewrite)"
+    assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU samesize: mutated target never rm-targeted"
+}
+
+test_source_toctou_nested_mutation_aborts() {
+    # R72-12/R2-P5: the cp stub rewrites sub/extra.h inside the headers
+    # directory in place (same size, same inode) after the directory
+    # backup. The directory manifest's per-entry hash must catch it:
+    # rc 1, X-filled nested file intact, fprint.h untouched, headers
+    # directory never rm-targeted, no ninja install.
+    setup_case_sandbox "src-toctou-nested"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local headers="$s/usrlocal/include/libfprint-2"
+    local extra="$headers/sub/extra.h"
+    local inode_before="" size_before="" xfill=""
+    inode_before="$(stat -c '%i' -- "$extra")"
+    size_before="$(stat -c '%s' -- "$extra")"
+    xfill="$(head -c "$size_before" /dev/zero | tr '\0' 'X')"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_NESTED_BASENAME=libfprint-2
+export STUB_CP_MUTATE_NESTED_INNER=sub/extra.h
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU nested: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "TOCTOU nested: ninja install never invoked"
+    assert_contains "backup copy does not match captured source (TOCTOU abort)" "$(run_log "$s")" "TOCTOU nested: torn-copy abort logged"
+    assert_eq "$xfill" "$(cat "$extra")" "TOCTOU nested: X-filled extra.h intact (not removed)"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$extra" 2> /dev/null || echo MISSING)" "TOCTOU nested: extra.h inode unchanged (in-place rewrite)"
+    assert_eq "$size_before" "$(stat -c '%s' -- "$extra" 2> /dev/null || echo MISSING)" "TOCTOU nested: extra.h size unchanged (same-size rewrite)"
+    assert_eq "MANUAL-HDR" "$(cat "$headers/fprint.h")" "TOCTOU nested: fprint.h intact"
+    assert_not_contains "rm -rf -- $headers" "$(calls_log "$s")" "TOCTOU nested: headers dir never rm-targeted"
+}
+
+test_source_toctou_dir_add_aborts() {
+    # R72-12/R2-P5: the cp stub creates newfile.h inside the headers
+    # directory after its backup. The source directory manifest gains
+    # an entry the backup lacks: rc 1, added file intact, no ninja.
+    setup_case_sandbox "src-toctou-dir-add"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local headers="$s/usrlocal/include/libfprint-2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_DIR_ADD_BASENAME=libfprint-2
+export STUB_CP_MUTATE_DIR_ADD_NAME=newfile.h
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU dir-add: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "TOCTOU dir-add: ninja install never invoked"
+    assert_contains "backup copy does not match captured source (TOCTOU abort)" "$(run_log "$s")" "TOCTOU dir-add: torn-copy abort logged"
+    assert_eq "ADDED-AFTER-BACKUP" "$(cat "$headers/newfile.h" 2> /dev/null || echo MISSING)" "TOCTOU dir-add: added file intact (not removed)"
+    assert_eq "MANUAL-HDR" "$(cat "$headers/fprint.h")" "TOCTOU dir-add: fprint.h intact"
+    assert_eq "MANUAL-HDR-SUB" "$(cat "$headers/sub/extra.h")" "TOCTOU dir-add: extra.h intact"
+    assert_not_contains "rm -rf -- $headers" "$(calls_log "$s")" "TOCTOU dir-add: headers dir never rm-targeted"
+}
+
+test_source_toctou_symlink_retarget_aborts() {
+    # R72-12/R2-P5: the cp stub retargets the soname symlink after its
+    # backup from libfprint-2.so.2.0.0 to the same-length
+    # libfprint-2.so.2.0.1 (link size unchanged). The link-target hash
+    # in the torn-copy compare must abort: rc 1, link intact pointing
+    # at the new target, never rm-targeted, no ninja install.
+    setup_case_sandbox "src-toctou-symlink-retarget"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local link="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2"
+    assert_eq "libfprint-2.so.2.0.0" "$(readlink "$link")" "TOCTOU symlink: pre-run target is the seeded soname target"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_SYMLINK_BASENAME=libfprint-2.so.2
+export STUB_CP_MUTATE_SYMLINK_TARGET=libfprint-2.so.2.0.1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU symlink: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "TOCTOU symlink: ninja install never invoked"
+    assert_contains "backup copy does not match captured source (TOCTOU abort)" "$(run_log "$s")" "TOCTOU symlink: torn-copy abort logged"
+    assert_eq "libfprint-2.so.2.0.1" "$(readlink "$link" 2> /dev/null || echo MISSING)" "TOCTOU symlink: retargeted link intact (not removed)"
+    if grep -Eq -- "rm -rf -- ${link}([[:space:]]|$)" "$s/calls.log"; then
+        fail "TOCTOU symlink: retargeted link never rm-targeted"
+    else
+        ok
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -5874,6 +6091,10 @@ test_source_newline_intermediate_dir_refuses
 test_source_guard_legacy_parent_escape_refuses
 test_source_guard_relative_bound_refuses
 test_source_toctou_append_mutation_aborts
+test_source_toctou_samesize_mutation_aborts
+test_source_toctou_nested_mutation_aborts
+test_source_toctou_dir_add_aborts
+test_source_toctou_symlink_retarget_aborts
 test_source_fresh_setup_branch
 test_prebuilt_deb_query_flap_rc3_not_cleanup
 test_auto_deb_configfiles_snapshot_to_absent_stops

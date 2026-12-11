@@ -1881,6 +1881,7 @@ CONFLICT_PARENT_REAL=""
 CONFLICT_PARENT_ERROR=""
 CONFLICT_VALIDATION_REASON=""
 CONFLICT_IDENTITY=""
+CONFLICT_CONTENT_IDENTITY=""
 LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=0
 FP_SOURCE_TEMP_DIR=""
 
@@ -2010,24 +2011,208 @@ conflict_leaf_within_allowed_prefixes() {
     return 1
 }
 
-# TOCTOU identity: GNU stat without -L reports the leaf's OWN inode/type
-# (a symlink's identity is the link, verified on host), so swapping the
-# file — or replacing a symlink with a regular file / vice versa —
-# changes this string. The byte SIZE is included so an in-place rewrite
-# that keeps the inode (or an entry added to / removed from a headers
-# directory, changing its size) also aborts removal — fail closed is
-# safe here. Same format at capture and at revalidation (this one
-# helper serves both). Sets CONFLICT_IDENTITY.
-capture_conflict_identity() {
-    # $1 = candidate path
-    local candidate="$1" identity=""
-    CONFLICT_IDENTITY=""
-    if ! identity="$(stat -c '%d:%i:%F:%s' -- "$candidate" 2> /dev/null)"; then
+# TOCTOU identity (R72-12): GNU stat without -L reports the leaf's OWN
+# inode/type (a symlink's identity is the link itself, never followed),
+# so swapping the file, or replacing a symlink with a regular file /
+# vice versa - changes this string. The leaf line is
+# dev:inode:modehex:size:mtime (the sole stat format for the leaf,
+# shared by capture and revalidation through this one helper).
+# Content is included so a same-size, same-inode in-place rewrite is
+# also detected: a regular file appends its sha256, a symlink appends
+# the sha256 of its readlink target string, and a directory appends a
+# recursive manifest (one line per entry: quoted relpath, type,
+# modehex, size, mtime, content hash / link-target hash / "-").
+# Honesty note: hashes and the manifest detect changes between the
+# capture point and the final check. The final check and the
+# subsequent `sudo rm` are separate pathname operations - no
+# atomicity is claimed against a writer (or a parent swap) racing in
+# the remaining window; canonical-parent containment is the mitigation
+# for the parent-swap part of that window, not a proof of atomicity.
+# Every failure (stat/hash/find/sort, a special top-level type, an
+# unknown descendant type) fails closed: the caller aborts before
+# removing that candidate. Sets CONFLICT_IDENTITY.
+#
+# capture_conflict_identity_content is the content-only variant used
+# for the torn-backup-copy compare (regular: "file:<sha256>", symlink:
+# "link:<hash>", directory: sorted "<rel>\t<type>\t<hash>" lines with
+# no stat fields). It sets CONFLICT_CONTENT_IDENTITY. Both entry
+# points share _capture_conflict_identity_mode so formats cannot drift.
+_conflict_identity_file_sha256() {
+    # $1 = regular file path. Print the hex digest only; rc 1 on failure.
+    local path="$1" out="" hex=""
+    if ! command -v sha256sum > /dev/null 2>&1; then
         return 1
     fi
-    [ -n "$identity" ] || return 1
-    CONFLICT_IDENTITY="$identity"
+    if ! out="$(sha256sum -- "$path" 2> /dev/null)"; then
+        return 1
+    fi
+    # GNU sha256sum prepends a backslash when the filename needs quoting.
+    case "$out" in
+        \\*) out="${out#\\}" ;;
+    esac
+    hex="${out%% *}"
+    [ -n "$hex" ] || return 1
+    printf '%s' "$hex"
+}
+
+_conflict_identity_link_sha256() {
+    # $1 = symlink path. Print the sha256 of the readlink target string
+    # (the link is never followed); rc 1 on any failure.
+    local path="$1" target="" out="" hex=""
+    if ! command -v sha256sum > /dev/null 2>&1; then
+        return 1
+    fi
+    if ! target="$(readlink -- "$path" 2> /dev/null)"; then
+        return 1
+    fi
+    if ! out="$(printf '%s' "$target" | sha256sum 2> /dev/null)"; then
+        return 1
+    fi
+    hex="${out%% *}"
+    [ -n "$hex" ] || return 1
+    printf '%s' "$hex"
+}
+
+_capture_conflict_identity_mode() {
+    # $1 = candidate path, $2 = full|content. Branch order -L, -f, -d
+    # mirrors validate_local_libfprint_conflict. Rc 1 on any failure or
+    # on a special (non-regular/non-symlink/non-directory) candidate.
+    local candidate="$1" mode="$2"
+    local leaf="" hex="" result="" manifest="" line=""
+    local entry="" rel="" quoted_rel="" entry_type="" entry_hash=""
+    local entry_mode="" entry_size="" entry_mtime="" entry_stat="" prefix=""
+    local -a entries=()
+    local find_list="" find_sorted=""
+    CONFLICT_IDENTITY=""
+    CONFLICT_CONTENT_IDENTITY=""
+    # Normalize a trailing slash so find output prefixes strip cleanly.
+    while [ "${#candidate}" -gt 1 ]; do
+        case "$candidate" in
+            */) candidate="${candidate%/}" ;;
+            *) break ;;
+        esac
+    done
+    # Single leaf stat format, computed once here for full mode and
+    # reused by every branch below (capture and revalidation alike).
+    if [ "$mode" = "full" ]; then
+        if ! leaf="$(stat -c '%d:%i:%f:%s:%y' -- "$candidate" 2> /dev/null)" || [ -z "$leaf" ]; then
+            return 1
+        fi
+    fi
+    if [ -L "$candidate" ]; then
+        if ! hex="$(_conflict_identity_link_sha256 "$candidate")" || [ -z "$hex" ]; then
+            return 1
+        fi
+        if [ "$mode" = "full" ]; then
+            result="${leaf}"$'\n'"link:${hex}"
+        else
+            result="link:${hex}"
+        fi
+    elif [ -f "$candidate" ]; then
+        if ! hex="$(_conflict_identity_file_sha256 "$candidate")" || [ -z "$hex" ]; then
+            return 1
+        fi
+        if [ "$mode" = "full" ]; then
+            result="${leaf}"$'\n'"sha256:${hex}"
+        else
+            result="file:${hex}"
+        fi
+    elif [ -d "$candidate" ]; then
+        if ! find_list="$(mktemp 2> /dev/null)" || [ -z "$find_list" ]; then
+            return 1
+        fi
+        if ! find_sorted="$(mktemp 2> /dev/null)" || [ -z "$find_sorted" ]; then
+            rm -f -- "$find_list"
+            return 1
+        fi
+        if ! find "$candidate" -print0 > "$find_list" 2> /dev/null; then
+            rm -f -- "$find_list" "$find_sorted"
+            return 1
+        fi
+        if ! LC_ALL=C sort -z -- "$find_list" > "$find_sorted"; then
+            rm -f -- "$find_list" "$find_sorted"
+            return 1
+        fi
+        mapfile -d '' entries < "$find_sorted"
+        rm -f -- "$find_list" "$find_sorted"
+        if [ "${#entries[@]}" -eq 0 ]; then
+            return 1
+        fi
+        prefix="${candidate}/"
+        for entry in "${entries[@]}"; do
+            if [ "$entry" = "$candidate" ]; then
+                rel="."
+            else
+                rel="${entry#"$prefix"}"
+                if [ "$rel" = "$entry" ]; then
+                    return 1
+                fi
+            fi
+            if ! quoted_rel="$(printf '%q' "$rel")"; then
+                return 1
+            fi
+            entry_type=""
+            entry_hash=""
+            if [ -L "$entry" ]; then
+                entry_type="l"
+                if ! entry_hash="$(_conflict_identity_link_sha256 "$entry")" || [ -z "$entry_hash" ]; then
+                    return 1
+                fi
+            elif [ -d "$entry" ]; then
+                entry_type="d"
+                entry_hash="-"
+            elif [ -f "$entry" ]; then
+                entry_type="f"
+                if ! entry_hash="$(_conflict_identity_file_sha256 "$entry")" || [ -z "$entry_hash" ]; then
+                    return 1
+                fi
+            else
+                return 1
+            fi
+            if [ "$mode" = "full" ]; then
+                if ! entry_stat="$(stat -c '%f %s %y' -- "$entry" 2> /dev/null)" || [ -z "$entry_stat" ]; then
+                    return 1
+                fi
+                read -r entry_mode entry_size entry_mtime <<< "$entry_stat"
+                if [ -z "${entry_mode:-}" ] || [ -z "${entry_size:-}" ] || [ -z "${entry_mtime:-}" ]; then
+                    return 1
+                fi
+                line="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$quoted_rel" "$entry_type" "$entry_mode" "$entry_size" "$entry_mtime" "$entry_hash")"
+            else
+                line="$(printf '%s\t%s\t%s' "$quoted_rel" "$entry_type" "$entry_hash")"
+            fi
+            if [ -n "$manifest" ]; then
+                manifest="${manifest}"$'\n'"${line}"
+            else
+                manifest="$line"
+            fi
+        done
+        [ -n "$manifest" ] || return 1
+        if [ "$mode" = "full" ]; then
+            result="${leaf}"$'\n'"${manifest}"
+        else
+            result="$manifest"
+        fi
+    else
+        return 1
+    fi
+    [ -n "$result" ] || return 1
+    if [ "$mode" = "full" ]; then
+        CONFLICT_IDENTITY="$result"
+    else
+        CONFLICT_CONTENT_IDENTITY="$result"
+    fi
     return 0
+}
+
+capture_conflict_identity() {
+    # $1 = candidate path. Sets CONFLICT_IDENTITY (full mode).
+    _capture_conflict_identity_mode "$1" full
+}
+
+capture_conflict_identity_content() {
+    # $1 = candidate path. Sets CONFLICT_CONTENT_IDENTITY (content-only).
+    _capture_conflict_identity_mode "$1" content
 }
 
 # Read-only validation of one enumerated candidate. On failure sets
@@ -2141,8 +2326,10 @@ except Exception:
     sys.exit(2)
 candidate_norm = os.path.normpath(candidate)
 inside_prefix = candidate_norm.rstrip("/") + "/"
+line_count = 0
 with fh:
     for raw in fh:
+        line_count += 1
         line = raw.strip()
         fields = line.split()
         if "-" not in fields:
@@ -2158,6 +2345,9 @@ with fh:
             continue
         if mountpoint.startswith(inside_prefix):
             sys.exit(3)
+# An empty mountinfo is malformed: refuse rather than allow.
+if line_count == 0:
+    sys.exit(5)
 sys.exit(0)
 PY
         case "$mount_rc" in
@@ -2671,18 +2861,26 @@ install_fp_from_source() {
         # via backup_file_manifest_aware (regular files, symlinks via
         # cp -a, headers directory; rollback restores all three),
         # re-run the restorability guard, then revalidate identity +
-        # parent immediately before each removal. Already-tracked
-        # conflicts are NOT re-backed-up (first-wins original backup;
-        # the resulting stale-content delta is PR1 first-wins
-        # semantics). Any backup/removal/identity failure aborts
-        # before `ninja install`; already-removed conflicts stay
-        # backed up for rollback.
+        # parent immediately before each removal. After a fresh backup
+        # copy, its content identity must match the source's current
+        # content identity (torn-copy detection: a writer tearing the
+        # copy mid-cp, or changing the source after cp, aborts here).
+        # Already-tracked conflicts are NOT re-backed-up (first-wins
+        # original backup; the resulting stale-content delta is PR1
+        # first-wins semantics) and skip that compare. Honesty note:
+        # identity/content hashes detect changes between capture and
+        # the final check; the final check and `sudo rm` are separate
+        # pathname operations, so no atomicity is claimed against a
+        # writer or parent swap in the remaining window - canonical
+        # containment is the mitigation. Any backup/removal/identity
+        # failure aborts before `ninja install`; already-removed
+        # conflicts stay backed up for rollback.
         local conflict_path=""
         if [ "${#local_conflicts[@]}" -gt 0 ]; then
             log_warn "--clean-local-libfprint given: backing up each untracked conflict (already-tracked artifacts reuse their first-wins backup) and removing ${#local_conflicts[@]} conflicting /usr/local libfprint artifact(s) (rollback can restore them)"
             local -a conflict_identities=()
             local -a conflict_parents=()
-            local captured_identity="" captured_parent="" conflict_index=0
+            local captured_identity="" captured_parent="" conflict_index=0 backup_content="" source_content=""
             for conflict_path in "${local_conflicts[@]}"; do
                 if ! capture_conflict_identity "$conflict_path"; then
                     log_error "Cannot stat conflicting artifact $conflict_path before backup (TOCTOU identity unavailable); refusing to remove any /usr/local artifact or run 'ninja install'"
@@ -2696,9 +2894,44 @@ install_fp_from_source() {
                 captured_parent="$CONFLICT_PARENT_REAL"
                 conflict_identities+=("$captured_identity")
                 conflict_parents+=("$captured_parent")
+                # LOAD-BEARING reset: lib/backup.sh's tracked-target
+                # early return happens BEFORE backup_file() (which is
+                # where the lib resets BACKUP_FILE_LAST_PATH), so a
+                # stale value from a previous candidate would otherwise
+                # be mistaken for a fresh copy of this one. Clear it
+                # immediately before every backup call.
+                BACKUP_FILE_LAST_PATH=""
                 if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then
                     log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
                     return 1
+                fi
+                # Fresh copy made: it must match the source's current
+                # content. Canonical-parent precedence comes first
+                # (mirroring the removal loop), then the torn compare.
+                # Already-tracked (empty after the reset above): skip.
+                if [ -n "$BACKUP_FILE_LAST_PATH" ]; then
+                    if ! canonical_conflict_parent "$conflict_path"; then
+                        log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed or escapes /usr/local after backup ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
+                        return 1
+                    fi
+                    if [ "$CONFLICT_PARENT_REAL" != "$captured_parent" ]; then
+                        log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed since backup ($captured_parent -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+                        return 1
+                    fi
+                    if ! capture_conflict_identity_content "$BACKUP_FILE_LAST_PATH"; then
+                        log_error "TOCTOU abort: cannot hash backup copy of conflicting artifact $conflict_path; refusing to remove any /usr/local artifact or run 'ninja install'"
+                        return 1
+                    fi
+                    backup_content="$CONFLICT_CONTENT_IDENTITY"
+                    if ! capture_conflict_identity_content "$conflict_path"; then
+                        log_error "TOCTOU abort: cannot hash conflicting artifact $conflict_path after backup; refusing to remove any /usr/local artifact or run 'ninja install'"
+                        return 1
+                    fi
+                    source_content="$CONFLICT_CONTENT_IDENTITY"
+                    if [ "$backup_content" != "$source_content" ]; then
+                        log_error "backup copy does not match captured source (TOCTOU abort): backup copy of conflicting artifact $conflict_path differs from its current source content; refusing to remove any /usr/local artifact or run 'ninja install'"
+                        return 1
+                    fi
                 fi
             done
             # Re-run the restorability guard after the backup loop (the
@@ -2710,6 +2943,12 @@ install_fp_from_source() {
                     return 1
                 fi
             done
+            # Removal loop: canonical parent FIRST (parent-swap
+            # precedence), then exact full-identity compare. The check
+            # and the `sudo rm` below are separate pathname operations:
+            # this detects changes since capture but claims no
+            # atomicity against a writer/parent swap in the remaining
+            # window (see the capture helper's honesty note).
             conflict_index=0
             for conflict_path in "${local_conflicts[@]}"; do
                 if ! canonical_conflict_parent "$conflict_path"; then
