@@ -57,6 +57,7 @@ show_help() {
     echo "  --keyboard, -k       Install Chromebook top-row mapping + kbd backlight sync (ScreenBlank)"
     echo "  --with-keyd          With --keyboard/--all, also install keyd dual-role (Search tap=CapsLock hold=Super)"
     echo "  --backspace-delete=<search|alt>  With --keyboard/--all --with-keyd, Backspace-as-Delete chord (default: search)"
+    echo "                                   search = Search+Backspace -> Delete; alt = LeftAlt+Backspace -> Delete (replaces LeftAlt+Backspace word-delete; RightAlt/AltGr unchanged)"
     echo "  --power, -p          Install power management & S0ix modern standby tuning"
     echo "  --ec                 Install ChromeOS EC control utility (c640-ec-control)"
     echo "  --check, -c          Run full hardware diagnostic check"
@@ -202,17 +203,22 @@ while [ $# -gt 0 ]; do
             exit 1
             ;;
         --backspace-delete=*)
-            BACKSPACE_DELETE_MODE="${1#--backspace-delete=}"
-            case "$BACKSPACE_DELETE_MODE" in
-                search | alt)
-                    BACKSPACE_DELETE_EXPLICIT=1
-                    ;;
+            new_backspace_delete_mode="${1#--backspace-delete=}"
+            case "$new_backspace_delete_mode" in
+                search | alt) ;;
                 *)
-                    log_error "Invalid --backspace-delete value '$BACKSPACE_DELETE_MODE' (expected search or alt)"
+                    log_error "Invalid --backspace-delete value '$new_backspace_delete_mode' (expected search or alt)"
                     show_help
                     exit 1
                     ;;
             esac
+            if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ] && [ "$new_backspace_delete_mode" != "$BACKSPACE_DELETE_MODE" ]; then
+                log_error "conflicting --backspace-delete values ($BACKSPACE_DELETE_MODE then $new_backspace_delete_mode); refusing to guess which variant to deploy"
+                show_help
+                exit 1
+            fi
+            BACKSPACE_DELETE_MODE="$new_backspace_delete_mode"
+            BACKSPACE_DELETE_EXPLICIT=1
             shift
             ;;
         --power | -p | 5)
@@ -281,6 +287,11 @@ if [ -z "$MODE" ]; then
             exit 1
             ;;
     esac
+    if [ "${WITH_KEYD:-0}" = "1" ] && [ "$MODE" != "keyboard" ] && [ "$MODE" != "all" ]; then
+        log_warn "--with-keyd only applies with --keyboard or --all; ignoring for mode '$MODE'"
+        WITH_KEYD=0
+        export WITH_KEYD
+    fi
     validate_backspace_delete_applicability
 fi
 

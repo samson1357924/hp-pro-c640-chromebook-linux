@@ -172,29 +172,104 @@ _keyd_path_kind() {
 
 # Echo the backspace-delete mode of the deployed keyd config: search
 # (backspace = delete under [meta:M] only), alt (under [alt:A] only), both,
-# or none. Read-only and fail-safe: a missing/unreadable file yields none
-# and the helper always returns 0, so --check never fails on it.
+# conflict, unknown, or none. Read-only and fail-safe: a
+# missing/unreadable file yields unknown (not none, so the caller can
+# distinguish a missing file from a readable file with no mapping) and
+# the helper always returns 0, so --check never fails on it.
+#
+# Conservative contract, mirroring Stage 1 Python
+# (keyboard/tests/check-keyd-backspace-delete-variants.py::_parse_config):
+# a single trailing carriage return is stripped per line first, so CRLF
+# line endings are tolerated (other exotic whitespace Python's
+# splitlines would handle -- \r alone, VT/FF -- is out of scope here);
+# trim space/tab from both ends of each line; a blank line is OK and a
+# full-line comment is a trimmed line starting with '#'; any other '#'
+# on a line => unknown. A header line is a trimmed line starting with
+# '[' and must match exactly
+# '^\[[A-Za-z][A-Za-z0-9_-]*(:[A-Za-z0-9_-]+)?\]$' (no spaces inside,
+# no trailing junk); any other line starting with '[' => unknown and
+# section "other". A valid '[aliases]' header => unknown. A trimmed
+# 'include' line (include followed by space/tab/EOL) => unknown, never
+# followed. Collect ALL backspace assignments: key is the trimmed text
+# before the first '=', and only key == "backspace" counts, per section
+# (meta:M -> meta, alt:A -> alt, else other including pre-header "").
+# rhs == "delete" exactly counts as delete, else as a non-delete
+# backspace assignment. END precedence: unknown flag => unknown; any
+# section with >1 backspace assignment => conflict; any non-delete
+# backspace assignment => unknown; meta delete==1 && alt delete==1
+# (other==0) => both; meta delete==1 only => search; alt delete==1
+# only => alt; no backspace assignments at all => none; else (delete
+# under other) => unknown.
 _keyd_backspace_delete_mode() {
     local file="${1:-$KEYD_DST}"
     [ -r "$file" ] || {
-        echo none
+        echo unknown
         return 0
     }
     awk '
-        /^[[:space:]]*\[meta:M\][[:space:]]*$/ { section = "meta"; next }
-        /^[[:space:]]*\[alt:A\][[:space:]]*$/ { section = "alt"; next }
-        /^[[:space:]]*\[/ { section = "other"; next }
-        /^[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete([[:space:]]|$)/ {
-            if (section == "meta") { meta++ }
-            else if (section == "alt") { alt++ }
+        function trim(s) {
+            sub(/^[ \t]+/, "", s)
+            sub(/[ \t]+$/, "", s)
+            return s
+        }
+        BEGIN {
+            unknown = 0
+            section = "other"
+            meta_total = 0; alt_total = 0; other_total = 0
+            meta_delete = 0; alt_delete = 0; other_delete = 0
+            nondelete = 0
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            t = trim(line)
+            if (t == "") { next }
+            if (substr(t, 1, 1) == "#") { next }
+            if (index(t, "#") > 0) { unknown = 1; next }
+            if (t == "include" || t ~ /^include[ \t]/) { unknown = 1; next }
+            if (substr(t, 1, 1) == "[") {
+                if (t ~ /^\[[A-Za-z][A-Za-z0-9_-]*\]$/ || t ~ /^\[[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9_-]+\]$/) {
+                    name = substr(t, 2, length(t) - 2)
+                    if (name == "meta:M") { section = "meta" }
+                    else if (name == "alt:A") { section = "alt" }
+                    else { section = "other" }
+                    if (name == "aliases") { unknown = 1 }
+                } else {
+                    unknown = 1
+                    section = "other"
+                }
+                next
+            }
+            eq = index(t, "=")
+            if (eq > 0) {
+                key = trim(substr(t, 1, eq - 1))
+                rhs = trim(substr(t, eq + 1))
+                if (key == "backspace") {
+                    if (section == "meta") {
+                        meta_total++
+                        if (rhs == "delete") { meta_delete++ } else { nondelete++ }
+                    } else if (section == "alt") {
+                        alt_total++
+                        if (rhs == "delete") { alt_delete++ } else { nondelete++ }
+                    } else {
+                        other_total++
+                        if (rhs == "delete") { other_delete++ } else { nondelete++ }
+                    }
+                }
+            }
         }
         END {
-            if (meta > 0 && alt > 0) { print "both" }
-            else if (meta > 0) { print "search" }
-            else if (alt > 0) { print "alt" }
-            else { print "none" }
+            total = meta_total + alt_total + other_total
+            if (unknown) { print "unknown" }
+            else if (meta_total > 1 || alt_total > 1 || other_total > 1) { print "conflict" }
+            else if (nondelete > 0) { print "unknown" }
+            else if (meta_delete == 1 && alt_delete == 1 && other_delete == 0) { print "both" }
+            else if (meta_delete == 1 && alt_delete == 0 && other_delete == 0) { print "search" }
+            else if (alt_delete == 1 && meta_delete == 0 && other_delete == 0) { print "alt" }
+            else if (total == 0) { print "none" }
+            else { print "unknown" }
         }
-    ' "$file" 2> /dev/null || echo none
+    ' "$file" 2> /dev/null || echo unknown
     return 0
 }
 
@@ -931,8 +1006,8 @@ show_help() {
     echo "                     Fails if the keyd service cannot be activated (rc 1/3)"
     echo "  --keyd             Alias for --with-keyd"
     echo "  --keyd-config-only Also install the keyd config but accept that no keyd service is active (implies --with-keyd)"
-    echo "  --backspace-delete=<search|alt>  Backspace-as-Delete chord (default: search; requires --with-keyd or --keyd-config-only)"
-    echo "                     search = Search+Backspace -> Delete; alt = Alt+Backspace -> Delete (replaces Alt+Backspace word-delete)"
+    echo "  --backspace-delete=<search|alt>  Backspace-as-Delete chord (default: search) (install action only; requires --with-keyd or --keyd-config-only)"
+    echo "                     search = Search+Backspace -> Delete; alt = LeftAlt+Backspace -> Delete (replaces LeftAlt+Backspace word-delete; RightAlt/AltGr unchanged)"
     echo "  --check, -c        Check current keyboard hwdb and backlight sync status"
     echo "  --uninstall, -u    Uninstall top-row hwdb mapping and backlight sync (and keyd config if present)"
     echo "  --dry-run, -n      Preview changes without modifying files"
@@ -943,7 +1018,7 @@ show_help() {
     echo "  $0 --with-keyd                  # hwdb + backlight + keyd dual-role"
     echo "  $0 --with-keyd --dry-run        # preview all"
     echo "  $0 --keyd-config-only           # deploy keyd config only (no keyd service)"
-    echo "  $0 --with-keyd --backspace-delete=alt  # hwdb + backlight + keyd (Alt+Backspace -> Delete)"
+    echo "  $0 --with-keyd --backspace-delete=alt  # hwdb + backlight + keyd (LeftAlt+Backspace -> Delete)"
 }
 
 check_keyboard_status() {
@@ -1049,27 +1124,55 @@ check_keyboard_status() {
         else
             log_info "  keyd service not active (run: sudo systemctl enable --now keyd)"
         fi
-        if [ -n "$keyd_cmd" ]; then
-            local check_target="$KEYD_DST"
-            [ -f "$check_target" ] || check_target="$KEYD_SRC"
-            [ -f "$check_target" ] || check_target=""
-            if [ -n "$check_target" ]; then
-                local rc=0
-                keyd_check_config "$check_target" || rc=$?
-                case "$rc" in
-                    0) log_success "  keyd config syntax valid ($check_target)" ;;
-                    3) log_info "  keyd < 2.6 has no 'check' subcommand; syntax validated on daemon reload" ;;
-                    *) log_warn "  keyd config syntax check failed for $check_target" ;;
-                esac
-            fi
+        local keyd_syntax="none"
+        if [ -n "$keyd_cmd" ] && [ -f "$KEYD_DST" ]; then
+            local rc=0
+            keyd_check_config "$KEYD_DST" || rc=$?
+            case "$rc" in
+                0)
+                    keyd_syntax="ok"
+                    log_success "  keyd config syntax valid ($KEYD_DST)"
+                    ;;
+                3)
+                    keyd_syntax="unavailable"
+                    log_info "  keyd < 2.6 has no 'check' subcommand; syntax validated on daemon reload"
+                    ;;
+                *)
+                    keyd_syntax="failed"
+                    log_warn "  keyd config syntax check failed for $KEYD_DST"
+                    ;;
+            esac
+        elif [ ! -f "$KEYD_DST" ]; then
+            log_warn "  deployed config missing at $KEYD_DST, skipping syntax check"
         fi
         local backspace_delete_mode
-        backspace_delete_mode="$(_keyd_backspace_delete_mode "$KEYD_DST" 2> /dev/null || echo none)"
+        backspace_delete_mode="$(_keyd_backspace_delete_mode "$KEYD_DST" 2> /dev/null || echo unknown)"
         case "$backspace_delete_mode" in
-            search) log_success "  backspace-delete mode: search (Search+Backspace -> Delete)" ;;
-            alt) log_success "  backspace-delete mode: alt (Alt+Backspace -> Delete)" ;;
+            search)
+                if [ "$keyd_syntax" = "ok" ]; then
+                    log_success "  backspace-delete mode: search (Search+Backspace -> Delete; keyd syntax check passed)"
+                else
+                    log_warn "  backspace-delete mode: search (Search+Backspace -> Delete) detected textually in $KEYD_DST but NOT verified (keyd syntax check: $keyd_syntax)"
+                fi
+                ;;
+            alt)
+                if [ "$keyd_syntax" = "ok" ]; then
+                    log_success "  backspace-delete mode: alt (LeftAlt+Backspace -> Delete; keyd syntax check passed)"
+                else
+                    log_warn "  backspace-delete mode: alt (LeftAlt+Backspace -> Delete) detected textually in $KEYD_DST but NOT verified (keyd syntax check: $keyd_syntax)"
+                fi
+                ;;
             both) log_warn "  backspace-delete mode: both (backspace = delete under both [meta:M] and [alt:A] in $KEYD_DST; only one variant is supported)" ;;
-            *) log_warn "  no backspace-delete mapping detected in $KEYD_DST" ;;
+            conflict) log_warn "  backspace-delete mode: conflict (duplicate or conflicting backspace assignments in $KEYD_DST; not a supported single variant)" ;;
+            unknown)
+                if [ ! -r "$KEYD_DST" ]; then
+                    log_warn "  backspace-delete mode: unknown (no deployed config readable at $KEYD_DST)"
+                else
+                    log_warn "  backspace-delete mode: unknown (could not be determined confidently from $KEYD_DST; malformed or unsupported config text)"
+                fi
+                ;;
+            none) log_warn "  no backspace-delete mapping detected in $KEYD_DST" ;;
+            *) log_warn "  backspace-delete mode: unknown (unrecognized mode '$backspace_delete_mode' from $KEYD_DST)" ;;
         esac
     else
         log_info "keyd config not installed (optional, use --with-keyd to enable Search tap=CapsLock hold=Super)"
@@ -1487,15 +1590,21 @@ while [ $# -gt 0 ]; do
             exit 1
             ;;
         --backspace-delete=*)
-            BACKSPACE_DELETE_MODE="${1#--backspace-delete=}"
-            case "$BACKSPACE_DELETE_MODE" in
+            new_backspace_delete_mode="${1#--backspace-delete=}"
+            case "$new_backspace_delete_mode" in
                 search | alt) ;;
                 *)
-                    log_error "Invalid --backspace-delete value '$BACKSPACE_DELETE_MODE' (expected search or alt)"
+                    log_error "Invalid --backspace-delete value '$new_backspace_delete_mode' (expected search or alt)"
                     show_help
                     exit 1
                     ;;
             esac
+            if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ] && [ "$new_backspace_delete_mode" != "$BACKSPACE_DELETE_MODE" ]; then
+                log_error "conflicting --backspace-delete values ($BACKSPACE_DELETE_MODE then $new_backspace_delete_mode); refusing to guess which variant to deploy"
+                show_help
+                exit 1
+            fi
+            BACKSPACE_DELETE_MODE="$new_backspace_delete_mode"
             BACKSPACE_DELETE_EXPLICIT=1
             export BACKSPACE_DELETE_MODE BACKSPACE_DELETE_EXPLICIT
             if [ "$BACKSPACE_DELETE_MODE" = "alt" ]; then
@@ -1535,6 +1644,14 @@ done
 # --keyd-config-only (which implies --with-keyd above).
 if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ] && [ "${WITH_KEYD:-0}" != "1" ]; then
     log_error "--backspace-delete=$BACKSPACE_DELETE_MODE requires --with-keyd (or --keyd-config-only); refusing to ignore it"
+    exit 1
+fi
+
+# --backspace-delete only selects an install-time keyd variant, so it
+# must not be silently ignored with --check/--uninstall either. The
+# final ACTION after the full parse wins, in any argument order.
+if [ "${BACKSPACE_DELETE_EXPLICIT:-0}" = "1" ] && [ "${WITH_KEYD:-0}" = "1" ] && [ "$ACTION" != "install" ]; then
+    log_error "--backspace-delete=$BACKSPACE_DELETE_MODE requires the install action; it is not accepted with --check or --uninstall (refusing to ignore it)"
     exit 1
 fi
 
