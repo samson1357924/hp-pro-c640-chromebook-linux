@@ -336,18 +336,22 @@ on hold**, or want `Search + Top-Row` to produce classic `F1-F10`:
     * `X11` users: `setxkbmap` is reset on `keyd restart`; reapply after.
     * `TTY` works via `uinput`; panic: `backspace+escape+enter` if config locks you out.
 
-#### Backspace = Delete (Search default / Alt optional)
+#### Backspace = Delete (Search default / LeftAlt optional)
 
 Exactly one variant is deployed at a time, always to `/etc/keyd/cros.conf`.
-Plain Backspace alone is unchanged in both variants.
+Plain Backspace alone is unchanged in both variants. The variants are
+mutually exclusive: the search variant does not map LeftAlt+Backspace (it
+passes through as an Alt+Backspace chord), and the alt variant does not map
+Search+Backspace (it passes through as a Meta+Backspace chord).
 
 | `--backspace-delete=` | Chord for forward Delete | Config file |
 | :--- | :--- | :--- |
 | `search` (default) | Search+Backspace | `keyboard/keyd/cros.conf` (`[meta:M]`) |
-| `alt` | Alt+Backspace | `keyboard/keyd/cros-alt-backspace-delete.conf` (`[alt:A]`) |
+| `alt` | LeftAlt+Backspace | `keyboard/keyd/cros-alt-backspace-delete.conf` (`[alt:A]`) |
 
-> **Alt warning:** Alt+Backspace replaces the conventional Alt+Backspace
-> "delete previous word" behaviour (readline/shell).
+> **LeftAlt warning:** LeftAlt+Backspace replaces the conventional
+> LeftAlt+Backspace "delete previous word" behaviour (readline/shell).
+> RightAlt/AltGr+Backspace is unchanged in both variants.
 
 Switch by re-running the installer with the flag (it restarts keyd):
 
@@ -360,9 +364,14 @@ sudo ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt # alt
 ```
 
 `--backspace-delete=<search|alt>` requires `--with-keyd` (or
-`--keyd-config-only`) and fails closed without it. `./keyboard/install-keyboard.sh --check`
-reports the detected mode (`search`, `alt`, `both` or no mapping detected). Uninstall is
-unchanged: it removes whichever variant is deployed.
+`--keyd-config-only`) **and the install action** (the default); it is
+rejected with `--check`/`--uninstall` and fails closed without it.
+`./keyboard/install-keyboard.sh --check` reports the detected mode
+(`search`, `alt`, `both`, `conflict`, `unknown`, or no mapping detected);
+detection is textual, and a mode is reported as verified only when the keyd
+syntax check passes (on keyd < 2.6, `--check` cannot verify syntax).
+Uninstall is unchanged: it removes whichever variant is deployed (also when
+alt is deployed).
 
 ---
 

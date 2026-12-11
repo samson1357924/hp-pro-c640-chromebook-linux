@@ -291,18 +291,21 @@ rollback 失敗時提前中止收尾。
     * `X11` 使用者：`setxkbmap` 會在 `keyd restart` 後重置，需重套。
     * `TTY` 由 `uinput` 支援；若設定鎖死，急救：`backspace+escape+enter`。
 
-#### Backspace = Delete（預設 Search／可選 Alt）
+#### Backspace = Delete（預設 Search／可選 LeftAlt）
 
 一次只部署一種變體，路徑一律是 `/etc/keyd/cros.conf`。兩種變體中，單獨的
-Backspace 都不變。
+Backspace 都不變。兩種變體互斥：search 變體不會映射 LeftAlt+Backspace
+（會原樣放行成 Alt+Backspace 組合鍵），alt 變體不會映射 Search+Backspace
+（會原樣放行成 Meta+Backspace 組合鍵）。
 
 | `--backspace-delete=` | 前進刪除（Delete）組合鍵 | 設定檔 |
 | :--- | :--- | :--- |
 | `search`（預設） | Search+Backspace | `keyboard/keyd/cros.conf`（`[meta:M]`） |
-| `alt` | Alt+Backspace | `keyboard/keyd/cros-alt-backspace-delete.conf`（`[alt:A]`） |
+| `alt` | LeftAlt+Backspace | `keyboard/keyd/cros-alt-backspace-delete.conf`（`[alt:A]`） |
 
-> **Alt 警告：** Alt+Backspace 會取代傳統的「刪除前一字」行為
->（Alt+Backspace，readline／shell）。
+> **LeftAlt 警告：** LeftAlt+Backspace 會取代傳統的
+> LeftAlt+Backspace「刪除前一字」行為（readline／shell）。
+> 兩種變體中，RightAlt/AltGr+Backspace 都不變。
 
 切換方式是加上旗標重新執行安裝器（安裝器會重啟 keyd）：
 
@@ -315,9 +318,13 @@ sudo ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt # alt
 ```
 
 `--backspace-delete=<search|alt>` 需要搭配 `--with-keyd`（或
-`--keyd-config-only`），未搭配時會 fail closed。
-`./keyboard/install-keyboard.sh --check` 會回報偵測到的模式（`search`、`alt`、
-`both` 或無映射）。解除安裝不變：會移除目前部署的任一變體。
+`--keyd-config-only`）**與安裝動作**（預設動作）；與 `--check`／
+`--uninstall` 一起使用會被拒絕，未符合要求時會 fail closed。
+`./keyboard/install-keyboard.sh --check` 會回報偵測到的模式（`search`、
+`alt`、`both`、`conflict`、`unknown` 或無映射）；偵測是文字層面的比對，
+只有在 keyd 語法檢查通過時才會回報為已驗證（keyd < 2.6 時，
+`--check` 無法驗證語法）。解除安裝不變：會移除目前部署的任一變體
+（alt 已部署時亦同）。
 
 ---
 
