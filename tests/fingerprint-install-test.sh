@@ -142,6 +142,11 @@ done
 if [ "${1:-}" = "rm" ] && [ "${STUB_RM_FAIL:-0}" = "1" ]; then
     case "$*" in *usrlocal*) exit 1 ;; esac
 fi
+if [ "${1:-}" = "rm" ] && [ -n "${STUB_RM_FAIL_BASENAME:-}" ]; then
+    _last=""
+    for _a in "$@"; do _last="$_a"; done
+    if [ "${_last##*/}" = "$STUB_RM_FAIL_BASENAME" ]; then exit 1; fi
+fi
 exec "$@"
 EOF
 
@@ -154,7 +159,22 @@ fi
 if [ "${STUB_CP_BACKUP_FAIL:-0}" = "1" ]; then
     case "$*" in "-a "*usrlocal*) exit 1 ;; esac
 fi
-exec /usr/bin/cp "$@"
+if [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_BACKUP_FAIL_BASENAME:-}" ] && [ -n "${2:-}" ]; then
+    if [ "${2##*/}" = "$STUB_CP_BACKUP_FAIL_BASENAME" ]; then exit 1; fi
+fi
+/usr/bin/cp "$@"
+_cp_rc=$?
+# TOCTOU hook (Phase 2): after a successful backup cp of the named
+# source basename, replace the source file (new inode) exactly once, so
+# the installer's captured identity no longer matches at removal time.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_SOURCE_BASENAME:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_SOURCE_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate.done"
+    rm -f -- "$2"
+    printf 'MUTATED-AFTER-BACKUP\n' > "$2"
+fi
+exit "$_cp_rc"
 EOF
 
     cat > "$stub/meson" << 'EOF'
@@ -172,13 +192,13 @@ case " $* " in
         exit "${STUB_NINJA_INSTALL_RC:-0}"
         ;;
 esac
-exit 0
+exit "${STUB_NINJA_BUILD_RC:-0}"
 EOF
 
     cat > "$stub/ldconfig" << 'EOF'
 #!/usr/bin/env bash
 printf 'ldconfig %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
-exit 0
+exit "${STUB_LDCONFIG_RC:-0}"
 EOF
 
     cat > "$stub/systemctl" << 'EOF'
@@ -544,6 +564,18 @@ run_snippet() {
     printf '%s\n' "$rc" > "$sandbox/run.rc"
 }
 
+run_snippet_inherit_clean() {
+    # Phase 2 env-inheritance variant: unlike run_snippet this does NOT
+    # unset CLEAN_LOCAL_LIBFPRINT and presets it to 1 in the environment.
+    # The installer resets it to 0 unconditionally at source time
+    # (CLI-only opt-in), so a snippet that never assigns it must still
+    # refuse conflicts.
+    local sandbox="$1" rc=0
+    env -u DRY_RUN CLEAN_LOCAL_LIBFPRINT=1 bash "$sandbox/run.sh" "$REPO_ROOT" "$sandbox" \
+        > "$sandbox/run.stdout" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$sandbox/run.rc"
+}
+
 calls_log() { cat "$1/calls.log" 2> /dev/null || echo ""; }
 run_log() { cat "$1/log.txt" 2> /dev/null || echo ""; }
 
@@ -611,6 +643,20 @@ for r in data.get("records", []):
         sys.exit(0 if (r.get("was_existing") is True and b and os.path.lexists(b)) else 1)
 sys.exit(1)
 PY
+}
+
+snapshot_manifest() {
+    # $1 = sandbox; copies the seeded manifest for byte-compare checks.
+    cp "$1/manifest/install-manifest.json" "$1/expected-manifest.json"
+}
+
+assert_manifest_unchanged() {
+    # $1 = sandbox (snapshot_manifest must have run first).
+    if cmp -s "$1/expected-manifest.json" "$1/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "manifest unchanged byte-for-byte (sandbox $1)"
+    fi
 }
 
 assert_conflicts_backed_up() {
@@ -689,6 +735,51 @@ seed_rpm_pkg() {
 seed_arch_pkg() {
     # $1 = sandbox, $2 = pacman version (e.g. 1.94.10-1)
     printf 'libfprint-crfpmoc %s' "$2" > "$1/pacman.q"
+}
+
+append_manifest_record() {
+    # $1 = sandbox, $2 = target, $3 = component, $4 = was_existing as a
+    # JSON literal (true/false/"true"), $5 = bound backup path or "-"
+    # for a legacy record with no "backup" key. Creates the manifest
+    # when absent, appends otherwise (duplicate-record seeding).
+    local s="$1"
+    python3 - "$s/manifest/install-manifest.json" "$2" "$3" "$4" "$5" << 'PY'
+import json, os, sys
+mp, target, comp, was_arg, backup = sys.argv[1:6]
+if os.path.exists(mp):
+    doc = json.load(open(mp))
+else:
+    doc = {"version": "2.0", "records": [], "services": [], "groups": []}
+rec = {"target": target, "component": comp, "was_existing": json.loads(was_arg)}
+if backup != "-":
+    rec["backup"] = backup
+doc.setdefault("records", []).append(rec)
+doc.setdefault("services", [])
+doc.setdefault("groups", [])
+json.dump(doc, open(mp, "w"))
+PY
+}
+
+assert_guard_refusal_common() {
+    # $1 = sandbox, $2 = label. Shared Phase 2 guard-refusal contract:
+    # rc 1, no ninja install, seeded tree byte-intact, no conflict
+    # removal attempted, manifest byte-identical to its seeded bytes.
+    local s="$1" label="$2"
+    assert_eq "1" "$(cat "$s/run.rc")" "$label: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "$label: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "$label: nothing removed"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "$label: refused in preflight before build deps"
+    assert_manifest_unchanged "$s"
+}
+
+append_optin_source_snippet() {
+    # $1 = sandbox (run.sh header already written by caller).
+    cat >> "$1/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
 }
 
 # ---------------------------------------------------------------------------
@@ -907,36 +998,801 @@ EOF
     assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "#56 tracked missing bound backup: nothing removed"
 }
 
-test_source_outside_symlink_conflict_warns() {
-    # A#2: an absolute symlink conflict resolving outside /usr/local gets
-    # the warning (rollback scope-check may refuse auto-restore; backup
-    # preserved); the opt-in flow otherwise proceeds correctly.
+test_source_outside_symlink_conflict_refuses() {
+    # Phase 2 (R72-03 leaf): a leaf symlink whose realpath -m resolved
+    # target lies outside the rollback allowed prefixes is REFUSED in
+    # preflight (old warn+proceed contract replaced; nothing is deleted,
+    # so the backup-preservation guarantee is superseded by refusal).
+    # The default harness allowed-prefix env contains the whole sandbox
+    # ($SANDBOX/), which would false-pass an external-inside-sandbox
+    # target, so this snippet explicitly tightens CROS_ENABLEMENT_
+    # ALLOWED_PREFIXES to exclude the external dir.
     setup_case_sandbox "src-outside-symlink"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
     seed_local_conflicts "$s"
-    ln -s /etc/libfprint-manual.so "$s/usrlocal/lib/libfprint-2.so.abs"
+    mkdir -p "$s/external"
+    printf 'EXTERNAL-TARGET\n' > "$s/external/manual.so"
+    ln -s "$s/external/manual.so" "$s/usrlocal/lib/libfprint-2.so.abs"
     rm -rf "$s/expected-usrlocal"
     cp -a "$s/usrlocal" "$s/expected-usrlocal"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/usrlocal/ $SANDBOX/usr/ /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
     run_snippet "$s"
 
-    assert_eq "0" "$(cat "$s/run.rc")" "#56 outside symlink: opt-in install rc 0"
-    assert_present "$s/ninja-install.called" "#56 outside symlink: ninja install invoked"
-    assert_contains "rollback scope-check may refuse auto-restore" "$(run_log "$s")" "#56 outside symlink: scope warning logged"
-    assert_contains "libfprint-2.so.abs" "$(run_log "$s")" "#56 outside symlink: warning names the conflict"
-    assert_absent "$s/usrlocal/lib/libfprint-2.so.abs" "#56 outside symlink: conflict removed under opt-in"
+    assert_eq "1" "$(cat "$s/run.rc")" "#56 outside leaf symlink: rc 1 (refused in preflight)"
+    assert_absent "$s/ninja-install.called" "#56 outside leaf symlink: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_present "$s/usrlocal/lib/libfprint-2.so.abs" "#56 outside leaf symlink: leaf link intact"
+    assert_eq "$s/external/manual.so" "$(readlink "$s/usrlocal/lib/libfprint-2.so.abs")" "#56 outside leaf symlink: link target unchanged"
+    assert_eq "EXTERNAL-TARGET" "$(cat "$s/external/manual.so")" "#56 outside leaf symlink: external target bytes intact"
+    assert_contains "outside rollback allowed prefixes" "$(run_log "$s")" "#56 outside leaf symlink: refusal reason logged"
+    assert_contains "libfprint-2.so.abs" "$(run_log "$s")" "#56 outside leaf symlink: refusal names the conflict"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "#56 outside leaf symlink: nothing removed"
+    assert_absent "$s/manifest/install-manifest.json" "#56 outside leaf symlink: no manifest/plan records written (early preflight)"
+}
+
+# ---------------------------------------------------------------------------
+# Phase 2 (#56, R72-02/03/07/08): restorability guard mirror, canonical
+# parent containment, leaf policy, preflight side-effect freedom,
+# TOCTOU identity, partial-failure ordering, dry-run preview, source
+# errexit hardening and the temp-tree RETURN trap.
+# ---------------------------------------------------------------------------
+
+test_source_guard_legacy_zero_refuses() {
+    setup_case_sandbox "src-guard-legacy0"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "-"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard legacy-0 (no matching backup)"
+}
+
+test_source_guard_legacy_two_refuses() {
+    setup_case_sandbox "src-guard-legacy2"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local b1="$s/backups/20260101_000001$target" b2="$s/backups/20260101_000002$target"
+    mkdir -p "$(dirname "$b1")" "$(dirname "$b2")"
+    printf 'LEGACY-1\n' > "$b1"
+    printf 'LEGACY-2\n' > "$b2"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "-"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard legacy-2 (ambiguous backups)"
+}
+
+test_source_guard_legacy_one_proceeds_rollback_restores() {
+    setup_case_sandbox "src-guard-legacy1"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local legacy="$s/backups/20260101_000003$target"
+    mkdir -p "$(dirname "$legacy")"
+    printf 'LEGACY-ORIGINAL\n' > "$legacy"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "-"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "guard legacy-1: opt-in install rc 0"
+    assert_present "$s/ninja-install.called" "guard legacy-1: ninja install invoked"
     assert_conflict_tree_removed "$s"
-    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/libfprint-2.so.abs"; then
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "guard legacy-1: rollback rc 0"
+    assert_eq "LEGACY-ORIGINAL" "$(cat "$target")" "guard legacy-1: rollback restored the unique legacy backup bytes"
+}
+
+test_source_guard_bound_suffix_mismatch_refuses() {
+    setup_case_sandbox "src-guard-bound-suffix"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local wrong="$s/backups/20260101_000000$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.9.9.9"
+    mkdir -p "$(dirname "$wrong")"
+    printf 'WRONG-SUFFIX\n' > "$wrong"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$wrong"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard bound suffix-mismatch (existing but wrong target)"
+}
+
+test_source_guard_bound_wrong_base_refuses() {
+    setup_case_sandbox "src-guard-bound-wrongbase"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local wrong="$s/wrongbase/20260101_000000$target"
+    mkdir -p "$(dirname "$wrong")"
+    printf 'WRONG-BASE\n' > "$wrong"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$wrong"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard bound wrong-base (existing outside backup base)"
+}
+
+test_source_guard_bound_parent_symlink_escape_refuses() {
+    setup_case_sandbox "src-guard-bound-parent-escape"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local bound="$s/backups/20260101_000000$target"
+    local ext_ts="$s/external-backup/20260101_000000"
+    mkdir -p "$(dirname "$ext_ts$target")"
+    printf 'ESCAPED-BACKUP\n' > "$ext_ts$target"
+    ln -s "$ext_ts" "$s/backups/20260101_000000"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$bound"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard bound parent-symlink-escape"
+    assert_eq "ESCAPED-BACKUP" "$(cat "$ext_ts$target")" "guard bound parent-symlink-escape: external backup bytes intact"
+}
+
+test_source_guard_was_existing_false_refuses() {
+    setup_case_sandbox "src-guard-was-false"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local bound="$s/backups/20260101_000000$target"
+    mkdir -p "$(dirname "$bound")"
+    printf 'BOUND-BYTES\n' > "$bound"
+    append_manifest_record "$s" "$target" "fingerprint" "false" "$bound"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard was_existing:false (+bound)"
+}
+
+test_source_guard_duplicate_records_refuse() {
+    setup_case_sandbox "src-guard-duplicates"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local bound="$s/backups/20260101_000000$target"
+    mkdir -p "$(dirname "$bound")"
+    printf 'BOUND-BYTES\n' > "$bound"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$bound"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$bound"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard duplicate fingerprint records"
+}
+
+test_source_guard_other_component_only_refuses() {
+    # backup_file_manifest_aware is component-blind first-wins but a
+    # fingerprint rollback skips other-component records, so a conflict
+    # tracked only under another component can never be restored by the
+    # fingerprint rollback: refuse (documented in the installer guard).
+    setup_case_sandbox "src-guard-other-component"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local bound="$s/backups/20260101_000000$target"
+    mkdir -p "$(dirname "$bound")"
+    printf 'BOUND-BYTES\n' > "$bound"
+    append_manifest_record "$s" "$target" "keyboard" "true" "$bound"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard other-component-only tracked"
+}
+
+test_source_guard_valid_bound_first_wins_rollback_restores_original() {
+    setup_case_sandbox "src-guard-valid-bound"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local bound="$s/backups/20260101_000000$target"
+    mkdir -p "$(dirname "$bound")"
+    printf 'ORIGINAL-BOUND\n' > "$bound"
+    append_manifest_record "$s" "$target" "fingerprint" "true" "$bound"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "guard valid bound: opt-in install rc 0 (first-wins reused)"
+    assert_present "$s/ninja-install.called" "guard valid bound: ninja install invoked"
+    assert_conflict_tree_removed "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "guard valid bound: rollback rc 0"
+    assert_eq "ORIGINAL-BOUND" "$(cat "$target")" "guard valid bound: rollback restored ORIGINAL bound bytes (not current file bytes)"
+}
+
+test_source_guard_invalid_manifest_refuses() {
+    setup_case_sandbox "src-guard-invalid-manifest"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    printf 'this is not json\n' > "$s/manifest/install-manifest.json"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    assert_guard_refusal_common "$s" "guard invalid manifest JSON"
+}
+
+test_source_parent_symlink_external_so_refuses() {
+    setup_case_sandbox "src-parent-alias-so"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/external-lib" "$s/usrlocal/lib"
+    printf 'EXTERNAL-SO\n' > "$s/external-lib/libfprint-2.so.2.0.0"
+    ln -s "$s/external-lib" "$s/usrlocal/lib/alias"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "parent alias .so: rc 1 (canonical parent escapes)"
+    assert_absent "$s/ninja-install.called" "parent alias .so: ninja install never invoked"
+    assert_eq "EXTERNAL-SO" "$(cat "$s/external-lib/libfprint-2.so.2.0.0")" "parent alias .so: external bytes intact"
+    assert_contains "canonical parent" "$(run_log "$s")" "parent alias .so: refusal reason logged"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/lib/alias" "$(calls_log "$s")" "parent alias .so: external file never targeted for removal"
+    assert_absent "$s/manifest/install-manifest.json" "parent alias .so: no plan records (early preflight)"
+}
+
+test_source_parent_symlink_external_headers_refuses() {
+    setup_case_sandbox "src-parent-alias-headers"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/external-include/libfprint-2" "$s/usrlocal"
+    printf 'EXTERNAL-HDR\n' > "$s/external-include/libfprint-2/fprint.h"
+    ln -s "$s/external-include" "$s/usrlocal/include"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "parent alias headers: rc 1 (canonical parent escapes)"
+    assert_absent "$s/ninja-install.called" "parent alias headers: ninja install never invoked"
+    assert_eq "EXTERNAL-HDR" "$(cat "$s/external-include/libfprint-2/fprint.h")" "parent alias headers: external header intact"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/include" "$(calls_log "$s")" "parent alias headers: external dir never targeted for removal"
+}
+
+test_source_parent_alias_inside_proceeds() {
+    setup_case_sandbox "src-parent-alias-inside"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    # Real dir is nested (lib/<arch>/realdir) so only the alias path
+    # matches the lib/*/libfprint-2.so* glob, not the real path twice.
+    mkdir -p "$s/usrlocal/lib/x86_64-linux-gnu/realdir"
+    printf 'ALIAS-INSIDE\n' > "$s/usrlocal/lib/x86_64-linux-gnu/realdir/libfprint-2.so.9"
+    ln -s x86_64-linux-gnu/realdir "$s/usrlocal/lib/alias"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "parent alias inside /usr/local: opt-in install rc 0"
+    assert_present "$s/ninja-install.called" "parent alias inside: ninja install invoked"
+    assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/realdir/libfprint-2.so.9" "parent alias inside: conflict removed via alias"
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/alias/libfprint-2.so.9"; then
         ok
     else
-        fail "#56 outside symlink: manifest backup record for absolute symlink conflict"
+        fail "parent alias inside: manifest backup record for alias-path conflict"
     fi
+}
+
+test_source_parent_lib_itself_aliased_refuses() {
+    setup_case_sandbox "src-parent-lib-aliased"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/external-lib2" "$s/usrlocal"
+    printf 'LIB-ALIAS\n' > "$s/external-lib2/libfprint-2.so"
+    ln -s "$s/external-lib2" "$s/usrlocal/lib"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "parent /usr/local/lib itself aliased: rc 1"
+    assert_absent "$s/ninja-install.called" "parent lib aliased: ninja install never invoked"
+    assert_eq "LIB-ALIAS" "$(cat "$s/external-lib2/libfprint-2.so")" "parent lib aliased: external bytes intact"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/lib" "$(calls_log "$s")" "parent lib aliased: nothing removed"
+}
+
+test_source_leaf_external_dir_refuses() {
+    # Leaf (not parent) symlink to an external directory. Parent is
+    # inside /usr/local, so only the leaf allowed-prefix policy can
+    # refuse; the snippet tightens the env to exclude the external dir.
+    setup_case_sandbox "src-leaf-external-dir"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/external-headers" "$s/usrlocal/include"
+    printf 'EXTERNAL-HDR\n' > "$s/external-headers/fprint.h"
+    ln -s "$s/external-headers" "$s/usrlocal/include/libfprint-2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/usrlocal/ $SANDBOX/usr/ /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "leaf -> external dir: rc 1 (leaf policy)"
+    assert_absent "$s/ninja-install.called" "leaf -> external dir: ninja install never invoked"
+    assert_eq "EXTERNAL-HDR" "$(cat "$s/external-headers/fprint.h")" "leaf -> external dir: external header intact"
+    assert_eq "$s/external-headers" "$(readlink "$s/usrlocal/include/libfprint-2")" "leaf -> external dir: link intact"
+    assert_contains "leaf symlink" "$(run_log "$s")" "leaf -> external dir: leaf refusal logged"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/include" "$(calls_log "$s")" "leaf -> external dir: nothing removed"
+}
+
+test_source_leaf_dangling_inside_proceeds_rollback() {
+    setup_case_sandbox "src-leaf-dangling-inside"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    ln -s libfprint-2.so.9.9.9 "$s/usrlocal/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "leaf dangling-inside: opt-in install rc 0"
+    assert_present "$s/ninja-install.called" "leaf dangling-inside: ninja install invoked"
+    assert_absent "$s/usrlocal/lib/libfprint-2.so.2" "leaf dangling-inside: dangling link removed under opt-in"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "leaf dangling-inside: rollback rc 0"
+    assert_present "$s/usrlocal/lib/libfprint-2.so.2" "leaf dangling-inside: rollback restored the link"
+    assert_eq "libfprint-2.so.9.9.9" "$(readlink "$s/usrlocal/lib/libfprint-2.so.2")" "leaf dangling-inside: restored link target unchanged"
+}
+
+test_source_newline_conflict_refuses() {
+    setup_case_sandbox "src-newline-conflict"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    printf 'NORMAL-SO\n' > "$s/usrlocal/lib/libfprint-2.so"
+    local newline_name=$'libfprint-2.so.2\ninjected'
+    printf 'NEWLINE-SO\n' > "$s/usrlocal/lib/$newline_name"
+    printf 'SENTINEL\n' > "$s/crfpmoc/injected"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "newline filename: rc 1 (preflight refusal)"
+    assert_absent "$s/ninja-install.called" "newline filename: ninja install never invoked"
+    assert_eq "NORMAL-SO" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "newline filename: normal conflict intact"
+    assert_eq "NEWLINE-SO" "$(cat "$s/usrlocal/lib/$newline_name")" "newline filename: newline-named conflict intact"
+    assert_eq "SENTINEL" "$(cat "$s/crfpmoc/injected")" "newline filename: fragment-basename sentinel in build cwd untouched"
+    assert_contains "control characters" "$(run_log "$s")" "newline filename: control-character refusal logged"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "newline filename: refused before build deps"
+    assert_not_contains "sudo rm" "$(calls_log "$s")" "newline filename: no removal attempted"
+    assert_absent "$s/manifest/install-manifest.json" "newline filename: no fragment (or any) manifest records written"
+}
+
+test_source_default_refusal_no_side_effects() {
+    # Explicit --source through _install_fp_body: preflight (body call
+    # site, before udev) must refuse with the seeded manifest
+    # byte-identical, no build-dep install, no udev sudo-install, no
+    # meson-plan backup records. configure_udev_and_sleep_hook is
+    # deliberately NOT stubbed here: the real one must never run.
+    setup_case_sandbox "src-default-no-side-effects"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    append_manifest_record "$s" "$s/usr/lib/seeded-marker" "fingerprint" "true" "-"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "default refusal (explicit source body): rc 1"
+    assert_manifest_unchanged "$s"
+    assert_not_contains "/usr/lib/libfprint-2.so.2" "$(cat "$s/manifest/install-manifest.json")" "default refusal: no /usr meson-plan records written"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "default refusal: no build-dep install attempted (preflight before deps)"
+    assert_not_contains "sudo install" "$(calls_log "$s")" "default refusal: no udev sudo-install attempted (preflight before udev)"
+    assert_absent "$s/ninja-install.called" "default refusal: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "default refusal: nothing removed"
+}
+
+test_source_env_inherited_clean_flag_refused() {
+    # Behavioral env-inheritance proof: the runner presets
+    # CLEAN_LOCAL_LIBFPRINT=1 in the environment (run_snippet_inherit_
+    # clean does not unset it) and the snippet never assigns it, so the
+    # installer's unconditional reset to 0 must keep the refusal.
+    setup_case_sandbox "src-env-inherit-clean"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+install_fp_from_source
+EOF
+    run_snippet_inherit_clean "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "env-inherited CLEAN_LOCAL_LIBFPRINT=1: still refuses rc 1"
+    assert_absent "$s/ninja-install.called" "env-inherited flag: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "env-inherited flag: nothing removed"
+}
+
+test_source_toctou_mutation_aborts() {
+    # cp stub replaces libfprint-2.so.2.0.0 (new inode) after its backup
+    # cp; the identity captured at backup time must mismatch in the
+    # removal loop: abort, mutated file intact, no ninja install.
+    setup_case_sandbox "src-toctou-mutate"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_SOURCE_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "TOCTOU mutation: rc 1 (removal loop aborts)"
+    assert_absent "$s/ninja-install.called" "TOCTOU mutation: ninja install never invoked"
+    assert_eq "MUTATED-AFTER-BACKUP" "$(cat "$target")" "TOCTOU mutation: mutated file intact (not removed)"
+    assert_contains "TOCTOU abort" "$(run_log "$s")" "TOCTOU mutation: abort logged"
+    assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU mutation: mutated target never rm-targeted"
+    assert_conflicts_backed_up "$s"
+    assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "TOCTOU mutation: later conflicts intact"
+}
+
+test_source_fifo_conflict_refuses() {
+    setup_case_sandbox "src-fifo-conflict"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    mkfifo "$s/usrlocal/lib/libfprint-2.so.fifo"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "fifo conflict: rc 1 (special-file refusal)"
+    assert_absent "$s/ninja-install.called" "fifo conflict: ninja install never invoked"
+    if [ -p "$s/usrlocal/lib/libfprint-2.so.fifo" ]; then
+        ok
+    else
+        fail "fifo conflict: fifo intact"
+    fi
+    assert_contains "special file" "$(run_log "$s")" "fifo conflict: refusal reason logged"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "fifo conflict: nothing removed"
+}
+
+test_source_second_backup_failure_blocks_removal() {
+    # Enumeration order: libfprint-2.so.2 (symlink) is backed up first,
+    # libfprint-2.so.2.0.0 second. Failing the second backup cp must
+    # leave EVERYTHING in place (all backups before any removal).
+    setup_case_sandbox "src-second-backup-fail"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_BACKUP_FAIL_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "2nd backup cp fails: rc 1"
+    assert_absent "$s/ninja-install.called" "2nd backup cp fails: ninja install never invoked"
+    assert_conflict_tree_intact "$s"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "2nd backup cp fails: nothing removed"
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2"; then
+        ok
+    else
+        fail "2nd backup cp fails: first conflict backup recorded before the failure"
+    fi
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"; then
+        fail "2nd backup cp fails: failed conflict must have no backup record"
+    else
+        ok
+    fi
+}
+
+test_source_second_removal_failure_blocks_ninja() {
+    # First removal (symlink) succeeds, second (libfprint-2.so.2.0.0)
+    # fails: rc 1, no ninja, every backup recorded, rest intact.
+    setup_case_sandbox "src-second-rm-fail"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_RM_FAIL_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "2nd rm fails: rc 1"
+    assert_absent "$s/ninja-install.called" "2nd rm fails: ninja install never invoked"
+    assert_conflicts_backed_up "$s"
+    assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2" "2nd rm fails: first conflict was removed (backed up)"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0")" "2nd rm fails: failed target intact"
+    assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "2nd rm fails: later conflicts intact"
+    assert_present "$s/usrlocal/include/libfprint-2" "2nd rm fails: headers dir intact"
+}
+
+test_source_dryrun_conflict_preview() {
+    # No flag: preview lists conflicts as would-refuse, rc 0, zero
+    # manifest writes, no cp/rm/ninja calls.
+    setup_case_sandbox "src-dryrun-noflag"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export DRY_RUN=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "dry-run no flag: rc 0 (preview)"
+    assert_contains "would-refuse:" "$(run_log "$s")" "dry-run no flag: would-refuse preview logged"
+    assert_contains "usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0" "$(run_log "$s")" "dry-run no flag: conflict listed"
+    assert_conflict_tree_intact "$s"
+    assert_absent "$s/manifest/install-manifest.json" "dry-run no flag: zero manifest writes"
+    assert_absent "$s/ninja-install.called" "dry-run no flag: no ninja install"
+    assert_not_contains "cp " "$(calls_log "$s")" "dry-run no flag: no cp calls"
+    assert_not_contains "sudo rm" "$(calls_log "$s")" "dry-run no flag: no rm calls"
+    assert_not_contains "ninja -C" "$(calls_log "$s")" "dry-run no flag: no ninja calls (ninja-build is only a dep package name)"
+
+    # With flag: preview lists conflicts as would-back-up-and-remove.
+    setup_case_sandbox "src-dryrun-flag"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export DRY_RUN=1
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "dry-run with flag: rc 0 (preview)"
+    assert_contains "would-back-up-and-remove:" "$(run_log "$s")" "dry-run with flag: would-back-up-and-remove preview logged"
+    assert_contains "usrlocal/include/libfprint-2" "$(run_log "$s")" "dry-run with flag: headers conflict listed"
+    assert_conflict_tree_intact "$s"
+    assert_absent "$s/manifest/install-manifest.json" "dry-run with flag: zero manifest writes"
+    assert_absent "$s/ninja-install.called" "dry-run with flag: no ninja install"
+    assert_not_contains "cp " "$(calls_log "$s")" "dry-run with flag: no cp calls"
+    assert_not_contains "sudo rm" "$(calls_log "$s")" "dry-run with flag: no rm calls"
+}
+
+test_install_fp_body_source_failure_blocks_pam() {
+    # Source mode: stub source fn returns 1 under the `|| rc=$?` tested
+    # context; the body must capture it, return 1 and never configure PAM.
+    setup_case_sandbox "body-src-fail"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; return 1; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "body source-mode: stub source failure rc 1"
+    assert_contains "source" "$(cat "$s/body.log")" "body source-mode: source fn was invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "body source-mode: PAM NEVER invoked"
+
+    # Auto-fallback mode: prebuilt rc 1, then stub source returns 1.
+    setup_case_sandbox "body-auto-fallback-fail"
+    s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+try_install_prebuilt_package() { return 1; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; return 1; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "body auto-fallback: stub source failure rc 1"
+    assert_contains "source" "$(cat "$s/body.log")" "body auto-fallback: source fn was invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "body auto-fallback: PAM NEVER invoked"
+}
+
+test_source_build_step_failures_hardened() {
+    # Build-dep failure in a tested context (real source fn): rc 1, no
+    # meson/ninja activity beyond the failed dep install.
+    setup_case_sandbox "src-deps-fail"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_INSTALL_PACKAGES_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "build deps fail (tested context): source rc 1"
+    assert_contains "install_packages" "$(calls_log "$s")" "build deps fail: dep install attempted"
+    assert_not_contains "meson setup" "$(calls_log "$s")" "build deps fail: meson NEVER invoked"
+    assert_absent "$s/ninja-install.called" "build deps fail: ninja install never invoked"
+    assert_contains "Failed to install build dependencies" "$(run_log "$s")" "build deps fail: failure logged"
+
+    # meson setup (--reconfigure branch, fixture has build.ninja) fails.
+    setup_case_sandbox "src-meson-fail"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_MESON_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meson setup fails: source rc 1"
+    assert_contains "meson setup" "$(calls_log "$s")" "meson setup fails: meson attempted"
+    assert_not_contains "ninja -C" "$(calls_log "$s")" "meson setup fails: ninja NEVER invoked"
+    assert_absent "$s/ninja-install.called" "meson setup fails: ninja install never invoked"
+
+    # ninja build fails: no install marker.
+    setup_case_sandbox "src-ninja-build-fail"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_NINJA_BUILD_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "ninja build fails: source rc 1"
+    assert_contains "ninja -C build" "$(calls_log "$s")" "ninja build fails: build attempted"
+    assert_absent "$s/ninja-install.called" "ninja build fails: ninja install never invoked"
+
+    # ldconfig fails after a successful ninja install: rc 1.
+    setup_case_sandbox "src-ldconfig-fail"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+export STUB_LDCONFIG_RC=1
+rc=0
+install_fp_from_source || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "ldconfig fails: source rc 1"
+    assert_present "$s/ninja-install.called" "ldconfig fails: ninja install had run before ldconfig"
+    assert_contains "ldconfig" "$(calls_log "$s")" "ldconfig fails: ldconfig attempted"
+}
+
+test_source_temp_build_tree_cleaned_on_clone_failure() {
+    # No CRFPMOC_DIR and no sibling tree: the fn mktemps a build tree,
+    # the (stubbed) git clone fails, and the RETURN trap must remove the
+    # recorded mktemp dir.
+    setup_case_sandbox "src-temp-clone-fail"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+ROOT_DIR="$SANDBOX/fake-root"
+git() {
+    local last=""
+    for last in "$@"; do :; done
+    printf '%s\n' "$last" > "$SANDBOX/git-clone-target.txt"
+    return 1
+}
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    local temp_dir=""
+    temp_dir="$(cat "$s/git-clone-target.txt" 2> /dev/null || echo MISSING)"
+    assert_eq "1" "$(cat "$s/run.rc")" "temp tree clone failure: rc 1"
+    assert_contains "Failed to clone" "$(run_log "$s")" "temp tree clone failure: clone failure logged"
+    case "$(basename -- "$temp_dir")" in
+        crfpmoc-build-*) ok ;;
+        *) fail "temp tree clone failure: recorded target is a crfpmoc-build-* mktemp dir (got: $temp_dir)" ;;
+    esac
+    assert_absent "$temp_dir" "temp tree clone failure: RETURN trap removed the mktemp tree"
+}
+
+test_auto_prebuilt_success_clean_flag_warns() {
+    setup_case_sandbox "pkg-auto-cleanflag-warn"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "auto prebuilt success + clean flag: body rc 0"
+    assert_contains "--clean-local-libfprint had no effect" "$(run_log "$s")" "auto prebuilt success + clean flag: no-effect warning logged"
+    assert_contains "pam" "$(cat "$s/body.log")" "auto prebuilt success + clean flag: PAM configured"
+    assert_not_contains "source" "$(cat "$s/body.log")" "auto prebuilt success + clean flag: source build NEVER invoked"
 }
 
 # ---------------------------------------------------------------------------
@@ -1787,6 +2643,21 @@ test_cli_surface() {
     assert_eq "0" "$cli_rc" "CLI: setup.sh --audio --clean-local-libfprint --dry-run rc 0 (warn-and-ignore)"
     assert_contains "--clean-local-libfprint only applies with --fingerprint, --all, or --source; ignoring for mode 'audio'" \
         "$(cat "$SANDBOX_ROOT/cli-setup-audio.out")" "CLI: inapplicable-mode warn text"
+    # Direct installer flag applicability (Phase 2): after CLI parse the
+    # flag is warned about and reset for check/uninstall/prebuilt. The
+    # check action is read-only; the prebuilt dry-run makes no changes.
+    cli_rc=0
+    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+        --check --clean-local-libfprint > "$SANDBOX_ROOT/cli-check-clean.out" 2>&1 || cli_rc=$?
+    assert_eq "0" "$cli_rc" "CLI: installer --check --clean-local-libfprint rc 0 (warn-and-ignore)"
+    assert_contains "--clean-local-libfprint only applies to a source install" \
+        "$(cat "$SANDBOX_ROOT/cli-check-clean.out")" "CLI: installer warn text for --check"
+    cli_rc=0
+    LOG_FILE="$SANDBOX_ROOT/cli.log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+        --prebuilt --clean-local-libfprint --dry-run > "$SANDBOX_ROOT/cli-prebuilt-clean.out" 2>&1 || cli_rc=$?
+    assert_eq "0" "$cli_rc" "CLI: installer --prebuilt --clean-local-libfprint --dry-run rc 0 (warn-and-ignore)"
+    assert_contains "--clean-local-libfprint only applies to a source install" \
+        "$(cat "$SANDBOX_ROOT/cli-prebuilt-clean.out")" "CLI: installer warn text for --prebuilt"
 }
 
 # ---------------------------------------------------------------------------
@@ -1802,7 +2673,36 @@ test_source_driver_sync_failure
 test_source_backup_failure_blocks_removal
 test_source_removal_failure_blocks_ninja
 test_source_tracked_conflict_missing_bound_backup_refuses
-test_source_outside_symlink_conflict_warns
+test_source_outside_symlink_conflict_refuses
+test_source_guard_legacy_zero_refuses
+test_source_guard_legacy_two_refuses
+test_source_guard_legacy_one_proceeds_rollback_restores
+test_source_guard_bound_suffix_mismatch_refuses
+test_source_guard_bound_wrong_base_refuses
+test_source_guard_bound_parent_symlink_escape_refuses
+test_source_guard_was_existing_false_refuses
+test_source_guard_duplicate_records_refuse
+test_source_guard_other_component_only_refuses
+test_source_guard_valid_bound_first_wins_rollback_restores_original
+test_source_guard_invalid_manifest_refuses
+test_source_parent_symlink_external_so_refuses
+test_source_parent_symlink_external_headers_refuses
+test_source_parent_alias_inside_proceeds
+test_source_parent_lib_itself_aliased_refuses
+test_source_leaf_external_dir_refuses
+test_source_leaf_dangling_inside_proceeds_rollback
+test_source_newline_conflict_refuses
+test_source_default_refusal_no_side_effects
+test_source_env_inherited_clean_flag_refused
+test_source_toctou_mutation_aborts
+test_source_fifo_conflict_refuses
+test_source_second_backup_failure_blocks_removal
+test_source_second_removal_failure_blocks_ninja
+test_source_dryrun_conflict_preview
+test_install_fp_body_source_failure_blocks_pam
+test_source_build_step_failures_hardened
+test_source_temp_build_tree_cleaned_on_clone_failure
+test_auto_prebuilt_success_clean_flag_warns
 test_prebuilt_dep_failure
 test_auto_apt_repair_removes_falls_back
 test_auto_apt_repair_success_installs

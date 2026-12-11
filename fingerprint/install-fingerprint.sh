@@ -246,13 +246,19 @@ configure_udev_and_sleep_hook() {
     # Configure udev device permissions & user group
     log_info "Configuring udev permissions for /dev/cros_fp..."
     local udev_rule_dst="/etc/udev/rules.d/60-cros-fp.rules"
-    backup_file_manifest_aware "$udev_rule_dst" "fingerprint"
+    if ! backup_file_manifest_aware "$udev_rule_dst" "fingerprint"; then
+        log_error "Backup of $udev_rule_dst failed; refusing to install the udev rule without rollback coverage"
+        return 1
+    fi
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install 60-cros-fp.rules to $udev_rule_dst"
         log_dryrun "Add user '$real_user' to group plugdev"
     else
-        sudo install -D -m 0644 "$SCRIPT_DIR/60-cros-fp.rules" "$udev_rule_dst"
+        if ! sudo install -D -m 0644 "$SCRIPT_DIR/60-cros-fp.rules" "$udev_rule_dst"; then
+            log_error "Failed to install udev rule to $udev_rule_dst; refusing to continue"
+            return 1
+        fi
 
         # Ensure plugdev group exists and add user
         if ! getent group plugdev > /dev/null 2>&1; then
@@ -281,11 +287,17 @@ configure_udev_and_sleep_hook() {
     # unlock after resume gets a fresh daemon and a fully re-initialized
     # FPMCU (see docs/TROUBLESHOOTING.md §13 / gnome-shell#7791).
     local sleep_hook_dst="/usr/lib/systemd/system-sleep/fprintd-sleep.sh"
-    backup_file_manifest_aware "$sleep_hook_dst" "fingerprint"
+    if ! backup_file_manifest_aware "$sleep_hook_dst" "fingerprint"; then
+        log_error "Backup of $sleep_hook_dst failed; refusing to install the sleep hook without rollback coverage"
+        return 1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install $SCRIPT_DIR/systemd/fprintd-sleep.sh -> $sleep_hook_dst"
     else
-        sudo install -D -m 0755 "$SCRIPT_DIR/systemd/fprintd-sleep.sh" "$sleep_hook_dst"
+        if ! sudo install -D -m 0755 "$SCRIPT_DIR/systemd/fprintd-sleep.sh" "$sleep_hook_dst"; then
+            log_error "Failed to install system-sleep hook to $sleep_hook_dst; refusing to continue"
+            return 1
+        fi
         log_success "Installed fprintd system-sleep hook."
     fi
 }
@@ -1178,14 +1190,54 @@ try_install_prebuilt_package() {
     return 0
 }
 
-# Echo, one per line, the pre-existing /usr/local libfprint artifacts a
-# source install would conflict with (#56). This is exactly the path set the
-# old unconditional `sudo rm` block deleted: libraries + soname symlinks,
-# pkgconfig, GIR/typelib, and the headers directory. An unmatched glob stays
-# literal and is filtered out by the existence test; a dangling symlink
-# still counts (-L), because removing/replacing it would destroy it.
+# --- #56 /usr/local conflict handling (Phase 2, R72-02/03/07/08) ----------
+# Global (current-shell) enumeration: callers reset by calling
+# enumerate_local_libfprint_conflicts, which rebuilds
+# LOCAL_LIBFPRINT_CONFLICTS in the CURRENT shell. No process substitution,
+# pipeline or other subshell may carry this data: a newline-delimited
+# protocol loses path identity for filenames containing newline bytes
+# (R72-07), so paths travel as Bash array elements only.
+LOCAL_LIBFPRINT_CONFLICTS=()
+CONFLICT_PARENT_REAL=""
+CONFLICT_PARENT_ERROR=""
+CONFLICT_VALIDATION_REASON=""
+CONFLICT_IDENTITY=""
+LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=0
+FP_SOURCE_TEMP_DIR=""
+
+# Restore-or-clean the mktemp build tree recorded in FP_SOURCE_TEMP_DIR.
+# Installed as a RETURN trap by install_fp_from_source only when it created
+# the tree itself (is_temp_dir=1); clears itself so it cannot refire for a
+# caller function, and is a no-op after the success-path rm (idempotent).
+_install_fp_source_temp_cleanup() {
+    trap - RETURN
+    if [ -n "${FP_SOURCE_TEMP_DIR:-}" ] && [ -d "$FP_SOURCE_TEMP_DIR" ]; then
+        case "$(basename -- "$FP_SOURCE_TEMP_DIR")" in
+            crfpmoc-build-*)
+                rm -rf -- "$FP_SOURCE_TEMP_DIR"
+                ;;
+            *)
+                log_warn "Refusing to remove unexpected temporary build path '$FP_SOURCE_TEMP_DIR' (not a crfpmoc-build-* mktemp dir)"
+                ;;
+        esac
+    fi
+    FP_SOURCE_TEMP_DIR=""
+    return 0
+}
+
+# Populate LOCAL_LIBFPRINT_CONFLICTS (deduped, order-stable) with the
+# pre-existing /usr/local libfprint artifacts a source install would
+# conflict with (#56): libraries + soname symlinks, pkgconfig,
+# GIR/typelib, and the headers directory — exactly the path set the old
+# unconditional `sudo rm` block deleted. An unmatched glob stays literal
+# and is filtered out by the existence test; a dangling symlink still
+# counts (-e or -L). Candidates are NOT filtered for control characters
+# here: preflight must see (and refuse) them, never silently drop or
+# split them.
 enumerate_local_libfprint_conflicts() {
-    local candidate
+    LOCAL_LIBFPRINT_CONFLICTS=()
+    local candidate existing
+    local duplicate=0
     for candidate in \
         /usr/local/lib/*/libfprint-2.so* \
         /usr/local/lib/libfprint-2.so* \
@@ -1193,62 +1245,442 @@ enumerate_local_libfprint_conflicts() {
         /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
         /usr/local/share/gir-1.0/FPrint-2.0.gir \
         /usr/local/include/libfprint-2; do
-        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
-            printf '%s\n' "$candidate"
+        if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+            continue
+        fi
+        case "$candidate" in
+            /usr/local/*) ;;
+            *) continue ;;
+        esac
+        duplicate=0
+        for existing in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
+            if [ "$existing" = "$candidate" ]; then
+                duplicate=1
+                break
+            fi
+        done
+        if [ "$duplicate" -eq 0 ]; then
+            LOCAL_LIBFPRINT_CONFLICTS+=("$candidate")
         fi
     done
+    return 0
 }
 
-# A#1 first-wins guard for #56 opt-in removals. Returns 0 when $1 is
-# already tracked in the manifest with an unusable bound backup: a
-# record carrying a "backup" path that no longer exists (or is not a
-# usable path string), or a manifest/python3 read failure (fail
-# closed). backup_file_manifest_aware would reuse such a missing
-# bound backup without creating a new one (first-wins), so removing
-# the artifact would be unrecoverable. Returns 1 when the target is
-# untracked, its bound backup still exists, or the record is a legacy
-# unbound record (no "backup" key — rollback's legacy resolution is
-# out of scope here, mirroring keyboard/_find_rollback_backup).
+# Canonical parent containment: resolve ONLY the dirname with
+# `realpath -e` (the leaf itself is never resolved for this check, so a
+# leaf symlink is judged by the leaf policy below, not here). Fail closed
+# when realpath is missing/fails or the result is not a directory.
+# Sets CONFLICT_PARENT_REAL / CONFLICT_PARENT_ERROR. The literal
+# /usr/local prefix is required (R72-03): the test harness rewrites it
+# into its sandbox, and a symlinked intermediate directory escaping
+# /usr/local must make the real parent fall outside it.
+canonical_conflict_parent() {
+    # $1 = candidate path
+    local candidate="$1" parent_dir="" real_parent=""
+    CONFLICT_PARENT_REAL=""
+    CONFLICT_PARENT_ERROR=""
+    if ! command -v realpath > /dev/null 2>&1; then
+        CONFLICT_PARENT_ERROR="realpath is unavailable"
+        return 1
+    fi
+    parent_dir="$(dirname -- "$candidate")"
+    if ! real_parent="$(realpath -e -- "$parent_dir" 2> /dev/null)"; then
+        CONFLICT_PARENT_ERROR="realpath -e failed for parent $parent_dir"
+        return 1
+    fi
+    if [ ! -d "$real_parent" ]; then
+        CONFLICT_PARENT_ERROR="canonical parent is not a directory: $real_parent"
+        return 1
+    fi
+    CONFLICT_PARENT_REAL="$real_parent"
+    case "$real_parent" in
+        /usr/local | /usr/local/*)
+            return 0
+            ;;
+        *)
+            CONFLICT_PARENT_ERROR="canonical parent $real_parent escapes /usr/local"
+            return 1
+            ;;
+    esac
+}
+
+# Leaf-symlink policy: $1 (already `realpath -m`-resolved) must lie under
+# the rollback allowed prefixes, mirroring lib/backup.sh:1663 (literal
+# prefix or fnmatch glob). Rollback refuses out-of-scope targets, so a
+# leaf symlink resolving outside them could be backed up but never
+# auto-restored — refuse it up front instead (R72-03 leaf case).
+conflict_leaf_within_allowed_prefixes() {
+    local resolved="$1" prefix=""
+    local allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    # Word splitting of the space-separated prefix list is intentional.
+    # shellcheck disable=SC2086
+    for prefix in $allowed_prefixes; do
+        case "$resolved" in
+            "$prefix"*)
+                return 0
+                ;;
+        esac
+        # Glob-style prefixes (rollback uses fnmatch): unquoted pattern.
+        # shellcheck disable=SC2254
+        case "$resolved" in
+            $prefix)
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# TOCTOU identity: GNU stat without -L reports the leaf's OWN inode/type
+# (a symlink's identity is the link, verified on host), so swapping the
+# file — or replacing a symlink with a regular file / vice versa —
+# changes this string. Sets CONFLICT_IDENTITY.
+capture_conflict_identity() {
+    # $1 = candidate path
+    local candidate="$1" identity=""
+    CONFLICT_IDENTITY=""
+    if ! identity="$(stat -c '%d:%i:%F' -- "$candidate" 2> /dev/null)"; then
+        return 1
+    fi
+    [ -n "$identity" ] || return 1
+    CONFLICT_IDENTITY="$identity"
+    return 0
+}
+
+# Read-only validation of one enumerated candidate. On failure sets
+# CONFLICT_VALIDATION_REASON and returns 1. Checks, in order: absolute
+# under literal /usr/local, lexists, no newline/CR/control bytes,
+# special-file allowlist (regular|symlink|directory only), directory
+# descendant mount crossing (any descendant st_dev != top dir st_dev),
+# canonical parent containment, and the leaf-symlink allowed-prefix
+# policy. Performs no writes.
+validate_local_libfprint_conflict() {
+    # $1 = candidate path
+    local candidate="$1" top_dev="" desc_dev="" desc_devs="" resolved_link=""
+    CONFLICT_VALIDATION_REASON=""
+    case "$candidate" in
+        /usr/local/*) ;;
+        *)
+            CONFLICT_VALIDATION_REASON="candidate is not an absolute path under /usr/local: $candidate"
+            return 1
+            ;;
+    esac
+    if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+        CONFLICT_VALIDATION_REASON="candidate no longer exists: $candidate"
+        return 1
+    fi
+    # [[ == *[[:cntrl:]]* ]] covers newline, CR, tab and other control
+    # bytes without a subshell; such a path must be refused before any
+    # mutation rather than risk manifest/backup path invention (R72-07).
+    if [[ "$candidate" == *[[:cntrl:]]* ]]; then
+        CONFLICT_VALIDATION_REASON="candidate path contains newline/CR/control characters: $candidate"
+        return 1
+    fi
+    if [ -L "$candidate" ]; then
+        :
+    elif [ -f "$candidate" ]; then
+        :
+    elif [ -d "$candidate" ]; then
+        if ! top_dev="$(stat -c '%d' -- "$candidate" 2> /dev/null)" || [ -z "$top_dev" ]; then
+            CONFLICT_VALIDATION_REASON="cannot stat directory device for $candidate; refusing to remove it"
+            return 1
+        fi
+        if ! desc_devs="$(find "$candidate" -printf '%D\n' 2> /dev/null)"; then
+            CONFLICT_VALIDATION_REASON="cannot inspect descendants of directory $candidate; refusing to remove it"
+            return 1
+        fi
+        while IFS= read -r desc_dev; do
+            if [ -z "$desc_dev" ]; then
+                continue
+            fi
+            if [ "$desc_dev" != "$top_dev" ]; then
+                CONFLICT_VALIDATION_REASON="directory $candidate contains a descendant on a different device (mount crossing); refusing to remove it"
+                return 1
+            fi
+        done <<< "$desc_devs"
+    else
+        CONFLICT_VALIDATION_REASON="candidate is a special file (only regular file, symlink or directory may be removed): $candidate"
+        return 1
+    fi
+    if ! canonical_conflict_parent "$candidate"; then
+        CONFLICT_VALIDATION_REASON="canonical parent containment failed for $candidate: $CONFLICT_PARENT_ERROR"
+        return 1
+    fi
+    if [ -L "$candidate" ]; then
+        if ! command -v realpath > /dev/null 2>&1; then
+            CONFLICT_VALIDATION_REASON="realpath is unavailable to resolve leaf symlink $candidate"
+            return 1
+        fi
+        if ! resolved_link="$(realpath -m -- "$candidate" 2> /dev/null)" || [ -z "$resolved_link" ]; then
+            CONFLICT_VALIDATION_REASON="cannot resolve leaf symlink $candidate (realpath -m failed)"
+            return 1
+        fi
+        if ! conflict_leaf_within_allowed_prefixes "$resolved_link"; then
+            CONFLICT_VALIDATION_REASON="leaf symlink $candidate resolves outside rollback allowed prefixes (to $resolved_link); remove it manually"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Read-only /usr/local conflict preflight (R72-08): enumeration +
+# per-candidate validation + (only when --clean-local-libfprint was
+# given) the tracked-restorability guard. Zero writes (the guard's
+# manifest load and python are read-only). Verdicts:
+#   validation failure                    -> refuse (always)
+#   conflicts and no opt-in               -> refuse
+#   conflicts + opt-in + unrestorable     -> refuse
+#   no conflicts / opt-in + restorable    -> proceed (rc 0)
+# In DRY_RUN it instead logs a would-refuse / would-back-up-and-remove /
+# would-refuse-invalid preview per conflict and returns 0. Call sites:
+# top of install_fp_from_source (before build deps), _install_fp_body
+# before udev for explicit --source, and authoritatively after the
+# meson-plan gate before conflict backup/removal. Residual: in auto
+# fallback the prebuilt attempt and udev have already run by the time
+# the source preflight fires; explicit-source refusal is early.
+preflight_local_libfprint_conflicts() {
+    enumerate_local_libfprint_conflicts
+    local -a valid_conflicts=()
+    local -a invalid_conflicts=()
+    local -a invalid_reasons=()
+    local conflict_path="" idx=0
+    if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -eq 0 ]; then
+        return 0
+    fi
+    for conflict_path in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
+        if validate_local_libfprint_conflict "$conflict_path"; then
+            valid_conflicts+=("$conflict_path")
+        else
+            invalid_conflicts+=("$conflict_path")
+            invalid_reasons+=("$CONFLICT_VALIDATION_REASON")
+        fi
+    done
+    if [ "${#invalid_conflicts[@]}" -gt 0 ]; then
+        idx=0
+        for conflict_path in "${invalid_conflicts[@]}"; do
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                    log_dryrun "would-refuse-invalid: conflict $conflict_path (${invalid_reasons[$idx]})"
+                fi
+            else
+                log_error "Refusing to install from source: invalid /usr/local libfprint conflict $conflict_path (${invalid_reasons[$idx]}); remove it manually and re-run"
+            fi
+            idx=$((idx + 1))
+        done
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+            LOCAL_LIBFPRINT_CONFLICTS=()
+            if [ "${#valid_conflicts[@]}" -gt 0 ]; then
+                LOCAL_LIBFPRINT_CONFLICTS=("${valid_conflicts[@]}")
+            fi
+            return 0
+        fi
+        return 1
+    fi
+    LOCAL_LIBFPRINT_CONFLICTS=()
+    if [ "${#valid_conflicts[@]}" -gt 0 ]; then
+        LOCAL_LIBFPRINT_CONFLICTS=("${valid_conflicts[@]}")
+    fi
+    if [ "${CLEAN_LOCAL_LIBFPRINT}" != "1" ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                for conflict_path in "${valid_conflicts[@]}"; do
+                    log_dryrun "would-refuse: conflict $conflict_path (no --clean-local-libfprint; a real source install would refuse)"
+                done
+                LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+            fi
+            return 0
+        fi
+        log_error "Refusing to install from source: conflicting libfprint artifacts already exist under /usr/local (outside the /usr install plan; they may be a manually installed libfprint):"
+        for conflict_path in "${valid_conflicts[@]}"; do
+            log_error "  conflict: $conflict_path"
+        done
+        # NOT side-effect-free overall: this check deleted nothing and ran
+        # no install, but earlier steps may already have run (udev in
+        # auto mode, prebuilt deps). In explicit --source mode this
+        # refusal is raised before udev/deps/plan records (R72-08).
+        log_error "Nothing was deleted and no install was run by this refusal, but earlier steps (udev/dependencies/plan records in auto-fallback cases) may already have run — this refusal is not a guarantee of a side-effect-free run. Re-run with --clean-local-libfprint to back up each untracked conflict and remove these /usr/local artifacts (already-tracked artifacts reuse their original first-wins backup; uninstall/rollback restores from it), or remove them manually and re-run."
+        return 1
+    fi
+    # Opt-in: every already-tracked conflict must prove a restorable
+    # original backup (first-wins would otherwise reuse a missing one).
+    local guard_failed=0
+    for conflict_path in "${valid_conflicts[@]}"; do
+        if tracked_conflict_has_unusable_bound_backup "$conflict_path"; then
+            guard_failed=1
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                    log_dryrun "would-refuse-invalid: tracked conflict $conflict_path is not restorable (manifest-bound backup is missing or unusable; a real install would refuse to remove it)"
+                fi
+            else
+                log_error "Refusing to remove already-tracked conflict $conflict_path: its manifest record cannot prove a restorable original backup (manifest-bound backup is missing or unusable, legacy backup missing/ambiguous, was_existing is not true, or the target is tracked only under another component); removal would be unrecoverable (restore the bound backup, or remove the artifact manually)"
+            fi
+        fi
+    done
+    if [ "$guard_failed" -ne 0 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+            return 0
+        fi
+        log_error "Refusing to remove /usr/local libfprint conflict(s): an already-tracked conflict has no provably restorable original backup; nothing was removed by this check"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+            for conflict_path in "${valid_conflicts[@]}"; do
+                log_dryrun "would-back-up-and-remove: conflict $conflict_path"
+            done
+            LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+        fi
+        return 0
+    fi
+    return 0
+}
+
+# Tracked-restorability guard for #56 opt-in removals (R72-02), a
+# PR72-local mirror of rollback_component's record resolution in
+# lib/backup.sh (bound_backup_ok / find_backups / was_existing branch).
+# Returns 0 when $1 must be refused, 1 when removal may proceed.
+# backup_file_manifest_aware is component-blind first-wins: ANY record
+# for the target makes it a no-op, while a fingerprint rollback only
+# restores fingerprint records. Hence:
+#   - untracked                                  -> usable (backup loop tracks it)
+#   - tracked ONLY under other component(s)      -> REFUSE (fingerprint
+#     rollback would skip it; documented choice)
+#   - duplicate fingerprint records              -> REFUSE (writers never
+#     legitimately duplicate a target; anomalous state, fail closed)
+#   - every fingerprint record must prove restorable, else REFUSE:
+#       was_existing is exactly JSON true (false/absent/wrong-type refused
+#       when the current file exists — rollback would delete, not restore);
+#       a present "backup" key must be a non-empty string whose normalized
+#       shape is <backup_base>/<one component>/<target without leading />
+#       with realpath(dirname) contained in realpath(backup_base) and
+#       lexists(bound) — mirrors bound_backup_ok;
+#       a legacy record (no "backup" key) must have exactly one
+#       <backup_base>/*/<target relpath> match whose real parent is
+#       contained in the backup base — mirrors find_backups + ambiguity.
+#   - invalid manifest JSON / parse failure      -> REFUSE (manifest_load
+#     validator gate first, then this python mirror)
 tracked_conflict_has_unusable_bound_backup() {
-    # $1 = target. Python exit codes: 0 = bound backup unusable,
-    # 1 = usable / untracked / legacy unbound, 2 = read/parse failure.
+    # $1 = target. Python exit codes: 0 = unusable (refuse),
+    # 1 = usable / untracked, 2 = read/parse failure (refuse).
     local target="$1" guard_rc=0
+    # shellcheck disable=SC2154 # BACKUP_BASE_DIR/MANIFEST_FILE are defined in lib/backup.sh
+    if [ -z "${BACKUP_BASE_DIR:-}" ]; then
+        log_error "Cannot verify the tracked backup for $target (backup base directory is unset/empty); refusing to remove it"
+        return 0
+    fi
     # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
-    [ -f "$MANIFEST_FILE" ] || return 1
+    if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
+        return 1
+    fi
     if ! command -v python3 > /dev/null 2>&1; then
         log_error "Cannot verify the tracked backup for $target (python3 unavailable); refusing to remove it"
         return 0
     fi
-    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
-    python3 - "$MANIFEST_FILE" "$target" << 'PY' || guard_rc=$?
-import json, os, sys
-manifest, target = sys.argv[1:3]
-try:
-    records = json.load(open(manifest)).get("records", [])
-except Exception:
-    sys.exit(2)
-for record in records:
-    if not isinstance(record, dict) or record.get("target") != target:
-        continue
-    if "backup" in record:
-        bound = record.get("backup")
-        sys.exit(1 if isinstance(bound, str) and bound and os.path.lexists(bound) else 0)
-    sys.exit(1)
-sys.exit(1)
-PY
-    if [ "$guard_rc" -eq 0 ] || [ "$guard_rc" -gt 1 ]; then
+    # Read-only validator gate (lib/backup.sh): a corrupt manifest can
+    # never be mistaken for "untracked".
+    if ! manifest_load; then
+        log_error "Cannot verify the tracked backup for $target (manifest is invalid/corrupt); refusing to remove it"
         return 0
     fi
-    return 1
+    # shellcheck disable=SC2154 # MANIFEST_CREATED is set by manifest_load in lib/backup.sh
+    if [ "${MANIFEST_CREATED:-0}" = "1" ]; then
+        return 1
+    fi
+    # shellcheck disable=SC2154 # BACKUP_BASE_DIR/MANIFEST_FILE are defined in lib/backup.sh
+    python3 - "$MANIFEST_FILE" "$BACKUP_BASE_DIR" "$target" "fingerprint" << 'PY' || guard_rc=$?
+import glob, json, os, sys
+manifest, backup_base, target, component = sys.argv[1:5]
+if not backup_base:
+    sys.exit(2)
+try:
+    with open(manifest) as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+records = data.get("records", [])
+if not isinstance(records, list):
+    sys.exit(2)
+target_records = [r for r in records
+                  if isinstance(r, dict) and r.get("target") == target]
+if not target_records:
+    sys.exit(1)
+fp_records = [r for r in target_records if r.get("component") == component]
+if not fp_records:
+    sys.exit(0)
+if len(fp_records) > 1:
+    sys.exit(0)
+base_norm = os.path.normpath(os.path.abspath(backup_base))
+base_real = os.path.realpath(backup_base)
+target_norm = os.path.normpath(os.path.abspath(target))
+target_rel = target_norm.lstrip("/")
+def contained_in_base(real_parent):
+    try:
+        return os.path.commonpath([base_real, real_parent]) == base_real
+    except ValueError:
+        return False
+for rec in fp_records:
+    if rec.get("was_existing") is not True:
+        sys.exit(0)
+    if "backup" in rec:
+        bound = rec.get("backup")
+        if not isinstance(bound, str) or not bound or "\x00" in bound:
+            sys.exit(0)
+        if not os.path.isabs(bound):
+            sys.exit(0)
+        bound_norm = os.path.normpath(os.path.abspath(bound))
+        prefix = base_norm + "/" if base_norm != "/" else "/"
+        if not bound_norm.startswith(prefix):
+            sys.exit(0)
+        rel = bound_norm[len(prefix):]
+        ts_component, sep, rest = rel.partition("/")
+        if not sep or not ts_component:
+            sys.exit(0)
+        if rest != target_rel:
+            sys.exit(0)
+        if not contained_in_base(os.path.realpath(os.path.dirname(bound_norm))):
+            sys.exit(0)
+        if not os.path.lexists(bound_norm):
+            sys.exit(0)
+    else:
+        pattern = os.path.join(backup_base, "*", glob.escape(target_rel))
+        matches = sorted(glob.glob(pattern))
+        if len(matches) != 1:
+            sys.exit(0)
+        if not contained_in_base(os.path.realpath(os.path.dirname(matches[0]))):
+            sys.exit(0)
+sys.exit(1)
+PY
+    if [ "$guard_rc" -eq 1 ]; then
+        return 1
+    fi
+    return 0
 }
 
 install_fp_from_source() {
     log_section "Compiling crfpmoc libfprint from Source (Plan A)"
 
+    # 0. Read-only #56 preflight BEFORE any build-dep/dep or plan mutation
+    # (R72-08). In DRY_RUN this logs the would-refuse /
+    # would-back-up-and-remove preview and returns 0. Errexit hardening
+    # (FRESH-01): this function is invoked in a tested context at its call
+    # sites, which suppresses errexit throughout, so every step below
+    # checks its rc explicitly instead of relying on set -e.
+    if ! preflight_local_libfprint_conflicts; then
+        log_error "Source install refused by the /usr/local libfprint conflict preflight (see above); no build dependencies were installed by this check"
+        return 1
+    fi
+
     # 1. Install build dependencies
     log_step 1 4 "Installing compilation tools and dependencies for $DISTRO_FAMILY..."
     read -r -a build_deps <<< "$(get_fingerprint_build_deps)"
-    install_packages "${build_deps[@]}"
+    if ! install_packages "${build_deps[@]}"; then
+        log_error "Failed to install build dependencies for $DISTRO_FAMILY; refusing to build crfpmoc libfprint from source"
+        return 1
+    fi
 
     # 2. Prepare crfpmoc build tree
     log_step 2 4 "Preparing crfpmoc libfprint build tree..."
@@ -1265,17 +1697,33 @@ install_fp_from_source() {
             crfpmoc_dir="/tmp/crfpmoc-dryrun"
             log_dryrun "Would clone 3v1n0/libfprint (feature/crfpmoc) into secure temporary directory"
         else
-            crfpmoc_dir="$(mktemp -d -t crfpmoc-build-XXXXXX)"
+            if ! crfpmoc_dir="$(mktemp -d -t crfpmoc-build-XXXXXX 2> /dev/null)"; then
+                log_error "Failed to create a secure temporary build directory for the crfpmoc libfprint clone; refusing to continue"
+                return 1
+            fi
             is_temp_dir=1
+            FP_SOURCE_TEMP_DIR="$crfpmoc_dir"
+            # FRESH-05: remove the recorded mktemp tree on ANY return from
+            # this function (clone/fetch/checkout/build failures included).
+            # The trap handler clears itself, is idempotent with the
+            # success-path rm below, and this function owns no other
+            # RETURN trap (the prebuilt download trap is in try_*).
+            trap _install_fp_source_temp_cleanup RETURN
             log_info "Cloning crfpmoc libfprint (pinned 3v1n0/libfprint feature/crfpmoc @ 5644259) into secure directory: $crfpmoc_dir..."
-            git clone --depth 1 --branch feature/crfpmoc --single-branch https://gitlab.freedesktop.org/3v1n0/libfprint.git "$crfpmoc_dir"
+            if ! git clone --depth 1 --branch feature/crfpmoc --single-branch https://gitlab.freedesktop.org/3v1n0/libfprint.git "$crfpmoc_dir"; then
+                log_error "Failed to clone 3v1n0/libfprint (feature/crfpmoc) into $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
             git -C "$crfpmoc_dir" fetch --depth 1 origin 56442591a5c302a906289f30988fb50fc3d82ed6 || {
                 log_error "Failed to fetch pinned commit 56442591a5c302a906289f30988fb50fc3d82ed6 of 3v1n0/libfprint (feature/crfpmoc)."
                 log_info "The pinned commit may have been rewritten upstream; verify against https://gitlab.freedesktop.org/3v1n0/libfprint."
                 # return, not exit: keep the operation wrapper's unlock path.
                 return 1
             }
-            git -C "$crfpmoc_dir" checkout --detach FETCH_HEAD
+            if ! git -C "$crfpmoc_dir" checkout --detach FETCH_HEAD; then
+                log_error "Failed to check out pinned commit 56442591a5c302a906289f30988fb50fc3d82ed6 of 3v1n0/libfprint (feature/crfpmoc); refusing to continue"
+                return 1
+            fi
         fi
     fi
 
@@ -1299,7 +1747,10 @@ install_fp_from_source() {
         if [ -f "$SCRIPT_DIR/driver/crfpmoc-proto.c" ] && [ -f "$meson_build" ] \
             && ! grep -q "drivers/crfpmoc/crfpmoc-proto.c" "$meson_build"; then
             log_info "Adding crfpmoc-proto.c to libfprint meson.build..."
-            sed -i "s|'drivers/crfpmoc/crfpmoc-ec-transfer.c',|'drivers/crfpmoc/crfpmoc-ec-transfer.c',\n        'drivers/crfpmoc/crfpmoc-proto.c',|" "$meson_build"
+            if ! sed -i "s|'drivers/crfpmoc/crfpmoc-ec-transfer.c',|'drivers/crfpmoc/crfpmoc-ec-transfer.c',\n        'drivers/crfpmoc/crfpmoc-proto.c',|" "$meson_build"; then
+                log_error "Failed to patch $meson_build to add crfpmoc-proto.c; refusing to build with an incomplete driver source list"
+                return 1
+            fi
         fi
     fi
 
@@ -1311,22 +1762,37 @@ install_fp_from_source() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         # Dry-run preview only: meson install-plan validation is NOT
         # performed here (it requires a configured build tree).
+        # The read-only conflict preview (would-refuse /
+        # would-back-up-and-remove / would-refuse-invalid per conflict)
+        # already ran at the preflight above; this branch is log-only.
         log_dryrun "meson setup build --prefix=/usr --libdir=$meson_libdir in $crfpmoc_dir"
         log_dryrun "ninja -C build && sudo ninja -C build install"
     else
-        cd "$crfpmoc_dir"
+        if ! cd "$crfpmoc_dir"; then
+            log_error "Failed to enter crfpmoc build tree $crfpmoc_dir; refusing to continue"
+            return 1
+        fi
         if [ ! -f "build/build.ninja" ]; then
             rm -rf build
-            meson setup build --prefix=/usr --libdir="$meson_libdir" \
+            if ! meson setup build --prefix=/usr --libdir="$meson_libdir" \
                 -Ddrivers=default -Dintrospection=true \
-                -Dgtk-examples=false -Ddoc=false
+                -Dgtk-examples=false -Ddoc=false; then
+                log_error "meson setup failed in $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
         else
-            meson setup build --reconfigure --prefix=/usr --libdir="$meson_libdir" \
+            if ! meson setup build --reconfigure --prefix=/usr --libdir="$meson_libdir" \
                 -Ddrivers=default -Dintrospection=true \
-                -Dgtk-examples=false -Ddoc=false
+                -Dgtk-examples=false -Ddoc=false; then
+                log_error "meson setup (reconfigure) failed in $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
         fi
 
-        ninja -C build
+        if ! ninja -C build; then
+            log_error "ninja build failed in $crfpmoc_dir/build; refusing to back up, remove conflicts or install"
+            return 1
+        fi
 
         # Stage -> mark attempted -> install -> commit (journal-backed):
         # stage backups for the untracked destinations ninja install will
@@ -1362,79 +1828,88 @@ install_fp_from_source() {
             return 1
         fi
 
-        # #56: pre-existing /usr/local libfprint artifacts are outside the
-        # /usr install plan above and may be a manually installed libfprint.
-        # Never delete them unconditionally: without the explicit
-        # --clean-local-libfprint opt-in, refuse (deleting nothing, running
-        # no install) and list every conflicting path. With the opt-in,
-        # back up each conflict first via backup_file_manifest_aware
-        # (regular files, symlinks via cp -a, and the headers directory;
-        # rollback restores all three), only then remove exactly the
-        # enumerated paths. Already-tracked conflicts are NOT re-backed-up:
-        # first-wins keeps (and rollback reuses) the pre-existing original
-        # backup, so a tracked conflict whose bound backup no longer exists
-        # is refused outright below — removal would be unrecoverable. (The
-        # resulting stale-content delta — rollback restores the first-wins
-        # bytes, not today's — is PR1 first-wins semantics, documented here,
-        # not redesigned in PR2.) Any backup/removal failure aborts before
-        # `ninja install`.
-        local -a local_conflicts=()
-        local conflict_path=""
-        while IFS= read -r conflict_path; do
-            if [ -n "$conflict_path" ]; then
-                local_conflicts+=("$conflict_path")
-            fi
-        done < <(enumerate_local_libfprint_conflicts)
-        # A#2 (warning only, installer-side): a conflict symlink resolving
-        # outside /usr/local may fall outside rollback's restore scope, so
-        # auto-restore can refuse it even though its backup is preserved.
-        # Redesigning that scope check is a PR1-owned follow-up; here we
-        # only warn so the opt-in removal is never a silent surprise.
-        for conflict_path in "${local_conflicts[@]}"; do
-            if [ -L "$conflict_path" ]; then
-                local resolved_link=""
-                resolved_link="$(realpath -m -- "$conflict_path" 2> /dev/null)" || resolved_link=""
-                if [ -n "$resolved_link" ]; then
-                    case "$resolved_link" in
-                        /usr/local/* | /usr/local) ;;
-                        *)
-                            log_warn "conflict $conflict_path is a symlink resolving outside /usr/local (to $resolved_link): rollback scope-check may refuse auto-restore of such absolute links, although the backup itself is preserved"
-                            ;;
-                    esac
-                fi
-            fi
-        done
-        if [ "${#local_conflicts[@]}" -gt 0 ] && [ "${CLEAN_LOCAL_LIBFPRINT}" != "1" ]; then
-            log_error "Refusing to install from source: conflicting libfprint artifacts already exist under /usr/local (outside the /usr install plan; they may be a manually installed libfprint):"
-            for conflict_path in "${local_conflicts[@]}"; do
-                log_error "  conflict: $conflict_path"
-            done
-            log_error "Nothing was deleted and no install was run. Re-run with --clean-local-libfprint to back up each untracked conflict and remove these /usr/local artifacts (already-tracked artifacts reuse their original first-wins backup; uninstall/rollback restores from it), or remove them manually and re-run."
+        # #56 authoritative late re-validation AFTER the invalid-plan gate
+        # above (the gate stays first: no plan records are committed by a
+        # plan this install would refuse on conflict grounds alone, and
+        # coherently an invalid plan blocks conflict backup/removal too).
+        # Pre-existing /usr/local artifacts are outside the /usr plan and
+        # may be a manually installed libfprint. Without the explicit
+        # --clean-local-libfprint opt-in preflight refuses (it normally
+        # already refused at the top of this function, before deps). With
+        # the opt-in: capture each conflict's TOCTOU identity + canonical
+        # parent at backup time, back up ALL conflicts first via
+        # backup_file_manifest_aware (regular files, symlinks via cp -a,
+        # headers directory; rollback restores all three), re-run the
+        # restorability guard, then revalidate identity + parent
+        # immediately before each removal. Already-tracked conflicts are
+        # NOT re-backed-up (first-wins original backup; the resulting
+        # stale-content delta is PR1 first-wins semantics). Any
+        # backup/removal/identity failure aborts before `ninja install`;
+        # already-removed conflicts stay backed up for rollback.
+        if ! preflight_local_libfprint_conflicts; then
+            log_error "Source install refused by the late /usr/local libfprint conflict re-validation (see above); refusing to back up/remove conflicts or run 'ninja install'"
             return 1
         fi
+        local -a local_conflicts=()
+        if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
+            local_conflicts=("${LOCAL_LIBFPRINT_CONFLICTS[@]}")
+        fi
+        local conflict_path=""
         if [ "${#local_conflicts[@]}" -gt 0 ]; then
             log_warn "--clean-local-libfprint given: backing up each untracked conflict (already-tracked artifacts reuse their first-wins backup) and removing ${#local_conflicts[@]} conflicting /usr/local libfprint artifact(s) (rollback can restore them)"
-            # A#1: refuse before ANY removal (and before any new backup)
-            # when an already-tracked conflict's bound backup is missing:
-            # first-wins would reuse that missing backup, so removal
-            # would be unrecoverable.
+            local -a conflict_identities=()
+            local -a conflict_parents=()
+            local captured_identity="" captured_parent="" conflict_index=0
+            for conflict_path in "${local_conflicts[@]}"; do
+                if ! capture_conflict_identity "$conflict_path"; then
+                    log_error "Cannot stat conflicting artifact $conflict_path before backup (TOCTOU identity unavailable); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    return 1
+                fi
+                captured_identity="$CONFLICT_IDENTITY"
+                if ! canonical_conflict_parent "$conflict_path"; then
+                    log_error "Canonical parent containment failed for conflicting artifact $conflict_path before backup ($CONFLICT_PARENT_ERROR); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    return 1
+                fi
+                captured_parent="$CONFLICT_PARENT_REAL"
+                conflict_identities+=("$captured_identity")
+                conflict_parents+=("$captured_parent")
+                if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then
+                    log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
+                    return 1
+                fi
+            done
+            # Re-run the restorability guard after the backup loop (the
+            # backups just written must themselves prove restorable)
+            # before ANY removal starts.
             for conflict_path in "${local_conflicts[@]}"; do
                 if tracked_conflict_has_unusable_bound_backup "$conflict_path"; then
                     log_error "Refusing to remove already-tracked conflict $conflict_path: its manifest-bound backup is missing or unusable, so removal would be unrecoverable (restore the bound backup, or remove the artifact manually)"
                     return 1
                 fi
             done
+            conflict_index=0
             for conflict_path in "${local_conflicts[@]}"; do
-                if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then
-                    log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
+                if ! canonical_conflict_parent "$conflict_path"; then
+                    log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed or escapes /usr/local before removal ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
                     return 1
                 fi
-            done
-            for conflict_path in "${local_conflicts[@]}"; do
+                if [ "$CONFLICT_PARENT_REAL" != "${conflict_parents[$conflict_index]}" ]; then
+                    log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed since backup (${conflict_parents[$conflict_index]} -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+                    return 1
+                fi
+                if ! capture_conflict_identity "$conflict_path"; then
+                    log_error "TOCTOU abort: cannot stat conflicting artifact $conflict_path before removal; refusing to remove it or run 'ninja install'"
+                    return 1
+                fi
+                if [ "$CONFLICT_IDENTITY" != "${conflict_identities[$conflict_index]}" ]; then
+                    log_error "TOCTOU abort: conflicting artifact $conflict_path changed since backup (identity mismatch: ${conflict_identities[$conflict_index]} -> $CONFLICT_IDENTITY); refusing to remove it or run 'ninja install'"
+                    return 1
+                fi
                 if ! sudo rm -rf -- "$conflict_path"; then
                     log_error "Failed to remove conflicting artifact $conflict_path (a backup is recorded for it; rollback can restore it); refusing to run 'ninja install'"
                     return 1
                 fi
+                conflict_index=$((conflict_index + 1))
             done
         fi
 
@@ -1464,9 +1939,11 @@ install_fp_from_source() {
             return 1
         fi
 
-        # Clean up temporary build tree if generated
+        # Clean up temporary build tree if generated (the RETURN trap
+        # installed at mktemp time is idempotent with this rm).
         if [ "$is_temp_dir" = "1" ] && [ -d "$crfpmoc_dir" ]; then
             rm -rf "$crfpmoc_dir"
+            FP_SOURCE_TEMP_DIR=""
         fi
     fi
 }
@@ -1493,8 +1970,26 @@ _install_fp_body() {
         fi
     fi
 
-    # Configure udev & sleep hook first
-    configure_udev_and_sleep_hook
+    # Explicit --source: run the read-only #56 preflight BEFORE udev
+    # setup, so a default/guard refusal happens before udev rules, build
+    # deps or meson-plan records (R72-08). Auto fallback residual: the
+    # prebuilt attempt (and udev below) has already run by the time the
+    # source preflight inside install_fp_from_source fires — that path
+    # cannot be retroactively side-effect-free and says so in its log.
+    if [ "$INSTALL_MODE" = "source" ]; then
+        if ! preflight_local_libfprint_conflicts; then
+            log_error "Explicit source install refused before udev/dependency/plan setup by the /usr/local libfprint conflict preflight (see above)"
+            return 1
+        fi
+    fi
+
+    # Configure udev & sleep hook first (explicit rc capture: wrapping the
+    # call suppresses errexit inside it, so its mutating steps are checked
+    # explicitly — see configure_udev_and_sleep_hook).
+    if ! configure_udev_and_sleep_hook; then
+        log_error "udev/sleep-hook configuration failed; refusing to continue"
+        return 1
+    fi
 
     # Select installation path (Hybrid A+C). The prebuilt rc is captured
     # explicitly (`|| rc=$?`): try_install_prebuilt_package runs in an
@@ -1524,12 +2019,18 @@ _install_fp_body() {
             return 1
         fi
     elif [ "$INSTALL_MODE" = "source" ]; then
-        install_fp_from_source
+        if ! install_fp_from_source; then
+            log_error "Source build/install failed; refusing to configure PAM"
+            return 1
+        fi
         installed_ok=1
     else
         # "auto" (Hybrid): try prebuilt package first, fallback to source
         try_install_prebuilt_package || prebuilt_rc=$?
         if [ "$prebuilt_rc" -eq 0 ]; then
+            if [ "${CLEAN_LOCAL_LIBFPRINT}" = "1" ]; then
+                log_warn "--clean-local-libfprint had no effect: the prebuilt package installed successfully, so no source-conflict cleanup was needed"
+            fi
             log_success "Prebuilt package installed successfully! (Plan C)"
             installed_ok=1
         elif [ "$prebuilt_rc" -eq 2 ]; then
@@ -1546,7 +2047,10 @@ _install_fp_body() {
             return 1
         elif [ "$prebuilt_rc" -eq 1 ]; then
             log_info "No prebuilt package available or download failed; falling back to source compilation (Plan A)..."
-            install_fp_from_source
+            if ! install_fp_from_source; then
+                log_error "Source build/install failed after prebuilt fallback; refusing to configure PAM"
+                return 1
+            fi
             installed_ok=1
         else
             # Fail closed: rc outside the documented 0/1/2/3 contract means
@@ -1656,6 +2160,15 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+# Flag applicability (direct installer): --clean-local-libfprint only has
+# an effect on a source install (--source/--build, or auto fallback). Warn
+# and reset it for check/uninstall actions and prebuilt-only installs so a
+# stray flag can never imply cleanup happened. (setup.sh warns similarly.)
+if [ "${CLEAN_LOCAL_LIBFPRINT}" = "1" ] && { [ "$ACTION" = "check" ] || [ "$ACTION" = "uninstall" ] || [ "$INSTALL_MODE" = "prebuilt" ]; }; then
+    log_warn "--clean-local-libfprint only applies to a source install (--source/--build or auto source fallback); ignoring it for ACTION=$ACTION INSTALL_MODE=$INSTALL_MODE"
+    CLEAN_LOCAL_LIBFPRINT=0
+fi
 
 case "$ACTION" in
     install)
