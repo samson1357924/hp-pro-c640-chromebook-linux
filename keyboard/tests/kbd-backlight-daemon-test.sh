@@ -17,6 +17,7 @@ D_STATE_DIR="$TMP_DIR/state"
 FAKE_SYSFS="$TMP_DIR/brightness"
 FAKE_MAX="$TMP_DIR/max_brightness"
 GDBUS_LOG="$TMP_DIR/gdbus.log"
+GSETTINGS_LOG="$TMP_DIR/gsettings.log"
 SET_LOG="$TMP_DIR/dbus-set.log"
 RAW_FILE="$TMP_DIR/upower-raw"
 PCT_FILE="$TMP_DIR/gsd-pct"
@@ -29,6 +30,8 @@ RECOVER_LOG="$TMP_DIR/recover.log"
 WRITE_LOCK_FILE="$D_STATE_DIR/c640-kbd-backlight.write.lock"
 GUARD_WRITTEN_GEN_FILE="$D_STATE_DIR/c640-kbd-backlight.guard-written-gen"
 SELF_WRITE_SENTINEL_FILE="$D_STATE_DIR/c640-kbd-backlight.self-write"
+# Stage 1 idle-dim observer file (single-line pre-dim brightness).
+IDLE_DIM_FILE="$D_STATE_DIR/c640-kbd-backlight.idle-dim"
 GUARD_ERR="$TMP_DIR/guard.err"
 # G3 (16th re-review finding #3): atomic-publish fault injection.  All stubs
 # pass through to absolute paths; a fault only fires for a narrowly scoped
@@ -56,6 +59,7 @@ export C640_KBD_MONOTONIC_SOURCE=uptime C640_KBD_MONOTONIC_FILE=/proc/uptime
 export C640_KBD_WRITE_LOCK="$WRITE_LOCK_FILE"
 export C640_KBD_GUARD_WRITTEN_GEN="$GUARD_WRITTEN_GEN_FILE"
 export C640_KBD_SELF_WRITE_SENTINEL="$SELF_WRITE_SENTINEL_FILE"
+export C640_KBD_IDLE_DIM_FILE="$IDLE_DIM_FILE"
 # Controllable sleep gate: fast (default) keeps every existing case instant;
 # gate blocks only the guard delays until STUB_SLEEP_RELEASE is created.
 STUB_SLEEP_STARTED="$TMP_DIR/sleep-started"
@@ -316,6 +320,33 @@ case "$*" in
 esac
 
 case "$*" in
+    *"--dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method org.freedesktop.DBus.Properties.Get org.gnome.SessionManager SessionIsActive"*)
+        # Idle-dim guards, anchored on the full dest/path/method argument
+        # string so a look-alike call cannot be silently misrouted here.
+        # STUB_SESSION_ACTIVE: true/false explicit, "fail" exits 1 (query
+        # failure -> daemon-side unknown), anything else echoes garbled.
+        case "${STUB_SESSION_ACTIVE:-true}" in
+            true) printf '(<true>,)\n' ;;
+            false) printf '(<false>,)\n' ;;
+            fail) exit 1 ;;
+            *) printf '(garbled,)\n' ;;
+        esac
+        exit 0
+        ;;
+    *"--dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method org.freedesktop.DBus.Properties.Get org.gnome.SessionManager InhibitedActions"*)
+        if [ "${STUB_INHIBITED_ACTIONS:-0}" = "fail" ]; then
+            exit 1
+        fi
+        printf '(<uint32 %s>,)\n' "${STUB_INHIBITED_ACTIONS:-0}"
+        exit 0
+        ;;
+    *org.gnome.SessionManager*)
+        # Any other SessionManager call shape fails closed.
+        exit 1
+        ;;
+esac
+
+case "$*" in
     *Properties.Get*)
         # Independent switch: introspection still advertises gsd-power, but
         # the pct query times out/fails.  This is the real "empty pct" path;
@@ -389,6 +420,51 @@ case "$*" in
         ;;
 esac
 
+case "$*" in
+    *"--dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime"*)
+        # Anchored on the full dest/path/method string (both _dim_evaluate
+        # and idle_poll_loop use exactly this shape).
+        # STUB_IDLETIME_MS empty (or "fail") models a failed/unparsable query:
+        # exit 1 so the daemon-side tristate must read "unknown".  Any other
+        # value is echoed verbatim as the millisecond count.
+        case "${STUB_IDLETIME_MS:-}" in
+            '' | fail) exit 1 ;;
+            garbled) printf '(garbled,)\n' ;;
+            *) printf '(%s,)\n' "$STUB_IDLETIME_MS" ;;
+        esac
+        exit 0
+        ;;
+esac
+
+exit 0
+STUB
+
+# gsettings stub for the idle-dim observer: `get ... idle-dim` echoes
+# STUB_IDLE_DIM verbatim ("fail" exits 1), `idle-delay` echoes
+# "uint32 STUB_IDLE_DELAY" ("fail" exits 1, empty passes through unparsable).
+# Every call is logged so the disabled case can prove zero queries happened.
+cat > "$STUB_DIR/gsettings" << 'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "${STUB_GSETTINGS_LOG:-/dev/null}" 2> /dev/null || true
+case "$*" in
+    # Anchored on the full schema+key argument string; every daemon caller
+    # (observer and idle_poll_loop alike) uses exactly this shape.
+    *"get org.gnome.desktop.session idle-dim"*)
+        if [ "${STUB_IDLE_DIM:-true}" = "fail" ]; then
+            exit 1
+        fi
+        printf '%s\n' "${STUB_IDLE_DIM:-true}"
+        ;;
+    *"get org.gnome.desktop.session idle-delay"*)
+        if [ "${STUB_IDLE_DELAY:-300}" = "fail" ]; then
+            exit 1
+        fi
+        # "-" (not ":-") so an explicit empty STUB_IDLE_DELAY echoes
+        # "uint32 " unparsable instead of silently becoming the 300 default.
+        printf 'uint32 %s\n' "${STUB_IDLE_DELAY-300}"
+        ;;
+    *) exit 1 ;;
+esac
 exit 0
 STUB
 
@@ -597,7 +673,7 @@ if [ "${STUB_TORN_META_ON:-0}" = "1" ] && [ "$#" -eq 1 ] &&
 fi
 exec /bin/cat "$@"
 STUB
-chmod +x "$STUB_DIR/gdbus" "$STUB_DIR/sudo" "$STUB_DIR/ectool" "$STUB_DIR/flock" "$STUB_DIR/sleep" "$STUB_DIR/cat"
+chmod +x "$STUB_DIR/gdbus" "$STUB_DIR/gsettings" "$STUB_DIR/sudo" "$STUB_DIR/ectool" "$STUB_DIR/flock" "$STUB_DIR/sleep" "$STUB_DIR/cat"
 
 # The stub directory MUST win before any daemon function runs: otherwise the
 # real session/system bus would be queried (and the real LED could be written).
@@ -645,6 +721,7 @@ export STATE_LOCK="$D_STATE_DIR/c640-kbd-backlight.state.lock"
 export LOCK_FILE="$D_STATE_DIR/c640-kbd-backlight.lock"
 export LAST_USER_FILE="$D_STATE_DIR/c640-kbd-backlight.last-user"
 export LAST_USER_META_FILE="$D_STATE_DIR/c640-kbd-backlight.last-user.meta"
+export IDLE_DIM_FILE="$IDLE_DIM_FILE"
 export RESTORE_GEN_FILE="$D_STATE_DIR/c640-kbd-backlight.restore-gen"
 export RESTORE_RETRY_EPOCH_FILE="$RESTORE_RETRY_EPOCH_FILE"
 export RESTORE_PENDING_FILE="$D_STATE_DIR/c640-kbd-backlight.restore-pending"
@@ -661,6 +738,7 @@ export HAVE_GSD_KBD=""
 export HAVE_UPOWER_KBD=""
 
 export STUB_GDBUS_LOG="$GDBUS_LOG"
+export STUB_GSETTINGS_LOG="$GSETTINGS_LOG"
 export STUB_SET_LOG="$SET_LOG"
 export STUB_ECTOOL_LOG="$TMP_DIR/ectool.log"
 export STUB_FLOCK_DIR="$FLOCK_DIR"
@@ -673,6 +751,14 @@ export STUB_GSD_GET_FAIL="0"
 export STUB_UPOWER_FAIL="0"
 export STUB_GNOME_ACTIVE="false"
 export STUB_FDO_ACTIVE="false"
+# Idle-dim observer stubs (Stage 1): defaults are a satisfied dim premise
+# except idletime 0, so an enabled-but-unarmed case reads nodim.
+export C640_KBD_ENABLE_IDLE_DIM="0"
+export STUB_IDLE_DIM="true"
+export STUB_IDLE_DELAY="300"
+export STUB_IDLETIME_MS="0"
+export STUB_SESSION_ACTIVE="true"
+export STUB_INHIBITED_ACTIONS="0"
 export STUB_GSD_NOOP="0"
 export STUB_UPOWER_NOOP="0"
 export STUB_SYSFS_FILE="$FAKE_SYSFS"
@@ -715,6 +801,7 @@ reset_case() {
     : > "$STUB_RETRY_RELEASE"
     wait 2> /dev/null || true
     : > "$GDBUS_LOG"
+    : > "$GSETTINGS_LOG"
     : > "$SET_LOG"
     : > "$DAEMON_ERR"
     : > "$GUARD_ERR"
@@ -723,6 +810,7 @@ reset_case() {
     : > "$TMP_DIR/ectool.log"
     : > "$LEGACY_LOG"
     rm -f "$STATE_FILE" "$STATE_LOCK" "$LOCK_FILE" "$LAST_USER_FILE" "$LAST_USER_META_FILE" \
+        "$IDLE_DIM_FILE" \
         "$RESTORE_GEN_FILE" "$RESTORE_PENDING_FILE" "$D_STATE_DIR"/*.restore-pending \
         "$D_STATE_DIR"/*.meta "$FAKE_SYSFS" "$FAKE_MAX" "$RAW_FILE" "$PCT_FILE" \
         "$HANDOFF_SUSPEND_FILE" "$HANDOFF_RESUME_FILE" "$HOOK_SUSPEND_FILE" \
@@ -807,6 +895,13 @@ reset_case() {
     export STUB_UPOWER_FAIL="0"
     export STUB_GNOME_ACTIVE="false"
     export STUB_FDO_ACTIVE="false"
+    # Idle-dim stubs must never leak between cases (Stage 1).
+    export C640_KBD_ENABLE_IDLE_DIM="0"
+    export STUB_IDLE_DIM="true"
+    export STUB_IDLE_DELAY="300"
+    export STUB_IDLETIME_MS="0"
+    export STUB_SESSION_ACTIVE="true"
+    export STUB_INHIBITED_ACTIONS="0"
     export C640_KBD_FORCE_LEGACY=0
     export STUB_GSD_NOOP=0
     export STUB_UPOWER_NOOP=0
@@ -819,6 +914,9 @@ reset_case() {
     rm -f "$D_STATE_DIR"/.warned.* 2> /dev/null || true
     _C640_ZERO_STREAK=0
     last_user_brightness=""
+    _C640_IDLE_DIM_STATE=""
+    _C640_IDLE_DIM_THRESHOLD_S=""
+    _C640_IDLE_DIM_IDLETIME_MS=""
 }
 
 write_state() {
@@ -6660,6 +6758,365 @@ if grep -q 'handoff directory mismatch' "$DAEMON_ERR"; then
 else
     ok "B-4 (pointer no-flag): no spurious fixed-path mismatch warning"
 fi
+
+# --- Stage 1: idle-dim observer ---------------------------------------------
+# Premise used by arm_idle_dim: idle-delay 300 -> threshold 150s, idletime
+# 151s, screensaver inactive, session active, no IDLE inhibitor.
+arm_idle_dim() {
+    export C640_KBD_ENABLE_IDLE_DIM=1
+    export STUB_IDLE_DIM=true
+    export STUB_IDLE_DELAY=300
+    export STUB_IDLETIME_MS=151000
+    export STUB_SESSION_ACTIVE=true
+    export STUB_INHIBITED_ACTIONS=0
+    export STUB_GNOME_ACTIVE=false
+    export STUB_FDO_ACTIVE=false
+}
+
+# IDIM-1. Disabled (default): tristate answers without ANY query and the
+# sampler behaves exactly as before (live value recorded, no dim state).
+reset_case
+arm_idle_dim
+export C640_KBD_ENABLE_IDLE_DIM=0
+printf '50\n' > "$RAW_FILE"
+: > "$GDBUS_LOG"
+: > "$GSETTINGS_LOG"
+assert_eq "IDIM-1: disabled tristate" "disabled" "$(_dim_tristate)"
+assert_eq "IDIM-1: disabled makes no gsettings query" "0" "$(grep -c . "$GSETTINGS_LOG" || true)"
+assert_eq "IDIM-1: disabled makes no gdbus query" "0" "$(grep -c . "$GDBUS_LOG" || true)"
+run_fn sample_brightness_once
+assert_absent "IDIM-1: disabled creates no dim state file" "$IDLE_DIM_FILE"
+assert_file "IDIM-1: disabled sampler records live value as before" "$LAST_USER_FILE" "50"
+# The disabled tick may still issue the pre-existing GetActive/GetBrightness
+# traffic, but never a dim-observer query of any kind.
+assert_eq "IDIM-1: disabled sampler tick makes no dim gdbus query" "0" "$(grep -Ec 'SessionManager|GetIdletime|idle-dim|idle-delay' "$GDBUS_LOG" || true)"
+assert_eq "IDIM-1: disabled sampler tick makes no dim gsettings query" "0" "$(grep -Ec 'idle-dim|idle-delay' "$GSETTINGS_LOG" || true)"
+
+# IDIM-2. Entry + freeze: pre_dim is captured once, then a gsd-dimmed live
+# value (30, then 0) never reaches last-user and never builds a zero-streak.
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-2: entry tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_file "IDIM-2: dim entry saves pre_dim=50" "$IDLE_DIM_FILE" "50"
+assert_log_matches "IDIM-2: dim entry log carries threshold/idletime/pre_dim" "$DAEMON_ERR" 'idle-dim entered: threshold=150s idletime=151000ms pre_dim=50'
+assert_absent "IDIM-2: entry tick stays frozen (no last-user update)" "$LAST_USER_FILE"
+assert_eq "IDIM-2: entry tick leaves in-process last-user untouched" "" "$last_user_brightness"
+# GetIdletime must be the entry tick's last dim-related query (freshest witness).
+_last_dim_q="$(grep -E 'SessionManager|GetIdletime' "$GDBUS_LOG" | tail -n 1)"
+case "$_last_dim_q" in
+    *GetIdletime*) ok "IDIM-2: GetIdletime is the last dim query of the entry tick" ;;
+    *) bad "IDIM-2: GetIdletime is the last dim query of the entry tick (last dim query: $_last_dim_q)" ;;
+esac
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-2: dim tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-2: dimmed 30 is not recorded as last-user" "$LAST_USER_FILE"
+assert_file "IDIM-2: pre_dim preserved during dim" "$IDLE_DIM_FILE" "50"
+printf '0\n' > "$RAW_FILE"
+printf '0\n' > "$PCT_FILE"
+_C640_ZERO_STREAK=1
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-2: dimmed-zero tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_eq "IDIM-2: dim freeze does not accumulate zero-streak" "0" "$_C640_ZERO_STREAK"
+assert_absent "IDIM-2: dimmed zero is not recorded as manual off" "$LAST_USER_FILE"
+
+# IDIM-3. Save during dim: compute_save_brightness and save_state persist the
+# pre-dim value while live is already dimmed to 30.  Opting out afterwards
+# makes the same live value win again (stale file gated by the switch).
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+assert_eq "IDIM-3: compute_save_brightness prefers pre_dim during dim" "50" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
+run_fn save_state
+assert_file "IDIM-3: save_state persists pre_dim during dim" "$STATE_FILE" "50"
+export C640_KBD_ENABLE_IDLE_DIM=0
+rm -f "$STATE_FILE"
+assert_eq "IDIM-3: disabled compute ignores a stale dim file" "30" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
+
+# IDIM-3 (cache precedence): a last-user cache recorded while disabled (77)
+# must lose to the pre_dim captured at dim entry (50), which must in turn
+# beat the dimmed live value (30).
+reset_case
+arm_idle_dim
+export C640_KBD_ENABLE_IDLE_DIM=0
+printf '77\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-3: disabled sampler records cache=77" "$LAST_USER_FILE" "77"
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+assert_eq "IDIM-3: pre_dim=50 beats cache 77 and live 30" "50" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
+
+# IDIM-4. Undim: idletime below threshold clears the state file and sampling
+# resumes (same tick records the undimmed live value).
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-4: entry tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+printf '30\n' > "$RAW_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-4: dim tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+export STUB_IDLETIME_MS=1000
+printf '50\n' > "$RAW_FILE"
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-4: undim tick writes no LED (observer)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-4: undim clears the dim state file" "$IDLE_DIM_FILE"
+assert_log_matches "IDIM-4: undim exit log pins threshold/idletime/pre_dim" "$DAEMON_ERR" 'idle-dim exited: threshold=150s idletime=1000ms pre_dim=50'
+assert_file "IDIM-4: sampler resumes recording on the undim tick" "$LAST_USER_FILE" "50"
+printf '33\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-4: sampler keeps recording after undim" "$LAST_USER_FILE" "33"
+
+# IDIM-5a. Guard: screensaver active -> unknown, never enters dim.
+reset_case
+arm_idle_dim
+export STUB_GNOME_ACTIVE=true
+assert_eq "IDIM-5a: screensaver active is unknown" "unknown" "$(_dim_tristate)"
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_absent "IDIM-5a: screensaver active creates no dim state" "$IDLE_DIM_FILE"
+assert_absent "IDIM-5a: screensaver active records no last-user" "$LAST_USER_FILE"
+
+# IDIM-5b. Guard: idle-dim=false -> nodim; sampler records live normally.
+reset_case
+arm_idle_dim
+export STUB_IDLE_DIM=false
+assert_eq "IDIM-5b: idle-dim=false is nodim" "nodim" "$(_dim_tristate)"
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_absent "IDIM-5b: idle-dim=false creates no dim state" "$IDLE_DIM_FILE"
+assert_file "IDIM-5b: idle-dim=false sampler records live value" "$LAST_USER_FILE" "50"
+
+# IDIM-5c. Guard: idle-delay=0 -> 60s threshold (61s enters, 59s does not).
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=0
+export STUB_IDLETIME_MS=61000
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-5c: idle-delay=0 at 61s enters dim (60s threshold)" "$IDLE_DIM_FILE" "50"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=0
+export STUB_IDLETIME_MS=59000
+assert_eq "IDIM-5c: idle-delay=0 at 59s is nodim" "nodim" "$(_dim_tristate)"
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_absent "IDIM-5c: idle-delay=0 at 59s creates no dim state" "$IDLE_DIM_FILE"
+assert_file "IDIM-5c: idle-delay=0 at 59s sampler records live value" "$LAST_USER_FILE" "50"
+
+# IDIM-5d. Guard: idle-delay=10 -> threshold 5s < 10s, dim never enables.
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=10
+assert_eq "IDIM-5d: idle-delay=10 (threshold 5s) is nodim" "nodim" "$(_dim_tristate)"
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_absent "IDIM-5d: idle-delay=10 creates no dim state" "$IDLE_DIM_FILE"
+assert_file "IDIM-5d: idle-delay=10 sampler records live value" "$LAST_USER_FILE" "50"
+
+# IDIM-5e. Guard: InhibitedActions IDLE bit (8) held -> nodim.
+reset_case
+arm_idle_dim
+export STUB_INHIBITED_ACTIONS=8
+assert_eq "IDIM-5e: inhibitor bit 8 is nodim" "nodim" "$(_dim_tristate)"
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_absent "IDIM-5e: inhibitor bit 8 creates no dim state" "$IDLE_DIM_FILE"
+assert_file "IDIM-5e: inhibitor bit 8 sampler records live value" "$LAST_USER_FILE" "50"
+# Only bit 3 (value 8) inhibits idle-dim: bit0 alone must still dim, and
+# 9 (bits 8+1) must not -- kills both "any nonzero" and "==8" mutants.
+reset_case
+arm_idle_dim
+export STUB_INHIBITED_ACTIONS=1
+assert_eq "IDIM-5e: inhibitor bit0 only (1) is dim" "dim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_INHIBITED_ACTIONS=9
+assert_eq "IDIM-5e: inhibitor bits 8+1 (9) is nodim" "nodim" "$(_dim_tristate)"
+
+# IDIM-5f. Guard: GetIdletime query failure -> unknown.  Without dim state it
+# enters nothing and sampling proceeds; with dim state it retains pre_dim.
+reset_case
+arm_idle_dim
+export STUB_IDLETIME_MS=""
+assert_eq "IDIM-5f: failed GetIdletime is unknown" "unknown" "$(_dim_tristate)"
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_absent "IDIM-5f: unknown without dim state creates no state file" "$IDLE_DIM_FILE"
+assert_file "IDIM-5f: unknown without dim state sampler records live value" "$LAST_USER_FILE" "50"
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-5f: dim entered before idletime failure" "$IDLE_DIM_FILE" "50"
+export STUB_IDLETIME_MS=""
+printf '30\n' > "$RAW_FILE"
+_C640_ZERO_STREAK=1
+run_fn sample_brightness_once
+assert_file "IDIM-5f: unknown during dim retains pre_dim file" "$IDLE_DIM_FILE" "50"
+assert_absent "IDIM-5f: unknown during dim records no last-user" "$LAST_USER_FILE"
+assert_eq "IDIM-5f: unknown during dim freezes zero-streak" "0" "$_C640_ZERO_STREAK"
+
+# IDIM-5g. Remaining tristate verdicts: session false/fail, gsettings
+# failures, inhibitor query failure, and the exact threshold boundary.
+reset_case
+arm_idle_dim
+export STUB_SESSION_ACTIVE=false
+assert_eq "IDIM-5g: SessionIsActive=false is nodim" "nodim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_SESSION_ACTIVE=fail
+assert_eq "IDIM-5g: SessionManager query failure is unknown" "unknown" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DIM=fail
+assert_eq "IDIM-5g: idle-dim query failure is unknown" "unknown" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=fail
+assert_eq "IDIM-5g: idle-delay query failure is unknown" "unknown" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_INHIBITED_ACTIONS=fail
+assert_eq "IDIM-5g: InhibitedActions query failure is unknown" "unknown" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLETIME_MS=150000
+assert_eq "IDIM-5g: idletime exactly at threshold is dim" "dim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLETIME_MS=149999
+assert_eq "IDIM-5g: idletime 1ms below threshold is nodim" "nodim" "$(_dim_tristate)"
+
+# IDIM-5g (garbled matrix): every unparsable reply is tristate-only "unknown"
+# -- never coerced into dim or nodim by a loose parse.
+for _garble in idle-dim-garbled idle-delay-empty session-garbled inhibited-garbled idletime-garbled screensaver-fail; do
+    reset_case
+    arm_idle_dim
+    case "$_garble" in
+        idle-dim-garbled) export STUB_IDLE_DIM=garbled ;;
+        idle-delay-empty) export STUB_IDLE_DELAY="" ;;
+        session-garbled) export STUB_SESSION_ACTIVE=garbled ;;
+        inhibited-garbled) export STUB_INHIBITED_ACTIONS=garbled ;;
+        idletime-garbled) export STUB_IDLETIME_MS=garbled ;;
+        screensaver-fail)
+            export STUB_GNOME_ACTIVE=fail
+            export STUB_FDO_ACTIVE=fail
+            ;;
+    esac
+    assert_eq "IDIM-5g: garbled $_garble is unknown" "unknown" "$(_dim_tristate)"
+done
+unset _garble
+
+# IDIM-5h. Threshold boundaries and guard precedence (tristate-only).
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=20 STUB_IDLETIME_MS=10000
+assert_eq "IDIM-5h: delay=20 (threshold 10s) at exactly 10000ms is dim" "dim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=20 STUB_IDLETIME_MS=9999
+assert_eq "IDIM-5h: delay=20 (threshold 10s) at 9999ms is nodim" "nodim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=0 STUB_IDLETIME_MS=60000
+assert_eq "IDIM-5h: delay=0 at exactly 60000ms is dim" "dim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=301 STUB_IDLETIME_MS=150000
+assert_eq "IDIM-5h: delay=301 (threshold 150s) at 150000ms is dim" "dim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DIM=false STUB_GNOME_ACTIVE=true
+assert_eq "IDIM-5h: idle-dim=false beats screensaver active (nodim)" "nodim" "$(_dim_tristate)"
+reset_case
+arm_idle_dim
+export STUB_IDLE_DELAY=10 STUB_GNOME_ACTIVE=true
+assert_eq "IDIM-5h: threshold<10s beats screensaver active (nodim)" "nodim" "$(_dim_tristate)"
+
+# IDIM-6. Seed during dim is skipped (previous last-user stays authoritative);
+# the same seed under nodim records the live value as a control.
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+printf '3\n' > "$LAST_USER_FILE"
+run_fn seed_last_user_from_current
+assert_file "IDIM-6: seed during dim leaves last-user untouched" "$LAST_USER_FILE" "3"
+assert_absent "IDIM-6: seed during dim writes no last-user meta" "$LAST_USER_META_FILE"
+export STUB_IDLETIME_MS=1000
+run_fn seed_last_user_from_current
+assert_file "IDIM-6: seed under nodim records live value (control)" "$LAST_USER_FILE" "50"
+
+# IDIM-6 (unknown+file): enter dim through the sampler for real, then make
+# GetIdletime fail: the unknown verdict with a dim file present must skip
+# the seed entirely (last-user untouched, no meta written).
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-6: sampler really entered dim" "$IDLE_DIM_FILE" "50"
+printf '3\n' > "$LAST_USER_FILE"
+export STUB_IDLETIME_MS=fail
+run_fn seed_last_user_from_current
+assert_file "IDIM-6: seed under unknown+file leaves last-user untouched" "$LAST_USER_FILE" "3"
+assert_absent "IDIM-6: seed under unknown+file writes no last-user meta" "$LAST_USER_META_FILE"
+# A nodim verdict at seed time clears the dim state file (M3-seed).
+export STUB_IDLETIME_MS=1000
+run_fn seed_last_user_from_current
+assert_absent "IDIM-6: seed under nodim removes the dim state file" "$IDLE_DIM_FILE"
+assert_file "IDIM-6: seed under nodim then records live value" "$LAST_USER_FILE" "50"
+
+# IDIM-7. Publish failure at entry freezes THIS tick (fail-closed, no
+# fall-through sample): last-user stays at its original value and keeps no
+# dim state, but warns.  The next tick retries the entry and publishes the
+# then-live value; last-user is STILL untouched (proving freeze, not re-record).
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+printf '9\n' > "$LAST_USER_FILE"
+_C640_ZERO_STREAK=1
+export STUB_GEN_MV_FAIL=1 STUB_GEN_MV_FAIL_DEST="$IDLE_DIM_FILE"
+run_fn sample_brightness_once
+export STUB_GEN_MV_FAIL=0 STUB_GEN_MV_FAIL_DEST=""
+assert_absent "IDIM-7: failed pre_dim publish leaves no dim state" "$IDLE_DIM_FILE"
+assert_file "IDIM-7: failed publish freezes tick (last-user unchanged)" "$LAST_USER_FILE" "9"
+assert_eq "IDIM-7: failed publish resets zero-streak (frozen tick)" "0" "$_C640_ZERO_STREAK"
+assert_log_matches "IDIM-7: failed publish is logged" "$DAEMON_ERR" 'idle-dim entered but pre_dim capture/publish failed'
+printf '51\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-7: retry tick publishes then-live pre_dim=51" "$IDLE_DIM_FILE" "51"
+assert_file "IDIM-7: retry tick stays frozen (last-user still original)" "$LAST_USER_FILE" "9"
+
+# IDIM-8. --check status line mirrors the IdleMonitor line (enabled case).
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+check_out="$(check_status 2> /dev/null || true)"
+printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
+assert_log_matches "IDIM-8: check line shows active dim with pre_dim" "$TMP_DIR/check.out" 'Idle dim enabled: 1 state=dim threshold=150 idletime=151000 active=yes pre_dim=50$'
+reset_case
+printf '50\n' > "$IDLE_DIM_FILE"
+check_out="$(check_status 2> /dev/null || true)"
+printf '%s\n' "$check_out" > "$TMP_DIR/check.out"
+assert_log_matches "IDIM-8: check line shows disabled dim by default" "$TMP_DIR/check.out" 'Idle dim enabled: 0 state=disabled .*active=no'
+assert_log_matches "IDIM-8: disabled check hides a stale dim file" "$TMP_DIR/check.out" 'active=no pre_dim=$'
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
