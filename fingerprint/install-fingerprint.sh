@@ -515,6 +515,8 @@ install_fp_from_source() {
     [ -z "$meson_libdir" ] && meson_libdir="lib"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Dry-run preview only: meson install-plan validation is NOT
+        # performed here (it requires a configured build tree).
         log_dryrun "meson setup build --prefix=/usr --libdir=$meson_libdir in $crfpmoc_dir"
         log_dryrun "ninja -C build && sudo ninja -C build install"
     else
@@ -532,16 +534,19 @@ install_fp_from_source() {
 
         ninja -C build
 
-        # Stage-then-commit (Phase 2): back up every file that ninja install
-        # will write (libraries with soname symlinks, pkgconfig, GIR/typelib,
-        # headers, metainfo, udev rules) from meson's install plan, so
-        # uninstall can restore or remove all of them — not just
-        # libfprint-2.so*. backup_meson_install_plan validates the plan and
-        # stages those backups with ZERO manifest writes; the records are
-        # committed by backup_meson_install_plan_commit only AFTER a
-        # successful privileged install (or aborted via
-        # backup_meson_install_plan_abort on install failure). install_fp
-        # holds run_manifest_operation across stage -> install -> commit.
+        # Stage-then-commit (Phase 2): stage backups for the untracked
+        # destinations ninja install will write (libraries with soname
+        # symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev rules)
+        # from meson's install plan, so uninstall can restore or remove all
+        # of them — not just libfprint-2.so*. backup_meson_install_plan
+        # validates the plan and stages those backups with ZERO manifest
+        # writes; the records are committed by
+        # backup_meson_install_plan_commit after ANY install attempt
+        # (success or failure -- records for unwritten destinations are
+        # safe, and aborting would strand partial installs untracked);
+        # backup_meson_install_plan_abort is only for an install that was
+        # never attempted. install_fp holds run_manifest_operation across
+        # stage -> install -> commit.
         # The plan/stage check must validate before ANY privileged mutation
         # below; the /usr/local cleanup's removal/refusal is #56/PR2, but it
         # must not run ahead of a failed plan check either.
@@ -561,8 +566,12 @@ install_fp_from_source() {
         local ninja_install_rc=0
         sudo ninja -C build install || ninja_install_rc=$?
         if [ "$ninja_install_rc" -ne 0 ]; then
-            log_error "Privileged 'ninja install' failed (rc=$ninja_install_rc); aborting staged meson install plan"
-            backup_meson_install_plan_abort
+            log_error "Privileged 'ninja install' failed (rc=$ninja_install_rc); committing staged meson install plan to cover partially installed files"
+            if backup_meson_install_plan_commit; then
+                log_info "Meson install-plan records committed covering partially installed files"
+            else
+                log_error "Meson install-plan commit failed after failed install: staged backups remain unclaimed under the backup base (stage file cleared by commit); manual recovery may be required"
+            fi
             return 1
         fi
         if ! backup_meson_install_plan_commit; then

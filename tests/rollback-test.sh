@@ -441,6 +441,80 @@ test_scope_protection() {
 }
 
 # ---------------------------------------------------------------------------
+# 4aS. Rollback boundary-aware scope (prefix_match unification): a slashless
+#      literal allowed prefix matches only on a path boundary, and a
+#      merged-/usr allowed prefix canonicalizes through the symlink.
+# ---------------------------------------------------------------------------
+test_scope_prefix_boundary() {
+    local sandbox="" target_file=""
+
+    # Slashless allowed ".../usr/lib" must NOT smuggle the libexec sibling:
+    # was_false record for libexec/foo stays out-of-scope (rc 1, retained,
+    # untouched). A naive startswith would delete it and return rc 0.
+    sandbox="/tmp/rollback-test-scope-boundary-sibling"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/libexec"
+    target_file="$sandbox/root/usr/libexec/foo.so"
+    echo "CUSTOM" > "$target_file"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target_file\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "boundary sibling: slashless lib prefix does not smuggle libexec (rc 1)"
+    assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
+        "boundary sibling: RECORD_OUT_OF_SCOPE reported"
+    assert_eq "CUSTOM" "$(cat "$target_file")" \
+        "boundary sibling: libexec file untouched"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "boundary sibling: record retained"
+
+    # Merged-/usr: allowed-only ".../root/lib/" (lib -> usr/lib) acts on a
+    # usr/lib record: cand canonicalizes through the allowed prefix's
+    # realpath, was_false removes the file, rc 0.
+    sandbox="/tmp/rollback-test-scope-boundary-merged"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    ln -s usr/lib "$sandbox/root/lib"
+    target_file="$sandbox/root/usr/lib/foo.so"
+    echo "CUSTOM" > "$target_file"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target_file\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "boundary merged-usr: allowed-only lib/ acts on usr/lib record (rc 0)"
+    if [ ! -e "$target_file" ] && [ ! -L "$target_file" ]; then ok; else fail "boundary merged-usr: was_false file removed via canonical cand"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "boundary merged-usr: record consumed"
+
+    # Orphan guard: the backup base itself (bare and trailing-slash
+    # spellings) is never removed; the sentinel inside it survives.
+    sandbox="/tmp/rollback-test-orphan-base-itself"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    echo "SENTINEL" > "$sandbox/backups/sentinel.txt"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        _remove_created_backup_orphan "$BACKUP_BASE_DIR" "demo"
+        _remove_created_backup_orphan "$BACKUP_BASE_DIR/" "demo"
+    '
+    assert_eq "SENTINEL" "$(cat "$sandbox/backups/sentinel.txt" 2> /dev/null || echo MISSING)" \
+        "orphan base-itself: sentinel intact (base never removed)"
+    assert_contains "path is outside the backup base" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "orphan base-itself: refusal logged"
+}
+
+# ---------------------------------------------------------------------------
 # 4a. R70-05/A6 symlink scope: scope is judged on the literal target plus
 #     its parent-realpath candidate, NOT on full realpath.
 #     (i) A PARENT symlink escape (etc/link -> outside dir, target under
@@ -1411,6 +1485,86 @@ test_backup_reuse_refusal() {
 }
 
 # ---------------------------------------------------------------------------
+# 4e2. Gate/resolver scope predicate alignment: a recorded target that
+#      rollback would refuse (protected or out-of-scope) is unrestorable
+#      at the reuse gate and unresolvable at the backup resolver, even
+#      when was_existing=false or a bound backup is otherwise valid.
+# ---------------------------------------------------------------------------
+test_gate_resolver_scope_predicate() {
+    local sandbox="" manifest="" target="" bound="" before=""
+
+    # Recorded target "/usr" (PROTECTED14, was_false): aware rc 1 with the
+    # unrestorable token; manifest unchanged. The gate refuses before any
+    # backup_file call, so the host /usr is never touched.
+    sandbox="/tmp/rollback-test-gate-protected-usr"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    printf '%s' '{"version":"2.0","records":[{"target":"/usr","component":"demo","was_existing":false}],"services":[],"groups":[]}' \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "/usr" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "gate protected /usr was_false: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "gate protected /usr: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "gate protected /usr: manifest unchanged"
+
+    # Out-of-scope was_true with a bound-valid backup under the base:
+    # control (default allowlist) resolver resolves rc0 to the bound path;
+    # under a narrow allowlist excluding the target, aware rc 1 and the
+    # resolver rc 1 with empty stdout, manifest unchanged.
+    sandbox="/tmp/rollback-test-gate-out-of-scope"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/manifest" "$sandbox/outside" "$sandbox/root/usr/lib" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/outside"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/outside/foo.conf"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/outside/foo.conf"
+    echo "ORIGINAL" > "$bound"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; out="$(manifest_resolve_backup_path "$2/outside/foo.conf" "demo")" || rc=$?
+        printf "%s\n" "$rc" > "$2/resolver-rc.txt"
+        printf "%s" "$out" > "$2/resolver-out.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "gate out-of-scope control: resolver rc 0 under default allowlist (bound is valid)"
+    assert_eq "$bound" "$(cat "$sandbox/resolver-out.txt" 2> /dev/null || echo MISSING)" \
+        "gate out-of-scope control: resolver returns the bound path"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/outside/foo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        rrc=0; out="$(manifest_resolve_backup_path "$2/outside/foo.conf" "demo")" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/resolver-rc.txt"
+        printf "%s" "$out" > "$2/resolver-out.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "gate out-of-scope: aware rc 1 under narrow allowlist"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "gate out-of-scope: unrestorable refusal logged"
+    assert_eq "1" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "gate out-of-scope: resolver rc 1 under narrow allowlist"
+    assert_eq "" "$(cat "$sandbox/resolver-out.txt" 2> /dev/null || echo MISSING)" \
+        "gate out-of-scope: resolver stdout empty"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "gate out-of-scope: manifest unchanged"
+    assert_eq "CUSTOM" "$(cat "$target")" "gate out-of-scope: target unchanged"
+    assert_eq "ORIGINAL" "$(cat "$bound")" "gate out-of-scope: bound backup unchanged"
+}
+
+# ---------------------------------------------------------------------------
 # 4e3. R70-05/A6 protected merged-/usr (T6 analog design): a sed-copied
 #      lib whose PROTECTED_DIRS is rewritten to a fake-root set proves
 #      parent-candidate protection without masking real system dirs.
@@ -1430,6 +1584,14 @@ test_scope_protected_merged_usr() {
         "/home" "/root" "/usr/bin" "/usr/sbin" "/usr/lib" "/usr/lib64"; do
         assert_contains "\"$prod_dir\"" "$prod_line" \
             "production PROTECTED_DIRS contains $prod_dir (static)"
+    done
+    # The meson parser PROTECTED mirror must carry the same 14 entries.
+    local prod_parser_line=""
+    prod_parser_line="$(grep -F 'PROTECTED = {' "$REPO_ROOT/lib/backup.sh")"
+    for prod_dir in "/" "/etc" "/usr" "/var" "/bin" "/sbin" "/lib" "/lib64" \
+        "/home" "/root" "/usr/bin" "/usr/sbin" "/usr/lib" "/usr/lib64"; do
+        assert_contains "\"$prod_dir\"" "$prod_parser_line" \
+            "production parser PROTECTED contains $prod_dir (static)"
     done
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
@@ -1999,9 +2161,9 @@ EOF
 # 6b. #57: every invalid meson plan shape fails closed (rc 1) instead of
 #     silently permitting an untracked privileged install.
 #     Note: the caller-guard assertion "ninja never invoked on plan
-#     failure" is deferred to PR2's fingerprint harness (this suite has no
-#     fingerprint caller sandbox); these cases assert
-#     backup_meson_install_plan itself fails closed / tracks correctly.
+#     failure" lives in the fp-guard harness (test_fp_source_plan_guard,
+#     section 6e); these cases assert backup_meson_install_plan itself
+#     fails closed / tracks correctly.
 # ---------------------------------------------------------------------------
 test_meson_plan_fail_closed() {
     local case_name sandbox plan_file
@@ -2729,6 +2891,33 @@ test_meson_plan_parent_symlink_cases() {
         "dry-run plan: no backups created"
     assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/foo.so")" \
         "dry-run plan: dest unchanged"
+
+    # Dry commit with a corrupted stage file: rc 1 (shape validated even
+    # in dry-run), still no manifest file and no backups.
+    sandbox="/tmp/rollback-test-plan-dryrun-corrupt"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/foo.so"
+    printf '{"foo.c":"%s/root/usr/lib/foo.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export DRY_RUN=1 CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        printf "garbage{" > "$_MESON_PLAN_STAGE_FILE"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dry-run corrupt stage: plan rc 0"
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dry-run corrupt stage: commit rc 1"
+    if [ ! -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "dry-run corrupt stage: no manifest file written"; fi
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "dry-run corrupt stage: no backups created"
 }
 
 # ---------------------------------------------------------------------------
@@ -2783,6 +2972,14 @@ EOF
 printf 'ninja-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
     *install*)
+        if [ "${STUB_NINJA_WRITE_THEN_FAIL:-0}" = "1" ]; then
+            if [ -n "${STUB_NINJA_DEST_FILE:-}" ]; then
+                mkdir -p "$(dirname "$STUB_NINJA_DEST_FILE")"
+                printf 'CUSTOM\n' > "$STUB_NINJA_DEST_FILE"
+            fi
+            printf 'ninja-stub: install failed after writing (injected rc %s)\n' "${STUB_NINJA_INSTALL_RC:-1}" >&2
+            exit "${STUB_NINJA_INSTALL_RC:-1}"
+        fi
         if [ "${STUB_NINJA_INSTALL_RC:-0}" != "0" ]; then
             printf 'ninja-stub: install failed (injected rc %s)\n' "$STUB_NINJA_INSTALL_RC" >&2
             exit "$STUB_NINJA_INSTALL_RC"
@@ -2857,16 +3054,18 @@ PY
 run_fp_source_call() {
     # $1=sandbox $2=ninja install rc $3=ninja dest file ("" = write nothing)
     # $4=ninja BUILD rc (default 0) $5=file the ninja stub corrupts on
-    # install (default "" = no corruption). Calls the real install_fp
-    # wrapper as a plain command, mirroring run_caller_uninstall exactly:
-    # wrapping it in `|| ...` would disable `set -e` inside it and hide a
-    # bare-command failure (e.g. `ninja -C build`) that must abort staging.
-    local sandbox="$1" ninja_rc="$2" ninja_dest="$3" build_rc="${4:-0}" corrupt_file="${5:-}" rc=0
+    # install (default "" = no corruption) $6=ninja write-then-fail mode
+    # (default 0). Calls the real install_fp wrapper as a plain command,
+    # mirroring run_caller_uninstall exactly: wrapping it in `|| ...`
+    # would disable `set -e` inside it and hide a bare-command failure
+    # (e.g. `ninja -C build`) that must abort staging.
+    local sandbox="$1" ninja_rc="$2" ninja_dest="$3" build_rc="${4:-0}" corrupt_file="${5:-}" write_then_fail="${6:-0}" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
         export STUB_NINJA_INSTALL_RC="$3" STUB_NINJA_DEST_FILE="$4"
         export STUB_NINJA_BUILD_RC="$5" STUB_NINJA_CORRUPT_FILE="$6"
+        export STUB_NINJA_WRITE_THEN_FAIL="$7"
         export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
         export CRFPMOC_DIR="$2/crfpmoc"
         SB="$2"
@@ -2881,7 +3080,7 @@ run_fp_source_call() {
         configure_service_and_pam() { : > "$SB/service-marker.txt"; return 0; }
         get_real_user() { echo "testuser"; }
         install_fp
-    ' "$ninja_rc" "$ninja_dest" "$build_rc" "$corrupt_file"; then
+    ' "$ninja_rc" "$ninja_dest" "$build_rc" "$corrupt_file" "$write_then_fail"; then
         rc=0
     else
         rc=$?
@@ -3041,8 +3240,9 @@ PY
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "fp-guard(e): rollback restores ORIGINAL"
 
-    # (f) ninja install rc 1 (stub): rc != 0, zero records, staged backups
-    #     gone, dest untouched (the stub refused before writing).
+    # (f) ninja install rc 1 without writing (stub): the caller must COMMIT
+    #     the staged plan even on install failure (records for unwritten
+    #     dests are safe), overall rc != 0, dest untouched, rollback rc 0.
     sandbox="/tmp/rollback-test-fp-source-guard-ninja-fail"
     setup_fp_source_guard_sandbox "$sandbox"
     dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
@@ -3050,18 +3250,66 @@ PY
     printf '{"src.c":"%s"}' "$dest" > "$plan_file"
     run_fp_source_call "$sandbox" 1 "$dest"
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
-        "fp-guard(f) ninja install rc 1: install rc 1"
+        "fp-guard(f) ninja install rc 1 (no write): install rc 1"
     assert_eq "1" "$(grep -cxF 'ninja -C build install' "$sandbox/caller.log" || true)" \
         "fp-guard(f): ninja install attempted exactly once"
-    assert_eq "0" "$(meson_records_count "$sandbox")" \
-        "fp-guard(f): zero records committed"
-    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
-        "fp-guard(f): staged backups gone (aborted)"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "fp-guard(f): staged record COMMITTED despite install failure"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(f): bound backup present (committed, not aborted)"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "fp-guard(f): dest still ORIGINAL (stub did not write)"
     assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
         "fp-guard(f): sudo log lacks ldconfig"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(f): service marker must be absent"; fi
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "fingerprint" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(f): rollback after failed install rc 0"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(f): rollback leaves ORIGINAL in place"
+
+    # (f2) ninja install writes CUSTOM then fails (partial install): the
+    #      commit-on-failure path must keep rollback coverage, overall
+    #      rc != 0, and rollback restores ORIGINAL.
+    sandbox="/tmp/rollback-test-fp-source-guard-ninja-write-fail"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    run_fp_source_call "$sandbox" 1 "$dest" 0 "" 1
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(f2) ninja write-then-fail: install rc 1"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "fp-guard(f2): record committed covering the partial install"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "fp-guard(f2): dest is CUSTOM (partial install landed)"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(f2): bound backup present"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "fp-guard(f2): bound backup holds ORIGINAL"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(f2): sudo log lacks ldconfig"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(f2): service marker must be absent"; fi
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "fingerprint" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(f2): rollback_component fingerprint rc 0"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(f2): rollback restores ORIGINAL over the partial install"
 
     # (g) NEGATIVE CONTROL: the same sandbox copy with the stage guard block
     #     removed (python slice, mirroring the unguarded-rollback control)
@@ -12298,6 +12546,7 @@ test_restore_existing
 test_remove_new_file
 test_double_install
 test_scope_protection
+test_scope_prefix_boundary
 test_scope_symlink_out_of_scope
 test_scope_noncanonical_target
 test_rollback_two_cycle_uses_bound_backup
@@ -12306,6 +12555,7 @@ test_rollback_bound_backup_missing_never_falls_back
 test_rollback_bound_backup_shape_and_containment
 test_rollback_legacy_multi_match_is_ambiguous
 test_backup_reuse_refusal
+test_gate_resolver_scope_predicate
 test_scope_protected_merged_usr
 test_rollback_escape_duplicate_and_manifest_type
 test_backup_restore_list

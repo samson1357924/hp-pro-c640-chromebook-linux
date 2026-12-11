@@ -755,7 +755,11 @@ _restore_keyd_after_failed_restart() {
 # _find_rollback_backup() (the shared resolver, component=keyboard)
 # resolves a usable backup; otherwise rollback would retain the record and
 # a placeholder would permanently leave a 0-byte regular file where the
-# symlink was, masking the still-unrestored original.
+# symlink was, masking the still-unrestored original. Caveat: the
+# placeholder is harmless only on a successful rollback; a failed
+# rollback leaves the placeholder in place (until a retry succeeds), so
+# the link entry temporarily reads as an empty regular file, not the
+# original symlink.
 _prepare_keyd_link_for_rollback() {
     [ "${DRY_RUN:-0}" != "1" ] || return 0
     [ ! -e "$KEYD_LINK" ] && [ ! -L "$KEYD_LINK" ] || return 0
@@ -845,10 +849,20 @@ print(changed)
 _install_keyd_step_body() {
     local had_legacy_link=0 link_target=""
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        backup_file_manifest_aware "$KEYD_DST" "keyboard"
+        local dry_rc=0
+        backup_file_manifest_aware "$KEYD_DST" "keyboard" || dry_rc=$?
+        if [ "$dry_rc" -ne 0 ]; then
+            log_error "Dry-run backup gate failed for $KEYD_DST (rc=$dry_rc); refusing to plan keyd deployment"
+            return "$dry_rc"
+        fi
         if is_our_legacy_keyd_link; then
             _normalize_keyd_link_manifest_component
-            backup_file_manifest_aware "$KEYD_LINK" "keyboard"
+            dry_rc=0
+            backup_file_manifest_aware "$KEYD_LINK" "keyboard" || dry_rc=$?
+            if [ "$dry_rc" -ne 0 ]; then
+                log_error "Dry-run backup gate failed for $KEYD_LINK (rc=$dry_rc); refusing to plan keyd deployment"
+                return "$dry_rc"
+            fi
             log_dryrun "Would remove redundant symlink $KEYD_LINK -> $(readlink "$KEYD_LINK" 2> /dev/null || echo "?")"
         fi
         log_dryrun "Would create pre-deploy keyd snapshot"
@@ -1279,8 +1293,10 @@ _uninstall_keyboard_body() {
     # The installer deletes our legacy default.conf symlink. Rollback
     # restores an absent was_existing=true target from its backup, so the
     # placeholder _prepare_keyd_link_for_rollback() may create is
-    # vestigial-but-harmless (it only ensures the link entry exists before
-    # rollback); rollback performs the actual restoration either way.
+    # vestigial-but-harmless on a successful rollback (it only ensures
+    # the link entry exists before rollback); rollback performs the
+    # actual restoration either way. If that rollback fails, the
+    # placeholder remains in place until a retry succeeds.
     # There is deliberately no post-rollback deletion of default.conf here.
     _prepare_keyd_link_for_rollback
     # rollback_component now returns non-zero when a service/file could not be

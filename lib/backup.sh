@@ -552,9 +552,13 @@ def atomic_write_json(mp, data):
         raise
 '
 
-# Shared backup resolver injected into the rollback and reuse-gate python
-# scripts. Each consumer sets the global `backup_base` before calling, so
-# this fragment needs no extra argv (the test-stub argc contract is kept).
+# Shared backup resolver injected into the rollback, reuse-gate and
+# manifest_resolve_backup_path python scripts. Each consumer sets the
+# global `backup_base` before calling, so this fragment needs no extra
+# argv (the test-stub argc contract is kept).
+#   scope_key(t): kernel-equal grouping key (normpath lex with parent
+#     realpath + verbatim basename; realpath(lex) for a degenerate
+#     basename; None for non-str/empty).
 #   bound_backup_ok(bound, target): shape + parent containment + lexists.
 #   find_backups(target): one-level literal lookup under backup_base.
 #     Returns a sorted list of existing candidates, [] when there is none
@@ -570,6 +574,15 @@ def atomic_write_json(mp, data):
 _BACKUP_RESOLVER_PY='
 import os
 
+def scope_key(t):
+    if not isinstance(t, str) or not t:
+        return None
+    lex = os.path.normpath(t)
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
+
 def bound_backup_ok(bound, target):
     # A bound record names the exact backup its lifecycle created (#58).
     # Accept it only when BOTH hold:
@@ -583,7 +596,8 @@ def bound_backup_ok(bound, target):
     #      backup base is rejected. The FINAL component may still be a
     #      symlink: restore_original recreates it as a link at the target
     #      and never follows it for content, so that case stays allowed.
-    # Anything failing either check is "missing", never a fallback hint.
+    # Anything failing either check is a bound_invalid outcome, never a
+    # fallback hint.
     if not isinstance(bound, str) or not bound or "\x00" in bound:
         return False
     if not isinstance(target, str) or not target or "\x00" in target:
@@ -808,6 +822,14 @@ for i, svc in enumerate(data.get("services", [])):
     check(svc, "was_enabled", "bool", where, required=True)
     check(svc, "was_active",  "bool", where, required=True)
     check(svc, "scope",       "str",  where)       # optional: user scope added later
+    # Scope enum: writers emit only "system"/"user" (_manifest_add_service_body
+    # assigns exactly those two), so any other present value (including "")
+    # is an invalid manifest. Other empty-string fields are tolerated at
+    # load: action sites fail closed per-field, and rejecting them here
+    # would brick rollback of legacy manifests over cosmetic fields.
+    if "scope" in svc and svc["scope"] not in ("system", "user"):
+        invalid("%s.scope must be \"system\" or \"user\" (got %s)" %
+                (where, repr(svc["scope"])[:80]))
 
 for i, grp in enumerate(data.get("groups", [])):
     where = "groups[%d]" % i
@@ -881,12 +903,15 @@ manifest_target_state() {
     #   untracked      rc 1 (no record; safe to back up)
     #   restorable     rc 0 (tracked and rollback can restore the original)
     #   duplicate      rc 3 (tracked, more than one record for the target)
-    #   unrestorable   rc 3 (tracked, was_existing=true but no usable backup)
+    #   unrestorable   rc 3 (tracked but rollback cannot act: no usable
+    #                       backup, or the recorded target fails the
+    #                       canonical/protected/scope predicate)
     #   corrupt        rc 2 (manifest load failed, or was_existing not a bool)
     #   error          rc 2 (backup lookup failed, or python3 unavailable)
-    # Cross-component first-wins ownership is preserved: records are matched
-    # by target across ANY component. Matching here is kernel-equal
-    # (normpath of both sides, skipping non-dict/non-str targets), unlike
+    # Cross-component first-wins ownership is preserved: records are grouped
+    # by scope_key(target) equality with the queried target (normpath lex
+    # with parent realpath resolved, skipping None keys), across ANY
+    # component -- the same grouping rollback uses -- unlike
     # manifest_has_target which stays EXACT-match by design for its PAM
     # presence-semantics callers.
     # Root/sudo assumption: the supported invocation is the whole installer
@@ -908,15 +933,45 @@ manifest_target_state() {
         printf '%s\n' "untracked"
         return 1
     fi
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local rc=0 state=""
-    state="$(printf '%s' "$MANIFEST_JSON" | python3 -c "$_BACKUP_RESOLVER_PY"'import json, os, sys
+    state="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, sys
 backup_base = sys.argv[2]
 target = sys.argv[1]
+allowed_prefixes = tuple(os.environ.get(
+    "CROS_ENABLEMENT_ALLOWED_PREFIXES",
+    "/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/").split())
 data = json.load(sys.stdin)
-target_norm = os.path.normpath(target)
-matches = [r for r in data.get("records", [])
-           if isinstance(r, dict) and isinstance(r.get("target"), str)
-           and os.path.normpath(r["target"]) == target_norm]
+
+# PROTECTED14 + boundary-aware prefix_match mirror the rollback scope
+# predicate and the meson parser (keep the three copies in sync).
+PROTECTED14 = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+def in_scope_cand(cand):
+    return prefix_match(cand, allowed_prefixes)
+
+query_key = scope_key(target)
+matches = []
+for r in data.get("records", []):
+    if not isinstance(r, dict):
+        continue
+    k = scope_key(r.get("target"))
+    if k is None or query_key is None:
+        continue
+    if k == query_key:
+        matches.append(r)
 if not matches:
     print("untracked")
     sys.exit(1)
@@ -928,10 +983,17 @@ was_existing = rec.get("was_existing")
 if not isinstance(was_existing, bool):
     print("corrupt")
     sys.exit(2)
-if rec["target"] != os.path.normpath(rec["target"]):
-    # Rollback refuses non-canonical record spellings fail-closed, so the
-    # gate must not claim such a record restorable -- even was_false ones
-    # rollback would retain rather than delete through.
+# Rollback predicate on the RECORDED target, evaluated before the
+# was_false shortcut: rollback refuses non-canonical, protected and
+# out-of-scope records fail-closed (retained untouched), so the gate must
+# not claim any of them restorable -- even was_false ones rollback would
+# retain rather than delete through.
+rec_target = rec["target"]
+rec_lex = os.path.normpath(rec_target)
+rec_cand = scope_key(rec_target)
+if (rec_target != rec_lex or rec_target.startswith("//")
+        or rec_lex in PROTECTED14 or rec_cand in PROTECTED14
+        or rec_cand is None or not in_scope_cand(rec_cand)):
     print("unrestorable")
     sys.exit(3)
 if was_existing is False:
@@ -968,7 +1030,8 @@ manifest_resolve_backup_path() {
     #   rc 1 = no usable backup for this scoped record (untracked, duplicate
     #          records for the target in ANY component, no scoped record,
     #          was_existing=false meaning no backup is needed, or a scoped
-    #          record with a non-canonical target spelling)
+    #          record failing the rollback scope predicate: non-canonical,
+    #          protected, or out-of-scope target)
     #   rc 2 = corrupt manifest, was_existing not a bool, backup-lookup
     #          error, or python3 unavailable/crashed (fail closed; a
     #          MISSING manifest is rc 1 via the MANIFEST_CREATED shortcut
@@ -993,9 +1056,11 @@ manifest_resolve_backup_path() {
     # invocation is the whole installer process running as root via sudo,
     # so this probe and the sudo rollback python share one filesystem view
     # of backup_base. A non-sudo probe may undercount candidates under
-    # unreadable timestamp dirs; for this resolver the fail-safe direction
-    # is no-placeholder (an undercount yields rc 1/2, and the keyboard
-    # caller creates nothing), never a guessed backup path.
+    # unreadable timestamp dirs; in that non-root edge undercounting can
+    # flip an ambiguous legacy record (rc 1) to a resolved rc0 naming the
+    # one visible candidate (mirroring manifest_target_state), so the
+    # keyboard caller treats the result as best-effort placeholder
+    # evidence only.
     # The python argv is deliberately low (target + backup_base +
     # component; sys.argv length 4), below every writer-stub threshold in
     # the suite, and the embedded python is Python <=3.11-safe (no
@@ -1008,21 +1073,35 @@ manifest_resolve_backup_path() {
         # No manifest exists yet: there is no record to resolve.
         return 1
     fi
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local rc=0 out=""
-    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c "$_BACKUP_RESOLVER_PY"'import json, os, sys
+    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, sys
 backup_base = sys.argv[2]
 target = sys.argv[1]
 component = sys.argv[3] if len(sys.argv) > 3 else ""
+allowed_prefixes = tuple(os.environ.get(
+    "CROS_ENABLEMENT_ALLOWED_PREFIXES",
+    "/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/").split())
 data = json.load(sys.stdin)
 
-def scope_key(t):
-    if not isinstance(t, str) or not t:
-        return None
-    lex = os.path.normpath(t)
-    if os.path.basename(lex) in ("", "/"):
-        return os.path.realpath(lex)
-    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
-                        os.path.basename(lex))
+# PROTECTED14 + boundary-aware prefix_match mirror the rollback scope
+# predicate and the meson parser (keep the copies in sync).
+PROTECTED14 = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+def in_scope_cand(cand):
+    return prefix_match(cand, allowed_prefixes)
 
 def group_key(t):
     k = scope_key(t)
@@ -1045,12 +1124,20 @@ if not scoped:
 was_existing = scoped[0].get("was_existing")
 if not isinstance(was_existing, bool):
     sys.exit(2)
-if was_existing is False:
-    sys.exit(1)
+# Rollback predicate on the scoped record target, before the was_false
+# shortcut (was_false exits 1 either way): rollback retains
+# non-canonical, protected and out-of-scope records untouched, so the
+# resolver must not hand out a backup path for them.
 scoped_target = scoped[0].get("target")
-if (not isinstance(scoped_target, str)
-        or scoped_target != os.path.normpath(scoped_target)
-        or scoped_target.startswith("//")):
+if not isinstance(scoped_target, str):
+    sys.exit(1)
+scoped_lex = os.path.normpath(scoped_target)
+scoped_cand = scope_key(scoped_target)
+if (scoped_target != scoped_lex or scoped_target.startswith("//")
+        or scoped_lex in PROTECTED14 or scoped_cand in PROTECTED14
+        or scoped_cand is None or not in_scope_cand(scoped_cand)):
+    sys.exit(1)
+if was_existing is False:
     sys.exit(1)
 outcome, path, _count = resolve_record_backup(scoped[0])
 if outcome == "ok":
@@ -1112,7 +1199,10 @@ sys.exit(1)
 
 _path_inside_backup_base() {
     # $1 = candidate path. rc 0 iff realpath(dirname($1) or "/") is
-    # inside-or-equal realpath($BACKUP_BASE_DIR) (commonpath). realpath()
+    # inside-or-equal realpath($BACKUP_BASE_DIR) (commonpath) AND
+    # realpath($1) is not the backup base itself (a trailing-slash
+    # spelling of the base would otherwise pass the parent check and
+    # let a caller rm the whole base). realpath()
     # resolves ".." and symlinks in existing components and the missing
     # tail lexically, so a traversal spelling such as
     # "$BACKUP_BASE_DIR/<ts>/../../../etc/passwd" is judged by where it
@@ -1126,7 +1216,8 @@ path, base = sys.argv[1:3]
 try:
     base_real = os.path.realpath(base)
     parent_real = os.path.realpath(os.path.dirname(path) or "/")
-    inside = os.path.commonpath([base_real, parent_real]) == base_real
+    inside = (os.path.commonpath([base_real, parent_real]) == base_real
+              and os.path.realpath(path) != base_real)
 except (OSError, ValueError):
     inside = False
 sys.exit(0 if inside else 1)
@@ -1438,12 +1529,22 @@ backup_meson_install_plan() {
     #
     # Two-phase contract (Phase 2): this function validates the plan and
     # STAGES backups with ZERO manifest writes. The caller MUST call
-    # backup_meson_install_plan_commit after a successful privileged install,
-    # or backup_meson_install_plan_abort on failure after staging. On any
-    # staging failure this function aborts itself (deleting the backups it
-    # staged) and returns 1. Lock contract (N5): this function takes no lock
-    # itself; the production caller holds run_manifest_operation across
-    # stage -> install -> commit, and the commit takes manifest_lock
+    # backup_meson_install_plan_commit after ANY install attempt (success
+    # or failure): records for destinations the failed install never wrote
+    # are safe to commit (was_existing=true restores the identical
+    # original; was_existing=false is a no-op when the file stayed absent),
+    # while aborting would leave partially installed files with no rollback
+    # record. backup_meson_install_plan_abort is only for when the install
+    # was never attempted. On any staging failure this function aborts
+    # itself (deleting the backups it staged) and returns 1. Crash/kill
+    # residual: process death between stage and commit loses the in-memory
+    # stage state (staged backups remain on disk unclaimed), and power loss
+    # during install may leave a partial tree whose next-run originals
+    # could be mislabelled -- an accepted residual requiring manual
+    # recovery. Lock contract (N5): this function takes no lock itself; a
+    # standalone caller MUST hold run_manifest_operation/manifest_lock
+    # across stage -> install -> commit (unlocked staging is visible to a
+    # concurrent legacy rollback), and the commit takes manifest_lock
     # (nested-safe) for its own write.
     #
     # Fail closed (#57): a missing/empty/malformed/wrong-shaped plan, a
@@ -1451,7 +1552,8 @@ backup_meson_install_plan() {
     # protected/directory/out-of-allowlist destination, or any backup
     # failure returns 1 BEFORE the caller runs a privileged install. The
     # only destinations not backed up are the intentional installed-tests
-    # skips, which are counted and logged. Every return code is checked
+    # skips, already-tracked restorable destinations (tracked-skip), and
+    # candidate duplicates -- all counted and logged. Every return code is checked
     # explicitly (temporary-file cleanup and best-effort logging excepted):
     # callers may invoke this in an `if !` context, where bash suppresses
     # errexit inside the function.
@@ -1758,8 +1860,13 @@ with open(summary_path, "w") as f:
 
 backup_meson_install_plan_abort() {
     # Discards a staged meson install plan: deletes its staged backups and
-    # removes the stage file. Idempotent (rc 0 with nothing staged) so
-    # callers may invoke it unconditionally on failure paths.
+    # removes the stage file. Only for installs that were never attempted
+    # (see the staging contract). Idempotent (rc 0 with nothing staged) so
+    # callers may invoke it unconditionally on such failure paths. The
+    # deletions run outside the manifest lock, so the production caller
+    # must hold run_manifest_operation across the stage/abort sequence; a
+    # corrupt stage file makes the reader warn and may leak its backups
+    # unclaimed rather than deleting blindly.
     _meson_plan_delete_staged_backups
     _meson_plan_clear_stage
     return 0
@@ -1771,12 +1878,38 @@ backup_meson_install_plan_commit() {
     # caller already holds run_manifest_operation) and re-reads the manifest
     # inside it; records are appended only for targets the manifest does not
     # already record, and staged backups of skipped targets are deleted.
+    # The dry-run early return validates the stage JSON shape (must parse
+    # to a list) and writes nothing. Skipped-target backup deletions run
+    # AFTER manifest_unlock, so the production caller MUST hold
+    # run_manifest_operation across the commit to exclude concurrent
+    # rollback/install races on those paths.
     local component="${1:-${_MESON_PLAN_STAGE_COMPONENT:-}}"
     if [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; then
         log_error "No staged meson install plan to commit for ${component:-<unknown>}; refusing to commit"
         return 1
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Dry-run still validates the stage shape (JSON list) so a corrupt
+        # stage is reported rc1 instead of a false preview success.
+        local dry_stage_rc=0
+        python3 -c '
+# R70_FINAL_DRY_STAGE
+import json, sys
+try:
+    with open(sys.argv[1], "r") as f:
+        stage_data = json.load(f)
+except Exception as e:
+    print("meson stage commit (dry-run): invalid stage %s: %s" % (sys.argv[1], e), file=sys.stderr)
+    sys.exit(1)
+if not isinstance(stage_data, list):
+    print("meson stage commit (dry-run): stage %s is not a list" % sys.argv[1], file=sys.stderr)
+    sys.exit(1)
+' "$_MESON_PLAN_STAGE_FILE" || dry_stage_rc=$?
+        if [ "$dry_stage_rc" -ne 0 ]; then
+            log_error "Staged meson install plan for $component is corrupt; refusing dry-run commit"
+            _meson_plan_clear_stage
+            return 1
+        fi
         log_dryrun "Would commit staged meson install plan records for $component (no manifest writes in dry-run)"
         _meson_plan_clear_stage
         return 0
@@ -1809,10 +1942,13 @@ backup_meson_install_plan_commit() {
         _meson_plan_clear_stage
         return 1
     fi
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local write_rc=0 skipped_backups=""
     skipped_backups="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# R70_PHASE2_BATCH
-import datetime, json, sys, os
+import datetime, fnmatch, json, sys, os
 mp, stage_path, comp = sys.argv[1:4]
+allowed_prefixes = tuple(sys.argv[4].split()) if len(sys.argv) > 4 else ()
 if os.path.exists(mp):
     with open(mp, "r") as f:
         data = json.load(f)
@@ -1834,6 +1970,25 @@ def scope_key(t):
 def fail_stage(reason):
     print("meson stage commit: invalid stage %s: %s" % (stage_path, reason), file=sys.stderr)
     sys.exit(1)
+
+# PROTECTED14 + boundary-aware prefix_match mirror the parser/rollback
+# scope predicate (keep the copies in sync); the batch re-validates every
+# staged entry against them before any write.
+PROTECTED14 = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+def in_scope(cand):
+    return prefix_match(cand, allowed_prefixes)
 
 # Fail closed on a corrupt stage: never swallow it to an empty list (that
 # would silently commit zero records after a successful install) and never
@@ -1857,14 +2012,26 @@ for entry in staged:
     if not isinstance(entry, dict):
         fail_stage("entry is not an object: %r" % (entry,))
     target = entry.get("target")
-    if not isinstance(target, str) or not target or "\x00" in target or not os.path.isabs(target):
-        fail_stage("entry target is not an absolute path: %r" % (target,))
+    if (not isinstance(target, str) or not target or "\x00" in target
+            or not os.path.isabs(target)
+            or target != os.path.normpath(target) or target.startswith("//")):
+        fail_stage("entry target is not a canonical absolute path: %r" % (target,))
     was_existing = entry.get("was_existing")
     if not isinstance(was_existing, bool):
         fail_stage("entry was_existing is not a boolean for %s: %r" % (target, was_existing))
+    if "backup" in entry:
+        entry_backup = entry.get("backup")
+        if entry_backup is not None and not (isinstance(entry_backup, str)
+                and os.path.isabs(entry_backup) and "\x00" not in entry_backup):
+            fail_stage("entry backup is not an absolute path or null for %s: %r" % (target, entry_backup))
+    lex = os.path.normpath(target)
+    key = scope_key(target)
+    if lex in PROTECTED14 or key in PROTECTED14:
+        fail_stage("entry target is protected: %s" % (target,))
+    if key is None or not in_scope(key):
+        fail_stage("entry target is outside the rollback allowlist: %s" % (target,))
     backup = entry.get("backup")
     has_backup = isinstance(backup, str) and bool(backup) and os.path.isabs(backup) and "\x00" not in backup
-    key = scope_key(target)
     if key in existing:
         if has_backup:
             skipped_backups.append(backup)
@@ -1882,7 +2049,7 @@ for entry in staged:
 atomic_write_json(mp, data)
 for path in skipped_backups:
     print(path)
-' "$MANIFEST_FILE" "$_MESON_PLAN_STAGE_FILE" "$component")" || write_rc=$?
+' "$MANIFEST_FILE" "$_MESON_PLAN_STAGE_FILE" "$component" "$allowed_prefixes")" || write_rc=$?
     manifest_unlock
     local skipped_backup=""
     if [ -n "$skipped_backups" ]; then
@@ -2375,6 +2542,11 @@ remove_group_membership() {
     return "$rc"
 }
 
+# backup_file contract: python3 is required (containment + fsync helpers
+# run through it, fail-closed). The destination backup path is
+# containment-checked BEFORE any mkdir/cp, and the finished copy is
+# fsync-verified BEFORE BACKUP_FILE_LAST_PATH is published, so callers
+# binding LAST_PATH can trust it names a complete captured copy.
 backup_file() {
     local target="$1"
     BACKUP_FILE_LAST_PATH=""
@@ -2423,6 +2595,9 @@ backup_file() {
         # including the backup base, BEFORE the path is published in
         # BACKUP_FILE_LAST_PATH. On failure the partial backup is removed
         # under the same containment guard and LAST_PATH stays empty.
+        # Caveat: for a directory-tree backup only the top copied entry
+        # and its directory chain are fsynced; the tree's contents are
+        # not individually fsynced.
         if ! sudo python3 -c '
 # R70_PHASE4_FSYNC
 import os, sys
@@ -2628,9 +2803,23 @@ allowed_prefixes = tuple(sys.argv[4].split())
 UNKNOWN = object()
 problems = []   # single source of truth for the final rc
 
+def prefix_match(cand, patterns):
+    # Boundary-aware mirror of the meson parser prefix_match: literal
+    # canonical boundary check for EVERY pattern first (realpath(p)+"/"),
+    # then fnmatch only for glob-char patterns (test seam). A slashless
+    # literal "/usr/lib" therefore cannot smuggle in "/usr/libexec/...".
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
 def in_scope(path):
-    # Literal prefix (system defaults like /etc/) or glob pattern (tests)
-    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+    return prefix_match(path, allowed_prefixes)
 
 def problem(kind, detail):
     problems.append("%s %s" % (kind, detail))
@@ -2794,6 +2983,9 @@ def restore_original(target, backup):
     # the target directory; secrets tokens make collision/preplanting
     # practically impossible, and the lexists checks below fail closed
     # on the residual collision instead of following/writing through it.
+    # Caveat: on that residual collision the exception handler below
+    # removes the stage path, which may remove a preplanted stage entry
+    # rather than a file this rollback itself staged.
     stage = target + ".cros-rollback-tmp-" + secrets.token_hex(8)
     old = None
     try:
@@ -2903,15 +3095,24 @@ for rec in records:
     # (they unlink/replace the link itself), so a final link pointing
     # outside stays actionable; a PARENT symlink escape is blocked via
     # cand, and merged-/usr style parent links (lib -> usr/lib) land in
-    # PROTECTED_DIRS via cand even though lex looks harmless.
+    # PROTECTED_DIRS via cand even though lex looks harmless. The
+    # protected test is EXACT set membership on cand, not a prefix: it
+    # fires when cand itself equals a protected entry (e.g. target
+    # ".../lib" with lib -> usr/lib gives cand == "/usr/lib"), while a
+    # child (".../lib/foo") has cand "/usr/lib/foo" and is judged purely
+    # by scope.
     # Non-canonical spellings (target != normpath(target): "..", ".",
     # "//", trailing slash) are rejected fail-closed BEFORE acting: the
     # kernel resolves ".." against the symlink target while normpath
     # collapses it lexically, so acting on the raw spelling while judging
     # the normalized one could delete/restore a path outside the judged
     # scope (e.g. etc/link/../victim) or rmtree through a trailing-slash
-    # link. Legitimate writers only emit canonical targets, and canonical
-    # targets reach the actions with lex == target by construction.
+    # link. Canonical writers emit canonical targets by construction, but
+    # manifest_add_entry accepts any absolute, NUL-free target (the meson
+    # commit now re-validates the full predicate), so action sites
+    # re-judge canonicality and scope here rather than trusting stored
+    # spellings; canonical targets reach
+    # the actions with lex == target by construction.
     lex = os.path.normpath(target) if isinstance(target, str) and target else ""
     cand = scope_cand(target)
     # normpath preserves a leading "//" (POSIX allows an implementation
