@@ -2569,6 +2569,130 @@ EOF
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "same-version manager fail: no final success banner (stderr, not log.txt)"
 }
 
+test_prebuilt_deb_apt_noop_same_version_rc3() {
+    # Provenance (final prebuilt-lane review §4, deb): preseeded
+    # healthy -2 (the desired version), dpkg rejects the same-EVR
+    # candidate pre-unpack (rc 1, unchanged) and apt-get install -f
+    # no-ops rc 0 on the PRE-EXISTING package. manager_final_ok would
+    # be 1 via apt alone, but no candidate bytes were applied
+    # (dpkg rc != 0 and post == snapshot) => try rc 3, NOT a masked
+    # success on pre-existing bytes: no PAM, no prebuilt success, no
+    # manifest package record, seed intact, no removal. Mirrors the
+    # both-fail variant above with apt_rc 0.
+    setup_case_sandbox "pkg-deb-apt-noop-same-version"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "apt noop same-version deb: body rc 1 (try rc3, not masked success)"
+    assert_contains "apt-get install -f" "$(calls_log "$s")" "apt noop same-version deb: apt repair attempted rc0"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "apt noop same-version deb: NO removal attempted"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "apt noop same-version deb: seed status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "apt noop same-version deb: seed version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "apt noop same-version deb: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "apt noop same-version deb: PAM configuration NEVER invoked"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "apt noop same-version deb: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "apt noop same-version deb: not-claiming-success logged"
+    assert_contains "1.94.10-2" "$(run_log "$s")" "apt noop same-version deb: desired EVR logged"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "apt noop same-version deb: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "apt noop same-version deb: no final success banner (stderr, not log.txt)"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "apt noop same-version deb: no manifest package record added"
+}
+
+test_prebuilt_rpm_dnf_noop_same_version_rc3() {
+    # Provenance (rpm symmetry): preseeded healthy desired EVRA (TSV
+    # seed), candidate same version, dnf rc 0 with no state change
+    # (already-installed skip) => post == snapshot, so candidate
+    # bytes are not confirmed installed => try rc 3: no PAM, no
+    # prebuilt success, no manifest package record, seed intact, no
+    # removal.
+    setup_case_sandbox "pkg-rpm-dnf-noop-same-version"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64'
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=none
+export STUB_DNF_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dnf noop same-version rpm: body rc 1 (try rc3, not masked success)"
+    assert_contains "dnf install" "$(calls_log "$s")" "dnf noop same-version rpm: dnf install attempted rc0"
+    assert_not_contains "dnf remove" "$(calls_log "$s")" "dnf noop same-version rpm: NO removal attempted"
+    assert_eq $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64' "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dnf noop same-version rpm: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "dnf noop same-version rpm: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "dnf noop same-version rpm: PAM configuration NEVER invoked"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "dnf noop same-version rpm: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "dnf noop same-version rpm: not-claiming-success logged"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "dnf noop same-version rpm: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "dnf noop same-version rpm: no final success banner (stderr, not log.txt)"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "dnf noop same-version rpm: no manifest package record added"
+}
+
+test_prebuilt_arch_pacman_reinstall_same_version_rc0() {
+    # Provenance control (arch): preseeded healthy desired version,
+    # pacman -U rc 0 with no recorded state change => rc 0 + PAM,
+    # because pacman -U reinstalls the same version by design
+    # (candidate bytes ARE applied on rc 0, unlike dnf/apt no-ops).
+    setup_case_sandbox "pkg-arch-pacman-reinstall-same-version"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    seed_arch_pkg "$s" "1.94.10-2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=none
+export STUB_PACMAN_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "pacman reinstall same-version arch: body rc 0"
+    assert_contains "pacman -U" "$(calls_log "$s")" "pacman reinstall same-version arch: pacman -U attempted rc0"
+    assert_not_contains "pacman -R" "$(calls_log "$s")" "pacman reinstall same-version arch: NO removal attempted"
+    assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "pacman reinstall same-version arch: seed intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "pacman reinstall same-version arch: source build NEVER invoked"
+    assert_contains "pam" "$(cat "$s/body.log")" "pacman reinstall same-version arch: PAM configuration invoked"
+    assert_contains "Prebuilt package installed successfully" "$(run_log "$s")" "pacman reinstall same-version arch: prebuilt success log"
+}
+
 test_prebuilt_hold_accepted() {
     # R72-05.3: a held (hold ok installed) package preseeded at the
     # candidate version with a successful manager rc is a valid install
@@ -2748,9 +2872,14 @@ EOF
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "snapshot unknown: dpkg stub never invoked"
 }
 
-test_prebuilt_rpm_tsv_seed_happy() {
-    # Stub fidelity: a TSV EVRA rpm.q seed passes through --queryformat
-    # unchanged and verifies exactly (manager ok, unchanged desired).
+test_prebuilt_rpm_tsv_seed_not_applied_rc3() {
+    # Stub fidelity + provenance: a TSV EVRA rpm.q seed passes through
+    # --queryformat unchanged and verifies exactly (manager ok,
+    # unchanged desired). dnf rc 0 with no state change on the
+    # preseeded desired package is an already-installed skip, not
+    # proof the candidate bytes were applied, so try rc 3 (not
+    # claiming success) — reaching that branch still proves the TSV
+    # post state verified at the desired identity.
     setup_case_sandbox "pkg-rpm-tsv-seed"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
@@ -2766,8 +2895,10 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
 
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "rpm TSV seed: rc 0"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "rpm TSV seed: rc 3 (dnf noop on preseeded desired, candidate not confirmed)"
     assert_contains "rpm -q" "$(calls_log "$s")" "rpm TSV seed: rpm -q --queryformat postcondition ran"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "rpm TSV seed: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "rpm TSV seed: not-claiming-success logged"
 }
 
 test_auto_rc3_changed_state_not_preserved() {
@@ -3007,11 +3138,14 @@ EOF
     assert_not_contains "apt-get remove" "$(calls_log "$s")" "meta invalid preserved: NO removal attempted"
 }
 
-test_prebuilt_rpm_epoch_candidate_accepted() {
+test_prebuilt_rpm_epoch_candidate_not_applied_rc3() {
     # Discriminating epoch case: the basename carries no epoch, the
-    # metadata EVRA does (1:...) and the preseeded state matches it, so
-    # manager-ok + unchanged desired => rc 0. A filename-derived
-    # expected identity (Phase 1) would mismatch the epoch EVRA.
+    # metadata EVRA does (1:...) and the preseeded state matches it,
+    # so the epoch EVRA is accepted as the desired identity. dnf rc 0
+    # with no state change on that preseeded package is an
+    # already-installed skip, not candidate-bytes proof, so try rc 3
+    # (not claiming success). A filename-derived expected identity
+    # (Phase 1) would mismatch the epoch EVRA and never reach here.
     setup_case_sandbox "pkg-meta-rpm-epoch"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
@@ -3027,9 +3161,10 @@ try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta rpm epoch: rc 0 (epoch EVRA accepted via metadata)"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta rpm epoch: rc 3 (epoch EVRA desired, dnf noop candidate not confirmed)"
     assert_contains "rpm -qp" "$(calls_log "$s")" "meta rpm epoch: rpm -qp metadata query ran"
     assert_contains "1:1.94.10-2.fc42.x86_64" "$(run_log "$s")" "meta rpm epoch: epoch EVRA logged"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "meta rpm epoch: candidate-not-confirmed logged"
 }
 
 test_prebuilt_deb_epoch_candidate_accepted() {
@@ -4554,19 +4689,22 @@ test_auto_absent_half_cleanup_removes_verified
 test_auto_absent_half_cleanup_remove_fails
 test_auto_absent_half_cleanup_query_error
 test_auto_same_version_manager_fail_rc3
+test_prebuilt_deb_apt_noop_same_version_rc3
+test_prebuilt_rpm_dnf_noop_same_version_rc3
+test_prebuilt_arch_pacman_reinstall_same_version_rc0
 test_prebuilt_hold_accepted
 test_auto_dep_failure_preserved_rc3
 test_prebuilt_real_distro_apt_update_failure
 test_prebuilt_only_rc2_cleanup_guidance
 test_cleanup_direct_preserved_and_absent_skip
 test_prebuilt_snapshot_unknown_rc3
-test_prebuilt_rpm_tsv_seed_happy
+test_prebuilt_rpm_tsv_seed_not_applied_rc3
 test_auto_rc3_changed_state_not_preserved
 test_auto_post_manager_query_error_rc3
 test_prebuilt_metadata_name_mismatch_per_family
 test_prebuilt_metadata_version_and_arch_mismatch
 test_prebuilt_metadata_invalid_preserves_healthy_rc3
-test_prebuilt_rpm_epoch_candidate_accepted
+test_prebuilt_rpm_epoch_candidate_not_applied_rc3
 test_prebuilt_deb_epoch_candidate_accepted
 test_prebuilt_remote_invalid_first_then_valid
 test_prebuilt_local_multiple_matches_skips_invalid

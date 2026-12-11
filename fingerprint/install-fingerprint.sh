@@ -1512,11 +1512,43 @@ try_install_prebuilt_package() {
             esac
         fi
 
+        # Provenance guard: rc 0 must mean the CANDIDATE bytes were
+        # installed, not merely that the recorded version matches a
+        # pre-existing package. A manager rc 0 can also reflect a
+        # pre-existing healthy package at the desired version (dpkg
+        # rejected the candidate pre-unpack while apt-get install -f
+        # no-ops; dnf/zypper report already-installed and skip), so
+        # per-family applied evidence is required in addition to
+        # manager_final_ok/verify_ok/post_is_desired: deb counts a
+        # dpkg rc 0 (always applies candidate bytes, incl. same-EVR
+        # reinstall) or any post-vs-snapshot change (genuine apt
+        # repair); rpm counts only a post-vs-snapshot change; arch
+        # counts pacman -U by design (it reinstalls the same version).
+        local manager_applied=0
+        case "$pkg_type" in
+            deb)
+                if [ "$dpkg_rc" -eq 0 ] || [ "$post_is_snapshot" -eq 0 ]; then
+                    manager_applied=1
+                fi
+                ;;
+            rpm)
+                if [ "$post_is_snapshot" -eq 0 ]; then
+                    manager_applied=1
+                fi
+                ;;
+            arch)
+                manager_applied=1
+                ;;
+        esac
+
         if [ "$post_rc" -eq 2 ]; then
             log_error "Failed to install $pkg_type package $pkg_file: post-install libfprint-crfpmoc state query is unknown (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}); refusing to claim success (rc=3)"
             return 3
-        elif [ "$manager_final_ok" -eq 1 ] && [ "$verify_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ]; then
+        elif [ "$manager_final_ok" -eq 1 ] && [ "$verify_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ] && [ "$manager_applied" -eq 1 ]; then
             manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+        elif [ "$verify_ok" -eq 1 ] && [ "$manager_final_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ] && [ "$manager_applied" -ne 1 ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc already recorded at desired version $expected_evra but candidate not confirmed installed (manager success may reflect the pre-existing package rather than candidate bytes); preserved unchanged and not claiming success (rc=3)"
+            return 3
         elif [ "$verify_ok" -eq 1 ] && [ "$manager_final_ok" -ne 1 ] && [ "$post_is_snapshot" -eq 1 ] && [ "$post_is_desired" -eq 1 ]; then
             log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc already recorded at desired version $expected_evra but candidate install/repair failed; preserved unchanged and not claiming success (rc=3)"
             return 3
