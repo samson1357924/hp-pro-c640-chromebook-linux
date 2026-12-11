@@ -1944,8 +1944,16 @@ EOF
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        backup_meson_install_plan "$2/build" "demo"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
     '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "plan: staging rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "plan: commit rc 0"
 
     local records
     records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json")"
@@ -1976,7 +1984,8 @@ test_meson_plan_fail_closed() {
     local case_name sandbox plan_file
     for case_name in empty-file empty-object malformed list-shape \
         relative-value non-string-value out-of-allowlist \
-        allowlist-escape newline-value; do
+        allowlist-escape newline-value leading-double-slash \
+        trailing-slash; do
         sandbox="/tmp/rollback-test-plan-invalid-$case_name"
         rm -rf "$sandbox"
         mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
@@ -1992,6 +2001,14 @@ test_meson_plan_fail_closed() {
             out-of-allowlist) printf '{"src.c":"/home/evil/foo.so"}' > "$plan_file" ;;
             allowlist-escape) printf '{"src.c":"/usr/../home/evil/x"}' > "$plan_file" ;;
             newline-value) printf '{"src.c":"%s/root/usr/lib/foo.so\\n"}' "$sandbox" > "$plan_file" ;;
+            # Exactly two leading slashes ("//" + sandbox without its leading
+            # "/"): normpath(dest) == dest (POSIX preserves a leading "//"),
+            # so ONLY the parser's dest.startswith("//") clause rejects this
+            # case. Deleting that clause would flip it to rc 0 (cand resolves
+            # through realpath to the in-allowlist single-slash path and
+            # stages normally) -- this entry isolates that clause.
+            leading-double-slash) printf '{"src.c":"%s/root/usr/lib/foo.so"}' "//${sandbox#/}" > "$plan_file" ;;
+            trailing-slash) printf '{"src.c":"%s/root/usr/lib/foo.so/"}' "$sandbox" > "$plan_file" ;;
         esac
         run_sandboxed "$sandbox" '
             source "$1/lib/backup.sh"
@@ -2001,6 +2018,15 @@ test_meson_plan_fail_closed() {
         '
         assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
             "meson plan $case_name: rc 1"
+        # Fail-closed plans fail before staging: zero manifest records.
+        if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+            local case_records
+            case_records="$(manifest_count "$sandbox/manifest/install-manifest.json" records)"
+        else
+            local case_records=0
+        fi
+        assert_eq "0" "$case_records" \
+            "meson plan $case_name: no manifest records (failed before staging)"
     done
 
     # Introspection failure: meson exists but exits non-zero, plan absent.
@@ -2036,9 +2062,10 @@ test_meson_plan_fail_closed() {
         "meson plan meson-absent: rc 1"
 
     # Skip-escape: a raw dest under an installed-tests prefix that climbs
-    # out via ".." must NOT be silently skipped. Normalized dest is
-    # $sandbox/root/etc/cron.d/evil (in-allowlist via the sandbox glob),
-    # so the plan is rc 0 and the record target is the normalized path.
+    # out via ".." is lexically non-canonical and is rejected outright
+    # (rc 1) before staging: it is neither silently skipped nor tracked
+    # under its normalized form, because the kernel resolves ".." against
+    # symlink targets while normpath collapses it lexically.
     sandbox="/tmp/rollback-test-plan-skip-escape"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
@@ -2050,17 +2077,17 @@ test_meson_plan_fail_closed() {
         printf "%s\n" "$rc" > "$2/plan-rc.txt"
         exit 0
     '
-    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
-        "meson skip-escape: rc 0 (normalized dest is tracked, not skipped)"
-    local escape_records
-    escape_records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
-    assert_contains "$sandbox/root/etc/cron.d/evil" "$escape_records" \
-        "meson skip-escape: record target is the normalized dest"
-    assert_not_contains "installed-tests" "$escape_records" \
-        "meson skip-escape: raw escaping dest is not recorded verbatim"
-    assert_contains "0 installed-tests destination(s) skipped" \
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson skip-escape: rc 1 (non-canonical dest rejected, not normalized/skipped)"
+    local escape_records=0
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        escape_records="$(manifest_count "$sandbox/manifest/install-manifest.json" records)"
+    fi
+    assert_eq "0" "$escape_records" \
+        "meson skip-escape: no manifest record for the rejected dest"
+    assert_not_contains "installed-tests destination(s) skipped" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "meson skip-escape: dest not counted as an intentional skip"
+        "meson skip-escape: dest not counted as an intentional skip (plan failed before staging)"
 
     # All-skipped plan: only installed-tests dests -> no trackable
     # destinations -> rc 1.
@@ -2078,8 +2105,9 @@ test_meson_plan_fail_closed() {
     assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
         "meson all-skipped plan: rc 1"
 
-    # Duplicate dests: two plan entries for the same dest -> rc 0 with
-    # exactly one manifest record (first-wins on the second call).
+    # Duplicate dests: two plan entries for the same dest -> plan rc 0
+    # with the repeat deduplicated by candidate (dup=1), and exactly one
+    # manifest record after commit.
     sandbox="/tmp/rollback-test-plan-duplicate"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
@@ -2090,20 +2118,58 @@ test_meson_plan_fail_closed() {
         source "$1/lib/backup.sh"
         rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
         printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        if [ "$rc" -eq 0 ]; then
+            crc=0; backup_meson_install_plan_commit || crc=$?
+            printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        fi
         exit 0
     '
     assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
         "meson duplicate dests: rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson duplicate dests: commit rc 0"
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
-        "meson duplicate dests: exactly one manifest record (first-wins)"
+        "meson duplicate dests: exactly one manifest record (deduped candidate)"
+    assert_contains "1 duplicate destination(s)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "meson duplicate dests: repeat counted as dup"
 
-    # Loop backup failure: valid 2-dest plan, cp stub fails the copy for
-    # the second dest -> backup_meson_install_plan propagates rc 1.
-    sandbox="/tmp/rollback-test-plan-backup-fail"
-    rm -rf "$sandbox"
-    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
-        "$sandbox/root/usr/lib" "$sandbox/stub"
-    touch "$sandbox/root/usr/lib/good.so" "$sandbox/root/usr/lib/failme.so"
+    # The loop-backup-failure batch semantics (Phase 2) live in
+    # test_meson_plan_batch_backup_failure below.
+}
+
+# ---------------------------------------------------------------------------
+# 6c. Phase 2 batch semantics: a staging failure anywhere aborts the whole
+#     stage (zero manifest writes, staged backups deleted), so a later retry
+#     binds the then-current file as the original.
+# ---------------------------------------------------------------------------
+meson_records_count() {
+    # $1=sandbox; 0 when no manifest file exists yet.
+    if [ -f "$1/manifest/install-manifest.json" ]; then
+        manifest_count "$1/manifest/install-manifest.json" records
+    else
+        printf '0\n'
+    fi
+}
+
+meson_backup_files_count() {
+    # $1=sandbox
+    find "$1/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]'
+}
+
+meson_record_targets_json() {
+    # $1=sandbox
+    if [ -f "$1/manifest/install-manifest.json" ]; then
+        python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$1/manifest/install-manifest.json"
+    else
+        printf '[]\n'
+    fi
+}
+
+setup_meson_cp_fail_stub() {
+    # $1=sandbox: sudo passthrough + cp stub refusing the failme.so backup.
+    local sandbox="$1"
+    mkdir -p "$sandbox/stub"
     printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
     cat > "$sandbox/stub/cp" << 'EOF'
 #!/usr/bin/env bash
@@ -2118,6 +2184,20 @@ done
 exec /bin/cp "$@"
 EOF
     chmod +x "$sandbox/stub/sudo" "$sandbox/stub/cp"
+}
+
+test_meson_plan_batch_backup_failure() {
+    local sandbox bound
+
+    # (1) Absent first dest + cp failure on the second: rc 1, no record and
+    #     no backup for the first dest, and a file an external actor creates
+    #     afterwards survives rollback (no phantom was_existing=false record).
+    sandbox="/tmp/rollback-test-plan-batch-absent-fail"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_meson_cp_fail_stub "$sandbox"
+    touch "$sandbox/root/usr/lib/failme.so"
     printf '{"good.c":"%s/root/usr/lib/good.so","fail.c":"%s/root/usr/lib/failme.so"}' "$sandbox" "$sandbox" \
         > "$sandbox/build/meson-info/intro-installed.json"
     run_sandboxed "$sandbox" '
@@ -2128,11 +2208,930 @@ EOF
         exit 0
     '
     assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
-        "meson loop backup-failure: rc 1 (propagated, not swallowed)"
-    local fail_records
-    fail_records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
-    assert_contains "$sandbox/root/usr/lib/good.so" "$fail_records" \
-        "meson loop backup-failure: first dest was backed up before the failure"
+        "batch(1) absent-first+cp-fail-second: rc 1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "batch(1): no manifest record for the absent first dest"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "batch(1): no backup left for the absent first dest"
+    printf 'EXTERNAL\n' > "$sandbox/root/usr/lib/good.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(1): rollback with no records is rc 0"
+    assert_eq "EXTERNAL" "$(cat "$sandbox/root/usr/lib/good.so")" \
+        "batch(1): external good.so survives rollback intact"
+
+    # (2) Existing first dest ORIGINAL -> staging fails on the second dest ->
+    #     an external update to UPDATED survives rollback (no record claimed
+    #     the ORIGINAL) -> retry plan+commit binds UPDATED as the original ->
+    #     simulated CUSTOM install -> rollback restores UPDATED.
+    sandbox="/tmp/rollback-test-plan-batch-existing-fail"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_meson_cp_fail_stub "$sandbox"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/first.so"
+    printf 'ORIGINAL-FAILME\n' > "$sandbox/root/usr/lib/failme.so"
+    printf '{"first.c":"%s/root/usr/lib/first.so","fail.c":"%s/root/usr/lib/failme.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(2) existing-first fails: rc 1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "batch(2): failed stage wrote no record for first.so"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "batch(2): staged ORIGINAL backup was deleted by the abort"
+    printf 'UPDATED\n' > "$sandbox/root/usr/lib/first.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(2): rollback after failed stage is rc 0"
+    assert_eq "UPDATED" "$(cat "$sandbox/root/usr/lib/first.so")" \
+        "batch(2): rollback leaves the external UPDATED bytes alone"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        if [ "$rc" -eq 0 ]; then
+            printf "CUSTOM\n" > "$2/root/usr/lib/first.so"
+            crc=0; backup_meson_install_plan_commit || crc=$?
+            printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        fi
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(2): retry plan rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(2): retry commit rc 0"
+    assert_eq "CUSTOM" "$(cat "$sandbox/root/usr/lib/first.so")" \
+        "batch(2): simulated install wrote CUSTOM before commit"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/first.so")"
+    assert_eq "UPDATED" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "batch(2): bound backup is the UPDATED bytes (retry bound the current file)"
+    assert_eq "2" "$(meson_records_count "$sandbox")" \
+        "batch(2): retry committed exactly the two plan records (first + failme)"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(2): rollback of the retry is rc 0"
+    assert_eq "UPDATED" "$(cat "$sandbox/root/usr/lib/first.so")" \
+        "batch(2): rollback restores UPDATED (not the aborted ORIGINAL)"
+
+    # (3) A pre-existing valid-bound X record and an unrelated Z record are
+    #     preserved byte-identically (manifest + bound backup + files) when a
+    #     new Y staging fails on a later dest: the stage writes nothing.
+    sandbox="/tmp/rollback-test-plan-batch-preserve"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    printf 'ORIGINAL-X\n' > "$sandbox/root/usr/lib/x.so"
+    printf 'ORIGINAL-Z\n' > "$sandbox/root/usr/lib/z.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/root/usr/lib/x.so" "demo"
+        backup_file_manifest_aware "$2/root/usr/lib/z.so" "other"
+    '
+    printf 'CUSTOM-X\n' > "$sandbox/root/usr/lib/x.so"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/x.so")"
+    local manifest_before
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    setup_meson_cp_fail_stub "$sandbox"
+    printf 'ORIGINAL-Y\n' > "$sandbox/root/usr/lib/y.so"
+    printf 'ORIGINAL-FAILME\n' > "$sandbox/root/usr/lib/failme.so"
+    printf '{"x.c":"%s/root/usr/lib/x.so","y.c":"%s/root/usr/lib/y.so","fail.c":"%s/root/usr/lib/failme.so"}' "$sandbox" "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(3) preserve: staging fails rc 1 on the cp-refused dest"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "batch(3): manifest bytes identical (X and Z records untouched, zero writes)"
+    assert_eq "2" "$(meson_records_count "$sandbox")" \
+        "batch(3): still exactly the X and Z records (no Y record)"
+    assert_not_contains "$sandbox/root/usr/lib/y.so" "$(meson_record_targets_json "$sandbox")" \
+        "batch(3): no record target for the new Y"
+    assert_eq "2" "$(meson_backup_files_count "$sandbox")" \
+        "batch(3): only the X and Z bound backups remain (staged Y backup deleted)"
+    assert_eq "ORIGINAL-X" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "batch(3): X bound backup bytes preserved"
+    assert_eq "CUSTOM-X" "$(cat "$sandbox/root/usr/lib/x.so")" \
+        "batch(3): installed X file preserved"
+    assert_eq "ORIGINAL-Z" "$(cat "$sandbox/root/usr/lib/z.so")" \
+        "batch(3): unrelated Z file preserved"
+    local z_bound
+    z_bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/z.so")"
+    assert_eq "ORIGINAL-Z" "$(cat "$z_bound" 2> /dev/null || echo MISSING)" \
+        "batch(3): Z bound backup bytes preserved"
+
+    # (4) Second dest is tracked-but-unrestorable (its bound backup was
+    #     deleted): rc 1, and the first dest gets no record and no backup.
+    sandbox="/tmp/rollback-test-plan-batch-unrestorable"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    printf 'ORIGINAL-SECOND\n' > "$sandbox/root/usr/lib/second.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/root/usr/lib/second.so" "demo"
+    '
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/second.so")"
+    printf 'CUSTOM-SECOND\n' > "$sandbox/root/usr/lib/second.so"
+    rm -f -- "$bound"
+    local manifest_before4
+    manifest_before4="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    printf 'ORIGINAL-FIRST\n' > "$sandbox/root/usr/lib/first.so"
+    printf '{"first.c":"%s/root/usr/lib/first.so","second.c":"%s/root/usr/lib/second.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "batch(4) second dest unrestorable: rc 1"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "batch(4): only the pre-existing second record remains"
+    assert_not_contains "$sandbox/root/usr/lib/first.so" "$(meson_record_targets_json "$sandbox")" \
+        "batch(4): no record for the first dest"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "batch(4): no backup for the first dest (staged backup aborted)"
+    assert_eq "ORIGINAL-FIRST" "$(cat "$sandbox/root/usr/lib/first.so")" \
+        "batch(4): first dest file unchanged"
+    assert_eq "CUSTOM-SECOND" "$(cat "$sandbox/root/usr/lib/second.so")" \
+        "batch(4): unrestorable second dest file unchanged"
+    assert_eq "$manifest_before4" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "batch(4): manifest bytes unchanged (zero writes on staging abort)"
+}
+
+# ---------------------------------------------------------------------------
+# 6d. Phase 2 parent-symlink classification: destinations are judged on
+#     cand (parent realpath + basename), exactly like rollback scope, and
+#     recorded at cand. Narrow allowlist prefixes are exported in-snippet.
+# ---------------------------------------------------------------------------
+run_meson_plan_narrow_snippet() {
+    # $1=sandbox $2=allowed prefixes (default: the sandbox usr/lib tree)
+    local sandbox="$1" allowed="${2:-$1/root/usr/lib/}"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$3"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        if [ "$rc" -eq 0 ]; then
+            crc=0; backup_meson_install_plan_commit || crc=$?
+            printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        fi
+        exit 0
+    ' "$allowed"
+}
+
+test_meson_plan_parent_symlink_cases() {
+    local sandbox dest cand
+
+    # Parent symlink escaping to an outside dir: rc 1 (cand is outside the
+    # narrow allowlist), no records/backups, outside and paired-valid intact.
+    sandbox="/tmp/rollback-test-plan-link-escape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/outside"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/good.so"
+    printf 'ESCAPE\n' > "$sandbox/outside/evil.so"
+    ln -s "$sandbox/outside" "$sandbox/root/usr/lib/link"
+    printf '{"good.c":"%s/root/usr/lib/good.so","evil.c":"%s/root/usr/lib/link/evil.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink plain escape: rc 1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "symlink plain escape: no records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "symlink plain escape: no backups"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/good.so")" \
+        "symlink plain escape: paired valid dest intact"
+    assert_eq "ESCAPE" "$(cat "$sandbox/outside/evil.so")" \
+        "symlink plain escape: outside file intact"
+
+    # link/../file: lexically non-canonical through a parent symlink -> rc 1.
+    sandbox="/tmp/rollback-test-plan-link-dotdot"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/outside"
+    printf 'OUTSIDE-VICTIM\n' > "$sandbox/outside/victim.so"
+    ln -s "$sandbox/outside" "$sandbox/root/usr/lib/link"
+    printf '{"v.c":"%s/root/usr/lib/link/../victim.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink link/../file: rc 1 (non-canonical)"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "symlink link/../file: no records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "symlink link/../file: no backups"
+    assert_eq "OUTSIDE-VICTIM" "$(cat "$sandbox/outside/victim.so")" \
+        "symlink link/../file: outside victim intact"
+    if [ ! -e "$sandbox/root/usr/lib/victim.so" ]; then ok; else fail "symlink link/../file: lexical victim must not be created"; fi
+
+    # installed-tests/link -> usr/lib: cand is NOT under the skip prefix, so
+    # the dest is tracked at cand (rc 0); a simulated install through the
+    # dest spelling is removed by rollback (was_existing=false).
+    sandbox="/tmp/rollback-test-plan-installed-tests-link"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests/link"
+    dest="$sandbox/root/usr/libexec/installed-tests/link/foo.so"
+    cand="$sandbox/root/usr/lib/foo.so"
+    printf '{"foo.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink installed-tests/link->usr/lib: plan rc 0 (track-resolved, not skipped)"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink installed-tests/link->usr/lib: commit rc 0"
+    assert_contains "$cand" "$(meson_record_targets_json "$sandbox")" \
+        "symlink installed-tests/link->usr/lib: record at cand"
+    assert_not_contains "$dest" "$(meson_record_targets_json "$sandbox")" \
+        "symlink installed-tests/link->usr/lib: record not at the dest spelling"
+    if [ ! -e "$cand" ]; then ok; else fail "symlink installed-tests/link->usr/lib: cand absent before simulated install"; fi
+    printf 'CUSTOM\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink installed-tests/link->usr/lib: rollback rc 0"
+    if [ ! -e "$cand" ] && [ ! -L "$cand" ]; then ok; else fail "symlink installed-tests/link->usr/lib: rollback removes the installed file at cand"; fi
+
+    # installed-tests link/../: non-canonical -> rc 1 (never a skip).
+    sandbox="/tmp/rollback-test-plan-installed-tests-dotdot"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests/link"
+    printf '{"evil.c":"%s/root/usr/libexec/installed-tests/link/../evil.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink installed-tests link/../: rc 1 (non-canonical)"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "symlink installed-tests link/../: no records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "symlink installed-tests link/../: no backups"
+    if [ ! -e "$sandbox/root/usr/lib/evil.so" ] && [ ! -e "$sandbox/root/usr/libexec/installed-tests/evil.so" ]; then ok; else fail "symlink installed-tests link/../: no evil.so created anywhere"; fi
+
+    # Merged-/usr style lib -> usr/lib: tracked at cand (rc 0).
+    sandbox="/tmp/rollback-test-plan-merged-usr"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/lib"
+    dest="$sandbox/root/lib/foo.so"
+    cand="$sandbox/root/usr/lib/foo.so"
+    printf '{"foo.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink merged-usr lib->usr/lib: plan rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "symlink merged-usr lib->usr/lib: commit rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "symlink merged-usr lib->usr/lib: exactly one record"
+    assert_contains "$cand" "$(meson_record_targets_json "$sandbox")" \
+        "symlink merged-usr lib->usr/lib: record at cand"
+    assert_not_contains "$dest" "$(meson_record_targets_json "$sandbox")" \
+        "symlink merged-usr lib->usr/lib: record not at the lib spelling"
+
+    # Existing non-symlink directory dest -> rc 1. Limitation pin: a plan
+    # naming an existing directory itself (e.g. an install/skip dir) is
+    # rejected outright; directory destinations are unsupported by the
+    # record model (meson install plans name files/symlinks).
+    sandbox="/tmp/rollback-test-plan-dir-dest"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib/adir"
+    printf '{"dir.c":"%s/root/usr/lib/adir"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dir dest: rc 1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "dir dest: no records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "dir dest: no backups"
+    if [ -d "$sandbox/root/usr/lib/adir" ]; then ok; else fail "dir dest: directory intact"; fi
+
+    # Carriage-return dest -> rc 1.
+    sandbox="/tmp/rollback-test-plan-cr-dest"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    printf '{"src.c":"%s/root/usr/lib/foo.so\\r"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "CR dest: rc 1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "CR dest: no records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "CR dest: no backups"
+
+    # Alias duplicate via a parent symlink: two spellings, one cand ->
+    # emit 1, dup 1, exactly one committed record at cand.
+    sandbox="/tmp/rollback-test-plan-alias-dup"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/alias.so"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib/link"
+    printf '{"a.c":"%s/root/usr/lib/alias.so","b.c":"%s/root/usr/lib/link/alias.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "alias dup: plan rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "alias dup: commit rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "alias dup: exactly one committed record"
+    assert_contains "$sandbox/root/usr/lib/alias.so" "$(meson_record_targets_json "$sandbox")" \
+        "alias dup: record at the shared cand"
+    assert_contains "1 duplicate destination(s)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "alias dup: second spelling counted as dup"
+
+    # Boundary smuggle: a slashless allowed prefix ".../usr/lib" must match
+    # only on a path boundary (lib/ok.so rc 0 control), never the sibling
+    # ".../usr/libevil/x.so" that a naive startswith would smuggle in.
+    sandbox="/tmp/rollback-test-plan-boundary-smuggle"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libevil"
+    printf 'EVIL\n' > "$sandbox/root/usr/libevil/x.so"
+    printf 'ORIGINAL-OK\n' > "$sandbox/root/usr/lib/ok.so"
+    printf '{"x.c":"%s/root/usr/libevil/x.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox" "$sandbox/root/usr/lib"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "boundary smuggle: slashless lib prefix does not match libevil (rc 1)"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "boundary smuggle: no records"
+    assert_eq "EVIL" "$(cat "$sandbox/root/usr/libevil/x.so")" \
+        "boundary smuggle: libevil file intact"
+    printf '{"ok.c":"%s/root/usr/lib/ok.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox" "$sandbox/root/usr/lib"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "boundary smuggle control: lib/ok.so under slashless prefix rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "boundary smuggle control: commit rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "boundary smuggle control: exactly one record"
+
+    # Final-component soname link to an outside victim: cand stops at the
+    # link itself (parent realpath + basename), the backup is the symlink,
+    # and rollback restores the link without touching the outside victim.
+    sandbox="/tmp/rollback-test-plan-final-link"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/outside"
+    printf 'VICTIM\n' > "$sandbox/outside/victim.so"
+    dest="$sandbox/root/usr/lib/soname.so"
+    ln -s "$sandbox/outside/victim.so" "$dest"
+    printf '{"soname.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "final-soname-link: plan rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "final-soname-link: commit rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "final-soname-link: exactly one record"
+    assert_contains "$dest" "$(meson_record_targets_json "$sandbox")" \
+        "final-soname-link: record at cand == the link path itself"
+    local bound_link
+    bound_link="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    if [ -L "$bound_link" ]; then ok; else fail "final-soname-link: bound backup is a symlink"; fi
+    assert_eq "$sandbox/outside/victim.so" "$(readlink "$bound_link" 2> /dev/null || echo MISSING)" \
+        "final-soname-link: backup symlink points at the outside victim"
+    assert_eq "VICTIM" "$(cat "$sandbox/outside/victim.so")" \
+        "final-soname-link: outside victim intact after staging"
+    rm "$dest"
+    printf 'CUSTOM\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "final-soname-link: rollback rc 0"
+    if [ -L "$dest" ]; then ok; else fail "final-soname-link: rollback restores the link itself"; fi
+    assert_eq "$sandbox/outside/victim.so" "$(readlink "$dest" 2> /dev/null || echo MISSING)" \
+        "final-soname-link: restored link targets the victim path"
+    assert_eq "VICTIM" "$(cat "$sandbox/outside/victim.so")" \
+        "final-soname-link: outside victim intact after rollback"
+    assert_eq "VICTIM" "$(cat "$dest")" \
+        "final-soname-link: reading through the restored link yields the victim bytes"
+
+    # Protected cand via a parent link to /usr: rc 1, host untouched.
+    # Limitation: every PROTECTED_DIRS entry is an existing directory on a
+    # real system, so for an existing-dir spelling the parser's directory
+    # rejection fires before the protected check; the protected check is
+    # the guard for any non-directory spelling that still resolves there.
+    sandbox="/tmp/rollback-test-plan-protected-cand"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    ln -s /usr "$sandbox/root/plink"
+    printf '{"lib.c":"%s/root/plink/lib"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "protected cand via parent link to /usr/lib: rc 1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "protected cand: no records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "protected cand: no backups"
+    if [ -d /usr/lib ]; then ok; else fail "protected cand: host /usr/lib intact"; fi
+
+    # DRY_RUN plan+commit: both rc 0, no manifest file, no backups, and a
+    # second commit is rc 1 (the stage was consumed by the first).
+    sandbox="/tmp/rollback-test-plan-dryrun"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/foo.so"
+    printf '{"foo.c":"%s/root/usr/lib/foo.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export DRY_RUN=1 CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        crc2=0; backup_meson_install_plan_commit || crc2=$?
+        printf "%s\n" "$crc2" > "$2/commit2-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dry-run plan: rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dry-run plan: commit rc 0"
+    assert_eq "1" "$(cat "$sandbox/commit2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dry-run plan: second commit rc 1 (no stage)"
+    if [ ! -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "dry-run plan: no manifest file written"; fi
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "dry-run plan: no backups created"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/foo.so")" \
+        "dry-run plan: dest unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 6e. Phase 2 fingerprint caller guard: the REAL install_fp wrapper
+#     (run_manifest_operation around _install_fp_body, sourced from a
+#     sandbox copy truncated at ACTION=, mirroring
+#     prepare_caller_sandbox_script/setup_caller_uninstall_sandbox/
+#     run_caller_uninstall) must not reach any privileged install step when
+#     staging fails, and must commit records only after ninja install.
+# ---------------------------------------------------------------------------
+setup_fp_source_guard_sandbox() {
+    # $1=sandbox. Mirrors setup_caller_uninstall_sandbox (lock pre-created,
+    # sudo stub logs and execs only stubbed commands) plus meson/ninja/rm/cp
+    # PATH stubs: the rm stub logs and refuses host /usr/local paths while
+    # delegating sandbox paths to the real rm (so orphan-hygiene deletions
+    # are observable), and the ninja stub implements the install write.
+    local sandbox="$1"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub" \
+        "$sandbox/crfpmoc/build/meson-info" "$sandbox/fingerprint" \
+        "$sandbox/root/usr/lib"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    python3) ;;
+    *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
+esac
+[ "${1:-}" = "-u" ] && shift 2
+cmd="${1:-}"
+if [ "$cmd" = bash ] || [ -x "${STUB_DIR:?}/$cmd" ]; then
+    exec "$@"
+fi
+exit 0
+EOF
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    cat > "$sandbox/stub/meson" << 'EOF'
+#!/usr/bin/env bash
+printf 'meson-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+exit 0
+EOF
+    cat > "$sandbox/stub/ninja" << 'EOF'
+#!/usr/bin/env bash
+printf 'ninja-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *install*)
+        if [ "${STUB_NINJA_INSTALL_RC:-0}" != "0" ]; then
+            printf 'ninja-stub: install failed (injected rc %s)\n' "$STUB_NINJA_INSTALL_RC" >&2
+            exit "$STUB_NINJA_INSTALL_RC"
+        fi
+        if [ -n "${STUB_NINJA_DEST_FILE:-}" ]; then
+            mkdir -p "$(dirname "$STUB_NINJA_DEST_FILE")"
+            printf 'CUSTOM\n' > "$STUB_NINJA_DEST_FILE"
+        fi
+        if [ -n "${STUB_NINJA_CORRUPT_FILE:-}" ]; then
+            printf 'this is not json {' > "$STUB_NINJA_CORRUPT_FILE"
+        fi
+        ;;
+    *)
+        exit "${STUB_NINJA_BUILD_RC:-0}"
+        ;;
+esac
+exit 0
+EOF
+    cat > "$sandbox/stub/rm" << 'EOF'
+#!/usr/bin/env bash
+printf 'rm-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+for _a in "$@"; do
+    case "$_a" in
+        /usr/local/* | /usr/local)
+            printf 'rm-stub refused host path: %s\n' "$_a" >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/rm "$@"
+EOF
+    cat > "$sandbox/stub/cp" << 'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        */backups/*failme.so*)
+            printf 'STUB: backup cp refused\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/cp "$@"
+EOF
+    # backup_file's `sudo mkdir -p` must really create the sandbox backup
+    # parent (the sudo stub only execs stubbed commands): delegate to real
+    # mkdir, which only ever sees sandbox paths here.
+    cat > "$sandbox/stub/mkdir" << 'EOF'
+#!/usr/bin/env bash
+exec /bin/mkdir "$@"
+EOF
+    local stub
+    for stub in udevadm ldconfig gpasswd; do
+        printf '#!/usr/bin/env bash\nexit 0\n' > "$sandbox/stub/$stub"
+    done
+    for stub in dpkg rpm pacman zypper; do
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/$stub"
+    done
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "${STUB_CALL_LOG:?}"\nexit 0\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/"*
+    prepare_caller_sandbox_script "$sandbox" fingerprint
+    python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [], "groups": []},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    : > "$sandbox/crfpmoc/build/build.ninja"
+}
+
+run_fp_source_call() {
+    # $1=sandbox $2=ninja install rc $3=ninja dest file ("" = write nothing)
+    # $4=ninja BUILD rc (default 0) $5=file the ninja stub corrupts on
+    # install (default "" = no corruption). Calls the real install_fp
+    # wrapper as a plain command, mirroring run_caller_uninstall exactly:
+    # wrapping it in `|| ...` would disable `set -e` inside it and hide a
+    # bare-command failure (e.g. `ninja -C build`) that must abort staging.
+    local sandbox="$1" ninja_rc="$2" ninja_dest="$3" build_rc="${4:-0}" corrupt_file="${5:-}" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
+        export STUB_NINJA_INSTALL_RC="$3" STUB_NINJA_DEST_FILE="$4"
+        export STUB_NINJA_BUILD_RC="$5" STUB_NINJA_CORRUPT_FILE="$6"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        export CRFPMOC_DIR="$2/crfpmoc"
+        SB="$2"
+        source "$2/install-caller-sandbox.sh"
+        DISTRO_FAMILY="${DISTRO_FAMILY:-debian}"
+        DISTRO_NAME="${DISTRO_NAME:-Debian}"
+        INSTALL_MODE="source"
+        install_packages() { return 0; }
+        try_install_prebuilt_package() { return 1; }
+        check_cros_fp_device() { return 0; }
+        configure_udev_and_sleep_hook() { return 0; }
+        configure_service_and_pam() { : > "$SB/service-marker.txt"; return 0; }
+        get_real_user() { echo "testuser"; }
+        install_fp
+    ' "$ninja_rc" "$ninja_dest" "$build_rc" "$corrupt_file"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/install-rc.txt"
+}
+
+test_fp_source_plan_guard() {
+    local sandbox dest plan_file bound
+
+    # (a) Malformed plan: no privileged step in the sudo log, dest untouched.
+    sandbox="/tmp/rollback-test-fp-source-guard-malformed"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf 'this is not json {' > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(a) malformed plan: install rc != 0"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(a): sudo log lacks ninja install"
+    assert_eq "0" "$(grep -cF '/usr/local' "$sandbox/caller.log" || true)" \
+        "fp-guard(a): sudo log lacks /usr/local cleanup"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(a): sudo log lacks ldconfig"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(a): dest still ORIGINAL"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(a): service marker must be absent"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(a): no manifest records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(a): no backups"
+
+    # (b) Seeded bound-missing record for the dest: probe unrestorable ->
+    #     staging aborts before any privileged step.
+    sandbox="/tmp/rollback-test-fp-source-guard-bound-missing"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    python3 - "$sandbox/manifest/install-manifest.json" "$dest" "$sandbox/backups/20260101_000000000000000$dest" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "fingerprint", "was_existing": True,
+    "backup": backup}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+PY
+    local seeded_hex
+    seeded_hex="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(b) bound-missing record: install rc != 0"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(b): sudo log lacks ninja install"
+    assert_eq "0" "$(grep -cF '/usr/local' "$sandbox/caller.log" || true)" \
+        "fp-guard(b): sudo log lacks /usr/local cleanup"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(b): sudo log lacks ldconfig"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(b): dest still ORIGINAL"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(b): service marker must be absent"; fi
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "fp-guard(b): only the seeded record remains (no new records)"
+    assert_eq "$seeded_hex" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "fp-guard(b): seeded manifest bytes unchanged (zero writes on staging abort)"
+
+    # (c) Parent-symlink escape plan: cand outside the narrow allowlist ->
+    #     staging aborts before any privileged step, outside file intact.
+    sandbox="/tmp/rollback-test-fp-source-guard-link-escape"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    mkdir -p "$sandbox/outside"
+    printf 'ESCAPE\n' > "$sandbox/outside/evil.so"
+    ln -s "$sandbox/outside" "$sandbox/root/usr/lib/link"
+    printf '{"good.c":"%s","evil.c":"%s/root/usr/lib/link/evil.so"}' "$dest" "$sandbox" > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(c) parent-symlink escape: install rc != 0"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(c): sudo log lacks ninja install"
+    assert_eq "0" "$(grep -cF '/usr/local' "$sandbox/caller.log" || true)" \
+        "fp-guard(c): sudo log lacks /usr/local cleanup"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(c): sudo log lacks ldconfig"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(c): dest still ORIGINAL"
+    assert_eq "ESCAPE" "$(cat "$sandbox/outside/evil.so")" \
+        "fp-guard(c): outside file intact"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(c): service marker must be absent"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(c): no manifest records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(c): no backups"
+
+    # (d) Second-dest cp failure (PATH cp stub refuses the failme backup):
+    #     rc != 0 and no record for the staged first dest.
+    sandbox="/tmp/rollback-test-fp-source-guard-cp-fail"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf 'ORIGINAL-FAILME\n' > "$sandbox/root/usr/lib/failme.so"
+    printf '{"good.c":"%s","fail.c":"%s/root/usr/lib/failme.so"}' "$dest" "$sandbox" > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(d) second-dest cp failure: install rc != 0"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(d): no records for the staged first dest"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(d): staged first backup deleted by the abort"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(d): dest still ORIGINAL"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(d): sudo log lacks ninja install"
+    assert_eq "0" "$(grep -cF '/usr/local' "$sandbox/caller.log" || true)" \
+        "fp-guard(d): sudo log lacks /usr/local cleanup"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(d): sudo log lacks ldconfig"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(d): service marker must be absent"; fi
+
+    # (e) Positive path: valid plan -> ninja install exactly once, /usr/local
+    #     cleanup logged, records committed, dest CUSTOM, rollback restores.
+    sandbox="/tmp/rollback-test-fp-source-guard-positive"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(e) positive: install rc 0"
+    assert_eq "1" "$(grep -cxF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(e): ninja install exactly once in the sudo log"
+    assert_contains '/usr/local/lib' "$(cat "$sandbox/caller.log")" \
+        "fp-guard(e): /usr/local cleanup lines present"
+    assert_eq "1" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(e): ldconfig exactly once in the sudo log"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "fp-guard(e): record committed"
+    assert_contains "$dest" "$(meson_record_targets_json "$sandbox")" \
+        "fp-guard(e): committed record targets the dest"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "fp-guard(e): bound backup holds ORIGINAL"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "fp-guard(e): dest is CUSTOM (ninja stub wrote it)"
+    if [ -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(e): service marker written"; fi
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "fingerprint" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(e): rollback_component fingerprint rc 0"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(e): rollback restores ORIGINAL"
+
+    # (f) ninja install rc 1 (stub): rc != 0, zero records, staged backups
+    #     gone, dest untouched (the stub refused before writing).
+    sandbox="/tmp/rollback-test-fp-source-guard-ninja-fail"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    run_fp_source_call "$sandbox" 1 "$dest"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(f) ninja install rc 1: install rc 1"
+    assert_eq "1" "$(grep -cxF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(f): ninja install attempted exactly once"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(f): zero records committed"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(f): staged backups gone (aborted)"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(f): dest still ORIGINAL (stub did not write)"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(f): sudo log lacks ldconfig"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(f): service marker must be absent"; fi
+
+    # (g) NEGATIVE CONTROL: the same sandbox copy with the stage guard block
+    #     removed (python slice, mirroring the unguarded-rollback control)
+    #     must REACH ninja install on a malformed plan.
+    sandbox="/tmp/rollback-test-fp-source-guard-unguarded"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    python3 - "$REPO_ROOT/fingerprint/install-fingerprint.sh" "$sandbox/unfixed-source.sh" << 'PY'
+import sys
+src = open(sys.argv[1]).read()
+start = src.index('        if ! backup_meson_install_plan')
+end = src.index('        fi\n', start) + len('        fi\n')
+src = src[:start] + src[end:]
+open(sys.argv[2], "w").write(src)
+PY
+    prepare_caller_sandbox_script "$sandbox" fingerprint "$sandbox/unfixed-source.sh"
+    printf 'this is not json {' > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(g) negative control: unguarded install still fails overall (commit has no stage)"
+    assert_contains 'ninja -C build install' "$(cat "$sandbox/caller.log")" \
+        "fp-guard(g) negative control: sudo log DOES contain ninja install (guard removal detected)"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "fp-guard(g): unguarded ninja install wrote CUSTOM before the stage-less commit failed"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(g): no records committed without a stage"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(g): service marker must be absent"; fi
+
+    # (h) Commit failure after a successful install: the ninja stub corrupts
+    #     the manifest during install, so the commit's manifest_load gate
+    #     fails closed; overall rc != 0, dest stays CUSTOM, staged backup
+    #     remains unclaimed on disk.
+    sandbox="/tmp/rollback-test-fp-source-guard-commit-fail"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest" 0 "$sandbox/manifest/install-manifest.json"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(h) commit failure: install rc 1"
+    assert_contains "rollback records not committed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "fp-guard(h): commit-failed wording logged"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "fp-guard(h): dest is CUSTOM (install happened, commit did not)"
+    assert_eq "this is not json {" "$(cat "$sandbox/manifest/install-manifest.json")" \
+        "fp-guard(h): corrupt manifest bytes left untouched by the failed commit"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(h): staged backup remains on disk unclaimed"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(h): service marker must be absent"; fi
+
+    # (i) ldconfig failure after a successful commit: records stay committed
+    #     for the installed dest, overall rc != 0.
+    sandbox="/tmp/rollback-test-fp-source-guard-ldconfig-fail"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/ldconfig"
+    chmod +x "$sandbox/stub/ldconfig"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(i) ldconfig failure: install rc 1"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "fp-guard(i): record committed before ldconfig ran"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "fp-guard(i): dest is CUSTOM"
+    assert_contains "ldconfig failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "fp-guard(i): ldconfig failure logged"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(i): service marker must be absent"; fi
+
+    # (j) Bare `ninja -C build` failure: errexit inside the install_fp
+    #     wrapper must abort before staging/install (a `|| rc=$?` wrap at
+    #     the call site would suppress it and reach ninja install).
+    sandbox="/tmp/rollback-test-fp-source-guard-build-fail"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest" 1 ""
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(j) ninja build failure: install rc != 0"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(j): sudo log lacks ninja install (aborted at build, before staging)"
+    assert_eq "1" "$(grep -cxF 'ninja-stub -C build' "$sandbox/caller.log" || true)" \
+        "fp-guard(j): ninja build invocation logged exactly once (positive control: build was reached, so the absence asserts above cannot pass vacuously on an early harness failure)"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "fp-guard(j): dest still ORIGINAL"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(j): no manifest records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(j): no backups (staging never reached)"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(j): service marker must be absent"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -10949,6 +11948,9 @@ test_backup_restore_list
 test_symlink_restore
 test_meson_plan
 test_meson_plan_fail_closed
+test_meson_plan_batch_backup_failure
+test_meson_plan_parent_symlink_cases
+test_fp_source_plan_guard
 test_service_manifest
 test_group_manifest
 test_legacy_manifest

@@ -532,15 +532,21 @@ install_fp_from_source() {
 
         ninja -C build
 
-        # Back up every file that ninja install will write (libraries with
-        # soname symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev
-        # rules) from meson's install plan, so uninstall can restore or
-        # remove all of them — not just libfprint-2.so*. The plan must
-        # validate before ANY privileged mutation below; the /usr/local
-        # cleanup's removal/refusal is #56/PR2, but it must not run ahead
-        # of a failed plan check either.
+        # Stage-then-commit (Phase 2): back up every file that ninja install
+        # will write (libraries with soname symlinks, pkgconfig, GIR/typelib,
+        # headers, metainfo, udev rules) from meson's install plan, so
+        # uninstall can restore or remove all of them — not just
+        # libfprint-2.so*. backup_meson_install_plan validates the plan and
+        # stages those backups with ZERO manifest writes; the records are
+        # committed by backup_meson_install_plan_commit only AFTER a
+        # successful privileged install (or aborted via
+        # backup_meson_install_plan_abort on install failure). install_fp
+        # holds run_manifest_operation across stage -> install -> commit.
+        # The plan/stage check must validate before ANY privileged mutation
+        # below; the /usr/local cleanup's removal/refusal is #56/PR2, but it
+        # must not run ahead of a failed plan check either.
         if ! backup_meson_install_plan "$crfpmoc_dir/build" "fingerprint"; then
-            log_error "Meson install-plan backup failed; refusing to run privileged 'ninja install' without rollback coverage"
+            log_error "Meson install-plan staging failed; refusing to run privileged 'ninja install' without rollback coverage"
             return 1
         fi
 
@@ -552,8 +558,23 @@ install_fp_from_source() {
             /usr/local/share/gir-1.0/FPrint-2.0.gir || true
         sudo rm -rf /usr/local/include/libfprint-2 || true
 
-        sudo ninja -C build install
-        sudo ldconfig
+        local ninja_install_rc=0
+        sudo ninja -C build install || ninja_install_rc=$?
+        if [ "$ninja_install_rc" -ne 0 ]; then
+            log_error "Privileged 'ninja install' failed (rc=$ninja_install_rc); aborting staged meson install plan"
+            backup_meson_install_plan_abort
+            return 1
+        fi
+        if ! backup_meson_install_plan_commit; then
+            log_error "Meson install-plan commit failed: files installed but rollback records not committed"
+            return 1
+        fi
+        local ldconfig_rc=0
+        sudo ldconfig || ldconfig_rc=$?
+        if [ "$ldconfig_rc" -ne 0 ]; then
+            log_error "ldconfig failed (rc=$ldconfig_rc) after installing libfprint"
+            return 1
+        fi
 
         # Clean up temporary build tree if generated
         if [ "$is_temp_dir" = "1" ] && [ -d "$crfpmoc_dir" ]; then

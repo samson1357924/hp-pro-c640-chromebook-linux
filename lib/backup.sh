@@ -29,6 +29,13 @@ MANIFEST_CREATED=0
 # record so rollback never has to guess among historical backups (#58).
 BACKUP_FILE_LAST_PATH=""
 
+# Staged meson install plan (Phase 2 two-phase contract): the stage file path
+# and component recorded by backup_meson_install_plan() between staging its
+# backups and backup_meson_install_plan_commit() writing the manifest records
+# after a successful privileged install ("" outside that window).
+_MESON_PLAN_STAGE_FILE=""
+_MESON_PLAN_STAGE_COMPONENT=""
+
 # ---------------------------------------------------------------------------
 # Cross-process transaction lock for the global install manifest.
 #
@@ -1107,22 +1114,187 @@ backup_file_manifest_aware() {
     return "$rc"
 }
 
+_meson_plan_stage_append() {
+    # $1 = stage file, $2 = target, $3 = was_existing (0/1), $4 = backup or ""
+    # Appends one staged record to the JSON stage file (load-or-empty), so
+    # targets containing spaces survive staging intact.
+    python3 -c '
+# R70_PHASE2_STAGE_APPEND
+import json, os, sys, tempfile
+path, target, was_existing, backup = sys.argv[1:5]
+data = []
+if os.path.exists(path) and os.path.getsize(path) > 0:
+    with open(path, "r") as f:
+        data = json.load(f)
+if not isinstance(data, list):
+    sys.exit(1)
+data.append({
+    "target": target,
+    "was_existing": was_existing == "1",
+    "backup": backup if backup else None,
+})
+# Atomic same-directory replace (mirror of _MANIFEST_ATOMIC_WRITE_PY): a
+# crash mid-append can never leave a torn stage file for the commit/abort
+# readers to misparse.
+d = os.path.dirname(os.path.abspath(path))
+fd, tmp = tempfile.mkstemp(prefix=".meson-stage.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$1" "$2" "$3" "$4"
+}
+
+_meson_plan_print_staged_backups() {
+    # $1 = stage file; prints each staged backup path, one per line. A
+    # corrupt/non-list stage file is a hard parse error here (nonzero rc
+    # from the reader, warned about below): silently treating it as empty
+    # would strand staged backups with no diagnostic. Callers still rc 0.
+    [ -n "${1:-}" ] || return 0
+    [ -f "$1" ] || return 0
+    local list_rc=0
+    local staged_list=""
+    staged_list="$(python3 -c '
+# R70_PHASE2_STAGE_LIST
+import json, sys
+try:
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson stage parse error: %s" % e, file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, list):
+    print("meson stage is not a list", file=sys.stderr)
+    sys.exit(1)
+for rec in data:
+    if isinstance(rec, dict) and rec.get("backup"):
+        print(rec["backup"])
+' "$1" 2> /dev/null)" || list_rc=$?
+    if [ "$list_rc" -ne 0 ]; then
+        log_warn "Could not parse staged meson plan file $1; staged backups may remain on disk"
+        return 0
+    fi
+    printf '%s' "$staged_list"
+    [ -z "$staged_list" ] || printf '\n'
+}
+
+_meson_plan_delete_staged_backups() {
+    # Deletes every backup staged so far (orphan-guarded, one exact path each).
+    local stage_backup=""
+    local staged_backups=""
+    [ -n "${_MESON_PLAN_STAGE_FILE:-}" ] || return 0
+    staged_backups="$(_meson_plan_print_staged_backups "$_MESON_PLAN_STAGE_FILE")"
+    [ -n "$staged_backups" ] || return 0
+    printf '%s\n' "$staged_backups" | while IFS= read -r stage_backup || [ -n "$stage_backup" ]; do
+        [ -n "$stage_backup" ] || continue
+        _remove_created_backup_orphan "$stage_backup" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
+    done
+    return 0
+}
+
+_meson_plan_clear_stage() {
+    # Removes the stage file (never the staged backups) and clears globals.
+    # The rm is rc-guarded so a bare abort under set -e always survives.
+    if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ]; then
+        rm -f -- "${_MESON_PLAN_STAGE_FILE}" \
+            || log_warn "Could not remove staged meson plan file ${_MESON_PLAN_STAGE_FILE}"
+    fi
+    _MESON_PLAN_STAGE_FILE=""
+    _MESON_PLAN_STAGE_COMPONENT=""
+    return 0
+}
+
+_meson_plan_stage_counts() {
+    # $1 = stage file; stdin is the validated manifest JSON. Prints
+    # "<staged> <already-recorded>", where the second count is how many staged
+    # targets the manifest already records (the commit batch skips those).
+    python3 -c '
+# R70_PHASE2_STAGE_COUNTS
+# Counts are cosmetic ONLY (the committed-count log line): the batch commit
+# script re-validates the stage fail-closed, so a parse failure here may
+# degrade to zeroes without affecting the real commit decision.
+import json, os, sys
+stage_path = sys.argv[1]
+data = json.load(sys.stdin)
+
+def scope_key(t):
+    if not isinstance(t, str) or not t:
+        return None
+    lex = os.path.normpath(t)
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
+
+existing = set()
+for rec in data.get("records", []):
+    if isinstance(rec, dict):
+        k = scope_key(rec.get("target"))
+        if k is not None:
+            existing.add(k)
+try:
+    with open(stage_path, "r") as f:
+        staged = json.load(f)
+except Exception:
+    staged = []
+if not isinstance(staged, list):
+    staged = []
+targets = [r.get("target") for r in staged if isinstance(r, dict)]
+skipped = len([scope_key(t) for t in targets
+               if scope_key(t) is not None and scope_key(t) in existing])
+print("%d %d" % (len(targets), skipped))
+' "$1"
+}
+
 backup_meson_install_plan() {
     # $1 = build dir, $2 = component
     # meson writes the full install plan (absolute destinations incl. soname
     # symlinks, .pc, .gir, .typelib, headers) into build/meson-info/
-    # intro-installed.json. Back up / record every destination that ninja
-    # install will write, so uninstall can restore or remove all of them.
+    # intro-installed.json. Back up every destination that ninja install will
+    # write, so uninstall can restore or remove all of them.
+    #
+    # Two-phase contract (Phase 2): this function validates the plan and
+    # STAGES backups with ZERO manifest writes. The caller MUST call
+    # backup_meson_install_plan_commit after a successful privileged install,
+    # or backup_meson_install_plan_abort on failure after staging. On any
+    # staging failure this function aborts itself (deleting the backups it
+    # staged) and returns 1. Lock contract (N5): this function takes no lock
+    # itself; the production caller holds run_manifest_operation across
+    # stage -> install -> commit, and the commit takes manifest_lock
+    # (nested-safe) for its own write.
     #
     # Fail closed (#57): a missing/empty/malformed/wrong-shaped plan, a
-    # failed introspect, any non-absolute/non-string/out-of-allowlist
-    # destination, or any backup failure returns 1 BEFORE the caller runs
-    # a privileged install. The only destinations not backed up are the
-    # intentional installed-tests skips, which are counted and logged.
-    # Every return code is checked explicitly: callers may invoke this in
-    # an `if !` context, where bash suppresses errexit inside the function.
+    # failed introspect, any non-string/non-canonical/non-absolute/
+    # protected/directory/out-of-allowlist destination, or any backup
+    # failure returns 1 BEFORE the caller runs a privileged install. The
+    # only destinations not backed up are the intentional installed-tests
+    # skips, which are counted and logged. Every return code is checked
+    # explicitly: callers may invoke this in an `if !` context, where bash
+    # suppresses errexit inside the function.
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
+    # Re-stage guard: a prior unfinished stage is abandoned (its staged
+    # backups deleted) before a new plan stages anything.
+    if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ]; then
+        backup_meson_install_plan_abort
+    fi
     if [ ! -f "$plan" ]; then
         if ! command -v meson > /dev/null 2>&1; then
             log_error "No install plan for $builddir and meson is unavailable; refusing to install $component without rollback coverage"
@@ -1133,19 +1305,27 @@ backup_meson_install_plan() {
             log_error "Could not create a temporary file for meson introspect output; refusing to install $component"
             return 1
         }
-        local intro_rc=0
-        meson introspect --installed "$builddir" > "$introspect_tmp" 2> /dev/null || intro_rc=$?
-        if [ "$intro_rc" -ne 0 ]; then
+        local introspect_err=""
+        introspect_err="$(mktemp)" || {
             rm -f -- "$introspect_tmp"
-            log_error "meson introspect failed for $builddir (rc=$intro_rc); refusing to install $component without a validated install plan"
+            log_error "Could not create a temporary file for meson introspect errors; refusing to install $component"
+            return 1
+        }
+        local intro_rc=0
+        meson introspect --installed "$builddir" > "$introspect_tmp" 2> "$introspect_err" || intro_rc=$?
+        if [ "$intro_rc" -ne 0 ]; then
+            local intro_err_head=""
+            intro_err_head="$(head -c 300 -- "$introspect_err" 2> /dev/null || true)"
+            rm -f -- "$introspect_tmp" "$introspect_err"
+            log_error "meson introspect failed for $builddir (rc=$intro_rc): $intro_err_head; refusing to install $component without a validated install plan"
             return 1
         fi
         if ! mkdir -p "$(dirname "$plan")" || ! cat "$introspect_tmp" > "$plan"; then
-            rm -f -- "$introspect_tmp"
+            rm -f -- "$introspect_tmp" "$introspect_err"
             log_error "Could not store the meson install plan at $plan; refusing to install $component"
             return 1
         fi
-        rm -f -- "$introspect_tmp"
+        rm -f -- "$introspect_tmp" "$introspect_err"
     fi
     if [ ! -s "$plan" ]; then
         log_error "Install plan for $builddir is missing or empty; refusing to install $component without rollback coverage"
@@ -1168,6 +1348,7 @@ backup_meson_install_plan() {
     }
     local parse_rc=0
     python3 -c '
+# R70_PHASE2_PARSER
 import fnmatch, json, os, sys
 plan_path = sys.argv[1]
 skip = tuple(sys.argv[2].split())
@@ -1177,6 +1358,31 @@ summary_path = sys.argv[4]
 def fail(reason):
     print("backup_meson_install_plan: invalid install plan %s: %s" % (plan_path, reason), file=sys.stderr)
     sys.exit(1)
+
+# Mirror of rollback PROTECTED_DIRS in _rollback_component_body (same 14
+# entries; keep the two sets in sync). A destination that is, or resolves
+# through its parent to, one of these must never be tracked for deletion.
+PROTECTED = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    # Boundary-aware match against one prefix list, judged on cand (the
+    # parent-realpath candidate rollback will scope-check). EVERY pattern
+    # first gets the literal canonical boundary check (realpath(p) + "/"),
+    # so a literal directory whose name contains glob characters (e.g.
+    # "lib[abc]") matches literally; only patterns still unmatched then
+    # fall through to fnmatch when they contain * ? [. So neither
+    # "/usr/lib" matching "/usr/libexec/..." nor a symlink hiding the real
+    # prefix can be misclassified, while the test glob seam
+    # ("/tmp/rollback-test-*") still fnmatch-matches.
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
 
 try:
     with open(plan_path, "r") as f:
@@ -1189,43 +1395,63 @@ if not plan:
     fail("install plan is empty (no destinations)")
 skipped = 0
 emit = 0
+dup = 0
+seen = set()
 for src, dest in plan.items():
     if not isinstance(dest, str):
         fail("destination for %s is not a string: %r" % (src, dest))
-    if "\x00" in dest or "\n" in dest:
-        fail("destination for %s contains a NUL or newline byte" % src)
+    if "\x00" in dest or "\n" in dest or "\r" in dest:
+        fail("destination for %s contains a NUL, newline or carriage-return byte" % src)
     if not os.path.isabs(dest):
         fail("destination for %s is not an absolute path: %r" % (src, dest))
-    # Normalize BEFORE the skip/allowlist tests and emit the normalized
-    # path: a raw dest must never be classified by a prefix its ".."
-    # components escape (e.g. an installed-tests prefix climbing out,
-    # or /usr/../home/... passing a naive startswith allowlist).
-    ndest = os.path.normpath(dest)
-    if ndest.startswith(skip):
+    # Lexically non-canonical spellings ("..", ".", "//", trailing slash)
+    # are rejected outright, never normalized-and-classified: the kernel
+    # resolves ".." against symlink targets while normpath collapses it
+    # lexically, so classifying the normalized form of a raw dest could
+    # judge one path while ninja install writes another (installed-tests
+    # prefixes climbing out, or /usr/../home/... passing a naive allowlist).
+    if dest != os.path.normpath(dest) or dest.startswith("//"):
+        fail("destination for %s is not canonical: %r" % (src, dest))
+    basename = os.path.basename(dest)
+    if not basename:
+        fail("destination for %s has an empty basename: %r" % (src, dest))
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        fail("destination for %s is an existing directory: %s" % (src, dest))
+    # scope_cand mirror (rollback): parent realpath + verbatim basename.
+    # The root degenerate case (basename already rejected above) would
+    # fall back to dest itself.
+    cand = os.path.join(os.path.realpath(os.path.dirname(dest) or "/"), basename)
+    if dest in PROTECTED or cand in PROTECTED:
+        fail("destination for %s is a protected directory: %s" % (src, dest))
+    if prefix_match(cand, skip):
         skipped += 1
         continue
-    if not any(ndest.startswith(p) or fnmatch.fnmatch(ndest, p) for p in allowed):
-        fail("destination outside the rollback allowlist: %s" % ndest)
-    print(ndest)
+    if not prefix_match(cand, allowed):
+        fail("destination outside the rollback allowlist: %s" % cand)
+    if cand in seen:
+        dup += 1
+        continue
+    seen.add(cand)
+    print(cand)
     emit += 1
 if emit == 0:
     fail("no trackable destinations (all %d destination(s) were intentional skips)" % skipped)
 with open(summary_path, "w") as f:
-    f.write("%d %d %d\n" % (len(plan), skipped, emit))
+    f.write("%d %d %d %d\n" % (len(plan), skipped, emit, dup))
 ' "$plan" "$skip_prefixes" "$allowed_prefixes" "$summary_tmp" > "$dest_tmp" || parse_rc=$?
     if [ "$parse_rc" -ne 0 ]; then
         rm -f -- "$dest_tmp" "$summary_tmp"
         log_error "Meson install plan for $builddir is invalid; refusing to install $component without rollback coverage"
         return 1
     fi
-    local total_count="" skipped_count="" emit_count=""
-    if ! read -r total_count skipped_count emit_count < "$summary_tmp"; then
+    local total_count="" skipped_count="" emit_count="" dup_count=""
+    if ! read -r total_count skipped_count emit_count dup_count < "$summary_tmp"; then
         rm -f -- "$dest_tmp" "$summary_tmp"
         log_error "Could not read the meson install plan summary for $builddir; refusing to install $component"
         return 1
     fi
     local count_value=""
-    for count_value in "$total_count" "$skipped_count" "$emit_count"; do
+    for count_value in "$total_count" "$skipped_count" "$emit_count" "$dup_count"; do
         case "$count_value" in
             '' | *[!0-9]*)
                 rm -f -- "$dest_tmp" "$summary_tmp"
@@ -1234,23 +1460,248 @@ with open(summary_path, "w") as f:
                 ;;
         esac
     done
-    log_info "Meson install plan for $component: $total_count destination(s), $skipped_count installed-tests destination(s) skipped, $emit_count to back up"
-    local dest=""
-    local backed_count=0
-    while IFS= read -r dest || [ -n "$dest" ]; do
-        [ -z "$dest" ] && continue
-        if ! backup_file_manifest_aware "$dest" "$component"; then
-            rm -f -- "$dest_tmp" "$summary_tmp"
-            log_error "Backup of meson destination $dest failed; refusing to install $component with incomplete rollback coverage"
-            return 1
-        fi
-        backed_count=$((backed_count + 1))
-    done < "$dest_tmp"
-    rm -f -- "$dest_tmp" "$summary_tmp"
-    if [ "$backed_count" -ne "$emit_count" ] || [ $((backed_count + skipped_count)) -ne "$total_count" ] || [ "$backed_count" -le 0 ]; then
-        log_error "Meson install plan backed up $backed_count of $emit_count destination(s) for $component; refusing to install with incomplete rollback coverage"
+    if [ $((emit_count + skipped_count + dup_count)) -ne "$total_count" ] || [ "$emit_count" -le 0 ]; then
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Meson install plan summary for $builddir is inconsistent (total=$total_count skipped=$skipped_count emit=$emit_count dup=$dup_count); refusing to install $component"
         return 1
     fi
+    # Zero manifest writes from here on: backups are staged into the stage
+    # file and only committed by backup_meson_install_plan_commit() after a
+    # successful privileged install.
+    local stage_file=""
+    stage_file="$(mktemp)" || {
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Could not create a temporary stage file for the meson install plan; refusing to install $component"
+        return 1
+    }
+    printf '[]\n' > "$stage_file" || {
+        rm -f -- "$dest_tmp" "$summary_tmp" "$stage_file"
+        log_error "Could not initialize the stage file for the meson install plan; refusing to install $component"
+        return 1
+    }
+    _MESON_PLAN_STAGE_FILE="$stage_file"
+    _MESON_PLAN_STAGE_COMPONENT="$component"
+    local dest=""
+    local staged_count=0
+    local tracked_skip=0
+    while IFS= read -r dest || [ -n "$dest" ]; do
+        [ -z "$dest" ] && continue
+        local probe_rc=0 probe_state=""
+        probe_state="$(manifest_target_state "$dest")" || probe_rc=$?
+        case "$probe_rc" in
+            0)
+                # Already tracked and restorable: keep the original bound
+                # backup; nothing to stage for this destination.
+                tracked_skip=$((tracked_skip + 1))
+                continue
+                ;;
+            1) ;; # untracked target: safe to back up and stage
+            *)
+                log_error "Meson destination $dest is not safely trackable (manifest_target_state rc=$probe_rc token=${probe_state:-unknown}); aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+                ;;
+        esac
+        local existed=0 created_backup=""
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            if [ -e "$dest" ] || [ -L "$dest" ]; then
+                existed=1
+            fi
+            created_backup=""
+        else
+            BACKUP_FILE_LAST_PATH=""
+            local backup_rc=0
+            backup_file "$dest" || backup_rc=$?
+            if [ "$backup_rc" -ne 0 ]; then
+                log_error "Backup of meson destination $dest failed; aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+            fi
+            created_backup="$BACKUP_FILE_LAST_PATH"
+            if [ -n "$created_backup" ]; then
+                existed=1
+            elif [ -e "$dest" ] || [ -L "$dest" ]; then
+                # Existing destination but backup_file captured nothing:
+                # staging it as was_existing=false would delete a user's
+                # file on rollback, so fail closed and abort the stage.
+                log_error "Meson destination $dest exists but no backup was captured for it; aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+            else
+                existed=0
+            fi
+        fi
+        local append_rc=0
+        _meson_plan_stage_append "$_MESON_PLAN_STAGE_FILE" "$dest" "$existed" "$created_backup" || append_rc=$?
+        if [ "$append_rc" -ne 0 ]; then
+            _remove_created_backup_orphan "$created_backup" "$dest"
+            log_error "Could not stage meson destination $dest; aborting staged meson install plan for $component"
+            backup_meson_install_plan_abort
+            rm -f -- "$dest_tmp" "$summary_tmp"
+            return 1
+        fi
+        staged_count=$((staged_count + 1))
+    done < "$dest_tmp"
+    rm -f -- "$dest_tmp" "$summary_tmp"
+    if [ $((staged_count + tracked_skip + skipped_count + dup_count)) -ne "$total_count" ] \
+        || [ $((staged_count + tracked_skip)) -ne "$emit_count" ] \
+        || [ "$emit_count" -le 0 ]; then
+        log_error "Meson install plan staged $staged_count of $emit_count destination(s) for $component (tracked=$tracked_skip skipped=$skipped_count dup=$dup_count total=$total_count); aborting staged meson install plan"
+        backup_meson_install_plan_abort
+        return 1
+    fi
+    log_info "Meson install plan for $component: $total_count destination(s), $skipped_count installed-tests destination(s) skipped, $staged_count staged, $tracked_skip already tracked, $dup_count duplicate destination(s)"
+    return 0
+}
+
+backup_meson_install_plan_abort() {
+    # Discards a staged meson install plan: deletes its staged backups and
+    # removes the stage file. Idempotent (rc 0 with nothing staged) so
+    # callers may invoke it unconditionally on failure paths.
+    _meson_plan_delete_staged_backups
+    _meson_plan_clear_stage
+    return 0
+}
+
+backup_meson_install_plan_commit() {
+    # Commits a staged meson install plan (see backup_meson_install_plan for
+    # the two-phase contract). Takes manifest_lock (nested-safe when the
+    # caller already holds run_manifest_operation) and re-reads the manifest
+    # inside it; records are appended only for targets the manifest does not
+    # already record, and staged backups of skipped targets are deleted.
+    local component="${1:-${_MESON_PLAN_STAGE_COMPONENT:-}}"
+    if [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; then
+        log_error "No staged meson install plan to commit for ${component:-<unknown>}; refusing to commit"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would commit staged meson install plan records for $component (no manifest writes in dry-run)"
+        _meson_plan_clear_stage
+        return 0
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+        _meson_plan_clear_stage
+        return 1
+    fi
+    if ! manifest_load; then
+        manifest_unlock
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; cannot commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+        _meson_plan_clear_stage
+        return 1
+    fi
+    local counts="" staged_total=0 skipped_existing=0
+    counts="$(printf '%s' "$MANIFEST_JSON" | _meson_plan_stage_counts "$_MESON_PLAN_STAGE_FILE" 2> /dev/null || true)"
+    read -r staged_total skipped_existing <<< "$counts" || true
+    case "${staged_total:-}" in
+        '' | *[!0-9]*) staged_total=0 ;;
+    esac
+    case "${skipped_existing:-}" in
+        '' | *[!0-9]*) skipped_existing=0 ;;
+    esac
+    if ! sudo mkdir -p "$MANIFEST_DIR"; then
+        manifest_unlock
+        log_error "Could not create the manifest directory to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+        _meson_plan_clear_stage
+        return 1
+    fi
+    local write_rc=0 skipped_backups=""
+    skipped_backups="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# R70_PHASE2_BATCH
+import datetime, json, sys, os
+mp, stage_path, comp = sys.argv[1:4]
+if os.path.exists(mp):
+    with open(mp, "r") as f:
+        data = json.load(f)
+else:
+    data = {"version": "2.0", "records": [], "services": [], "groups": []}
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+def scope_key(t):
+    if not isinstance(t, str) or not t:
+        return None
+    lex = os.path.normpath(t)
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
+
+def fail_stage(reason):
+    print("meson stage commit: invalid stage %s: %s" % (stage_path, reason), file=sys.stderr)
+    sys.exit(1)
+
+# Fail closed on a corrupt stage: never swallow it to an empty list (that
+# would silently commit zero records after a successful install) and never
+# reach atomic_write_json with an unvalidated stage.
+try:
+    with open(stage_path, "r") as f:
+        staged = json.load(f)
+except Exception as e:
+    fail_stage("cannot parse JSON: %s" % e)
+if not isinstance(staged, list):
+    fail_stage("top-level stage value is not a list")
+existing = set()
+for rec in data["records"]:
+    if isinstance(rec, dict):
+        k = scope_key(rec.get("target"))
+        if k is not None:
+            existing.add(k)
+ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+skipped_backups = []
+for entry in staged:
+    if not isinstance(entry, dict):
+        fail_stage("entry is not an object: %r" % (entry,))
+    target = entry.get("target")
+    if not isinstance(target, str) or not target or "\x00" in target or not os.path.isabs(target):
+        fail_stage("entry target is not an absolute path: %r" % (target,))
+    was_existing = entry.get("was_existing")
+    if not isinstance(was_existing, bool):
+        fail_stage("entry was_existing is not a boolean for %s: %r" % (target, was_existing))
+    backup = entry.get("backup")
+    has_backup = isinstance(backup, str) and bool(backup) and os.path.isabs(backup) and "\x00" not in backup
+    key = scope_key(target)
+    if key in existing:
+        if has_backup:
+            skipped_backups.append(backup)
+        continue
+    record = {
+        "target": target,
+        "component": comp,
+        "was_existing": was_existing,
+        "installed_at": ts,
+    }
+    if has_backup:
+        record["backup"] = backup
+    data["records"].append(record)
+    existing.add(key)
+atomic_write_json(mp, data)
+for path in skipped_backups:
+    print(path)
+' "$MANIFEST_FILE" "$_MESON_PLAN_STAGE_FILE" "$component")" || write_rc=$?
+    manifest_unlock
+    local skipped_backup=""
+    if [ -n "$skipped_backups" ]; then
+        printf '%s\n' "$skipped_backups" | while IFS= read -r skipped_backup || [ -n "$skipped_backup" ]; do
+            [ -n "$skipped_backup" ] || continue
+            _remove_created_backup_orphan "$skipped_backup" "$component"
+        done
+    fi
+    _meson_plan_clear_stage
+    if [ "$write_rc" -ne 0 ]; then
+        log_error "Meson install plan commit failed for $component (rc=$write_rc): files installed but rollback records not committed; staged backups remain on disk unclaimed"
+        return 1
+    fi
+    local committed_count=$((staged_total - skipped_existing))
+    if [ "$committed_count" -lt 0 ]; then
+        committed_count=0
+    fi
+    log_info "Committed $committed_count meson install plan record(s) for $component"
     return 0
 }
 
