@@ -545,6 +545,128 @@ def atomic_write_json(mp, data):
         raise
 '
 
+# Shared backup resolver injected into the rollback and reuse-gate python
+# scripts. Each consumer sets the global `backup_base` before calling, so
+# this fragment needs no extra argv (the test-stub argc contract is kept).
+#   bound_backup_ok(bound, target): shape + parent containment + lexists.
+#   find_backups(target): one-level literal lookup under backup_base.
+#     Returns a sorted list of existing candidates, [] when there is none
+#     (including a missing backup_base), or None as an ERROR sentinel when
+#     os.scandir(backup_base) fails with any other OSError.
+#   resolve_record_backup(rec): for a was_existing-is-True record returns
+#     (outcome, path, count) with outcome in ok/missing/ambiguous/
+#     bound_invalid/error. Bound records ("backup" in rec) use exactly the
+#     bound path (count 1 when ok, else 0); legacy records use
+#     find_backups: None -> error (count 0), [] -> missing (count 0),
+#     exactly one -> ok (count 1), more than one -> ambiguous
+#     (count = number of candidates). Path is None unless outcome is ok.
+_BACKUP_RESOLVER_PY='
+import os
+
+def bound_backup_ok(bound, target):
+    # A bound record names the exact backup its lifecycle created (#58).
+    # Accept it only when BOTH hold:
+    #  (a) Shape: the normalized bound path is exactly
+    #      normpath(backup_base) + "/" + <one timestamp component> + target
+    #      (backup_file() always writes "$BACKUP_BASE_DIR/$timestamp$target",
+    #      so legitimate records pass; a bound path for a DIFFERENT target
+    #      is rejected even when it sits under backup_base).
+    #  (b) Parent containment: realpath(dirname(bound)) is inside-or-equal
+    #      realpath(backup_base), so an intermediate symlink escaping the
+    #      backup base is rejected. The FINAL component may still be a
+    #      symlink: restore_original recreates it as a link at the target
+    #      and never follows it for content, so that case stays allowed.
+    # Anything failing either check is "missing", never a fallback hint.
+    if not isinstance(bound, str) or not bound or "\x00" in bound:
+        return False
+    if not isinstance(target, str) or not target or "\x00" in target:
+        return False
+    if not os.path.isabs(bound) or not os.path.isabs(target):
+        return False
+    base_norm = os.path.normpath(os.path.abspath(backup_base))
+    bound_norm = os.path.normpath(os.path.abspath(bound))
+    target_norm = os.path.normpath(os.path.abspath(target))
+    prefix = base_norm + "/" if base_norm != "/" else "/"
+    if not bound_norm.startswith(prefix):
+        return False
+    rel = bound_norm[len(prefix):]
+    ts_component, sep, rest = rel.partition("/")
+    if not sep or not ts_component:
+        return False
+    if rest != target_norm.lstrip("/"):
+        return False
+    base_real = os.path.realpath(backup_base)
+    parent_real = os.path.realpath(os.path.dirname(bound_norm))
+    try:
+        if os.path.commonpath([base_real, parent_real]) != base_real:
+            return False
+    except ValueError:
+        return False
+    return os.path.lexists(bound_norm)
+
+def find_backups(target):
+    # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file()
+    # with one literal scandir level (no glob pattern characters are ever
+    # interpreted). A candidate counts only when it lexists and its PARENT
+    # realpath is inside-or-equal realpath(backup_base): an intermediate
+    # (e.g. timestamp-component) symlink escaping the base disqualifies it,
+    # while a final-component symlink stays allowed because rollback
+    # recreates it as a link and never follows it for content.
+    # Returns None as an ERROR sentinel on scandir failure (other than a
+    # missing backup_base, which is simply "no backups"), else a sorted list.
+    # Only an absolute target with a non-empty stripped form can name a
+    # backup (backup_file only ever writes absolute targets); anything else
+    # has no candidates. Dot-prefixed entries are skipped: writer
+    # timestamps never start with ".", and the old glob layout never
+    # matched dotfiles either.
+    if (not isinstance(target, str) or not target or "\x00" in target
+            or not os.path.isabs(target) or not target.strip("/")):
+        return []
+    try:
+        entries = list(os.scandir(backup_base))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    base_real = os.path.realpath(backup_base)
+    rel_target = target.lstrip("/")
+    matches = []
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        candidate = os.path.normpath(os.path.abspath(
+            os.path.join(backup_base, entry.name, rel_target)))
+        if not os.path.lexists(candidate):
+            continue
+        parent_real = os.path.realpath(os.path.dirname(candidate))
+        try:
+            if os.path.commonpath([base_real, parent_real]) != base_real:
+                continue
+        except ValueError:
+            continue
+        matches.append(candidate)
+    return sorted(matches)
+
+def resolve_record_backup(rec):
+    # Resolve the backup for a was_existing-is-True record (see the fragment
+    # header for the outcome contract). Bound records never fall back to a
+    # legacy glob/scandir match.
+    target = rec.get("target", "") if isinstance(rec, dict) else ""
+    if isinstance(rec, dict) and "backup" in rec:
+        bound = rec.get("backup")
+        if bound_backup_ok(bound, target):
+            return ("ok", os.path.normpath(os.path.abspath(bound)), 1)
+        return ("bound_invalid", None, 0)
+    matches = find_backups(target)
+    if matches is None:
+        return ("error", None, 0)
+    if len(matches) == 0:
+        return ("missing", None, 0)
+    if len(matches) == 1:
+        return ("ok", matches[0], 1)
+    return ("ambiguous", None, len(matches))
+'
+
 # Ownership of a (group,user) membership is decided by the EARLIEST observed
 # state across ALL components, not by the component currently uninstalling.
 # A full install records keyboard:was_member=false then
@@ -743,6 +865,91 @@ sys.exit(1)
     return "$rc"
 }
 
+manifest_target_state() {
+    # $1=target; prints exactly one token on stdout and returns:
+    #   untracked      rc 1 (no record; safe to back up)
+    #   restorable     rc 0 (tracked and rollback can restore the original)
+    #   duplicate      rc 3 (tracked, more than one record for the target)
+    #   unrestorable   rc 3 (tracked, was_existing=true but no usable backup)
+    #   corrupt        rc 2 (manifest load failed, or was_existing not a bool)
+    #   error          rc 2 (backup lookup failed, or python3 unavailable)
+    # Cross-component first-wins ownership is preserved: records are matched
+    # by target across ANY component. Matching here is kernel-equal
+    # (normpath of both sides, skipping non-dict/non-str targets), unlike
+    # manifest_has_target which stays EXACT-match by design for its PAM
+    # presence-semantics callers.
+    # Root/sudo assumption: the supported invocation is the whole installer
+    # process running as root via sudo, so this probe and the sudo rollback
+    # python share one filesystem view of backup_base. A non-sudo probe run
+    # by an unprivileged user may undercount candidates under unreadable
+    # timestamp dirs; in that non-root edge undercounting can even flip
+    # ambiguous -> restorable (a candidate the probe cannot see but sudo
+    # rollback can). Root invocation is unaffected (same view).
+    # The python argv is deliberately low (target + backup_base) like
+    # manifest_has_target, below every writer-stub threshold in the suite.
+    if ! manifest_load; then
+        printf '%s\n' "corrupt"
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        # No manifest exists yet: untracked, and no python3 dependency
+        # (mirrors manifest_has_target; covers DRY_RUN with no manifest).
+        printf '%s\n' "untracked"
+        return 1
+    fi
+    local rc=0 state=""
+    state="$(printf '%s' "$MANIFEST_JSON" | python3 -c "$_BACKUP_RESOLVER_PY"'import json, os, sys
+backup_base = sys.argv[2]
+target = sys.argv[1]
+data = json.load(sys.stdin)
+target_norm = os.path.normpath(target)
+matches = [r for r in data.get("records", [])
+           if isinstance(r, dict) and isinstance(r.get("target"), str)
+           and os.path.normpath(r["target"]) == target_norm]
+if not matches:
+    print("untracked")
+    sys.exit(1)
+if len(matches) > 1:
+    print("duplicate")
+    sys.exit(3)
+rec = matches[0]
+was_existing = rec.get("was_existing")
+if not isinstance(was_existing, bool):
+    print("corrupt")
+    sys.exit(2)
+if rec["target"] != os.path.normpath(rec["target"]):
+    # Rollback refuses non-canonical record spellings fail-closed, so the
+    # gate must not claim such a record restorable -- even was_false ones
+    # rollback would retain rather than delete through.
+    print("unrestorable")
+    sys.exit(3)
+if was_existing is False:
+    print("restorable")
+    sys.exit(0)
+outcome, _path, _count = resolve_record_backup(rec)
+if outcome == "ok":
+    print("restorable")
+    sys.exit(0)
+if outcome == "error":
+    print("error")
+    sys.exit(2)
+print("unrestorable")
+sys.exit(3)
+' "$1" "$BACKUP_BASE_DIR" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0 | 1 | 2 | 3)
+            if [ -n "$state" ]; then
+                printf '%s\n' "$state"
+                return "$rc"
+            fi
+            ;;
+    esac
+    # python3 missing/crashed, or an unexpected rc with no token: fail
+    # closed as an error, never silently as untracked.
+    printf '%s\n' "error"
+    return 2
+}
+
 manifest_has_group() {
     # $1=group $2=user $3=component
     # 0 = a record already exists (first-wins: it must never be rolled back by
@@ -795,18 +1002,42 @@ _backup_file_manifest_aware_body() {
     # Gate -> backup -> record as ONE transaction. Called with the manifest
     # lock already held (or in DRY_RUN, where every helper is a no-op logger).
     local target="$1" component="$2"
-    local probe_rc=0
-    manifest_has_target "$target" || probe_rc=$?
+    # Reuse gate (R70-02): a tracked target is only "keep the original"
+    # when its existing record is still restorable (was_existing=false, or
+    # a usable bound/legacy backup exists). A tracked-but-unrestorable
+    # record (bound backup gone/invalid, legacy backup missing or
+    # ambiguous, duplicate records) or a lookup error refuses BEFORE
+    # backup_file, so a fresh backup of the already-customized target can
+    # never be mislabelled as the original. DRY_RUN still runs this probe:
+    # it is read-only, and the MANIFEST_CREATED shortcut covers the
+    # no-manifest case without python3.
+    local probe_rc=0 probe_state=""
+    probe_state="$(manifest_target_state "$target")" || probe_rc=$?
     case "$probe_rc" in
         0)
             log_info "Reinstall: keeping original backup for $target"
             return 0
             ;;
         1) ;; # untracked target: safe to back up
-        *)
+        2)
             # Fail closed BEFORE backup_file: a corrupt manifest must not be
             # treated as "untracked" and then have a fresh V1 backup written
             # over it (the new backup would be mislabelled as the ORIGINAL).
+            # A backup-lookup error (token "error") is a distinct refusal:
+            # the record may be fine but its restorability cannot be
+            # verified, so the customized target must not be re-labelled.
+            if [ "$probe_state" = "error" ]; then
+                log_error "Backup lookup failed for $target; refusing to back up $target over an unverifiable record; its backup is NOT claimed in the manifest; refusing to continue"
+            else
+                log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to back up $target"
+            fi
+            return 1
+            ;;
+        3)
+            log_error "existing record for $target is not restorable (${probe_state:-unrestorable}); refusing to back up $target over an unrestorable record; its backup is NOT claimed in the manifest; refusing to continue"
+            return 1
+            ;;
+        *)
             log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to back up $target"
             return 1
             ;;
@@ -1618,9 +1849,16 @@ rollback_component() {
     local target_comp="${1:-all}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
-    if [ ! -f "$MANIFEST_FILE" ]; then
+    if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
         log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
         return 0
+    fi
+    # A4: present but non-regular (directory, dangling symlink, FIFO, ...)
+    # is NOT "missing": fail closed before any manifest_load/mutation,
+    # leaving the path and every record untouched for manual repair.
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        log_error "Manifest at $MANIFEST_FILE is not a regular file; refusing to roll back $target_comp"
+        return 1
     fi
 
     # FAIL CLOSED before any mutation. This function used to read the manifest
@@ -1674,7 +1912,7 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, os, sys, shutil, glob, fnmatch, subprocess
+        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, sys, shutil, glob, fnmatch, subprocess
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -1806,54 +2044,25 @@ data["services"] = [s for s in services if id(s) not in consumed_service_ids]
 
 records = data.get("records", [])
 remaining_records = []
-PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
+PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
 
-def find_backups(target):
-    # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file().
-    # glob.escape keeps []*? in a path literal instead of a pattern.
-    pattern = os.path.join(backup_base, "*", glob.escape(target.lstrip("/")))
-    return sorted(glob.glob(pattern))
-
-def bound_backup_ok(bound, target):
-    # A bound record names the exact backup its lifecycle created (#58).
-    # Accept it only when BOTH hold:
-    #  (a) Shape: the normalized bound path is exactly
-    #      normpath(backup_base) + "/" + <one timestamp component> + target
-    #      (backup_file() always writes "$BACKUP_BASE_DIR/$timestamp$target",
-    #      so legitimate records pass; a bound path for a DIFFERENT target
-    #      is rejected even when it sits under backup_base).
-    #  (b) Parent containment: realpath(dirname(bound)) is inside-or-equal
-    #      realpath(backup_base), so an intermediate symlink escaping the
-    #      backup base is rejected. The FINAL component may still be a
-    #      symlink: restore_original recreates it as a link at the target
-    #      and never follows it for content, so that case stays allowed.
-    # Anything failing either check is "missing", never a fallback hint.
-    if not isinstance(bound, str) or not bound or "\x00" in bound:
-        return False
-    if not isinstance(target, str) or not target or "\x00" in target:
-        return False
-    if not os.path.isabs(bound) or not os.path.isabs(target):
-        return False
-    base_norm = os.path.normpath(os.path.abspath(backup_base))
-    bound_norm = os.path.normpath(os.path.abspath(bound))
-    target_norm = os.path.normpath(os.path.abspath(target))
-    prefix = base_norm + "/" if base_norm != "/" else "/"
-    if not bound_norm.startswith(prefix):
-        return False
-    rel = bound_norm[len(prefix):]
-    ts_component, sep, rest = rel.partition("/")
-    if not sep or not ts_component:
-        return False
-    if rest != target_norm.lstrip("/"):
-        return False
-    base_real = os.path.realpath(backup_base)
-    parent_real = os.path.realpath(os.path.dirname(bound_norm))
-    try:
-        if os.path.commonpath([base_real, parent_real]) != base_real:
-            return False
-    except ValueError:
-        return False
-    return os.path.lexists(bound_norm)
+def scope_cand(t):
+    # Canonical scope candidate for a target spelling: normpath lex with
+    # the PARENT realpath resolved and the final component appended
+    # verbatim. Used by BOTH the scope check and duplicate keying so
+    # kernel-equal spellings (e.g. via a parent symlink or a "." component
+    # that normpath collapses before realpath) group together. The
+    # degenerate fallback returns realpath(lex) (empty stays "") rather
+    # than lex verbatim: normpath preserves a leading "//" that realpath
+    # collapses to "/", so cand for "//" is the protected root too --
+    # belt and braces alongside the explicit leading-"//" rejection.
+    lex = os.path.normpath(t) if isinstance(t, str) and t else ""
+    if not lex:
+        return ""
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
 
 def remove_path(path):
     """Return None on success, an error string on failure; never raise."""
@@ -1928,11 +2137,39 @@ def restore_original(target, backup):
             pass
         return str(exc)
 
+# A2: duplicate targets are ambiguous ownership. Group ALL records by
+# their scope_cand key (kernel-equal spellings group together); a group
+# with more than one record is a duplicate group only when at least one
+# record in it is scoped to THIS rollback (target_comp == "all" or the
+# component matches). Each duplicate group is reported once and its
+# scoped records are retained, never processed (a first-wins guess could
+# delete/restore the wrong lifecycle state). Groups containing ONLY
+# other-component records produce no problem and stay untouched.
+dup_groups = {}
+for dup_rec in records:
+    dup_target = dup_rec.get("target", "")
+    dup_key = scope_cand(dup_target)
+    dup_group = dup_groups.setdefault(dup_key, [0, 0, dup_target])
+    dup_group[0] += 1
+    if target_comp == "all" or dup_rec.get("component", "") == target_comp:
+        dup_group[1] += 1
+duplicate_cands = set()
+for dup_key, dup_group in dup_groups.items():
+    if dup_group[0] > 1 and dup_group[1] >= 1:
+        duplicate_cands.add(dup_key)
+        problem("RECORD_DUPLICATE_TARGET",
+                "target=%s component=%s count=%d; duplicate scoped records retained, not processed" %
+                (dup_group[2], target_comp, dup_group[0]))
+
 for rec in records:
     comp = rec.get("component", "")
     target = rec.get("target", "")
 
     if target_comp != "all" and comp != target_comp:
+        remaining_records.append(rec)
+        continue
+
+    if scope_cand(target) in duplicate_cands:
         remaining_records.append(rec)
         continue
 
@@ -1944,16 +2181,42 @@ for rec in records:
         remaining_records.append(rec)
         continue
 
-    real = os.path.realpath(target) if target else ""
-    if not target or real in PROTECTED_DIRS or not in_scope(real):
+    # R70-05/A6 scope predicate: judged on lex (normalized literal target)
+    # and cand (parent-realpath + final component), NOT on full realpath.
+    # remove_path/restore_original never follow a final-component symlink
+    # (they unlink/replace the link itself), so a final link pointing
+    # outside stays actionable; a PARENT symlink escape is blocked via
+    # cand, and merged-/usr style parent links (lib -> usr/lib) land in
+    # PROTECTED_DIRS via cand even though lex looks harmless.
+    # Non-canonical spellings (target != normpath(target): "..", ".",
+    # "//", trailing slash) are rejected fail-closed BEFORE acting: the
+    # kernel resolves ".." against the symlink target while normpath
+    # collapses it lexically, so acting on the raw spelling while judging
+    # the normalized one could delete/restore a path outside the judged
+    # scope (e.g. etc/link/../victim) or rmtree through a trailing-slash
+    # link. Legitimate writers only emit canonical targets, and canonical
+    # targets reach the actions with lex == target by construction.
+    lex = os.path.normpath(target) if isinstance(target, str) and target else ""
+    cand = scope_cand(target)
+    # normpath preserves a leading "//" (POSIX allows an implementation
+    # defined meaning), so target == lex alone would let "//..." slip the
+    # canonical check; reject a leading "//" explicitly as non-canonical.
+    noncanonical = (not isinstance(target, str) or target != lex
+                    or target.startswith("//"))
+    if (not target or noncanonical or lex in PROTECTED_DIRS
+            or cand in PROTECTED_DIRS or not in_scope(cand)):
         # #63: retaining the record is right (target untouched), but the
         # rollback is incomplete, so it must fail non-zero via problem().
         if not target:
             reason = "empty target"
-        elif real in PROTECTED_DIRS:
-            reason = "protected target real=%s" % real
+        elif noncanonical:
+            reason = "non-canonical target lex=%s cand=%s" % (lex, cand)
+        elif lex in PROTECTED_DIRS:
+            reason = "protected target (lex) lex=%s cand=%s" % (lex, cand)
+        elif cand in PROTECTED_DIRS:
+            reason = "protected target (cand) lex=%s cand=%s" % (lex, cand)
         else:
-            reason = "out-of-scope target real=%s" % real
+            reason = "out-of-scope target lex=%s cand=%s" % (lex, cand)
         print("  [SKIPPED OUT-OF-SCOPE TARGET] %s" % target, file=sys.stderr)
         problem("RECORD_OUT_OF_SCOPE",
                 "target=%s component=%s reason=%s; not touched, record kept" %
@@ -1967,39 +2230,41 @@ for rec in records:
         # A user or another tool may have removed our installed file; the
         # original must still be restored (finding #2).
         # Bound records (#58) name the exact backup this lifecycle created:
-        # use exactly it, and never fall back to a historical glob match.
+        # use exactly it, and never fall back to a historical match.
         # Legacy unbound records are conservative: exactly one match is
         # unambiguous, zero is missing, and more than one is ambiguous.
-        backup = None
-        if "backup" in rec:
+        # Keep the record for a later retry on every failure, but do NOT
+        # invent a file. Each failure reports via problem() so the single
+        # write-back still happens and the final rc is non-zero, while
+        # other services/files keep rolling back normally.
+        outcome, backup, backup_count = resolve_record_backup(rec)
+        if outcome == "bound_invalid":
             bound = rec.get("backup")
-            if bound_backup_ok(bound, target):
-                backup = os.path.normpath(os.path.abspath(bound))
-            else:
-                print("  [WARN NO BACKUP] %s: bound backup unavailable; record kept" %
-                      target, file=sys.stderr)
-                problem("RECORD_BACKUP_MISSING",
-                        "target=%s component=%s backup=%s backup_base=%s; bound backup missing or outside backup base; original unavailable; record kept" %
-                        (target, comp, bound, backup_base))
-                remaining_records.append(rec)
-                continue
-        else:
-            matches = find_backups(target)
-            if len(matches) == 1:
-                backup = matches[0]
-            elif len(matches) > 1:
-                print("  [WARN AMBIGUOUS BACKUP] %s: %d legacy backups; record kept" %
-                      (target, len(matches)), file=sys.stderr)
-                problem("RECORD_BACKUP_AMBIGUOUS",
-                        "target=%s component=%s matches=%d backup_base=%s; legacy record has multiple candidate backups; record kept" %
-                        (target, comp, len(matches), backup_base))
-                remaining_records.append(rec)
-                continue
-        if backup is None:
-            # Keep the record for a later retry, but do NOT invent a file.
-            # This is a real failure: report it via problem() so the single
-            # write-back still happens and the final rc is non-zero, while
-            # other services/files keep rolling back normally.
+            print("  [WARN NO BACKUP] %s: bound backup unavailable; record kept" %
+                  target, file=sys.stderr)
+            problem("RECORD_BACKUP_MISSING",
+                    "target=%s component=%s backup=%s backup_base=%s; bound backup missing or outside backup base; original unavailable; record kept" %
+                    (target, comp, bound, backup_base))
+            remaining_records.append(rec)
+            continue
+        if outcome == "ambiguous":
+            print("  [WARN AMBIGUOUS BACKUP] %s: %d legacy backups; record kept" %
+                  (target, backup_count), file=sys.stderr)
+            problem("RECORD_BACKUP_AMBIGUOUS",
+                    "target=%s component=%s matches=%d backup_base=%s; legacy record has multiple candidate backups; record kept" %
+                    (target, comp, backup_count, backup_base))
+            remaining_records.append(rec)
+            continue
+        if outcome == "error":
+            print("  [WARN BACKUP ERROR] %s: backup lookup failed; record kept" %
+                  target, file=sys.stderr)
+            problem("RECORD_BACKUP_ERROR",
+                    "target=%s component=%s backup_base=%s; backup lookup error; original unavailable; record kept" %
+                    (target, comp, backup_base))
+            remaining_records.append(rec)
+            continue
+        if outcome != "ok" or backup is None:
+            # missing (legacy, no candidate): same retained rc1 contract.
             print("  [WARN NO BACKUP] %s: original unavailable; record kept" %
                   target, file=sys.stderr)
             problem("RECORD_BACKUP_MISSING",

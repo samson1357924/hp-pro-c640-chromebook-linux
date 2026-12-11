@@ -441,20 +441,30 @@ test_scope_protection() {
 }
 
 # ---------------------------------------------------------------------------
-# 4a. #63 symlink variant: an in-scope-looking target replaced by a symlink
-#     pointing outside the allowed prefixes must be retained untouched
-#     with rc 1 (scope is judged on realpath, not the literal target).
+# 4a. R70-05/A6 symlink scope: scope is judged on the literal target plus
+#     its parent-realpath candidate, NOT on full realpath.
+#     (i) A PARENT symlink escape (etc/link -> outside dir, target under
+#         the link) is blocked via cand: rc 1, retained, untouched.
+#     (ii) A FINAL-component symlink to outside stays actionable: the
+#         link itself is removed/restored and the outside victim is
+#         never followed or touched (remove_path/restore_original only
+#         ever unlink/replace the link entry itself).
 # ---------------------------------------------------------------------------
 test_scope_symlink_out_of_scope() {
     local sandbox="/tmp/rollback-test-scope-symlink"
-    rm -rf "$sandbox"
-    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
-    ln -s /var/log/cros-pr1-scope-evil "$sandbox/etc/link.conf"
+    local outside="/tmp/cros-scope-symlink-outside-$$"
+    rm -rf "$sandbox" "$outside"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$outside"
+    echo "ORIGINAL" > "$outside/demo.conf"
+    ln -s "$outside" "$sandbox/etc/link"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        backup_file_manifest_aware "$2/etc/link.conf" "demo"
+        backup_file_manifest_aware "$2/etc/link/demo.conf" "demo"
     '
+    echo "CUSTOM" > "$outside/demo.conf"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "parent-symlink escape setup: exactly one record planted (anti-vacuous)"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
@@ -462,17 +472,219 @@ test_scope_symlink_out_of_scope() {
         printf "%s\n" "$rc" > "$2/rollback-rc.txt"
     ' > "$sandbox/rollback.log" 2>&1
     assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "symlink-to-out-of-scope: rollback rc 1 (#63)"
+        "parent-symlink escape: rollback rc 1"
     assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
-        "symlink-to-out-of-scope: RECORD_OUT_OF_SCOPE reported"
+        "parent-symlink escape: RECORD_OUT_OF_SCOPE reported"
+    assert_contains "cand=$outside/demo.conf" "$(cat "$sandbox/rollback.log")" \
+        "parent-symlink escape: cand resolves through parent link (F10)"
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
-        "symlink-to-out-of-scope: record retained"
-    if [ -L "$sandbox/etc/link.conf" ] \
-        && [ "$(readlink "$sandbox/etc/link.conf")" = "/var/log/cros-pr1-scope-evil" ]; then
+        "parent-symlink escape: record retained"
+    assert_eq "CUSTOM" "$(cat "$outside/demo.conf" 2> /dev/null || echo MISSING)" \
+        "parent-symlink escape: outside target untouched"
+    if [ -L "$sandbox/etc/link" ] \
+        && [ "$(readlink "$sandbox/etc/link")" = "$outside" ]; then
         ok
     else
-        fail "symlink-to-out-of-scope: symlink must be left untouched"
+        fail "parent-symlink escape: parent link must be left untouched"
     fi
+    rm -rf "$outside"
+
+    # (ii-a) Final symlink to outside, was_existing=false: only the LINK
+    # is removed; the outside victim file stays intact.
+    sandbox="/tmp/rollback-test-scope-final-false"
+    outside="/tmp/cros-scope-final-victim-$$"
+    rm -rf "$sandbox" "$outside"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$outside"
+    echo "VICTIM" > "$outside/victim.conf"
+    ln -s "$outside/victim.conf" "$sandbox/etc/link.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/link.conf\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "final-symlink was_false: rollback rc 0 (link itself is actionable)"
+    assert_eq "VICTIM" "$(cat "$outside/victim.conf" 2> /dev/null || echo MISSING)" \
+        "final-symlink was_false: outside victim intact"
+    if [ ! -e "$sandbox/etc/link.conf" ] && [ ! -L "$sandbox/etc/link.conf" ]; then
+        ok
+    else
+        fail "final-symlink was_false: link removed"
+    fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "final-symlink was_false: record consumed"
+    rm -rf "$outside"
+
+    # (ii-b) Final symlink to outside, was_existing=true with a valid
+    # bound backup: the link ENTRY is restored and the victim is intact.
+    sandbox="/tmp/rollback-test-scope-final-true"
+    outside="/tmp/cros-scope-final-victim-$$"
+    rm -rf "$sandbox" "$outside"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$outside"
+    echo "VICTIM" > "$outside/victim.conf"
+    echo "TARGET-BODY" > "$sandbox/etc/real-file"
+    ln -s "$outside/victim.conf" "$sandbox/etc/link.conf"
+    local bound="$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    mkdir -p "$bound"
+    ln -s real-file "$bound/link.conf"
+    bound="$bound/link.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/link.conf\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "final-symlink was_true bound: rollback rc 0"
+    assert_eq "VICTIM" "$(cat "$outside/victim.conf" 2> /dev/null || echo MISSING)" \
+        "final-symlink was_true bound: outside victim intact"
+    if [ -L "$sandbox/etc/link.conf" ] \
+        && [ "$(readlink "$sandbox/etc/link.conf")" = "real-file" ]; then
+        ok
+    else
+        fail "final-symlink was_true bound: link entry restored from bound backup"
+    fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "final-symlink was_true bound: record consumed"
+    rm -rf "$outside"
+}
+
+# ---------------------------------------------------------------------------
+# 4a2. P1 non-canonical spellings: the kernel resolves ".." after a symlink
+#      against the link TARGET while normpath collapses it lexically, and
+#      a trailing slash makes remove_path rmtree through a link. Judging
+#      the normalized spelling while acting on the raw one could escape
+#      scope, so any target != normpath(target) is RECORD_OUT_OF_SCOPE
+#      ("non-canonical target"), retained rc1, untouched -- for both
+#      was_existing=false (delete) and was_true+bound (restore).
+#      Fixture: etc/link -> $outside/sub, so etc/link/../victim.conf
+#      lexically names etc/victim.conf (in scope) but kernel-resolves to
+#      $outside/victim.conf (outside).
+# ---------------------------------------------------------------------------
+test_scope_noncanonical_target() {
+    local sandbox="/tmp/rollback-test-scope-noncanonical"
+    local outside="/tmp/cros-scope-noncanon-outside-$$"
+    local manifest="" bound=""
+    rm -rf "$sandbox" "$outside"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$outside/sub"
+    manifest="$sandbox/manifest/install-manifest.json"
+    ln -s "$outside/sub" "$sandbox/etc/link"
+    echo "KEEP-SUB" > "$outside/sub/keep.txt"
+
+    # (a) link/../x was_false: would delete the OUTSIDE victim if acted on.
+    echo "OUTSIDE-VICTIM" > "$outside/victim.conf"
+    echo "INSIDE-VICTIM" > "$sandbox/etc/victim.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/link/../victim.conf\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    assert_eq "OUTSIDE-VICTIM" "$(cat "$sandbox/etc/link/../victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical setup sanity: kernel resolves link/../victim.conf to the OUTSIDE victim"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/../x was_false: rollback rc 1"
+    assert_contains "non-canonical target" "$(cat "$sandbox/rollback.log")" \
+        "noncanonical link/../x was_false: non-canonical reason reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "noncanonical link/../x was_false: record retained"
+    assert_eq "OUTSIDE-VICTIM" "$(cat "$outside/victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/../x was_false: outside victim intact"
+    assert_eq "INSIDE-VICTIM" "$(cat "$sandbox/etc/victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/../x was_false: lexical in-scope victim intact"
+
+    # (b) link/ was_false: would rmtree the outside dir contents if acted on.
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/link/\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/ was_false: rollback rc 1"
+    assert_contains "non-canonical target" "$(cat "$sandbox/rollback.log")" \
+        "noncanonical link/ was_false: non-canonical reason reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "noncanonical link/ was_false: record retained"
+    assert_eq "KEEP-SUB" "$(cat "$outside/sub/keep.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/ was_false: outside dir contents intact"
+    if [ -L "$sandbox/etc/link" ] && [ "$(readlink "$sandbox/etc/link")" = "$outside/sub" ]; then
+        ok
+    else
+        fail "noncanonical link/ was_false: link intact"
+    fi
+
+    # (c) link/. was_false: same rmtree-through-link hazard via "/.".
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/link/.\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/. was_false: rollback rc 1"
+    assert_contains "non-canonical target" "$(cat "$sandbox/rollback.log")" \
+        "noncanonical link/. was_false: non-canonical reason reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "noncanonical link/. was_false: record retained"
+    assert_eq "KEEP-SUB" "$(cat "$outside/sub/keep.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/. was_false: outside dir contents intact"
+    if [ -L "$sandbox/etc/link" ] && [ "$(readlink "$sandbox/etc/link")" = "$outside/sub" ]; then
+        ok
+    else
+        fail "noncanonical link/. was_false: link intact"
+    fi
+
+    # (d) link/../x was_true + valid bound: would overwrite the OUTSIDE
+    # victim with the bound bytes if acted on.
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    mkdir -p "$bound"
+    echo "BOUND-ORIGINAL" > "$bound/victim.conf"
+    bound="$bound/victim.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/link/../victim.conf\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/../x was_true bound: rollback rc 1"
+    assert_contains "non-canonical target" "$(cat "$sandbox/rollback.log")" \
+        "noncanonical link/../x was_true bound: non-canonical reason reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "noncanonical link/../x was_true bound: record retained"
+    assert_eq "OUTSIDE-VICTIM" "$(cat "$outside/victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/../x was_true bound: outside victim intact"
+    assert_eq "INSIDE-VICTIM" "$(cat "$sandbox/etc/victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical link/../x was_true bound: lexical in-scope victim intact"
+
+    # (e) Leading "//": normpath preserves it, so the explicit
+    # startswith("//") check must fire (cand also collapses to "/").
+    printf '%s' '{"version":"2.0","records":[{"target":"//","component":"demo","was_existing":false}],"services":[],"groups":[]}' \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "noncanonical // was_false: rollback rc 1"
+    assert_contains "non-canonical target" "$(cat "$sandbox/rollback.log")" \
+        "noncanonical // was_false: non-canonical reason reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "noncanonical // was_false: record retained"
+    assert_eq "OUTSIDE-VICTIM" "$(cat "$outside/victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical // was_false: outside victim untouched (nothing touched)"
+    assert_eq "INSIDE-VICTIM" "$(cat "$sandbox/etc/victim.conf" 2> /dev/null || echo MISSING)" \
+        "noncanonical // was_false: inside victim untouched"
+    rm -rf "$outside"
 }
 
 # ---------------------------------------------------------------------------
@@ -612,6 +824,22 @@ test_rollback_bound_backup_missing_never_falls_back() {
         "bound-missing: record retained"
     assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
         "bound-missing: RECORD_BACKUP_MISSING reported"
+
+    # Retry recovery: restoring the exact bound file makes the retained
+    # record restorable again (rc 0, bound bytes win over the stale file).
+    mkdir -p "$(dirname "$bound")"
+    echo "A" > "$bound"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/retry-rc.txt"
+    ' > "$sandbox/retry.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/retry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "bound-missing retry: rollback rc 0 after bound file restored"
+    assert_eq "A" "$(cat "$sandbox/etc/demo.conf" 2> /dev/null || echo MISSING)" \
+        "bound-missing retry: bound original restored (not stale)"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "bound-missing retry: record consumed"
 }
 
 # ---------------------------------------------------------------------------
@@ -702,6 +930,895 @@ test_rollback_legacy_multi_match_is_ambiguous() {
         "legacy multi-match: record retained"
     assert_contains "RECORD_BACKUP_AMBIGUOUS" "$(cat "$sandbox/rollback.log")" \
         "legacy multi-match: ambiguity reported"
+}
+
+# ---------------------------------------------------------------------------
+# 4e2. R70-02 reuse gate: backup_file_manifest_aware must only "keep the
+#      original" for a RESTORABLE tracked record. Bound deleted/invalid,
+#      legacy 0 or 2 candidates (and a sole escaping candidate) refuse
+#      BEFORE backup_file (rc 1, manifest unchanged, no new backup);
+#      legacy 1 contained candidate, was_existing=false, and a valid
+#      bound backup stay rc 0 with the target and record untouched.
+# ---------------------------------------------------------------------------
+test_backup_reuse_refusal() {
+    local sandbox="" manifest="" target="" before="" bound=""
+
+    # Bound deleted (stale planted): refuse, manifest unchanged, no new backup.
+    sandbox="/tmp/rollback-test-reuse-bound-deleted"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$manifest")"
+    if [ -n "$bound" ] && [ -e "$bound" ]; then
+        ok
+    else
+        fail "reuse bound-deleted setup: bound backup must exist pre-delete (got '$bound')"
+    fi
+    sudo rm -f -- "$bound"
+    if [ ! -e "$bound" ]; then
+        ok
+    else
+        fail "reuse bound-deleted setup: bound backup must be gone post-delete"
+    fi
+    mkdir -p "$sandbox/backups/20200101_000000000000000$sandbox/etc"
+    echo "STALE" > "$sandbox/backups/20200101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse bound-deleted: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse bound-deleted: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse bound-deleted: manifest unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse bound-deleted: no new backup created (stale only)"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse bound-deleted: target unchanged"
+
+    # Bound invalid shape (backup for a different target): refuse.
+    sandbox="/tmp/rollback-test-reuse-bound-shape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/foo"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/shadow"
+    echo "SHADOW" > "$bound"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/foo" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse bound-shape: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse bound-shape: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse bound-shape: manifest unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse bound-shape: no new backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse bound-shape: target unchanged"
+
+    # Legacy 0 candidates: refuse.
+    sandbox="/tmp/rollback-test-reuse-legacy-zero"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse legacy-zero: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse legacy-zero: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse legacy-zero: manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse legacy-zero: no backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse legacy-zero: target unchanged"
+
+    # Legacy 1 contained candidate: keep original (rc 0), record stays
+    # unbound, target bytes unchanged, no new backup.
+    sandbox="/tmp/rollback-test-reuse-legacy-one"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse legacy-one: aware rc 0 (sole contained candidate is restorable)"
+    assert_contains "keeping original backup" "$(cat "$sandbox/aware.log")" \
+        "reuse legacy-one: keeping-original logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse legacy-one: manifest unchanged (record stays unbound)"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse legacy-one: target bytes unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse legacy-one: no new backup created"
+
+    # Legacy 2 candidates: refuse (ambiguous is unrestorable).
+    sandbox="/tmp/rollback-test-reuse-legacy-two"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20200101_000000000000000$sandbox/etc" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "OLDER" > "$sandbox/backups/20200101_000000000000000$sandbox/etc/demo.conf"
+    echo "NEWER" > "$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse legacy-two: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse legacy-two: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse legacy-two: manifest unchanged"
+    assert_eq "2" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse legacy-two: no new backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse legacy-two: target unchanged"
+
+    # Legacy sole candidate escaping via a timestamp symlink: refuse (A1).
+    sandbox="/tmp/rollback-test-reuse-legacy-escape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/outside$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "EVIL" > "$sandbox/outside$sandbox/etc/demo.conf"
+    ln -s "$sandbox/outside" "$sandbox/backups/20260101_000000000000000"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse legacy-escape: aware rc 1 (escaping sole candidate is no candidate)"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse legacy-escape: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse legacy-escape: manifest unchanged"
+    assert_eq "EVIL" "$(cat "$sandbox/outside$sandbox/etc/demo.conf")" \
+        "reuse legacy-escape: outside file untouched"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse legacy-escape: target unchanged"
+
+    # was_existing=false with the target present: restorable (rollback
+    # removes it), regardless of any backup key; aware rc 0, no backup.
+    sandbox="/tmp/rollback-test-reuse-was-false"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":false,\"backup\":\"/nonexistent/bogus-backup\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse was_false: aware rc 0"
+    assert_contains "keeping original backup" "$(cat "$sandbox/aware.log")" \
+        "reuse was_false: keeping-original logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse was_false: manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse was_false: no backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse was_false: target unchanged"
+
+    # Valid bound anti-rebinding control: rc 0 and the bound bytes are
+    # never overwritten by the already-customized target.
+    sandbox="/tmp/rollback-test-reuse-bound-valid"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$manifest")"
+    if [ -n "$bound" ] && [ -e "$bound" ]; then
+        ok
+    else
+        fail "reuse bound-valid setup: extracted bound backup must be non-empty and exist (got '$bound')"
+    fi
+    echo "CUSTOM" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse bound-valid: aware rc 0"
+    assert_contains "keeping original backup" "$(cat "$sandbox/aware.log")" \
+        "reuse bound-valid: keeping-original logged"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "reuse bound-valid: bound bytes unchanged (no anti-rebinding)"
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse bound-valid: single backup kept"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse bound-valid: target unchanged"
+
+    # Duplicate records for the target (any component): refuse rc 1.
+    sandbox="/tmp/rollback-test-reuse-duplicate"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true},{\"target\":\"$target\",\"component\":\"other\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse duplicate: aware rc 1"
+    assert_contains "is not restorable (duplicate)" "$(cat "$sandbox/aware.log")" \
+        "reuse duplicate: duplicate refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse duplicate: manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse duplicate: no backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse duplicate: target unchanged"
+
+    # Kernel-equal duplicate spellings (canonical + "/./" spelling):
+    # the probe matches by normpath, so this is a duplicate refusal.
+    sandbox="/tmp/rollback-test-reuse-duplicate-kernel"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":false},{\"target\":\"$sandbox/etc/./demo.conf\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse kernel-duplicate: aware rc 1"
+    assert_contains "is not restorable (duplicate)" "$(cat "$sandbox/aware.log")" \
+        "reuse kernel-duplicate: duplicate refusal logged (normpath matching)"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse kernel-duplicate: manifest unchanged"
+
+    # Sole candidate under a dot-prefixed timestamp dir: writer timestamps
+    # never start with ".", so it is not a candidate -> unrestorable.
+    sandbox="/tmp/rollback-test-reuse-dotfile-ts"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/.20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "DOTORIGINAL" > "$sandbox/backups/.20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse dotfile-ts: aware rc 1 (dot candidate ignored)"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse dotfile-ts: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse dotfile-ts: manifest unchanged"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse dotfile-ts: target unchanged"
+
+    # Backup base is a regular file: scandir fails -> lookup error token,
+    # aware rc 1 with backup-lookup wording, manifest unchanged, no backup.
+    sandbox="/tmp/rollback-test-reuse-base-file"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "NOT-A-DIR" > "$sandbox/backups"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse base-file: aware rc 1"
+    assert_contains "Backup lookup failed for $target" "$(cat "$sandbox/aware.log")" \
+        "reuse base-file: backup-lookup refusal wording (token error)"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse base-file: manifest unchanged"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse base-file: target unchanged"
+    if [ -f "$sandbox/backups" ]; then
+        ok
+    else
+        fail "reuse base-file: backups path left as the planted regular file"
+    fi
+
+    # DRY_RUN: the read-only probe still gates. Bound-deleted -> rc 1.
+    sandbox="/tmp/rollback-test-reuse-dry-bound-deleted"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$manifest")"
+    if [ -n "$bound" ] && [ -e "$bound" ]; then
+        ok
+    else
+        fail "reuse dry bound-deleted setup: bound backup must exist pre-delete (got '$bound')"
+    fi
+    sudo rm -f -- "$bound"
+    if [ ! -e "$bound" ]; then
+        ok
+    else
+        fail "reuse dry bound-deleted setup: bound backup must be gone post-delete"
+    fi
+    echo "CUSTOM" > "$target"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse dry bound-deleted: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse dry bound-deleted: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse dry bound-deleted: manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse dry bound-deleted: no backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse dry bound-deleted: target unchanged"
+
+    # DRY_RUN legacy-zero -> rc 1; DRY_RUN was_false -> rc 0 control.
+    sandbox="/tmp/rollback-test-reuse-dry-legacy-zero"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse dry legacy-zero: aware rc 1"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse dry legacy-zero: unrestorable refusal logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse dry legacy-zero: manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse dry legacy-zero: no backup created"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "reuse dry legacy-zero: target unchanged"
+
+    sandbox="/tmp/rollback-test-reuse-dry-was-false"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse dry was_false: aware rc 0 (control)"
+    assert_contains "keeping original backup" "$(cat "$sandbox/aware.log")" \
+        "reuse dry was_false: keeping-original logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse dry was_false: manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "reuse dry was_false: no backup created"
+
+    # Gate alignment: a matched NON-CANONICAL record spelling (/./) is
+    # unrestorable even though its bound backup is valid for the normpath
+    # twin -- rollback would refuse the spelling, so aware must too.
+    sandbox="/tmp/rollback-test-reuse-noncanon-record"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$bound"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/./demo.conf\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+    ' > "$sandbox/aware.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "reuse noncanon-record: aware rc 1 (gate alignment)"
+    assert_contains "is not restorable (unrestorable)" "$(cat "$sandbox/aware.log")" \
+        "reuse noncanon-record: unrestorable token logged"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "reuse noncanon-record: manifest unchanged"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "reuse noncanon-record: bound bytes unchanged"
+    assert_eq "CUSTOM" "$(cat "$target")" "reuse noncanon-record: target unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 4e3. R70-05/A6 protected merged-/usr (T6 analog design): a sed-copied
+#      lib whose PROTECTED_DIRS is rewritten to a fake-root set proves
+#      parent-candidate protection without masking real system dirs.
+#      root/lib -> usr/lib (was_false) and the real usr/lib dir itself
+#      (was_false) are blocked rc 1; a CHILD of usr/lib with a valid
+#      bound backup restores rc 0. Plus the exact production case
+#      target=/etc (was_false) rc 1.
+# ---------------------------------------------------------------------------
+test_scope_protected_merged_usr() {
+    local sandbox="/tmp/rollback-test-protected-merged"
+    local manifest="" bound="" prod_line="" prod_dir=""
+    # F6 static assert: the PRODUCTION set must contain the merged-/usr
+    # additions and every original entry (no real /usr/lib rollback
+    # fixture is used anywhere).
+    prod_line="$(grep -F 'PROTECTED_DIRS = {' "$REPO_ROOT/lib/backup.sh")"
+    for prod_dir in "/" "/etc" "/usr" "/var" "/bin" "/sbin" "/lib" "/lib64" \
+        "/home" "/root" "/usr/bin" "/usr/sbin" "/usr/lib" "/usr/lib64"; do
+        assert_contains "\"$prod_dir\"" "$prod_line" \
+            "production PROTECTED_DIRS contains $prod_dir (static)"
+    done
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    manifest="$sandbox/manifest/install-manifest.json"
+    cp -a "$REPO_ROOT/lib" "$sandbox/analog-lib"
+    sed -i "s|^PROTECTED_DIRS = .*|PROTECTED_DIRS = {\"$sandbox/root/lib\", \"$sandbox/root/usr/lib\", \"$sandbox/root/bin\", \"$sandbox/root/usr/bin\", \"$sandbox/root/etc\", \"/\"}|" \
+        "$sandbox/analog-lib/backup.sh"
+    assert_eq "1" "$(grep -cF "PROTECTED_DIRS = {\"$sandbox/root/lib\"" "$sandbox/analog-lib/backup.sh" | tr -d '[:space:]')" \
+        "merged-usr analog: sed rewrite applied exactly once (anti-vacuous)"
+    echo "SENTINEL" > "$sandbox/root/usr/lib/sentinel.txt"
+
+    # (a) root/lib -> usr/lib link, was_false: blocked, link intact.
+    ln -s usr/lib "$sandbox/root/lib"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/root/lib\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$2/analog-lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr lib link: rollback rc 1"
+    assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
+        "merged-usr lib link: RECORD_OUT_OF_SCOPE reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "merged-usr lib link: record retained"
+    if [ -L "$sandbox/root/lib" ] && [ "$(readlink "$sandbox/root/lib")" = "usr/lib" ]; then
+        ok
+    else
+        fail "merged-usr lib link: symlink must be left intact"
+    fi
+    assert_eq "SENTINEL" "$(cat "$sandbox/root/usr/lib/sentinel.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr lib link: sentinel intact"
+
+    # (b) Real root/usr/lib dir itself, was_false: blocked, sentinel intact.
+    rm -f "$sandbox/root/lib"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/root/usr/lib\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$2/analog-lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr usr/lib dir: rollback rc 1"
+    assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
+        "merged-usr usr/lib dir: RECORD_OUT_OF_SCOPE reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "merged-usr usr/lib dir: record retained"
+    assert_eq "SENTINEL" "$(cat "$sandbox/root/usr/lib/sentinel.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr usr/lib dir: sentinel intact"
+
+    # (c) Child root/usr/lib/foo.so, was_true + valid bound: restores rc 0.
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/root/usr/lib"
+    mkdir -p "$bound"
+    echo "ORIGINAL-FOO" > "$bound/foo.so"
+    bound="$bound/foo.so"
+    echo "CUSTOM-FOO" > "$sandbox/root/usr/lib/foo.so"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/root/usr/lib/foo.so\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$2/analog-lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr child foo.so: rollback rc 0"
+    assert_eq "ORIGINAL-FOO" "$(cat "$sandbox/root/usr/lib/foo.so" 2> /dev/null || echo MISSING)" \
+        "merged-usr child foo.so: bound original restored"
+    assert_eq "0" "$(manifest_count "$manifest" records)" \
+        "merged-usr child foo.so: record consumed"
+
+    # (d) Parent-symlink cand protection (F1): second analog whose fake set
+    # does NOT contain root/lib (it does contain root/usr/lib). Target
+    # root/alias/lib with alias -> usr: lex root/alias/lib is not in the
+    # set, but cand resolves to root/usr/lib, which is. Must block with
+    # the cand reason, link and sentinel intact.
+    cp -a "$REPO_ROOT/lib" "$sandbox/analog-lib2"
+    sed -i "s|^PROTECTED_DIRS = .*|PROTECTED_DIRS = {\"$sandbox/root/usr/lib\", \"$sandbox/root/bin\", \"$sandbox/root/usr/bin\", \"$sandbox/root/etc\", \"/\"}|" \
+        "$sandbox/analog-lib2/backup.sh"
+    assert_eq "1" "$(grep -cF "PROTECTED_DIRS = {\"$sandbox/root/usr/lib\"" "$sandbox/analog-lib2/backup.sh" | tr -d '[:space:]')" \
+        "merged-usr analog2: sed rewrite applied exactly once (anti-vacuous)"
+    ln -s usr "$sandbox/root/alias"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/root/alias/lib\",\"component\":\"demo\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$2/analog-lib2/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr alias/lib cand: rollback rc 1"
+    assert_contains "protected target (cand)" "$(cat "$sandbox/rollback.log")" \
+        "merged-usr alias/lib cand: cand-protected reason reported"
+    assert_contains "cand=$sandbox/root/usr/lib" "$(cat "$sandbox/rollback.log")" \
+        "merged-usr alias/lib cand: cand resolves to root/usr/lib"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "merged-usr alias/lib cand: record retained"
+    if [ -L "$sandbox/root/alias" ] && [ "$(readlink "$sandbox/root/alias")" = "usr" ]; then
+        ok
+    else
+        fail "merged-usr alias/lib cand: alias link must be left intact"
+    fi
+    assert_eq "SENTINEL" "$(cat "$sandbox/root/usr/lib/sentinel.txt" 2> /dev/null || echo MISSING)" \
+        "merged-usr alias/lib cand: sentinel intact"
+
+    # Exact production protected case: target=/etc, was_false -> rc 1.
+    sandbox="/tmp/rollback-test-protected-etc"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    printf '%s' '{"version":"2.0","records":[{"target":"/etc","component":"demo","was_existing":false}],"services":[],"groups":[]}' \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "protected /etc: rollback rc 1"
+    assert_contains "RECORD_OUT_OF_SCOPE" "$(cat "$sandbox/rollback.log")" \
+        "protected /etc: RECORD_OUT_OF_SCOPE reported"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "protected /etc: record retained"
+}
+
+# ---------------------------------------------------------------------------
+# 4e4. A1/A2/A4 rollback integrity: (i) a sole legacy candidate escaping
+#      via a timestamp symlink is missing (rc 1, retained); (ii) duplicate
+#      scoped records are reported once, retained, and never processed,
+#      while duplicates scoped to another component do not affect a
+#      component rollback; (iii) a non-regular manifest path (directory
+#      or dangling symlink) fails closed rc 1 with no mutation.
+# ---------------------------------------------------------------------------
+test_rollback_escape_duplicate_and_manifest_type() {
+    local sandbox="" manifest="" target=""
+
+    # (i) Legacy sole candidate behind a TS symlink escape.
+    sandbox="/tmp/rollback-test-legacy-escape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/outside$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "EVIL" > "$sandbox/outside$sandbox/etc/demo.conf"
+    ln -s "$sandbox/outside" "$sandbox/backups/20260101_000000000000000"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "legacy-escape rollback: rc 1"
+    assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
+        "legacy-escape rollback: escaping candidate treated as missing"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "legacy-escape rollback: target untouched"
+    assert_eq "EVIL" "$(cat "$sandbox/outside$sandbox/etc/demo.conf" 2> /dev/null || echo MISSING)" \
+        "legacy-escape rollback: EVIL outside bytes intact (F9)"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "legacy-escape rollback: record retained"
+
+    # (ii-a) Duplicate scoped records: rc 1, both retained, target
+    # untouched, RECORD_DUPLICATE_TARGET reported exactly once.
+    sandbox="/tmp/rollback-test-duplicate-rollback"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    local bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$bound"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"},{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "duplicate rollback: rc 1"
+    assert_eq "1" "$(grep -c 'RECORD_DUPLICATE_TARGET' "$sandbox/rollback.log" | tr -d '[:space:]')" \
+        "duplicate rollback: RECORD_DUPLICATE_TARGET reported once per target"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "duplicate rollback: target untouched (no first-wins guess)"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "duplicate rollback: both records retained"
+
+    # (ii-b) Duplicates scoped to ANOTHER component: a demo rollback is
+    # unaffected (rc 0) and retains the other component records.
+    sandbox="/tmp/rollback-test-duplicate-other"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    local other_target="$sandbox/etc/other.conf"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$bound"
+    echo "CUSTOM" > "$target"
+    echo "CUSTOM-OTHER" > "$other_target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"},{\"target\":\"$other_target\",\"component\":\"other\",\"was_existing\":false},{\"target\":\"$other_target\",\"component\":\"other\",\"was_existing\":false}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "duplicate-other rollback: demo rollback rc 0"
+    assert_eq "ORIGINAL" "$(cat "$target" 2> /dev/null || echo MISSING)" \
+        "duplicate-other rollback: demo record restored"
+    assert_eq "CUSTOM-OTHER" "$(cat "$other_target" 2> /dev/null || echo MISSING)" \
+        "duplicate-other rollback: other target untouched"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "duplicate-other rollback: other duplicate records retained"
+
+    # (ii-c) Cross-component duplicate group (same target, demo+other):
+    # under a DEMO rollback the group has a scoped record, so it is a
+    # duplicate group -- problem once, both records retained, target
+    # untouched. Under "all" the same group is likewise duplicate.
+    sandbox="/tmp/rollback-test-duplicate-cross"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$bound"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"},{\"target\":\"$target\",\"component\":\"other\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "duplicate-cross demo: rc 1 (group has a scoped record)"
+    assert_eq "1" "$(grep -c 'RECORD_DUPLICATE_TARGET' "$sandbox/rollback.log" | tr -d '[:space:]')" \
+        "duplicate-cross demo: RECORD_DUPLICATE_TARGET once"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "duplicate-cross demo: target untouched"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "duplicate-cross demo: both records retained"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "all" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "duplicate-cross all: rc 1"
+    assert_eq "1" "$(grep -c 'RECORD_DUPLICATE_TARGET' "$sandbox/rollback.log" | tr -d '[:space:]')" \
+        "duplicate-cross all: RECORD_DUPLICATE_TARGET once (F2)"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "duplicate-cross all: target untouched"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "duplicate-cross all: both records retained"
+
+    # (ii-d) Kernel-equal duplicate spellings (canonical + "/./" spelling
+    # of the same file): scope_cand groups them, so demo rollback treats
+    # them as duplicates -- rc 1, both retained, target untouched.
+    sandbox="/tmp/rollback-test-duplicate-kernel"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$bound"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"},{\"target\":\"$sandbox/etc/./demo.conf\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "duplicate-kernel rollback: rc 1 (scope_cand grouping)"
+    assert_eq "1" "$(grep -c 'RECORD_DUPLICATE_TARGET' "$sandbox/rollback.log" | tr -d '[:space:]')" \
+        "duplicate-kernel rollback: RECORD_DUPLICATE_TARGET once"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "duplicate-kernel rollback: target untouched"
+    assert_eq "2" "$(manifest_count "$manifest" records)" \
+        "duplicate-kernel rollback: both records retained"
+
+    # (iii-a) Manifest path is a directory: rc 1, no mutation.
+    sandbox="/tmp/rollback-test-manifest-dir"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest/install-manifest.json" "$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "manifest-is-directory: rollback rc 1"
+    assert_contains "not a regular file" "$(cat "$sandbox/rollback.log")" \
+        "manifest-is-directory: non-regular refusal logged"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "manifest-is-directory: target unmutated"
+    if [ -d "$manifest" ]; then
+        ok
+    else
+        fail "manifest-is-directory: manifest directory left in place"
+    fi
+
+    # (iii-b) Manifest path is a dangling symlink: rc 1, link untouched,
+    # and the dangling target is never created.
+    sandbox="/tmp/rollback-test-manifest-dangling"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    ln -s "$sandbox/manifest/missing.json" "$manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "manifest-dangling: rollback rc 1"
+    assert_contains "not a regular file" "$(cat "$sandbox/rollback.log")" \
+        "manifest-dangling: non-regular refusal logged"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "manifest-dangling: target unmutated"
+    if [ -L "$manifest" ] && [ ! -e "$sandbox/manifest/missing.json" ]; then
+        ok
+    else
+        fail "manifest-dangling: symlink untouched and target never created"
+    fi
+
+    # (iii-c) Manifest path is a FIFO: rc 1 without blocking (RB_TEST_TIMEOUT
+    # guard, same pattern as the lock FIFO test), FIFO intact, no mutation.
+    sandbox="/tmp/rollback-test-manifest-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkfifo "$manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "manifest-fifo: rollback rc 1"
+    assert_contains "not a regular file" "$(cat "$sandbox/rollback.log")" \
+        "manifest-fifo: non-regular refusal logged"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "manifest-fifo: target unmutated"
+    if [ -p "$manifest" ]; then
+        ok
+    else
+        fail "manifest-fifo: FIFO left in place"
+    fi
+
+    # (iv) Backup base is a regular file: rollback lookup errors out --
+    # RECORD_BACKUP_ERROR, record retained, target untouched.
+    sandbox="/tmp/rollback-test-rollback-base-file"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "NOT-A-DIR" > "$sandbox/backups"
+    echo "CUSTOM" > "$target"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$target\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "rollback base-file: rc 1"
+    assert_contains "RECORD_BACKUP_ERROR" "$(cat "$sandbox/rollback.log")" \
+        "rollback base-file: RECORD_BACKUP_ERROR reported"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "rollback base-file: target untouched"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "rollback base-file: record retained"
 }
 
 # ---------------------------------------------------------------------------
@@ -9819,11 +10936,15 @@ test_remove_new_file
 test_double_install
 test_scope_protection
 test_scope_symlink_out_of_scope
+test_scope_noncanonical_target
 test_rollback_two_cycle_uses_bound_backup
 test_rollback_orphan_cycle_uses_bound_backup
 test_rollback_bound_backup_missing_never_falls_back
 test_rollback_bound_backup_shape_and_containment
 test_rollback_legacy_multi_match_is_ambiguous
+test_backup_reuse_refusal
+test_scope_protected_merged_usr
+test_rollback_escape_duplicate_and_manifest_type
 test_backup_restore_list
 test_symlink_restore
 test_meson_plan
