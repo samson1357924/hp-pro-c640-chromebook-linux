@@ -313,11 +313,11 @@ above).` instead:
   > all four nineteenth-re-review fixes (observed at the time of the read-only audit).
   > At that time the backlight staying on when the screen blacks out was a known
   > limitation of the then-current daemon (not a regression); idle-dim following
-  > covering that observation is now implemented (issue #69 stages 1–3) behind
-  > opt-in `C640_KBD_ENABLE_IDLE_DIM=1`; verified opt-in on this machine on
-  > 2026-12-12 (stage 5a — see [verification.md](verification.md)); the default
-  > is still `0` pending the stage 5b flip. Real S3 / lock-unlock on that HEAD
-  > was pending at that time.
+  > covering that observation is now implemented (issue #69 stages 1–3) and
+  > enabled by default since stage 5b (opt-out via drop-in
+  > `Environment=C640_KBD_ENABLE_IDLE_DIM=0`); verified opt-in on this machine
+  > on 2026-12-12 (stage 5a — see [verification.md](verification.md)). Real S3 /
+  > lock-unlock on that HEAD was pending at that time.
 
 * **Remove only the power management tweaks** (logind config, suspend
   helpers, TLP config, thermald service enablement):

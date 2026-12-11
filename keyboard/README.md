@@ -676,9 +676,9 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 # To disable: sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
 ```
 
-**Optional idle-dim following** (off by default: enable with
-`C640_KBD_ENABLE_IDLE_DIM=1`; verified opt-in on the local HP c640 on 2026-12-12 —
-see [verification.md](../docs/verification.md); the default flip awaits stage 5b).
+**Idle-dim following** (enabled by default since stage 5b; opt out with a
+drop-in `Environment=C640_KBD_ENABLE_IDLE_DIM=0`; verified opt-in on the local
+HP c640 on 2026-12-12 — see [verification.md](../docs/verification.md)).
 There is no
 subscribeable brightness signal, so the 5s sampler polls the same inputs gsd-power
 uses (`org.gnome.settings-daemon.plugins.power idle-dim` and
@@ -708,14 +708,14 @@ only when `0 < val < pre_dim`, in which case it is raised to `pre_dim`;
 kept unchanged.
 
 ```bash
-# Enable idle-dim following via drop-in (opt-in; default remains 0):
+# Idle-dim following is on by default; disable it via drop-in (opt-out):
 sudo mkdir -p /etc/systemd/user/c640-kbd-backlight-sync.service.d
-echo -e "[Service]\nEnvironment=C640_KBD_ENABLE_IDLE_DIM=1" | sudo tee /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf > /dev/null
+echo -e "[Service]\nEnvironment=C640_KBD_ENABLE_IDLE_DIM=0" | sudo tee /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf > /dev/null
 sudo systemctl daemon-reload
 sudo systemctl --global daemon-reload 2> /dev/null || true
 systemctl --user daemon-reload 2> /dev/null || true
 systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
-# To disable: sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
+# To re-enable: sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
 # Combining with IdleMonitor: put both Environment= lines in the same override.conf.
 ```
 
@@ -734,7 +734,7 @@ freeze spans dim/exit so neither path samples the dimmed LED as user intent.
 
 **Wayland/X11 compatibility:** primary path is `org.gnome.ScreenSaver` (GNOME Wayland
 native, event-driven, no polling). `IdleMonitor` is optional. Idle-dim following is a
-third, opt-in trigger path: where GNOME/gsettings/Mutter are available it polls the
+third trigger path (enabled by default since stage 5b): where GNOME/gsettings/Mutter are available it polls the
 gsd dim inputs (see above) and degrades to `unknown` — making no idle-dim
 corrective LED write — when they are unavailable or unparsable; without them
 (e.g. X11/non-GNOME) it stays inert and the
@@ -769,8 +769,8 @@ default 10s);
 `C640_KBD_RESUME_ALLOW_UNKNOWN=1` opts in to restoring on an unknown answer;
 `C640_KBD_GUARD_EVIDENCE_TTL` caps the age (seconds, default 6) of LED/gsd guard
 evidence before a guard re-probes;
-`C640_KBD_ENABLE_IDLE_DIM=1` opts in to idle-dim following (default `0`; opt-in
-verified on this machine on 2026-12-12, default flip awaits stage 5b);
+`C640_KBD_ENABLE_IDLE_DIM=0` disables idle-dim following (default `1` since
+stage 5b; verified opt-in on this machine on 2026-12-12, stage 5a);
 `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` bounds the consecutive `unknown`-verdict
 sampler freeze while a dim record exists (default 120 ticks; non-numeric, `<1` or
 >10-digit values fall back to 120). All physical writes are serialized by
@@ -794,7 +794,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 1721 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 1723 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -836,7 +836,7 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1721 cases
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1723 cases
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
 sudo bash tests/rollback-test.sh                       # 3271 cases (root)
@@ -1014,7 +1014,7 @@ Environment: Ubuntu 26.04 LTS, kernel `7.0.0-38-generic`, `keyd 2.5.0-5`
 | LED node permissions | 🟢 | `-rw-rw---- root plugdev` on `chromeos::kbd_backlight/brightness` after `udevadm trigger --subsystem-match=leds`; user write succeeds without sudo |
 | Daemon blank/unblank | 🟢 | `--test-blank` 2 → 0, `--test-unblank` 0 → 2, state file `0600` and removed |
 | Daemon event path | 🟢 | `gdbus emit ... ScreenSaver.ActiveChanged true/false` → brightness 2 → 0 → 2 with **no `sudo` calls** in the user journal |
-| Sleep hook | 🟢 | **2026-10-31 OLD hook behaviour (historical only; no longer valid):** `pre suspend` saved 6, simulated 0, `post suspend` restored 6, state file removed (hook invoked directly in that session). The hook is now a **pure handoff writer** that never writes brightness or deletes state; a full real S3 freeze/thaw cycle was observed on 2026-11-22 with the **old hook** (historical only); the twentieth-round nonblocking bounded verifier and pointer/per-cycle generation-owned cleanup passed real suspend/resume on 2026-12-04 — Branch A locked defer + Branch B unlocked restore, 30/30/30 in sync with flag/state consumed — see Real S3 acceptance in [verification.md](../docs/verification.md). On this host the installed daemon at the time of the read-only audit matched `a03e4a0` (historical installed version, predating all four nineteenth-re-review fixes); the current install is `c840c01` (md5-identical binaries); when idle-dim following is enabled, a mid-dim suspend handoff is converged by the daemon adopt path against the dim record (stage 3) only when `0 < val < pre_dim` (raised to `pre_dim`; `val=0` keeps the existing Branch A handling and equal or higher values are kept unchanged), and with the flag off the previous behaviour is unchanged — idle-dim following is implemented opt-in (default `0`) and was verified opt-in on this machine on 2026-12-12 (see [verification.md](../docs/verification.md)) |
+| Sleep hook | 🟢 | **2026-10-31 OLD hook behaviour (historical only; no longer valid):** `pre suspend` saved 6, simulated 0, `post suspend` restored 6, state file removed (hook invoked directly in that session). The hook is now a **pure handoff writer** that never writes brightness or deletes state; a full real S3 freeze/thaw cycle was observed on 2026-11-22 with the **old hook** (historical only); the twentieth-round nonblocking bounded verifier and pointer/per-cycle generation-owned cleanup passed real suspend/resume on 2026-12-04 — Branch A locked defer + Branch B unlocked restore, 30/30/30 in sync with flag/state consumed — see Real S3 acceptance in [verification.md](../docs/verification.md). On this host the installed daemon at the time of the read-only audit matched `a03e4a0` (historical installed version, predating all four nineteenth-re-review fixes); the current install is `c840c01` (md5-identical binaries); when idle-dim following is enabled, a mid-dim suspend handoff is converged by the daemon adopt path against the dim record (stage 3) only when `0 < val < pre_dim` (raised to `pre_dim`; `val=0` keeps the existing Branch A handling and equal or higher values are kept unchanged), and with the flag off the previous behaviour is unchanged — idle-dim following is implemented, enabled by default since stage 5b (opt-out via drop-in `C640_KBD_ENABLE_IDLE_DIM=0`), and was verified opt-in on this machine on 2026-12-12 (stage 5a; see [verification.md](../docs/verification.md)) |
 | `--check` | 🟢 | all green, including "backlight node writable by group plugdev (mode 660)" |
 
 **History (fixed 2026-10-31):** the earlier passive captures at `12:49`, `13:25`

@@ -303,12 +303,13 @@ RETRY_EPOCH_UNHEALTHY_FILE="${C640_KBD_RETRY_EPOCH_UNHEALTHY:-${RESTORE_RETRY_EP
 
 # Optional: enable IdleMonitor polling via env (0=off default, 1=on)
 C640_KBD_ENABLE_IDLEMONITOR="${C640_KBD_ENABLE_IDLEMONITOR:-0}"
-# Optional: track gsd-power idle-dim via env (0=off default, 1=on).  Stage 1
-# freezes the sampler's last-user during dim and saves the pre-dim
-# brightness for the daemon's save_state path (the root sleep hook bypasses
-# it; see the idle-dim section).  Stage 2 also corrects a missed gsd dim or
-# undim write through set_brightness() while the sampler stays frozen.
-C640_KBD_ENABLE_IDLE_DIM="${C640_KBD_ENABLE_IDLE_DIM:-0}"
+# Optional: track gsd-power idle-dim via env (1=on default since stage 5b,
+# 0=off opt-out).  Stage 1 freezes the sampler's last-user during dim and
+# saves the pre-dim brightness for the daemon's save_state path (the root
+# sleep hook bypasses it; see the idle-dim section).  Stage 2 also corrects
+# a missed gsd dim or undim write through set_brightness() while the
+# sampler stays frozen.
+C640_KBD_ENABLE_IDLE_DIM="${C640_KBD_ENABLE_IDLE_DIM:-1}"
 # Stage 3: bound the sampler freeze while the idle-dim verdict stays
 # "unknown" (consecutive ticks, not mtime).  Non-numeric, <1 or >10-digit
 # values fall back to 120 at source time; the sampler re-sanitizes at use
@@ -4282,7 +4283,7 @@ print_help() {
     echo ""
     echo "Env:"
     echo "  C640_KBD_ENABLE_IDLEMONITOR=1  Enable Mutter IdleMonitor polling"
-    echo "  C640_KBD_ENABLE_IDLE_DIM=1     Track/correct gsd-power idle-dim (default off)"
+    echo "  C640_KBD_ENABLE_IDLE_DIM=1     Track/correct gsd-power idle-dim (default on)"
     echo "  C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=N Consecutive unknown ticks before the idle-dim freeze expires (default 120; invalid/<1/>10-digit values fall back to 120)"
     echo "  C640_KBD_IDLE_DIM_FILE=PATH    Override idle-dim pre-dim file (tests)"
     echo "  C640_KBD_FORCE_LEGACY=1        Force sysfs/ectool path (no D-Bus)"

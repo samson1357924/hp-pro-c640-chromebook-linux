@@ -522,9 +522,9 @@ after that push). At the time, the then-current round was also untested on hardw
 real S3 was a merge blocker; the 2026-11-22 record remains historical evidence from the
 old hook.
 **Current status:** that dim path is now implemented (issue #69 stages 1–3) as idle-dim
-following behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`; it was verified opt-in on this
-machine on 2026-12-12 (stage 5a — see the stage 5a round at the end of this document).
-The default stays `0`; flipping it is left to stage 5b.
+following, enabled by default since stage 5b (opt-out via a drop-in
+`Environment=C640_KBD_ENABLE_IDLE_DIM=0`); it was verified opt-in on this machine on
+2026-12-12 (stage 5a — see the stage 5a round at the end of this document).
 
 #### Twentieth re-review — hardening summary (2026-11-27)
 
@@ -1297,3 +1297,25 @@ The default remains `0`; flipping the default is stage 5b and was not done here.
 * **Journal excerpt limit:** the journal evidence is a 15-line extract; the full
   and filtered extracts are identical and the capture window was not recorded, so
   "no corrective" rests on that extract plus the `phys == target` logic.
+
+### Issue #69 stage 5b — idle-dim enabled by default — 2026-12-12 (this commit)
+
+* **Change:** this commit flips the `C640_KBD_ENABLE_IDLE_DIM` default from
+  `0` to `1` (the daemon's source-time default, its `print_help` text, and
+  the service unit's drop-in comment, which now documents the opt-out). No
+  other behaviour changes: the evaluator, the corrective paths and the
+  unknown-TTL freeze are untouched, and `C640_KBD_ENABLE_IDLEMONITOR` still
+  defaults to `0`. To opt out, add a drop-in
+  `Environment=C640_KBD_ENABLE_IDLE_DIM=0` under
+  `/etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf` and
+  restart the user service.
+* **Basis and supersession:** the opt-in real-machine verification of
+  2026-12-12 (stage 5a round above). That round's "the default remains `0`"
+  wording was accurate when written and is superseded by this flip only;
+  the stage-4 entry and the rest of the stage-5a round are unchanged.
+* **Tests:** daemon suite 1723 passed / sleep-hook suite 579 passed,
+  0 failed (local stub suites; the daemon count includes the new stage-5b
+  default case, which runs `--check` in a child process with
+  `C640_KBD_ENABLE_IDLE_DIM` unset and asserts `Idle dim enabled: 1`).
+  Installation and real-machine re-verification of the new default were not
+  done in this round; they follow review.

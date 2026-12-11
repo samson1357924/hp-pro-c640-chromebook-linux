@@ -448,9 +448,9 @@ daemon 只把 `ScreenSaver.ActiveChanged` 當 blank 觸發，但 Wayland 在
 regression。當時現行 HEAD 的真實 S3／lock-unlock **仍 pending**（已授權，排在本輪 push 後）。
 當時，本輪也尚未經硬體驗證，真實 S3 當時是 merge blocker（不是 push blocker）；
 2026-11-22 紀錄仍是舊 hook 的歷史證據。**現況：**該 dim 路徑現已實作（issue #69 階段 1–3）為
-位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後的 idle-dim following；已於 2026-12-12
-在本機以 opt-in 完成實機驗證（階段 5a，見本文文末的階段 5a 輪次）。預設仍為 `0`，
-翻轉留待階段 5b。
+idle-dim following，自階段 5b 起預設啟用（以 drop-in
+`Environment=C640_KBD_ENABLE_IDLE_DIM=0` 停用）；已於 2026-12-12 在本機以 opt-in
+完成實機驗證（階段 5a，見本文文末的階段 5a 輪次）。
 
 #### 第二十次 re-review — 修復摘要（2026-11-27）
 
@@ -1110,3 +1110,20 @@ cat /sys/power/mem_sleep
   數值與場景（單機各一輪）。
 * **journal 摘錄範圍限制：**journal 證據為提取的 15 行，full 與 filtered 相同，
   且擷取窗未記錄，故「無 corrective」以該摘錄＋`phys == target` 邏輯為據。
+
+### Issue #69 階段 5b — idle-dim 預設啟用 — 2026-12-12（本 commit）
+
+* **變更：**本 commit 將 `C640_KBD_ENABLE_IDLE_DIM` 預設由 `0` 翻轉為 `1`
+  （daemon source 時預設、`print_help` 文字，以及 service unit 的 drop-in
+  註解——現改為記錄 opt-out 停用方式）。其餘行為不變：evaluator、corrective
+  路徑與 unknown-TTL freeze 均未更動，`C640_KBD_ENABLE_IDLEMONITOR` 預設
+  仍為 `0`。停用方式：在
+  `/etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf` 加一支
+  drop-in `Environment=C640_KBD_ENABLE_IDLE_DIM=0`，再重啟使用者 service。
+* **依據與取代關係：**2026-12-12 在本機以 opt-in 完成實機驗證（上方階段 5a
+  輪次）。該輪次「預設仍為 `0`」的寫法在當時正確，僅就此點由本次翻轉
+  取代；階段 4 輪次與階段 5a 輪次其餘原文不改。
+* **測試：**daemon 套件 1723 通過／sleep-hook 套件 579 通過、0 失敗
+  （本機 stub 套件；daemon 數含新增的階段 5b 預設案例——子行程以未設
+  `C640_KBD_ENABLE_IDLE_DIM` 執行 `--check`，斷言 `Idle dim enabled: 1`）。
+  安裝與新預設的真機再驗證不在本輪，review 通過後執行。

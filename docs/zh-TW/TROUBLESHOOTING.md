@@ -296,7 +296,7 @@
     仍會在盒蓋 `suspend` 時發佈 handoff 檔，但還原由 thaw 後的使用者 daemon 負責，請保持啟用；
     這類無 ScreenSaver 環境的閒置熄屏需使用 IdleMonitor 備援（`C640_KBD_ENABLE_IDLEMONITOR=1`），
     Mutter IdleMonitor 可用時（無其 `GetIdletime` 介面時 idle 輪詢會自我停用）。
-    在 GNOME Wayland 上則不同：idle-dim following（opt-in，見下）涵蓋 ScreenSaver 仍 inactive 的
+    在 GNOME Wayland 上則不同：idle-dim following（自階段 5b 起預設啟用，見下）涵蓋 ScreenSaver 仍 inactive 的
     dim → blank 路徑。見 `keyboard/README.zh-TW.md`。
   * **螢幕黑掉但背光仍亮（真機觀察，2026-11-26，當時）：**在本機（DMI `Google`／`Dratini`／
     `HP` board、coreboot `MrChromebox-2606.1`、hostname `ubuntu-c640`、kernel `7.0.0-44`、
@@ -304,13 +304,14 @@
     `30`：daemon 當時只把 `ScreenSaver.ActiveChanged` 當 blank 觸發，而 Wayland 的
     `idle-dim=true`／`idle-brightness=30` 可能讓螢幕黑掉但 ScreenSaver 仍 inactive。當時的稽核中
     安裝的 daemon 亦對應 `a03e4a0`，早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察）。
-  * **現行行為（issue #69 階段 1–3——已實作但 opt-in）：**idle-dim following 現已在
-    `C640_KBD_ENABLE_IDLE_DIM=1` 之後實作；預設仍為 `0`，待階段 5b 翻轉；此路徑已於
-    2026-12-12 在本機以 opt-in 驗證（見 [verification.md](verification.md)）。排查方式：查看 `--check` 的 **Idle dim** 行（`state=`／`threshold=`／
+  * **現行行為（issue #69 階段 1–3——自階段 5b 起預設啟用）：**idle-dim following
+    現已實作且預設開啟（以 drop-in `Environment=C640_KBD_ENABLE_IDLE_DIM=0` 停用）；
+    此路徑已於 2026-12-12 在本機以 opt-in 驗證（階段 5a，見
+    [verification.md](verification.md)）。排查方式：查看 `--check` 的 **Idle dim** 行（`state=`／`threshold=`／
     `idletime=`／`active=`／`pre_dim=`／`phase=`／`ttl_ticks=`）、在 journal 搜尋
-    `idle-dim entered`、`idle-dim corrective` 與 `idle-dim restore corrective`、確認 drop-in
-    是否被覆寫（`systemctl --user cat c640-kbd-backlight-sync.service`，找
-    `Environment=C640_KBD_ENABLE_IDLE_DIM=1` 的 drop-in），以及檢查
+    `idle-dim entered`、`idle-dim corrective` 與 `idle-dim restore corrective`、確認停用 drop-in
+    是否誤設（`systemctl --user cat c640-kbd-backlight-sync.service`，找
+    `Environment=C640_KBD_ENABLE_IDLE_DIM=0` 的 drop-in），以及檢查
     `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` env（預設 120 ticks）。
   * `brightness` 權限不足：檢查 `groups` 含 `plugdev`，或 `udevadm trigger --subsystem-match=leds`。
   * Ubuntu 26.04 上，LED 屬性只有在 udev 規則的 `RUN+=chgrp plugdev` +

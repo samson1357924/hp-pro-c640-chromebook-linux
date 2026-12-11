@@ -1810,11 +1810,14 @@ assert_absent "retry scenario: pending consumed after success" "$RESTORE_PENDING
 reset_case
 write_state 7
 cli_rc=0
+# Pin idle-dim off explicitly: the stage-5b default is on (1), so this
+# child must never depend on the daemon default (or the inherited export).
 cli_out="$(
     XDG_RUNTIME_DIR="$D_STATE_DIR" \
         C640_KBD_SYSFS_BRIGHTNESS="$TMP_DIR/no-sysfs-brightness" \
         C640_KBD_SYSFS_MAX="$FAKE_MAX" \
         C640_KBD_FORCE_LEGACY=0 \
+        C640_KBD_ENABLE_IDLE_DIM=0 \
         STUB_GSD_FAIL=1 STUB_UPOWER_FAIL=1 STUB_ECTOOL_FAIL=1 STUB_GSD_NOOP=0 \
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
         STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" STUB_FLOCK_DIR="$FLOCK_DIR" \
@@ -3078,11 +3081,13 @@ reset_case
 isolate_retry_generation
 write_state 7
 cli_rc=0
+# Pin idle-dim off explicitly (stage-5b default is on; see the first CLI case).
 cli_out="$(
     XDG_RUNTIME_DIR="$D_STATE_DIR" \
         C640_KBD_SYSFS_BRIGHTNESS="$TMP_DIR/no-sysfs-brightness" \
         C640_KBD_SYSFS_MAX="$FAKE_MAX" \
         C640_KBD_FORCE_LEGACY=0 \
+        C640_KBD_ENABLE_IDLE_DIM=0 \
         STUB_FLOCK_FAIL_FD=201 STUB_FLOCK_FAIL_COUNT=1 \
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
         STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" STUB_FLOCK_DIR="$FLOCK_DIR" \
@@ -3417,10 +3422,12 @@ assert_file "P6-10: LED finally off" "$RAW_FILE" "0"
 reset_case
 printf '30\n' > "$RAW_FILE"
 cli_rc=0
+# Pin idle-dim off explicitly (stage-5b default is on; see the first CLI case).
 cli_out="$(
     XDG_RUNTIME_DIR="$D_STATE_DIR" \
         C640_KBD_SYSFS_BRIGHTNESS="$FAKE_SYSFS" \
         C640_KBD_SYSFS_MAX="$FAKE_MAX" \
+        C640_KBD_ENABLE_IDLE_DIM=0 \
         STUB_FLOCK_DIR="$FLOCK_DIR" STUB_FLOCK_FAIL_FD=200 STUB_FLOCK_FAIL_COUNT=1 \
         STUB_FLOCK_LOG=/dev/null \
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
@@ -4037,10 +4044,12 @@ fi
 reset_case
 printf '30\n' > "$RAW_FILE"
 cli_rc=0
+# Pin idle-dim off explicitly (stage-5b default is on; see the first CLI case).
 cli_out="$(
     XDG_RUNTIME_DIR="$D_STATE_DIR" \
         C640_KBD_SYSFS_BRIGHTNESS="$FAKE_SYSFS" \
         C640_KBD_SYSFS_MAX="$FAKE_MAX" \
+        C640_KBD_ENABLE_IDLE_DIM=0 \
         STUB_FLOCK_DIR="$FLOCK_DIR" STUB_FLOCK_FAIL_FD=209 STUB_FLOCK_FAIL_COUNT=1 \
         STUB_FLOCK_LOG=/dev/null \
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
@@ -8049,6 +8058,35 @@ assert_file "IDIM-9s: sentinel is '50:5'" "$SELF_WRITE_SENTINEL_FILE" "50:5"
 assert_file "IDIM-9s: fake sysfs restored to 50" "$FAKE_SYSFS" "50"
 assert_absent "IDIM-9s: dim file deleted after recovery" "$IDLE_DIM_FILE"
 assert_file "IDIM-9s: sampling records restored 50" "$LAST_USER_FILE" "50"
+
+# IDIM-DEFAULT (stage 5b). The daemon default for C640_KBD_ENABLE_IDLE_DIM is
+# now 1: a child process started with the variable unset must report
+# "Idle dim enabled: 1" from --check. env -u keeps the harness's explicit
+# C640_KBD_ENABLE_IDLE_DIM=0 export (setup/reset_case) from leaking in.
+reset_case
+cli_rc=0
+cli_out="$(
+    env -u C640_KBD_ENABLE_IDLE_DIM \
+        XDG_RUNTIME_DIR="$D_STATE_DIR" \
+        C640_KBD_SYSFS_BRIGHTNESS="$FAKE_SYSFS" \
+        C640_KBD_SYSFS_MAX="$FAKE_MAX" \
+        C640_KBD_FORCE_LEGACY=0 \
+        STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
+        STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" STUB_FLOCK_DIR="$FLOCK_DIR" \
+        STUB_RAW_FILE="$RAW_FILE" STUB_PCT_FILE="$PCT_FILE" \
+        STUB_SYSFS_FILE='' \
+        STUB_KBD_RAW=42 STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false \
+        "$DAEMON" --check 2> "$DAEMON_ERR"
+)" || cli_rc=$?
+assert_eq "IDIM-DEFAULT (stage 5b): --check exits 0 with the variable unset" "0" "$cli_rc"
+case "$cli_out" in
+    *"Idle dim enabled: 1 "*)
+        ok "IDIM-DEFAULT (stage 5b): idle-dim defaults on when C640_KBD_ENABLE_IDLE_DIM is unset"
+        ;;
+    *)
+        bad "IDIM-DEFAULT (stage 5b): --check did not report 'Idle dim enabled: 1' (stdout: $cli_out; stderr: $(cat "$DAEMON_ERR"))"
+        ;;
+esac
 
 # --- Stage 3: handoff convergence, unknown TTL, restore-side dim predicate --
 # Adopt-side helpers (pointer mode, as the root hook publishes it).
