@@ -51,7 +51,7 @@ show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --install, -i           Install crfpmoc driver (Hybrid: prebuilt package with source fallback)"
+    echo "  --install, -i           Install crfpmoc driver (Hybrid: prebuilt package with source fallback only when a prebuilt package is safely unavailable)"
     echo "  --source, --build       Force building from source (Plan A: pinned commit + driver overlay)"
     echo "  --prebuilt, --pkg       Force installing prebuilt package only (Plan C)"
     echo "  --release-tag <TAG>     GitHub Release tag to fetch prebuilt packages from (default: latest)"

@@ -137,7 +137,7 @@ chmod +x setup.sh
 
 FPC1025 Match-on-Chip 經 `/dev/cros_fp` 與審計後的 **`crfpmoc`** 驅動：
 
-- **混合 A+C**：自 Releases 預編譯 `.deb`/`.rpm`/`.pkg.tar.zst` 秒裝 → 離線自動回退源碼編譯（Plan A）
+- **混合 A+C**：自 Releases 預編譯 `.deb`/`.rpm`/`.pkg.tar.zst` 秒裝 → 離線自動回退源碼編譯（Plan A）（僅在套件經證明不存在且未嘗試候選/相依交易時；見 fingerprint README fallback 合約）
 - 50 ms 狀態機輪詢修復 epoll 飢餓（缺少中斷）
 - 弱指標守護杜絕 Use-After-Free，`/var/lib/fprint/crfpmoc.key` `0600` 種子
 - Debian / Arch / RPM / 獨立源碼包 — 見 [fingerprint README](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/tree/main/fingerprint)

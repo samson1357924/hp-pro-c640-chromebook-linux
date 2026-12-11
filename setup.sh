@@ -52,7 +52,7 @@ show_help() {
     echo "Options:"
     echo "  --all, -a            Run complete setup (Keyboard + Audio + Fingerprint + Power)"
     echo "  --audio, -u          Install ALSA UCM2 audio profiles"
-    echo "  --fingerprint, -f    Install crfpmoc libfprint driver (Hybrid: prebuilt package with source fallback)"
+    echo "  --fingerprint, -f    Install crfpmoc libfprint driver (Hybrid: prebuilt package with source fallback only when a prebuilt package is safely unavailable)"
     echo "  --source, --build    Force building fingerprint driver from source (Plan A)"
     echo "  --clean-local-libfprint  With --fingerprint/--all/--source: back up and remove conflicting /usr/local libfprint artifacts before a source fingerprint install (explicit opt-in, #56)"
     echo "  --keyboard, -k       Install Chromebook top-row mapping + kbd backlight sync (ScreenBlank)"

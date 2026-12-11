@@ -137,7 +137,7 @@ chmod +x setup.sh
 
 FPC1025 Match-on-Chip via `/dev/cros_fp` with audited **`crfpmoc`** driver:
 
-- **Hybrid A+C**: prebuilt `.deb`/`.rpm`/`.pkg.tar.zst` from Releases → fallback to source compile (Plan A)
+- **Hybrid A+C**: prebuilt `.deb`/`.rpm`/`.pkg.tar.zst` from Releases → fallback to source compile (Plan A) only when the package is proven absent and no candidate/dependency transaction was attempted (see fingerprint README fallback contract)
 - 50 ms state-machine polling fixes epoll starvation (missing IRQ)
 - Weak-pointer guard eliminates Use-After-Free, `/var/lib/fprint/crfpmoc.key` `0600` seed
 - Debian / Arch / RPM / standalone source packages — see [Fingerprint README](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/tree/main/fingerprint)
