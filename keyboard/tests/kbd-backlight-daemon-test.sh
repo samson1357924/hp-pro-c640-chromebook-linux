@@ -300,8 +300,15 @@ case "$*" in
             # gsd-power drives UPower; max is 100 in this test so pct == raw.
             # STUB_GSD_NOOP models the short-circuit: the cache is updated but
             # the hardware is NOT written because pct did not change.
+            # STUB_UPOWER_NOOP=1 likewise stops the sysfs leg (the modelled
+            # chain is gsd -> UPower -> LED), while the RAW (UPower cache)
+            # update still happens in that case.
             if [ "${STUB_GSD_NOOP:-0}" != "1" ]; then
                 printf '%s\n' "$pct" > "$STUB_RAW_FILE"
+                if [ "${STUB_UPOWER_NOOP:-0}" != "1" ] \
+                    && [ -n "${STUB_SYSFS_FILE:-}" ] && [ -f "$STUB_SYSFS_FILE" ]; then
+                    printf '%s\n' "$pct" > "$STUB_SYSFS_FILE"
+                fi
             fi
         fi
         exit 0
@@ -334,6 +341,12 @@ case "$*" in
         val="$(printf '%s\n' "$*" | grep -o '[0-9][0-9]*' | tail -n1 || true)"
         if [ -n "$val" ]; then
             printf '%s\n' "$val" > "$STUB_RAW_FILE"
+            # Model the real UPower->LED chain unless STUB_UPOWER_NOOP=1
+            # (cache-only write used to prove verify falls through to legacy).
+            if [ "${STUB_UPOWER_NOOP:-0}" != "1" ] \
+                && [ -n "${STUB_SYSFS_FILE:-}" ] && [ -f "$STUB_SYSFS_FILE" ]; then
+                printf '%s\n' "$val" > "$STUB_SYSFS_FILE"
+            fi
         fi
         exit 0
         ;;
@@ -661,6 +674,8 @@ export STUB_UPOWER_FAIL="0"
 export STUB_GNOME_ACTIVE="false"
 export STUB_FDO_ACTIVE="false"
 export STUB_GSD_NOOP="0"
+export STUB_UPOWER_NOOP="0"
+export STUB_SYSFS_FILE="$FAKE_SYSFS"
 export STUB_ECTOOL_FAIL="0"
 # Guard interleaving controls (fast by default: all legacy cases stay instant).
 export STUB_SLEEP_MODE=fast
@@ -794,6 +809,8 @@ reset_case() {
     export STUB_FDO_ACTIVE="false"
     export C640_KBD_FORCE_LEGACY=0
     export STUB_GSD_NOOP=0
+    export STUB_UPOWER_NOOP=0
+    export STUB_SYSFS_FILE="$FAKE_SYSFS"
     export STUB_ECTOOL_FAIL=0
     export C640_KBD_RESUME_PROBE_MAX=0
     export C640_KBD_RESUME_ALLOW_UNKNOWN=0
@@ -1439,6 +1456,111 @@ export C640_KBD_FORCE_LEGACY=1
 rc="$(run_fn_rc verify_brightness 7)"
 assert_eq "verify_brightness reports no readback path as rc 2" "2" "$rc"
 
+# V1. verify_brightness: sysfs (physical LED) is authoritative over the
+# UPower cache.  A UPower hit must not mask a differing sysfs value.
+reset_case
+printf '0\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: UPower==want but sysfs!=want gives rc 1" "1" "$rc"
+assert_log_matches "V1: source disagreement emits verify mismatch WARN" "$DAEMON_ERR" 'mismatch: sysfs=50 upower=0 want=0'
+reset_case
+printf '0\n' > "$PCT_FILE"
+printf '0\n' > "$RAW_FILE"
+printf '0\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: all sources at want gives rc 0" "0" "$rc"
+reset_case
+printf '99\n' > "$RAW_FILE"
+printf '0\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: sysfs==want but UPower!=want gives rc 1" "1" "$rc"
+assert_log_matches "V1: sysfs/UPower disagreement emits verify mismatch WARN" "$DAEMON_ERR" 'mismatch: sysfs=0 upower=99 want=0'
+reset_case
+rm -f "$FAKE_SYSFS"
+printf '0\n' > "$RAW_FILE"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: no sysfs, UPower==want gives rc 0 (degraded path)" "0" "$rc"
+printf '42\n' > "$RAW_FILE"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: no sysfs, UPower!=want gives rc 1 (degraded path)" "1" "$rc"
+reset_case
+rm -f "$FAKE_SYSFS"
+: > "$RAW_FILE"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: no sysfs and empty UPower read gives rc 2" "2" "$rc"
+reset_case
+printf '7\n' > "$FAKE_SYSFS"
+: > "$RAW_FILE"
+rc="$(run_fn_rc verify_brightness 7)"
+assert_eq "V1: sysfs==want with empty UPower read gives rc 0" "0" "$rc"
+printf '8\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 7)"
+assert_eq "V1: sysfs!=want with empty UPower read gives rc 1" "1" "$rc"
+reset_case
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V1: unanimous sysfs/UPower != want gives rc 1" "1" "$rc"
+if grep -q 'verify_brightness mismatch' "$DAEMON_ERR"; then
+    bad "V1: unanimous != want emits no verify-mismatch WARN (stderr: $(cat "$DAEMON_ERR"))"
+else
+    ok "V1: unanimous != want emits no verify-mismatch WARN"
+fi
+reset_case
+export C640_KBD_FORCE_LEGACY=1
+printf '99\n' > "$RAW_FILE"
+printf '7\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 7)"
+assert_eq "V1: FORCE_LEGACY sysfs==want gives rc 0 (UPower not consulted)" "0" "$rc"
+
+# V2. Integration: gsd and UPower caches already at target 0 while the
+# physical LED (sysfs=50) is not.  The old any-hit verify accepted the gsd
+# short-circuit silently; the new verify must force the repair write, and
+# the stub chain (gsd->UPower->LED sync, except the NOOP short-circuit)
+# must land sysfs at 0 with exactly one UPower repair.
+reset_case
+printf '0\n' > "$PCT_FILE"
+printf '0\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+export STUB_GSD_NOOP=1
+rc="$(run_fn_rc set_brightness 0)"
+export STUB_GSD_NOOP=0
+assert_eq "V2: gsd cache-at-target with sysfs stale still succeeds via repair" "0" "$rc"
+assert_file "V2: fake sysfs really written to target" "$FAKE_SYSFS" "0"
+assert_eq "V2: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_eq "V2: exactly one UPower.SetBrightness (the repair)" "1" "$(grep -c 'UPower.SetBrightness' "$SET_LOG" || true)"
+assert_log_matches "V2: verify mismatch WARN carries sysfs/upower/want" "$DAEMON_ERR" 'mismatch: sysfs=50 upower=0 want=0'
+assert_log_matches "V2: caller readback-mismatch WARN is logged" "$DAEMON_ERR" 'brightness readback mismatch'
+
+# V2 variant: UPower repair reports success but only updates its cache
+# (STUB_UPOWER_NOOP=1).  Verify must reject the repair too, use the direct
+# UPower writer once more, and finally land sysfs via the legacy path.
+reset_case
+printf '0\n' > "$PCT_FILE"
+printf '0\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+export STUB_GSD_NOOP=1 STUB_UPOWER_NOOP=1
+rc="$(run_fn_rc set_brightness 0)"
+export STUB_GSD_NOOP=0 STUB_UPOWER_NOOP=0
+assert_eq "V2 variant: cache-only UPower writes still succeed via legacy" "0" "$rc"
+assert_file "V2 variant: legacy fallback wrote sysfs to target" "$FAKE_SYSFS" "0"
+assert_eq "V2 variant: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_eq "V2 variant: UPower.SetBrightness twice (repair + direct)" "2" "$(grep -c 'UPower.SetBrightness' "$SET_LOG" || true)"
+assert_log_matches "V2 variant: direct-write readback mismatch falls through to legacy" "$DAEMON_ERR" 'readback mismatch; trying legacy fallback'
+
+# V3. Dual-source disagreement (sysfs vs UPower); gsd pct does not
+# participate in the verify assertion.  Verify (sysfs + UPower) must fail
+# and warn about the mismatch.  The PCT_FILE value below is only a
+# contrast value: verify_brightness does not read gsd pct.
+reset_case
+printf '20\n' > "$PCT_FILE"
+printf '30\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+rc="$(run_fn_rc verify_brightness 0)"
+assert_eq "V3: sysfs/UPower disagreeing with each other and want gives rc 1" "1" "$rc"
+assert_log_matches "V3: sysfs/UPower disagreement emits verify mismatch WARN" "$DAEMON_ERR" 'mismatch: sysfs=50 upower=30 want=0'
+
 # (a) A saved 0 is a real value: the restore must write it instead of
 #     discarding it, otherwise a non-zero residual brightness survives.
 reset_case
@@ -1556,6 +1678,7 @@ cli_out="$(
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
         STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" STUB_FLOCK_DIR="$FLOCK_DIR" \
         STUB_RAW_FILE="$RAW_FILE" STUB_PCT_FILE="$PCT_FILE" \
+        STUB_SYSFS_FILE='' \
         STUB_KBD_RAW=42 STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false \
         "$DAEMON" --test-unblank 2> "$DAEMON_ERR"
 )" || cli_rc=$?
@@ -1946,14 +2069,19 @@ else
 fi
 
 # P4b-4. resume + inactive: exactly one gsd write; all three handoff files
-#        consumed; no UPower/legacy/sysfs fallback write.
+#        consumed; no UPower/legacy/sysfs fallback write.  Note: this case
+#        itself proves the no-UPower-direct and no-ectool parts (writer
+#        counts below); the legacy_set_brightness-never-called proof is
+#        carried by sister case P4b-9's wrapper count.
 reset_case
 write_handoff_suspend 7
 write_handoff_resume
 run_fn handle_resume
 assert_eq "resume(inactive): exactly one gsd Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 assert_file "resume(inactive): RAW_FILE reaches saved value" "$RAW_FILE" "7"
-assert_file "resume(inactive): no direct sysfs write" "$FAKE_SYSFS" "99"
+# Stub now models gsd->UPower->LED, so fake sysfs moves 99->7 via the chain;
+# "no daemon-direct sysfs write" is proven by the writer counts below.
+assert_file "resume(inactive): sysfs reaches saved value via gsd chain" "$FAKE_SYSFS" "7"
 assert_absent "resume(inactive): daemon state consumed" "$STATE_FILE"
 assert_absent "resume(inactive): handoff.suspend consumed" "$HANDOFF_SUSPEND_FILE"
 assert_absent "resume(inactive): handoff.resume consumed" "$HANDOFF_RESUME_FILE"
@@ -2304,7 +2432,9 @@ run_fn handle_resume
 eval "$_orig_legacy"
 assert_eq "resume: legacy_set_brightness never called" "0" "$(grep -c . "$LEGACY_LOG" || true)"
 assert_file "resume: gsd wrote the saved value" "$RAW_FILE" "7"
-assert_file "resume: no direct sysfs write" "$FAKE_SYSFS" "99"
+# As in P4b-4: fake sysfs moves via the modelled gsd chain, while the zero
+# legacy-wrapper count above proves the daemon made no direct sysfs write.
+assert_file "resume: sysfs reaches saved value via gsd chain" "$FAKE_SYSFS" "7"
 
 # P4b-10. Retry path is fail-closed too: valid generation + active/unknown ->
 #         no write; inactive -> one gsd write (state consumed after staging).
@@ -2816,6 +2946,7 @@ cli_out="$(
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
         STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" STUB_FLOCK_DIR="$FLOCK_DIR" \
         STUB_RAW_FILE="$RAW_FILE" STUB_PCT_FILE="$PCT_FILE" \
+        STUB_SYSFS_FILE='' \
         STUB_KBD_RAW=42 STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false \
         "$DAEMON" --test-unblank 2> "$DAEMON_ERR"
 )" || cli_rc=$?
@@ -3154,6 +3285,7 @@ cli_out="$(
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
         STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" \
         STUB_RAW_FILE="$RAW_FILE" STUB_PCT_FILE="$PCT_FILE" \
+        STUB_SYSFS_FILE='' \
         STUB_KBD_RAW=42 STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false \
         "$DAEMON" --test-blank 2> "$DAEMON_ERR"
 )" || cli_rc=$?
@@ -3773,6 +3905,7 @@ cli_out="$(
         STUB_GDBUS_LOG="$GDBUS_LOG" STUB_SET_LOG="$SET_LOG" \
         STUB_ECTOOL_LOG="$TMP_DIR/ectool.log" \
         STUB_RAW_FILE="$RAW_FILE" STUB_PCT_FILE="$PCT_FILE" \
+        STUB_SYSFS_FILE='' \
         STUB_KBD_RAW=42 STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false \
         "$DAEMON" --test-blank 2> "$DAEMON_ERR"
 )" || cli_rc=$?

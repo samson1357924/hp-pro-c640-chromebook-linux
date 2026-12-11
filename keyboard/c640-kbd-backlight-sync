@@ -659,38 +659,87 @@ get_brightness() {
     ectool_get_raw
 }
 
-# Verify a written value through any available readback path.  This
+# Strip leading zeros from an unsigned decimal string (an all-zero input
+# becomes "0").  Used only on strings already matching ^[0-9]+$.
+_normalize_uint() {
+    local v="$1"
+    while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do
+        v="${v#0}"
+    done
+    printf '%s' "$v"
+}
+
+# Verify a written value through every available readback path.  This
 # deliberately does NOT consult HAVE_GSD_KBD/HAVE_UPOWER_KBD: the Phase 1
 # backend re-probe caches those for write routing, while a verifier may still
 # be readable (or may have just disappeared) independently of that cache.
-# rc 0 = at least one verifier matches, 1 = every readable verifier disagrees,
-# 2 = no readback path at all.
+# Authority order: sysfs (the physical LED) > UPower (a cache).  Both
+# readable sources are always read -- there is no early return on a UPower
+# hit -- so a UPower cache equal to $want can no longer mask a physical LED
+# at a different value, and a stale UPower value cannot mask a correct LED
+# either.  FORCE_LEGACY=1 reads only sysfs and makes no D-Bus query at all.
+# gsd pct and ectool are not verifiers: the gsd cache is the target itself
+# on the gsd path (and known to lag on repair paths), and ectool has no
+# readback contract.
+# rc 0 = every readable verifier equals $want; 1 = sysfs != $want, or
+# sysfs == $want but another readable verifier != $want (without a readable
+# sysfs, UPower alone decides); 2 = no readback path at all.  A non-numeric
+# $want short-circuits to rc 1 up front (fail-closed; unreachable on the
+# production path, which passes through set_brightness's clamp).  Only
+# mutually disagreeing readable sources emit a verify-mismatch WARN here:
+# unanimous sources that are merely != $want are reported by the callers'
+# contextual WARNs, so verify must not double-log them.  want/sysfs/UPower
+# values are normalized (leading zeros stripped; all-zero becomes "0") and
+# compared as strings, so oversized (> int64) values are handled by string
+# comparison instead of overflowing bash arithmetic comparison.
 verify_brightness() {
     local want="$1"
     local found=0
-    local raw
+    local has_sysfs=0
+    local has_upower=0
+    local sysfs_val=""
+    local upower_val=""
+    if ! [[ "$want" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    want="$(_normalize_uint "$want")"
     if [ "$C640_KBD_FORCE_LEGACY" != "1" ]; then
-        raw="$(upower_get_raw 2> /dev/null || echo "")"
-        if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        upower_val="$(upower_get_raw 2> /dev/null || echo "")"
+        if [[ "$upower_val" =~ ^[0-9]+$ ]]; then
+            has_upower=1
             found=1
-            if [ "$raw" -eq "$want" ]; then
-                return 0
-            fi
+            upower_val="$(_normalize_uint "$upower_val")"
         fi
     fi
     if [ -f "$SYSFS_BRIGHTNESS" ]; then
-        raw="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null || echo "")"
-        if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        sysfs_val="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null || echo "")"
+        if [[ "$sysfs_val" =~ ^[0-9]+$ ]]; then
+            has_sysfs=1
             found=1
-            if [ "$raw" -eq "$want" ]; then
-                return 0
-            fi
+            sysfs_val="$(_normalize_uint "$sysfs_val")"
         fi
     fi
-    if [ "$found" -eq 1 ]; then
+    if [ "$found" -eq 0 ]; then
+        return 2
+    fi
+    if [ "$has_sysfs" -eq 1 ] && [ "$has_upower" -eq 1 ] \
+        && [ "$sysfs_val" != "$upower_val" ]; then
+        log_warn_once "verify-mismatch" "verify_brightness mismatch: sysfs=$sysfs_val upower=$upower_val want=$want"
+    fi
+    if [ "$has_sysfs" -eq 1 ]; then
+        if [ "$sysfs_val" != "$want" ]; then
+            return 1
+        fi
+        if [ "$has_upower" -eq 1 ] && [ "$upower_val" != "$want" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    # No readable sysfs: degrade to the UPower cache alone.
+    if [ "$upower_val" != "$want" ]; then
         return 1
     fi
-    return 2
+    return 0
 }
 
 # rc 0 = at least one backend accepted the write and a readback (where
@@ -741,7 +790,11 @@ set_brightness() {
                 # pct.  Re-setting the same property would short-circuit
                 # again, so force the hardware via UPower -- then VERIFY it,
                 # otherwise a "gsd fake success" would be mistaken for a
-                # completed restore.
+                # completed restore.  A second rc 1 cause is sysfs already
+                # at the target while the UPower cache lags behind
+                # (sysfs == want but UPower != want); the UPower repair is
+                # still the correct remedy there, as it updates the stale
+                # cache (and the re-verify then passes).
                 if [ "$HAVE_UPOWER_KBD" = "1" ]; then
                     log_warn "gsd cache already at pct=$pct but brightness readback mismatch (expected $val); forcing hardware via UPower"
                     if upower_set_raw "$val"; then
