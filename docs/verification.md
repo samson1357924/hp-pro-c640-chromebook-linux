@@ -930,7 +930,9 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   restores them only after rollback is confirmed complete.
   A read-only post-rollback check warns on a stale manifest record
   or a corrupt manifest but never mutates a file; Fedora `authselect` and openSUSE
-  `pam-config` profile state is a documented limitation (warning only). PAM-1..8 verify
+  `pam-config` states are captured first-wins at configure and restored on
+  uninstall only when the baseline exists and rollback is complete (#55,
+  superseding the earlier warning-only limitation). PAM-1..8 verify
   byte-identical sudo PAM after install + uninstall when the original already had the line.
 * **The lock's parent directory is a root-controlled trust boundary.** Only a root-owned
   parent is accepted (no EUID/UID branch), every ancestor is checked (non-root-owned or
@@ -989,8 +991,9 @@ Commits: `6b56b0e`, `883d9c7`, `783a035`.
   race. Because a later `pam-auth-update --package` derives the profile list from the current
   `common-*` content, the installer also takes a first-wins snapshot of the selection and
   `/var/lib/pam` files, converges them itself with `--package`, and restores them on uninstall
-  after rollback completes. Fedora `authselect` / openSUSE `pam-config` profile-state
-  warnings remain.
+  after rollback completes. Fedora `authselect` / openSUSE `pam-config` states are
+  likewise captured first-wins and restored on uninstall (#55, superseding the
+  earlier warning-only text).
 
 #### Thirteenth re-review fixes (2026-11-24, unit-tested)
 

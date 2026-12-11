@@ -648,10 +648,10 @@ if not isinstance(data, dict):
     invalid("top-level JSON value is not an object")
 if not isinstance(data.get("records"), list):
     invalid("records is missing or not a list")
-for key in ("services", "groups"):
+for key in ("services", "groups", "packages"):
     if key in data and not isinstance(data[key], list):
         invalid("%s is not a list" % key)
-for key in ("records", "services", "groups"):
+for key in ("records", "services", "groups", "packages"):
     for i, item in enumerate(data.get(key, [])):
         if not isinstance(item, dict):
             invalid("%s[%d] is not an object" % (key, i))
@@ -684,11 +684,22 @@ for i, grp in enumerate(data.get("groups", [])):
     check(grp, "was_member",        "bool", where, required=True)
     check(grp, "added_by_project",  "bool", where)   # optional; wrong type -> invalid
 
+# packages[] (#55): real package-manager ownership, replacing the discarded
+# "package:<name>" pseudo-records. name+component are both required: a
+# package entry without a component could never prove WHICH component
+# installed it, so it must never authorize a package removal.
+for i, pkg in enumerate(data.get("packages", [])):
+    where = "packages[%d]" % i
+    check(pkg, "name",      "str", where, required=True)
+    check(pkg, "component", "str", where, required=True)
+    check(pkg, "installed_at", "str", where)   # optional: no safety impact
+
 # Canonical output (unchanged): defaults are only added at the top level;
 # record-level fields are never injected/reordered, preserving first-wins.
 data.setdefault("version", "2.0")
 data.setdefault("services", [])
 data.setdefault("groups", [])
+data.setdefault("packages", [])
 print(json.dumps(data, sort_keys=True, separators=(",", ":")))
 '
 
@@ -699,7 +710,7 @@ manifest_load() {
     # -e/-L together: a dangling symlink is NOT "missing" and must never be
     # replaced with a fresh empty manifest.
     if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        MANIFEST_JSON='{"records":[],"services":[],"version":"2.0","groups":[]}'
+        MANIFEST_JSON='{"records":[],"services":[],"version":"2.0","groups":[],"packages":[]}'
         MANIFEST_CREATED=1
         return 0
     fi
@@ -774,6 +785,48 @@ sys.exit(1)
     return "$rc"
 }
 
+# manifest_component_state <component> — shared uninstall ownership probe
+# (#55). Prints nothing; the verdict is the return code:
+#   0 = tracked: a valid manifest holds at least one entry for <component>
+#       in records, services, groups or packages
+#   1 = absent: a valid manifest (or NO manifest file at all) holds no entry
+#       for <component> — the component was not installed by this project
+#   2 = corrupt: the manifest exists but failed manifest_load() validation
+# Reuses the validator-backed manifest_load() exactly like
+# manifest_has_target()/manifest_has_group(), so a corrupt manifest can
+# never be mistaken for "absent" and a bare unvalidated json.load() never
+# decides ownership. Callers are expected to hold the manifest operation
+# lock (run_manifest_operation) when they also mutate; this probe itself
+# is read-only and lock-free. Capture with:
+#   rc=0; manifest_component_state "$comp" || rc=$?
+manifest_component_state() {
+    local component="${1:-}"
+    if [ -z "$component" ]; then
+        log_error "manifest_component_state: empty component name"
+        return 2
+    fi
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        # No manifest file yet: nothing was installed by this project.
+        return 1
+    fi
+    local rc=0
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+comp = sys.argv[1]
+for key in ("records", "services", "groups", "packages"):
+    for entry in data.get(key, []) or []:
+        if isinstance(entry, dict) and entry.get("component") == comp:
+            sys.exit(0)
+sys.exit(1)
+' "$component" 2> /dev/null || rc=$?
+    [ "$rc" -le 1 ] || rc=2
+    return "$rc"
+}
+
 _remove_created_backup_orphan() {
     # $1 = backup path created by THIS call, $2 = target (for the log).
     # Only ever removes paths under our own backup base; a no-op otherwise.
@@ -822,8 +875,8 @@ _backup_file_manifest_aware_body() {
     # target did not exist (nothing to restore; rollback only deletes).
     local created_backup="$BACKUP_FILE_LAST_PATH"
     # Fail closed before recording (#58 review): a non-absolute target must
-    # never be treated as success just because manifest_add_entry skips
-    # such records with rc 0, and an existing target whose backup produced
+    # never reach manifest_add_entry (which now refuses it with rc 1), and
+    # an existing target whose backup produced
     # no absolute path must never be recorded unbound (rollback would have
     # no backup to restore). DRY_RUN is exempt: it creates no file and
     # every helper is a no-op logger there. (A NUL in either path cannot
@@ -1548,7 +1601,7 @@ _manifest_add_entry_body() {
 
     # Create empty json if not exists
     if [ ! -f "$MANIFEST_FILE" ]; then
-        echo '{"version":"2.0","records":[],"services":[],"groups":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
     fi
 
     # Append entry using python with atomic file write
@@ -1565,6 +1618,7 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
+data.setdefault("packages", [])
 data["records"] = [r for r in data["records"] if r.get("target") != target]
 record = {
     "target": target,
@@ -1596,20 +1650,146 @@ manifest_add_entry() {
         return 0
     fi
 
-    # Pseudo-targets are not filesystem paths: fingerprint records
-    # "package:libfprint-crfpmoc" after installing a prebuilt package, and the
-    # validator requires every record target to be absolute. Writing such a
-    # record would make OUR OWN manifest invalid on the next load and fail
-    # closed for every component. No caller consumes these pseudo-records, so
-    # skip them (successfully) instead of poisoning the manifest.
+    # Non-absolute targets are not filesystem paths and the validator
+    # requires every record target to be absolute. The fingerprint
+    # "package:libfprint-crfpmoc" pseudo-records that used to be silently
+    # discarded here are gone (#55): package ownership now lives in the
+    # real packages[] section (manifest_add_package()). No production
+    # caller passes a non-absolute target any more, so fail loud instead
+    # of claiming a record was written when it was not.
     if [ -z "${target:-}" ] || [[ "$target" != /* ]]; then
-        log_warn "skipping manifest entry with non-absolute target: ${target:-<empty>}"
-        return 0
+        log_error "refusing manifest entry with non-absolute target: ${target:-<empty>} (use manifest_add_package for package ownership)"
+        return 1
     fi
 
     manifest_lock || return 1
     local rc=0
     _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+# --- packages[]: real package-manager ownership (#55) -----------------------
+# manifest_add_package <name> <component> records that THIS project
+# installed the named package for <component> (first-wins per name+component,
+# mirroring manifest_add_service). Only such an entry may authorise a
+# package removal on uninstall; a package that merely exists on the system
+# (pre-existing, or installed before this tracking existed) is never
+# removed. manifest_has_package mirrors manifest_has_target's tristate
+# (0=owned, 1=not owned, 2=corrupt). manifest_remove_package consumes the
+# entry and MUST only be called after the removal succeeded and the
+# package-manager query confirms absence (#55); on failure the entry is
+# retained for a later retry.
+_manifest_add_package_body() {
+    # $1=name $2=component — called with the manifest lock held.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to record package $1"
+        return 1
+    fi
+    sudo mkdir -p "$MANIFEST_DIR"
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+    fi
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local write_rc=0
+    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+mp, name, comp, ts = sys.argv[1:5]
+data = json.load(sys.stdin)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+data.setdefault("packages", [])
+if not any(p.get("name") == name and p.get("component") == comp for p in data["packages"]):
+    data["packages"].append({"name": name, "component": comp, "installed_at": ts})
+atomic_write_json(mp, data)
+' "$MANIFEST_FILE" "$1" "$2" "$timestamp" || write_rc=$?
+    [ "$write_rc" -le 1 ] || write_rc=1
+    return "$write_rc"
+}
+
+manifest_add_package() {
+    # $1=name $2=component
+    local name="${1:-}" component="${2:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_add_package requires a non-empty package name and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record package ownership in manifest: [$component] $name"
+        return 0
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_add_package_body "$name" "$component" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+manifest_has_package() {
+    # $1=name $2=component; 0=owned, 1=not owned, 2=manifest corrupt.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+name, comp = sys.argv[1:3]
+if any(isinstance(p, dict) and p.get("name") == name and p.get("component") == comp
+       for p in data.get("packages", []) or []):
+    sys.exit(0)
+sys.exit(1)
+' "$1" "$2" 2> /dev/null || rc=$?
+    [ "$rc" -le 1 ] || rc=2
+    return "$rc"
+}
+
+_manifest_remove_package_body() {
+    # $1=name $2=component — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the group
+    # consumers. The python re-reads the file under the lock (no rewrite
+    # at all when nothing matches).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume package record $1"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+mp, name, comp = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("packages", [])
+before = len(d["packages"])
+d["packages"] = [p for p in d["packages"]
+                 if not (p.get("name") == name and p.get("component") == comp)]
+if len(d["packages"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_remove_package() {
+    # $1=name $2=component — consume the ownership entry. Call ONLY after
+    # a successful removal whose absence a package-manager query verified
+    # (or after verifying the package is already absent).
+    local name="${1:-}" component="${2:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_remove_package requires a non-empty package name and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume package ownership record: [$component] $name"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_package_body "$name" "$component" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -1738,6 +1918,7 @@ data = json.load(sys.stdin)
 # present when systemctl disable/start is called.
 # Supports both system and user scopes (scope field added for kbd backlight user service).
 data.setdefault("services", [])
+data.setdefault("packages", [])   # preserved untouched (#55): package ownership is consumed only by a verified removal
 services = data["services"]
 remaining_services = []
 consumed_service_ids = set()   # id(), not dict equality: duplicate records must not be co-consumed

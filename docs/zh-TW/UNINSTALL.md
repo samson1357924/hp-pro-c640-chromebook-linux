@@ -162,8 +162,28 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   fail closed 並需要手動復原；對 `common-*` 的語意變更（新增／移除／調換 MODULE 行，記錄為
   `External content change detected`）會回 rc 1 並保留三個 half。唯讀的 rollback 後檢查會在
   manifest 仍記錄 `/etc/pam.d/sudo` 時警告（可能需要手動清理），或在 manifest 損毀時警告——
-  兩者都不修改檔案。Fedora 的 `authselect` 與 openSUSE 的 `pam-config` profile 狀態不在
-  manifest 內：工具呼叫仍保留，但會警告請手動還原原本的 profile。
+  兩者都不修改檔案。Fedora 與 openSUSE 以相同方式追蹤：configure 第一次修改 distro 工具前，
+  先把 first-wins baseline sidecar captured 到 manifest 旁（`pam-fedora-baseline` 記錄
+  authselect profile 與完整啟用 feature 清單，依真實 `authselect current` 輸出解析；
+  `pam-suse-baseline` 記錄 `pam-config -q --fprintd` 是否回報 fprintd 已啟用）。uninstall
+  時僅當該檔案存在且 rollback 完成才還原 baseline——authselect 以 diff-replay feature
+  清單並重新讀取驗證——且只有成功才消耗；沒有 baseline 時絕不呼叫 distro 工具。還原會
+  replay 已擷取的 profile 與 feature 集合，因此管理員在安裝與 uninstall 間所做的
+  authselect/pam 變更會被 revert 回安裝前 baseline（與 Debian selection 快照相同的取捨）。
+  擷取失敗
+  （例如 `authselect current` 沒有選定任何 profile）會在任何異動前 fail closed 讓
+  configure 失敗。
+* **Uninstall 只會觸碰本專案安裝的元件。** 每個元件的 uninstaller 都先 probe manifest
+  （`lib/backup.sh` 的 `manifest_component_state`）：manifest 缺失、或有效 manifest 中
+  沒有該元件的紀錄時，是**回傳 0 的 no-op**——不 disable 任何 service、不觸碰檔案或 seed、
+  不移除 package（EC binary 與鍵盤背光 service 亦同，只會對已追蹤元件執行或 disable）。
+  **損毀的** manifest 則以 rc 1 fail closed 且零副作用。一個例外：若 manifest 紀錄已
+  排空但 PAM restore 快照仍 pending，指紋 uninstaller 會繼續執行，讓 pending 的還原完成。
+  `libfprint-crfpmoc` package 僅在 manifest 的 `packages[]` 區段記錄本專案安裝過它時才
+  移除（prebuilt 安裝在通過 postcondition 後記錄；source 安裝絕不記錄），且只有在移除與
+  package-manager absence 檢查都成功後才消耗該紀錄。**所有權追蹤啟用前**（或紀錄寫入
+  失敗時）已安裝的 package 會原地保留，並以警告告知可透過 package manager（例如 `apt`）
+  手動移除——警告指出的是 package manager，而非確切的指令列。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、

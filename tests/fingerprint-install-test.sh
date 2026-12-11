@@ -442,6 +442,22 @@ sys.exit(1)
 PY
 }
 
+# True iff the manifest's packages[] section records libfprint-crfpmoc
+# ownership for the fingerprint component (#55).
+manifest_package_record_ok() {
+    python3 - "$1/manifest/install-manifest.json" << 'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+for p in data.get("packages", []) or []:
+    if p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 assert_conflicts_backed_up() {
     # $1 = sandbox
     local sandbox="$1" base="$1/usrlocal"
@@ -592,6 +608,12 @@ EOF
 
     assert_eq "0" "$(cat "$s/run.rc")" "#56 no conflicts: install proceeds rc 0"
     assert_present "$s/ninja-install.called" "#56 no conflicts: ninja install invoked"
+    # #55: a source install records NO package ownership.
+    if manifest_package_record_ok "$s"; then
+        fail "#55 source install: no package record may be written"
+    else
+        ok
+    fi
 }
 
 test_source_invalid_plan_blocks_everything() {
@@ -969,6 +991,12 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy deb: rc 0"
     assert_contains "Status" "$(calls_log "$s")" "#60 happy deb: dpkg-query Status postcondition ran"
+    # #55: the postcondition-verified install records real package ownership.
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy deb: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
 }
 
 test_prebuilt_rpm_happy() {
@@ -987,6 +1015,11 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy rpm: rc 0"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 happy rpm: rpm -q postcondition ran"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy rpm: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
 }
 
 test_prebuilt_rpm_not_installed_rc2() {
@@ -1023,6 +1056,11 @@ EOF
     run_try_prebuilt "$s"
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy arch: rc 0"
     assert_contains "pacman -Q" "$(calls_log "$s")" "#60 happy arch: pacman -Q postcondition ran"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy arch: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
 
     setup_case_sandbox "pkg-arch-missing"
     s="$CASE_SANDBOX"

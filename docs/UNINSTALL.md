@@ -195,8 +195,37 @@ above).` instead:
   as `External content change detected`) returns rc 1 and retains all three halves. A
   read-only post-rollback check warns if a manifest record still covers `/etc/pam.d/sudo`
   (manual cleanup may be needed) or if the manifest is corrupt — it never modifies a file.
-  Fedora `authselect` and openSUSE `pam-config` profile state is outside the manifest: the
-  tool calls remain but a warning asks you to restore any pre-existing profile manually.
+  Fedora and openSUSE are tracked the same way: before first mutating the distro tool,
+  configure captures a first-wins baseline sidecar next to the manifest
+  (`pam-fedora-baseline` records the authselect profile plus its full
+  enabled-feature list, parsed from the real `authselect current` output;
+  `pam-suse-baseline` records whether `pam-config -q --fprintd` reported fprintd
+  enabled). On uninstall the baseline is restored only when that file exists and
+  rollback is complete — for authselect by diff-replaying the feature list and
+  verifying by re-reading the live state — and consumed only on success; with no
+  baseline the distro tool is never called. Restoring replays the captured
+  profile and feature set, so authselect/pam changes an administrator made
+  between install and uninstall are reverted to the pre-install baseline (the
+  same trade-off as the Debian selection snapshot). A failed capture (for example
+  `authselect current` with no profile selected) fails configure closed before
+  any mutation.
+* **Uninstall only touches components this project installed.** Every component
+  uninstaller probes the manifest first (`manifest_component_state` in
+  `lib/backup.sh`): a missing manifest, or a valid manifest with no records for
+  that component, is a **no-op returning 0** — no service is disabled, no file or
+  seed is touched, no package is removed (this includes the EC binary and the
+  keyboard backlight service, which are only ever executed or disabled for a
+  tracked component). A **corrupt** manifest fails closed with rc 1 and zero side
+  effects. One exception: if the manifest records are already drained but a PAM
+  restore snapshot is still pending, the fingerprint uninstaller proceeds so that
+  pending restore can complete. The `libfprint-crfpmoc` package is removed **only**
+  when the manifest's `packages[]` section records that this project installed it
+  (prebuilt installs record it after a postcondition check; source installs never
+  do), and the record is consumed only after the removal and a package-manager
+  absence check succeed. A package installed **before ownership tracking** (or
+  whose record write failed) is left in place with a warning telling you to
+  remove it manually via your package manager (for example `apt`) if desired —
+  the warning names the package manager rather than an exact command line.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through

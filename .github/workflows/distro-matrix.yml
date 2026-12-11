@@ -136,3 +136,36 @@ jobs:
           ./setup.sh --all --dry-run
           ./setup.sh --check --dry-run
           ./setup.sh --uninstall --dry-run
+
+      # #55 round-1: exercise the Fedora baseline capture against the REAL
+      # authselect output format (the unit stubs model it; this proves the
+      # parser against upstream). SUSE/pam-config intentionally has no
+      # equivalent job — the stub there is upstream-faithful instead.
+      - name: Verify Fedora authselect baseline capture (real tool)
+        if: matrix.distro.family == 'fedora'
+        run: |
+          set -euo pipefail
+          if ! command -v authselect > /dev/null 2>&1; then
+            dnf install -y authselect
+          fi
+          authselect select sssd
+          tmpdir="$(mktemp -d)"
+          export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/manifest"
+          export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/backups"
+          mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+          source ./lib/pam.sh
+          _pam_capture_fedora_baseline
+          baseline="$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline"
+          test -f "$baseline"
+          profile_expected="$(authselect current | awk '/^Profile ID:/ {print $3}')"
+          grep -qx "profile=$profile_expected" "$baseline"
+          if grep -q 'with-fingerprint' "$baseline"; then
+            echo "baseline must not list with-fingerprint before it is enabled"
+            exit 1
+          fi
+          authselect enable-feature with-fingerprint
+          authselect apply-changes
+          rm -f "$baseline"
+          _pam_capture_fedora_baseline
+          grep -q 'with-fingerprint' "$baseline"
+          echo "real authselect baseline capture OK"

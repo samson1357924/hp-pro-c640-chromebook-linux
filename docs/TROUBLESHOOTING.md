@@ -599,9 +599,17 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     and would otherwise lose fprintd permanently, install snapshots the selection and
     `/var/lib/pam/*` into a first-wins sidecar and runs `pam-auth-update --package` itself to
     converge to a stable "no fprintd" state (a package-triggered rerun is then a no-op).
-    Uninstall restores from that snapshot only after rollback is complete. Fedora `authselect`
-    and openSUSE `pam-config` profile state is outside the manifest, so restore any
-    pre-existing profile manually as the warning says.
+    Uninstall restores from that snapshot only after rollback is complete. Fedora and
+    openSUSE are captured the same way into first-wins baselines next to the manifest
+    (`pam-fedora-baseline`: the authselect profile plus its full enabled-feature list
+    from the real `authselect current` format; `pam-suse-baseline`: whether
+    `pam-config -q --fprintd` reported fprintd enabled — an `auth:` line, optionally
+    with options such as `debug`, means enabled and empty output means disabled) and
+    are restored on uninstall only when the baseline file exists and rollback is
+    complete (authselect by diff-replaying the feature list and verifying by
+    re-reading); with no baseline the distro tool is never called. If
+    `authselect current` cannot be parsed (for example no profile is selected),
+    configure fails closed before changing authselect state.
   * `Snapshotted the PAM profile selection to <path>` / `Keeping the existing PAM selection
     snapshot at <path> (first-wins).` are the install-time sidecar logs. The sidecar
     (`<manifest-dir>/pam-selection`) stores the original debconf `libpam-runtime/profiles`

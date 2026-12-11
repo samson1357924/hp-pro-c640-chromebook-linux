@@ -4547,9 +4547,11 @@ test_uninstall_leaves_foreign_keyd_alone() {
 
     run_keyd_uninstall "$sandbox"
 
-    # Guard against a vacuous pass: the active/enabled query must have happened.
-    assert_contains "is-active --quiet keyd" "$(cat "$sandbox/systemctl.log")" \
-        "foreign-keyd: uninstall observed keyd as active"
+    # #55: with no manifest the component probe proves absence up front,
+    # so uninstall is a no-op BEFORE any systemctl query/disable (the
+    # backlight service included) — stronger than the old keyd-only guard.
+    assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "foreign-keyd: absent-component no-op is logged"
     local log
     log="$(cat "$sandbox/systemctl.log")"
     if grep -qE '(^|[[:space:]])disable([[:space:]]|$).*keyd' <<< "$log"; then
@@ -4557,10 +4559,13 @@ test_uninstall_leaves_foreign_keyd_alone() {
     else
         ok
     fi
+    if grep -q 'c640-kbd-backlight-sync' <<< "$log"; then
+        fail "foreign-keyd: absent component must not touch the backlight service"
+    else
+        ok
+    fi
     assert_eq "USER_OWN_CONFIG" "$(cat "$sandbox/etc/keyd/cros.conf" 2> /dev/null || echo MISSING)" \
         "foreign-keyd: user-owned cros.conf is unchanged"
-    assert_contains "leaving it untouched" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "foreign-keyd: log explains the service was left untouched"
 }
 
 test_uninstall_disables_managed_keyd_and_restores_state() {
@@ -4765,8 +4770,10 @@ test_uninstall_dryrun_keyd_ownership_messages() {
             assert_contains "Would disable project-managed keyd service (if active/enabled)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
                 "[$case_name] dry-run logs the managed disable"
         else
-            assert_contains "Would leave keyd service untouched (no keyboard service record in manifest)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-                "[$case_name] dry-run logs that the service is left untouched"
+            # #55: no manifest at all -> absent no-op BEFORE the dry-run
+            # keyd branch, so the old "would leave untouched" line is gone.
+            assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "[$case_name] dry-run logs the absent-component no-op"
         fi
     done
 }
@@ -5325,15 +5332,24 @@ test_uninstall_schema_invalid_manifest_does_not_touch_services() {
     else
         ok
     fi
+    if grep -q 'c640-kbd-backlight-sync' "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "schema-invalid uninstall: must not touch the backlight service"
+    else
+        ok
+    fi
     assert_eq "$before" \
         "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
         "schema-invalid uninstall: manifest bytes unchanged"
 }
 
 # ---------------------------------------------------------------------------
-# 37. P0: pseudo-targets (fingerprint's "package:libfprint-crfpmoc" record) must
-#     never poison our own manifest. manifest_add_entry skips non-absolute
-#     targets so the next load / backup gate / rollback still works.
+# 37. #55: the "package:libfprint-crfpmoc" pseudo-record is GONE. Package
+#     ownership lives in packages[] (manifest_add_package), and every
+#     remaining production caller passes an absolute target, so
+#     manifest_add_entry now FAILS LOUD (rc 1) on a non-absolute target
+#     instead of silently discarding it with rc 0. The manifest must
+#     still never be poisoned: load/backup gate keep working and bytes
+#     stay untouched.
 # ---------------------------------------------------------------------------
 
 test_non_absolute_manifest_entries_are_skipped() {
@@ -5342,8 +5358,8 @@ test_non_absolute_manifest_entries_are_skipped() {
     local target before after
 
     # (a) Exact reviewer reproduction: no manifest yet, then fingerprint's
-    # prebuilt-package pseudo-target. add_entry succeeds (no consumer depends
-    # on the record), writes nothing, and load + backup gate still return 0.
+    # prebuilt-package pseudo-target. add_entry now returns 1, writes
+    # nothing, and load + backup gate still return 0.
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
     printf 'ORIGINAL\n' > "$sandbox/etc/demo.conf"
@@ -5353,8 +5369,8 @@ test_non_absolute_manifest_entries_are_skipped() {
         rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
         rc=0; DRY_RUN=1 backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/aware-rc.txt"
     '
-    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
-        "pseudo-target: add_entry still returns 0"
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "pseudo-target: add_entry now fails loud with rc 1"
     assert_eq "0" "$(cat "$sandbox/load-rc.txt" 2> /dev/null || echo MISSING)" \
         "pseudo-target: next manifest_load returns 0"
     assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -5362,11 +5378,11 @@ test_non_absolute_manifest_entries_are_skipped() {
     if [ ! -e "$manifest" ] && [ ! -L "$manifest" ]; then
         ok
     else
-        fail "pseudo-target: no manifest should be written for a skipped entry"
+        fail "pseudo-target: no manifest should be written for a refused entry"
     fi
-    assert_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" \
+    assert_contains "refusing manifest entry with non-absolute target: package:libfprint-crfpmoc" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "pseudo-target: skip is logged"
+        "pseudo-target: refusal is logged"
 
     # (b) An existing valid manifest must stay byte-identical for every kind
     # of non-absolute target (pseudo-target, empty, relative).
@@ -5385,15 +5401,15 @@ test_non_absolute_manifest_entries_are_skipped() {
             rc=0; manifest_add_entry "$3" "fingerprint" "0" || rc=$?; printf "%s\n" "$rc" > "$2/entry-rc.txt"
             rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
         ' "$target"
-        assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
-            "[$case_name] add_entry returns 0"
+        assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+            "[$case_name] add_entry returns 1"
         assert_eq "0" "$(cat "$sandbox/load-rc.txt" 2> /dev/null || echo MISSING)" \
             "[$case_name] manifest still validates"
         after="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
         assert_eq "$before" "$after" "[$case_name] manifest bytes unchanged"
-        assert_contains "skipping manifest entry with non-absolute target" \
+        assert_contains "refusing manifest entry with non-absolute target" \
             "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-            "[$case_name] skip is logged"
+            "[$case_name] refusal is logged"
     done
 }
 
@@ -8433,11 +8449,31 @@ test_caller_uninstall_rollback_failure() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "[$comp] uninstall propagates rollback rc 1"
-    assert_contains "$marker" "$(cat "$sandbox/$logfile" 2> /dev/null || echo "")" \
-        "[$comp] post-rollback cleanup still ran"
-    if [ "$comp" = "fingerprint" ] || [ "$comp" = "ec" ]; then
-        assert_contains "group 'plugdev'" "$log_output" \
-            "[$comp] post-rollback group-membership step ran"
+    if [ "$comp" = "fingerprint" ]; then
+        # #55 deliberately reverses the old fingerprint expectation: a
+        # failed rollback GATES the group/package/udev/PAM cleanup (records
+        # retained for retry), so neither the udev marker nor the group
+        # step may run. EC/power/keyboard keep their cleanup.
+        assert_not_contains "$marker" "$(cat "$sandbox/$logfile" 2> /dev/null || echo "")" \
+            "[$comp] destructive cleanup marker must NOT run after rollback failure"
+        assert_not_contains "group 'plugdev'" "$log_output" \
+            "[$comp] group removal skipped after rollback failure"
+        assert_contains "Skipping group/package/udev/PAM cleanup" "$log_output" \
+            "[$comp] skipped cleanup is logged"
+    elif [ "$comp" = "audio" ]; then
+        # Round-1 M2: the empty-dir rmdir is likewise gated on rollback
+        # success (the directory may still hold restored files).
+        assert_not_contains "$marker" "$(cat "$sandbox/$logfile" 2> /dev/null || echo "")" \
+            "[$comp] rmdir cleanup must NOT run after rollback failure"
+        assert_contains "Skipping empty-directory cleanup because audio rollback failed" "$log_output" \
+            "[$comp] skipped rmdir is logged"
+    else
+        assert_contains "$marker" "$(cat "$sandbox/$logfile" 2> /dev/null || echo "")" \
+            "[$comp] post-rollback cleanup still ran"
+        if [ "$comp" = "ec" ]; then
+            assert_contains "group 'plugdev'" "$log_output" \
+                "[$comp] post-rollback group-membership step ran"
+        fi
     fi
     assert_contains "rollback of $comp failed" "$log_output" \
         "[$comp] rollback failure logged"
@@ -8561,9 +8597,13 @@ PY
     done
 }
 
-# Fingerprint must still run ALL cleanup steps (rollback, group removal, PAM
-# disable) before choosing the log message; the log change may not introduce
-# an early return or alter the pam_rc/group_rc folding order.
+# Fingerprint cleanup order on the SUCCESS path is unchanged (rollback,
+# group removal, package, udev, PAM disable in that order — #55 gates the
+# destructive steps on rollback success, it does not reorder them): no
+# early return may be introduced AFTER the rollback call, and the
+# pam_rc/group_rc folding order/strings must stay. (Probe-gate returns
+# before the rollback line are the #55 ownership gate and are exempt;
+# the scan below starts at the rollback line.)
 test_fingerprint_uninstall_cleanup_order_unchanged() {
     local src="$REPO_ROOT/fingerprint/install-fingerprint.sh"
     if python3 - "$src" << 'PY'; then
@@ -8608,9 +8648,32 @@ PY
 }
 
 test_caller_uninstall_regression_detects_unguarded_rollback() {
-    # Negative control: the pre-fix fingerprint caller (unguarded rollback)
-    # must show the exact failure mode this regression guards against.
+    # Negative control (B-M6 rewrite): the old udev-marker discriminator
+    # no longer distinguishes guarded from unguarded code, because #55
+    # GATES the udev step on rollback success in the guarded body too.
+    # Discriminate on lines only reachable when the rollback rc was
+    # CAPTURED (execution continues past the failed rollback):
+    #   "Skipping group/package/udev/PAM cleanup ..." (gated-cleanup log)
+    #   "Uninstall incomplete; retained state will be retried ..." (final)
+    # Guarded code emits both; the unguarded mutation aborts under set -e
+    # at the bare rollback call and emits NEITHER. Same mutation
+    # methodology as before (strip the rc capture + final propagation).
+    local sandbox_guarded="/tmp/rollback-test-caller-guarded"
     local sandbox="/tmp/rollback-test-caller-unguarded"
+    local skipping='Skipping group/package/udev/PAM cleanup because fingerprint rollback (or the seed record) failed'
+    local incomplete='Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above).'
+
+    # Guarded (real source): both discriminator lines present, rc 1.
+    setup_caller_uninstall_sandbox "$sandbox_guarded" fingerprint
+    run_caller_uninstall "$sandbox_guarded" fingerprint uninstall_fp 1
+    assert_eq "1" "$(cat "$sandbox_guarded/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "guarded control: uninstall rc 1"
+    assert_contains "$skipping" "$(cat "$sandbox_guarded/log.txt" 2> /dev/null || echo "")" \
+        "guarded control: gated-cleanup line present"
+    assert_contains "$incomplete" "$(cat "$sandbox_guarded/log.txt" 2> /dev/null || echo "")" \
+        "guarded control: incomplete line present"
+
+    # Unguarded (mutated source): rc 1 but NEITHER line may appear.
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     python3 - "$REPO_ROOT/fingerprint/install-fingerprint.sh" "$sandbox/unfixed-source.sh" << 'PY'
 import sys
@@ -8621,16 +8684,790 @@ src = src.replace('    # Propagate a rollback failure only after ALL cleanup abo
                   '    return "$rollback_rc"\n', '')
 open(sys.argv[2], "w").write(src)
 PY
+    if grep -qF 'rollback_component "fingerprint" || rollback_rc=$?' "$sandbox/unfixed-source.sh"; then
+        fail "unguarded control: mutation did not apply (guarded line still present)"
+        return 0
+    else
+        ok
+    fi
     prepare_caller_sandbox_script "$sandbox" fingerprint "$sandbox/unfixed-source.sh"
     run_caller_uninstall "$sandbox" fingerprint uninstall_fp 1
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "unguarded control: uninstall rc 1"
-    if grep -qF 'udevadm control --reload-rules' "$sandbox/caller.log"; then
-        fail "unguarded control: cleanup unexpectedly ran (test cannot detect the regression)"
-    else
-        ok
+    assert_not_contains "$skipping" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "unguarded control: gated-cleanup line ABSENT (mutation detected)"
+    assert_not_contains "$incomplete" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "unguarded control: incomplete line ABSENT (test discriminates)"
+}
+
+# ---------------------------------------------------------------------------
+# #55: uninstall ownership gates. A missing/unrelated manifest is a no-op,
+# a corrupt manifest fails closed with ZERO tool calls, a failed rollback
+# retains records and skips destructive cleanup, and a package is removed
+# only with a real packages[] ownership record (verified absent after).
+# ---------------------------------------------------------------------------
+
+_write_ownership_manifest() {
+    # $1=sandbox $2=component $3=absent|tracked|owned|corrupt
+    local sandbox="$1" comp="$2" variant="$3" mp="$1/manifest/install-manifest.json"
+    if [ "$variant" = "corrupt" ]; then
+        printf '{not json' > "$mp"
+        return 0
     fi
+    python3 - "$mp" "$comp" "$variant" "$sandbox" << 'PY'
+import json, sys
+mp, comp, variant, sandbox = sys.argv[1:5]
+data = {"version": "2.0", "records": [], "services": [], "groups": [], "packages": []}
+if variant == "absent":
+    data["records"].append({"target": sandbox + "/etc/other.conf",
+                            "component": "other", "was_existing": False})
+else:
+    data["records"].append({"target": sandbox + "/etc/" + comp + ".conf",
+                            "component": comp, "was_existing": False})
+    data["groups"].append({"group": "plugdev", "user": "testuser",
+                           "component": comp, "was_member": False})
+    if variant == "owned":
+        data["packages"].append({"name": "libfprint-crfpmoc", "component": "fingerprint"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_setup_debian_pkg_stubs() {
+    # $1=sandbox. Stateful package-manager stubs modelling the REAL query
+    # contracts round 1 relies on:
+    #  - dpkg-query Status file (pkg.status): "install ok installed" /
+    #    "deinstall ok config-files" / absent file. `dpkg -s` exits 0 for
+    #    BOTH installed and config-files (faithful: production must use
+    #    the Status predicate, not dpkg -s rc).
+    #  - rpm -q: present file -> version rc0; else "package ... is not
+    #    installed" rc1; rpm-error file present -> db error rc99.
+    #  - pacman -Q: present file -> "name version" rc0; else
+    #    "error: package '...' was not found" rc1. pacman -R clears it.
+    #  - apt-get/dnf remove effects via STUB_APT_REMOVE_EFFECT:
+    #    removed | configfiles (dpkg status becomes deinstall ok
+    #    config-files) | unchanged.
+    # Plus an env passthrough so the caller-sandbox sudo stub reaches
+    # apt-get, and log-only authselect/pam-config stubs proving zero calls.
+    local sandbox="$1"
+    : > "$sandbox/pkg-present"
+    printf 'install ok installed\n' > "$sandbox/pkg.status"
+    cat > "$sandbox/stub/dpkg" << 'EOF'
+#!/usr/bin/env bash
+printf 'dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+[ -f "${STUB_PKG_STATUS_FILE:?}" ]
+EOF
+    cat > "$sandbox/stub/dpkg-query" << 'EOF'
+#!/usr/bin/env bash
+printf 'dpkg-query %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+# Error injection: STUB_DPKG_QUERY_ERROR_FILE holds the rc to exit with
+# (dpkg db errors exit != 0/1, e.g. 2) — a query error, never absence.
+_err="${STUB_DPKG_QUERY_ERROR_FILE:?}"
+if [ -f "$_err" ]; then
+    printf 'dpkg-query: error reading package database\n' >&2
+    exit "$(cat "$_err")"
+fi
+[ -f "${STUB_PKG_STATUS_FILE:?}" ] || exit 1
+case "$*" in
+    *Status*) cat "${STUB_PKG_STATUS_FILE:?}" ;;
+    *) printf 'libfprint-crfpmoc\t1.94.10-2\n' ;;
+esac
+exit 0
+EOF
+    # rm passthrough (sandbox-confined arguments only, like the env stub):
+    # the caller-sandbox sudo stub only execs stubbed commands, and the
+    # Fedora baseline consume path calls `sudo rm -f <baseline>` — without
+    # this stub the removal silently no-ops and the sidecar is stranded.
+    cat > "$sandbox/stub/rm" << 'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/rm "$@"
+EOF
+    cat > "$sandbox/stub/apt-get" << 'EOF'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *remove*)
+        case "${STUB_APT_REMOVE_EFFECT:-removed}" in
+            removed)
+                rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_PRESENT_FILE:?}"
+                ;;
+            configfiles)
+                printf 'deinstall ok config-files\n' > "${STUB_PKG_STATUS_FILE:?}"
+                rm -f "${STUB_PKG_PRESENT_FILE:?}"
+                ;;
+            unchanged) : ;;
+        esac
+        exit "${STUB_APT_REMOVE_RC:-0}"
+        ;;
+esac
+exit 0
+EOF
+    cat > "$sandbox/stub/rpm" << 'EOF'
+#!/usr/bin/env bash
+printf 'rpm %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+if [ -f "${STUB_RPM_ERROR_FILE:?}" ]; then
+    printf 'error: rpmdb database corrupted\n' >&2
+    exit 99
+fi
+if [ -f "${STUB_PKG_PRESENT_FILE:?}" ]; then
+    printf 'libfprint-crfpmoc-1.94.10-2.x86_64\n'
+    exit 0
+fi
+printf 'package libfprint-crfpmoc is not installed\n'
+exit 1
+EOF
+    cat > "$sandbox/stub/pacman" << 'EOF'
+#!/usr/bin/env bash
+printf 'pacman %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *-R*)
+        rm -f "${STUB_PKG_PRESENT_FILE:?}"
+        exit "${STUB_PACMAN_REMOVE_RC:-0}"
+        ;;
+    *-Q*)
+        if [ -f "${STUB_PKG_PRESENT_FILE:?}" ]; then
+            printf 'libfprint-crfpmoc 1.94.10-2\n'
+            exit 0
+        fi
+        printf "error: package 'libfprint-crfpmoc' was not found\n" >&2
+        exit 1
+        ;;
+esac
+exit 1
+EOF
+    cat > "$sandbox/stub/dnf" << 'EOF'
+#!/usr/bin/env bash
+printf 'dnf %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *remove*) rm -f "${STUB_PKG_PRESENT_FILE:?}" ;;
+esac
+exit 0
+EOF
+    cat > "$sandbox/stub/env" << 'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/env "$@"
+EOF
+    local tool
+    for tool in authselect pam-config; do
+        printf '#!/usr/bin/env bash\nprintf "%s %%s\\n" "$*" >> "${STUB_CALL_LOG:?}"\nexit 0\n' "$tool" > "$sandbox/stub/$tool"
+    done
+    chmod +x "$sandbox/stub/dpkg" "$sandbox/stub/dpkg-query" "$sandbox/stub/rm" "$sandbox/stub/apt-get" \
+        "$sandbox/stub/rpm" "$sandbox/stub/pacman" "$sandbox/stub/dnf" "$sandbox/stub/env" \
+        "$sandbox/stub/authselect" "$sandbox/stub/pam-config"
+}
+
+run_ownership_uninstall() {
+    # $1=sandbox $2=component $3=uninstall-fn $4=force-rollback-fail
+    # $5=DISTRO_FAMILY $6=apt-remove-rc $7=apt-remove-effect $8=ec-stub-rc
+    # $9=STUB_AUTHSELECT_FAIL_CMD substring (optional, default empty)
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY="$5" \
+            STUB_PKG_PRESENT_FILE="$2/pkg-present" STUB_PKG_STATUS_FILE="$2/pkg.status" \
+            STUB_DPKG_QUERY_ERROR_FILE="$2/dpkg-query-error" \
+            STUB_RPM_ERROR_FILE="$2/rpm-error" STUB_EC_MARKER="$2/ec-marker" \
+            STUB_APT_REMOVE_RC="$7" STUB_APT_REMOVE_EFFECT="$8" STUB_EC_RC="$9" \
+            STUB_AUTHSELECT_FAIL_CMD="${10:-}"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        DISTRO_FAMILY="$6"
+        "$4"
+    ' "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${9:-}"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+test_manifest_component_state_and_packages() {
+    local sandbox="/tmp/rollback-test-own-probe"
+    local mp="$sandbox/manifest/install-manifest.json"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+
+    # Missing manifest -> absent (1).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-missing.rc"
+        rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/haspkg-missing.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/state-missing.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: missing manifest is absent"
+    assert_eq "1" "$(cat "$sandbox/haspkg-missing.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: missing manifest has no package record"
+
+    # Audio-only manifest -> fingerprint absent, audio tracked.
+    python3 - "$mp" << 'PY'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": "/tmp/rollback-test-own-probe/etc/a.conf", "component": "audio", "was_existing": False}],
+           "services": [], "groups": [], "packages": []}, open(sys.argv[1], "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-fp.rc"
+        rc=0; manifest_component_state "audio" || rc=$?; printf "%s\n" "$rc" > "$2/state-audio.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/state-fp.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: unrelated manifest is absent for fingerprint"
+    assert_eq "0" "$(cat "$sandbox/state-audio.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: own record is tracked"
+
+    # Package writer round-trip: add (twice, first-wins/no dup), has, remove.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-add.rc"
+        rc=0; manifest_add_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-add2.rc"
+        rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-has.rc"
+        rc=0; manifest_has_package "libfprint-crfpmoc" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-has-other.rc"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-pkg.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/pkg-add.rc" 2> /dev/null || echo MISSING)" "#55 packages: add rc 0"
+    assert_eq "0" "$(cat "$sandbox/pkg-add2.rc" 2> /dev/null || echo MISSING)" "#55 packages: re-add rc 0"
+    assert_eq "0" "$(cat "$sandbox/pkg-has.rc" 2> /dev/null || echo MISSING)" "#55 packages: has rc 0"
+    assert_eq "1" "$(cat "$sandbox/pkg-has-other.rc" 2> /dev/null || echo MISSING)" "#55 packages: wrong component rc 1"
+    assert_eq "0" "$(cat "$sandbox/state-pkg.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: a packages[] entry alone counts as tracked"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$mp")" \
+        "#55 packages: duplicate add writes no second entry"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_remove_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-rm.rc"
+        rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-has2.rc"
+        rc=0; manifest_remove_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg-rm2.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/pkg-rm.rc" 2> /dev/null || echo MISSING)" "#55 packages: remove rc 0"
+    assert_eq "1" "$(cat "$sandbox/pkg-has2.rc" 2> /dev/null || echo MISSING)" "#55 packages: consumed"
+    assert_eq "0" "$(cat "$sandbox/pkg-rm2.rc" 2> /dev/null || echo MISSING)" "#55 packages: remove-absent is a no-op rc 0"
+
+    # Corrupt + schema-invalid packages fail closed as corrupt (2).
+    printf '{not json' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-corrupt.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/state-corrupt.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: corrupt manifest is corrupt, never absent"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"packages":"bad"}' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-badpkg.rc"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-badpkg.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/load-badpkg.rc" 2> /dev/null || echo MISSING)" \
+        "#55 validator: packages-as-string is invalid"
+    assert_eq "2" "$(cat "$sandbox/state-badpkg.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: invalid packages section is corrupt"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[{"component":"fingerprint"}]}' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-noname.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/load-noname.rc" 2> /dev/null || echo MISSING)" \
+        "#55 validator: package entry without name is invalid"
+}
+
+test_uninstall_ownership_fingerprint_absent() {
+    local sandbox="/tmp/rollback-test-own-fp-absent"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint absent
+    # Fedora family: proceeding would reach dnf/authselect/pam-config.
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP absent: rc 0 no-op"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 FP absent: pre-existing seed untouched"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" "#55 FP absent: pre-existing package untouched"
+    local tool
+    for tool in apt-get dnf authselect pam-config ldconfig udevadm dpkg; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 FP absent: zero $tool calls"
+    done
+    assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP absent: no-op logged"
+}
+
+test_uninstall_ownership_fingerprint_corrupt() {
+    local sandbox="/tmp/rollback-test-own-fp-corrupt"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint corrupt
+    local mp="$sandbox/manifest/install-manifest.json" before
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP corrupt: rc 1"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 FP corrupt: seed untouched"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "#55 FP corrupt: manifest bytes unchanged"
+    local tool
+    for tool in apt-get dnf authselect pam-config ldconfig udevadm dpkg; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 FP corrupt: zero $tool calls"
+    done
+    assert_contains "corrupt/invalid" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP corrupt: refusal logged"
+    # The FP-body probe line specifically (absent on the parent code, whose
+    # rollback_component emits only the validator's wording): this makes
+    # the test fail against the pre-fix body even before the tool-call
+    # assertions are considered.
+    assert_contains "refusing to uninstall fingerprint (no side effects performed)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP corrupt: FP probe refusal line logged"
+}
+
+test_uninstall_ownership_fingerprint_rollback_failure() {
+    local sandbox="/tmp/rollback-test-own-fp-rbfail"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 1 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP rollback-fail: rc 1"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 FP rollback-fail: seed retained (rollback never ran)"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" "#55 FP rollback-fail: package must NOT be removed"
+    local tool
+    for tool in apt-get ldconfig udevadm pam-auth-update; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 FP rollback-fail: no $tool call"
+    done
+    assert_contains "Skipping group/package/udev/PAM cleanup" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP rollback-fail: gated cleanup logged"
+    # Records retained for retry: seed record + package ownership survive.
+    assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP rollback-fail: package ownership retained"
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if any(r.get("target","").endswith("crfpmoc.key") for r in d.get("records", [])) else 1)' "$sandbox/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "#55 FP rollback-fail: seed record retained"
+    fi
+}
+
+test_uninstall_ownership_fingerprint_tracked_owned_package() {
+    local sandbox="/tmp/rollback-test-own-fp-owned"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP owned: rc 0"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP owned: tracked seed deleted by rollback"; fi
+    if [ ! -e "$sandbox/pkg.status" ]; then ok; else fail "#55 FP owned: owned package removed"; fi
+    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP owned: apt-get remove ran"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP owned: ownership consumed after verified absence"
+    assert_contains "Removed libfprint-crfpmoc package" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP owned: removal logged"
+}
+
+test_uninstall_ownership_fingerprint_legacy_package_left() {
+    local sandbox="/tmp/rollback-test-own-fp-legacy"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint tracked
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP legacy: rc 0"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" "#55 FP legacy: unowned package must NOT be removed"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP legacy: no removal attempt"
+    assert_contains "pre-ownership-tracking install or a failed record write" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP legacy: warning distinguishes pre-tracking vs failed-record causes"
+    assert_contains "leaving package; remove manually via apt" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP legacy: manual-removal warning logged"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP legacy: tracked seed still deleted by rollback"; fi
+}
+
+test_uninstall_ownership_fingerprint_package_removal_failure() {
+    local sandbox="/tmp/rollback-test-own-fp-pkgfail"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    # Removal command fails AND leaves the package recorded installed.
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 1 unchanged 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP pkg-fail: removal failure folds into rc 1"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" "#55 FP pkg-fail: package still present"
+    assert_contains "still installed after the removal attempt" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP pkg-fail: absence verification failure logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP pkg-fail: ownership retained for retry"
+}
+
+test_uninstall_ownership_fingerprint_configfiles_consumed() {
+    # F5: apt-get remove leaves a config-files remnant (dpkg -s would
+    # still exit 0!). The Status predicate must classify it absent and
+    # consume the ownership entry with rc 0.
+    local sandbox="/tmp/rollback-test-own-fp-conffiles"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 configfiles 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP config-files: rc 0 despite dpkg -s remnant"
+    assert_eq "deinstall ok config-files" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "#55 FP config-files: remnant status modelled faithfully"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP config-files: ownership consumed on Status-absent"
+}
+
+test_uninstall_ownership_fingerprint_dpkg_query_error() {
+    # Round-2 m1: dpkg-query rc 2 (db error) is a query ERROR, never
+    # absence: removal is attempted, strict re-verification also errors,
+    # rc 1, ownership entry RETAINED (mirrors the rpm rc99 flow).
+    local sandbox="/tmp/rollback-test-own-fp-dpkgerr"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    printf '2\n' > "$sandbox/dpkg-query-error"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP dpkg-error: rc 1 (query error is not absence)"
+    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP dpkg-error: removal attempted despite query error"
+    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dpkg-error: unverifiable absence logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP dpkg-error: ownership entry NOT consumed on error"
+}
+
+test_uninstall_ownership_fingerprint_half_configured() {
+    # Round-2 m1: rc0 + a non-config-files Status (half-configured) is
+    # PRESENT: the apt remove attempt resolves it (stub transitions to
+    # fully removed), strict re-query is absent, entry consumed rc 0.
+    local sandbox="/tmp/rollback-test-own-fp-halfconf"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    printf 'install ok half-configured\n' > "$sandbox/pkg.status"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP half-configured: rc 0 (present -> remove -> absent)"
+    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP half-configured: removal attempted for non-absent Status"
+    if [ ! -e "$sandbox/pkg.status" ]; then ok; else fail "#55 FP half-configured: stub transitioned to removed"; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP half-configured: ownership consumed after verified absence"
+}
+
+test_uninstall_ownership_fingerprint_owned_already_absent() {
+    # B-L8: strict-absent at entry -> consume entry, NO removal attempt.
+    local sandbox="/tmp/rollback-test-own-fp-absentowned"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    rm -f "$sandbox/pkg.status" "$sandbox/pkg-present"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP owned-absent: rc 0"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP owned-absent: no removal attempt on strict absence"
+    assert_contains "already absent (verified by package-manager query); consuming" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP owned-absent: strict-absent consume logged"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP owned-absent: entry consumed"
+}
+
+test_uninstall_ownership_fingerprint_rpm_query_error() {
+    # F6: rpm -q db error (rc 99) is a query error, NEVER absence: the
+    # removal is attempted, re-verification also errors, rc 1, and the
+    # ownership entry is RETAINED (never consumed on error).
+    local sandbox="/tmp/rollback-test-own-fp-rpmerr"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    : > "$sandbox/rpm-error"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP rpm-error: rc 1 (query error is not absence)"
+    assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP rpm-error: removal attempted despite query error"
+    assert_contains "Package-manager query for libfprint-crfpmoc failed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP rpm-error: query-error entry logged"
+    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP rpm-error: unverifiable absence logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP rpm-error: ownership entry NOT consumed on error"
+}
+
+test_uninstall_ownership_fingerprint_arch_notfound_consumes() {
+    # F6 happy path: pacman -Q "was not found" rc1 after -R is strict
+    # absence and consumes the entry with rc 0.
+    local sandbox="/tmp/rollback-test-own-fp-arch"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP arch: rc 0"
+    assert_contains "pacman -R" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP arch: pacman -R ran"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 FP arch: entry consumed on strict not-found"
+}
+
+test_uninstall_ownership_fingerprint_pam_strand_retry() {
+    # F7/B-B3: run 1 drains every manifest record but its PAM restore
+    # fails (authselect apply-changes injected), leaving the Fedora
+    # baseline. Run 2's probe sees NO fingerprint records — without the
+    # pending-snapshot strand it would no-op and strand the restore.
+    local sandbox="/tmp/rollback-test-own-fp-strand"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    # Stateful REAL-format authselect stub (state files in sandbox root).
+    printf 'sssd\n' > "$sandbox/authselect-profile"
+    printf 'with-mkhomedir\n' > "$sandbox/authselect-features"
+    cat > "$sandbox/stub/authselect" << 'EOF'
+#!/usr/bin/env bash
+printf 'authselect %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+if [ -n "${STUB_AUTHSELECT_FAIL_CMD:-}" ] && [[ "$*" == *"$STUB_AUTHSELECT_FAIL_CMD"* ]]; then
+    printf 'stub: refusing authselect %s\n' "$*" >&2
+    exit 1
+fi
+_state_dir="$(cd "$(dirname "$0")/.." && pwd)"
+case "${1:-}" in
+    current)
+        _profile="$(cat "$_state_dir/authselect-profile" 2> /dev/null)"
+        [ -n "$_profile" ] || exit 1
+        printf 'Profile ID: %s\n' "$_profile"
+        printf 'Enabled features:\n'
+        for _f in $(cat "$_state_dir/authselect-features" 2> /dev/null); do
+            printf '  - %s\n' "$_f"
+        done
+        ;;
+    select)
+        printf '%s\n' "${2:-}" > "$_state_dir/authselect-profile"
+        : > "$_state_dir/authselect-features"
+        ;;
+    enable-feature)
+        _cur="$(cat "$_state_dir/authselect-features" 2> /dev/null)"
+        if [ -z "$_cur" ]; then printf '%s\n' "${2:-}" > "$_state_dir/authselect-features";
+        else printf '%s %s\n' "$_cur" "${2:-}" > "$_state_dir/authselect-features"; fi
+        ;;
+    disable-feature)
+        _new=""
+        for _f in $(cat "$_state_dir/authselect-features" 2> /dev/null); do
+            [ "$_f" = "${2:-}" ] && continue
+            if [ -z "$_new" ]; then _new="$_f"; else _new="$_new $_f"; fi
+        done
+        printf '%s\n' "$_new" > "$_state_dir/authselect-features"
+        ;;
+    apply-changes) : ;;
+    *) : ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/authselect"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'PY'
+import json, sys
+mp, sandbox = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": sandbox + "/etc/fingerprint.conf", "component": "fingerprint", "was_existing": False}],
+           "services": [], "groups": [],
+           "packages": [{"name": "libfprint-crfpmoc", "component": "fingerprint"}]},
+          open(mp, "w"), indent=2)
+PY
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir with-fingerprint' \
+        > "$sandbox/manifest/pam-fedora-baseline"
+    chmod 0600 "$sandbox/manifest/pam-fedora-baseline"
+
+    # Run 1: apply-changes fails -> PAM restore rc 1, baseline retained,
+    # but rollback drains the records and the package entry is consumed.
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0 "apply-changes"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 strand run1: rc 1 (PAM restore failure folds)"
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 strand run1: baseline retained for retry"; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records", [])) + len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "#55 strand run1: manifest records drained"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ] && [ ! -e "$sandbox/etc/fingerprint.conf" ]; then
+        ok
+    else
+        fail "#55 strand run1: tracked files rolled back"
+    fi
+    assert_contains "apply-changes failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 strand run1: apply-changes failure logged"
+
+    # Run 2: probe is absent, but the pending baseline must strand-proceed.
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0 ""
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 strand run2: rc 0 (pending PAM restore completes)"
+    assert_contains "PAM restore snapshot is pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 strand run2: strand-proceed logged (discriminates the F7 fix)"
+    if [ ! -e "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 strand run2: baseline consumed"; fi
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$sandbox/authselect-features" 2> /dev/null || echo MISSING)" \
+        "#55 strand run2: baseline feature list restored"
+    assert_not_contains "leaving package" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 strand run2: no misleading legacy-package warning for the absent package"
+}
+
+test_uninstall_ownership_audio_power_absent() {
+    # B-L10: direct absent-gate coverage for the two probe-only bodies.
+    local sandbox comp fn
+    for comp in audio power; do
+        sandbox="/tmp/rollback-test-own-$comp-absent"
+        setup_caller_uninstall_sandbox "$sandbox" "$comp"
+        _write_ownership_manifest "$sandbox" "$comp" absent
+        if [ "$comp" = "audio" ]; then fn=uninstall_audio; else fn=uninstall_power; fi
+        run_ownership_uninstall "$sandbox" "$comp" "$fn" 0 debian 0 removed 0
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#55 $comp absent: rc 0 no-op"
+        assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#55 $comp absent: no-op logged"
+        if [ "$comp" = "audio" ]; then
+            assert_not_contains "rmdir /usr/share/alsa" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                "#55 audio absent: no rmdir call"
+        else
+            assert_not_contains "Reboot (or log out and back in)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "#55 power absent: no reboot-tail log from the tracked flow"
+        fi
+    done
+}
+
+_setup_ec_control_stub() {
+    # $1=sandbox. Foreign-looking EC binary at the rewritten sandbox path;
+    # records execution in STUB_EC_MARKER and logs to STUB_CALL_LOG.
+    local sandbox="$1"
+    mkdir -p "$sandbox/ec"
+    cat > "$sandbox/ec/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+: > "${STUB_EC_MARKER:?}"
+exit "${STUB_EC_RC:-0}"
+EOF
+    chmod +x "$sandbox/ec/c640-ec-control"
+}
+
+test_uninstall_ownership_ec_absent_and_corrupt() {
+    local sandbox="/tmp/rollback-test-own-ec-absent" variant
+    for variant in absent corrupt; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec "$variant"
+        rm -f "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        local expect_rc=0
+        [ "$variant" = "corrupt" ] && expect_rc=1
+        assert_eq "$expect_rc" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#55 EC $variant: rc $expect_rc"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC $variant: ec-control binary must NEVER execute"; fi
+        assert_not_contains "ec-control" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 EC $variant: no ec-control call logged"
+        assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 EC $variant: service disable never called"
+    done
+}
+
+test_uninstall_ownership_ec_tracked_reset_failure_folds() {
+    local sandbox="/tmp/rollback-test-own-ec-tracked"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    # ec-control stub exits 1 for both resets.
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 1
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC tracked: reset failures fold into rc 1"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC tracked: owned ec-control binary executed"; fi
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC tracked: service disable still attempted"
+    assert_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC tracked: battery-full failure logged"
+    assert_contains "fan-auto failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC tracked: fan-auto failure logged"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC tracked: rollback still consumed the tracked file"; fi
+}
+
+test_uninstall_ownership_keyboard_missing_manifest() {
+    local sandbox="/tmp/rollback-test-own-kbd-missing"
+    setup_keyd_uninstall_sandbox "$sandbox"
+    mkdir -p "$sandbox/leds/chromeos::kbd_backlight"
+    printf '0\n' > "$sandbox/leds/chromeos::kbd_backlight/brightness"
+    printf '100\n' > "$sandbox/leds/chromeos::kbd_backlight/max_brightness"
+    sed -i "s|/sys/class/leds/chromeos::kbd_backlight|$sandbox/leds/chromeos::kbd_backlight|g" \
+        "$sandbox/install-keyboard-sandbox.sh"
+    : > "$sandbox/systemctl.log"
+    local rc=0
+    run_keyd_uninstall "$sandbox" || rc=$?
+
+    assert_eq "0" "$rc" "#55 KBD missing-manifest: rc 0 no-op"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#55 KBD missing-manifest: brightness unchanged at 0"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#55 KBD missing-manifest: backlight service never disabled"
+    assert_eq "USER_OWN_CONFIG" "$(cat "$sandbox/etc/keyd/cros.conf" 2> /dev/null || echo MISSING)" \
+        "#55 KBD missing-manifest: foreign cros.conf unchanged"
+    assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 KBD missing-manifest: no-op logged"
 }
 
 # ---------------------------------------------------------------------------
@@ -9964,6 +10801,25 @@ test_caller_uninstall_rollback_success keyboard _uninstall_keyboard_body "daemon
 test_uninstall_success_log_is_rollback_conditional
 test_fingerprint_uninstall_cleanup_order_unchanged
 test_caller_uninstall_regression_detects_unguarded_rollback
+# #55 uninstall ownership gates (probe, packages[], FP/EC/keyboard gating)
+test_manifest_component_state_and_packages
+test_uninstall_ownership_fingerprint_absent
+test_uninstall_ownership_fingerprint_corrupt
+test_uninstall_ownership_fingerprint_rollback_failure
+test_uninstall_ownership_fingerprint_tracked_owned_package
+test_uninstall_ownership_fingerprint_legacy_package_left
+test_uninstall_ownership_fingerprint_package_removal_failure
+test_uninstall_ownership_ec_absent_and_corrupt
+test_uninstall_ownership_ec_tracked_reset_failure_folds
+test_uninstall_ownership_keyboard_missing_manifest
+test_uninstall_ownership_fingerprint_configfiles_consumed
+test_uninstall_ownership_fingerprint_dpkg_query_error
+test_uninstall_ownership_fingerprint_half_configured
+test_uninstall_ownership_fingerprint_owned_already_absent
+test_uninstall_ownership_fingerprint_rpm_query_error
+test_uninstall_ownership_fingerprint_arch_notfound_consumes
+test_uninstall_ownership_fingerprint_pam_strand_retry
+test_uninstall_ownership_audio_power_absent
 # Re-review #9 finding #1: cross-process manifest transaction lock
 test_lock_concurrent_writers_keep_both_records
 test_lock_concurrent_install_and_rollback_preserves_records
@@ -10059,6 +10915,14 @@ setup_pam_sandbox() {
     # snapshot gate now fails closed when the key is absent (PAM-24c/27c/28).
     # Cases that need "key absent" must call pam_unset_selection() explicitly.
     printf 'unix, fprintd\n' > "$s/debconf/profiles"
+    # #55 round-2: model a SELECTED authselect profile by default (a real
+    # Fedora system reaching configure has one from the installer); the
+    # stub `current` exits 1 with no profile file. Without this seed the
+    # Fedora baseline capture fails closed before the transaction, which
+    # broke PAM-143's publish-failure handler expectation in r2. Tests
+    # that need another state overwrite both files via _pam_fedora_fixture.
+    printf 'sssd\n' > "$s/authselect-profile"
+    printf 'with-mkhomedir\n' > "$s/authselect-features"
 
     # sudo: pass through, but never let a /etc/pam.d path escape the sandbox.
     cat > "$s/stub/sudo" << 'EOF'
@@ -10424,15 +11288,98 @@ _seen="${STUB_DEBCONF_SEEN:-}"
 [ -z "$_seen" ] || printf 'true\n' > "$_seen"
 EOF
 
-    # authselect / pam-config: log only, never call real distro tooling.
+    # authselect / pam-config: STATEFUL models of the REAL upstream
+    # formats/RCs (#55 baselines; fix round 1). authselect state files in
+    # the sandbox root: authselect-profile (token), authselect-features
+    # (space-separated list). `authselect current` emits the real format
+    # ("Profile ID: X" / "Enabled features:" / "  - <name>" lines) and
+    # `select` resets the feature list to EMPTY in this stub — real
+    # authselect resets to the selected profile's DEFAULT features, but
+    # production re-reads `current` after select before diff-replaying,
+    # so the stub's empty reset is the harsher case, not a fidelity claim;
+    # enable/disable-feature
+    # mutate the list. pam-config state file: pamconfig-fprintd
+    # (enabled|disabled); `-q --fprintd` is rc 0 either way, prints `auth:`
+    # (or `auth: debug` with STUB_PAMCONFIG_DEBUG=1) when enabled and
+    # NOTHING when disabled — the real pam-module.c query contract.
+    # STUB_AUTHSELECT_FAIL_CMD / STUB_PAMCONFIG_FAIL_CMD (substrings of
+    # "$*") inject a tool failure after logging.
     cat > "$s/stub/authselect" << 'EOF'
 #!/usr/bin/env bash
 printf 'authselect %s\n' "$*" >> "${STUB_TOOL_LOG:?PAM tool stub missing log}"
+if [ -n "${STUB_AUTHSELECT_FAIL_CMD:-}" ] && [[ "$*" == *"$STUB_AUTHSELECT_FAIL_CMD"* ]]; then
+    printf 'stub: refusing authselect %s\n' "$*" >&2
+    exit 1
+fi
+_state_dir="$(cd "$(dirname "$0")/.." && pwd)"
+_profile_file="$_state_dir/authselect-profile"
+_features_file="$_state_dir/authselect-features"
+case "${1:-}" in
+    current)
+        _profile="$(cat "$_profile_file" 2> /dev/null)"
+        if [ -z "$_profile" ]; then
+            printf 'stub: no profile selected\n' >&2
+            exit 1
+        fi
+        printf 'Profile ID: %s\n' "$_profile"
+        printf 'Enabled features:\n'
+        for _f in $(cat "$_features_file" 2> /dev/null); do
+            printf '  - %s\n' "$_f"
+        done
+        ;;
+    select)
+        [ -n "${2:-}" ] || exit 1
+        printf '%s\n' "${2:-}" > "$_profile_file"
+        : > "$_features_file"
+        ;;
+    enable-feature)
+        for _f in $(cat "$_features_file" 2> /dev/null); do
+            [ "$_f" != "${2:-}" ] || exit 0
+        done
+        _cur="$(cat "$_features_file" 2> /dev/null)"
+        if [ -z "$_cur" ]; then
+            printf '%s\n' "${2:-}" > "$_features_file"
+        else
+            printf '%s %s\n' "$_cur" "${2:-}" > "$_features_file"
+        fi
+        ;;
+    disable-feature)
+        _new=""
+        for _f in $(cat "$_features_file" 2> /dev/null); do
+            [ "$_f" = "${2:-}" ] && continue
+            if [ -z "$_new" ]; then _new="$_f"; else _new="$_new $_f"; fi
+        done
+        printf '%s\n' "$_new" > "$_features_file"
+        ;;
+    apply-changes) : ;;
+    *) : ;;
+esac
 exit 0
 EOF
     cat > "$s/stub/pam-config" << 'EOF'
 #!/usr/bin/env bash
 printf 'pam-config %s\n' "$*" >> "${STUB_TOOL_LOG:?PAM tool stub missing log}"
+if [ -n "${STUB_PAMCONFIG_FAIL_CMD:-}" ] && [[ "$*" == *"$STUB_PAMCONFIG_FAIL_CMD"* ]]; then
+    printf 'stub: refusing pam-config %s\n' "$*" >&2
+    exit 1
+fi
+_state_file="$(cd "$(dirname "$0")/.." && pwd)/pamconfig-fprintd"
+_state="disabled"
+[ ! -f "$_state_file" ] || _state="$(cat "$_state_file")"
+case "$*" in
+    *"-q"*"--fprintd"*)
+        if [ "$_state" = "enabled" ]; then
+            if [ "${STUB_PAMCONFIG_DEBUG:-0}" = "1" ]; then
+                printf 'auth: debug\n'
+            else
+                printf 'auth:\n'
+            fi
+        fi
+        ;;
+    *"-d --fprintd"*) printf 'disabled\n' > "$_state_file" ;;
+    *"-a --fprintd"*) printf 'enabled\n' > "$_state_file" ;;
+    *) : ;;
+esac
 exit 0
 EOF
 
@@ -18549,6 +19496,187 @@ test_pam_143_four_distro_publish_recovery_is_consistent() {
     done
 }
 
+# --- #55 Fedora/SUSE PAM baselines -------------------------------------------
+# Configure captures the distro-tool feature state FIRST-WINS before
+# mutating it; uninstall restores it ONLY when the baseline file exists
+# (proof we changed it) and rollback is complete, then consumes it. With
+# no baseline the distro tool must never be called on uninstall.
+
+_pam_fedora_fixture() { # $1=sandbox $2=profile $3=features(space list, may be empty)
+    printf '%s\n' "$2" > "$1/authselect-profile"
+    printf '%s\n' "$3" > "$1/authselect-features"
+    printf '%s\n' '# sudo PAM - Fedora style' 'auth include system-auth' > "$1/pam/sudo"
+}
+
+test_pam_fedora_baseline_roundtrip() {
+    local s initial initial_features
+    for initial in enabled disabled; do
+        if [ "$initial" = "enabled" ]; then
+            initial_features="with-mkhomedir with-fingerprint"
+        else
+            initial_features="with-mkhomedir"
+        fi
+        s="$(setup_pam_sandbox "fedora-baseline-$initial")"
+        _pam_fedora_fixture "$s" sssd "$initial_features"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" fedora
+        assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 fedora/$initial: install rc 0"
+        assert_eq "with-mkhomedir" "$(cat "$s/authselect-features")" \
+            "#55 fedora/$initial: configure disables with-fingerprint only"
+        if [ -f "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 fedora/$initial: baseline captured"; fi
+        assert_contains "features=$initial_features" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+            "#55 fedora/$initial: baseline v2 records the FULL original feature list"
+        assert_contains "profile=sssd" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+            "#55 fedora/$initial: baseline records the profile"
+        if [ "$initial" = "disabled" ]; then
+            assert_not_contains "with-fingerprint" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+                "#55 fedora/disabled: baseline has no with-fingerprint token"
+        fi
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_uninstall "$s" fedora
+        assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+            "#55 fedora/$initial: uninstall rc 0"
+        assert_eq "$initial_features" "$(cat "$s/authselect-features")" \
+            "#55 fedora/$initial: uninstall restores the original feature list"
+        if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 fedora/$initial: baseline consumed"; fi
+    done
+}
+
+test_pam_fedora_baseline_first_wins_and_no_sidecar() {
+    local s before enabled_features="with-mkhomedir with-fingerprint"
+    # Second configure must NOT overwrite the first-wins baseline.
+    s="$(setup_pam_sandbox fedora-baseline-firstwins)"
+    _pam_fedora_fixture "$s" sssd "$enabled_features"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fedora first-wins: first install rc 0"
+    before="$(cat "$s/manifest/pam-fedora-baseline")"
+    printf '%s\n' "$enabled_features" > "$s/authselect-features"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fedora first-wins: second install rc 0"
+    assert_eq "$before" "$(cat "$s/manifest/pam-fedora-baseline")" \
+        "#55 fedora first-wins: baseline byte-identical after second configure"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" fedora
+    assert_eq "$enabled_features" "$(cat "$s/authselect-features")" \
+        "#55 fedora first-wins: uninstall restores the FIRST captured state"
+
+    # Profile changed underneath us: restore diff-replays (select the
+    # baseline profile, then enable missing / disable extra features) —
+    # a bare select must NOT clobber the replay. The baseline profile
+    # also exercises the widened token charset (custom/name).
+    s="$(setup_pam_sandbox fedora-baseline-replay)"
+    _pam_fedora_fixture "$s" "custom/name" "$enabled_features"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fedora replay: install rc 0 (custom/name token accepted)"
+    assert_contains "profile=custom/name" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+        "#55 fedora replay: slash profile token recorded"
+    printf 'sssd\n' > "$s/authselect-profile"
+    printf 'with-silent-firstboot\n' > "$s/authselect-features"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" fedora
+    assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fedora replay: uninstall rc 0"
+    assert_eq "custom/name" "$(cat "$s/authselect-profile")" \
+        "#55 fedora replay: baseline profile re-selected"
+    assert_eq "$enabled_features" "$(cat "$s/authselect-features")" \
+        "#55 fedora replay: feature set diff-replayed to the baseline"
+
+    # No baseline -> authselect never called on uninstall.
+    s="$(setup_pam_sandbox fedora-baseline-none)"
+    _pam_fedora_fixture "$s" sssd "$enabled_features"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" fedora
+    assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fedora no-sidecar: uninstall rc 0"
+    assert_not_contains "authselect" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 fedora no-sidecar: authselect never called"
+    assert_eq "$enabled_features" "$(cat "$s/authselect-features")" \
+        "#55 fedora no-sidecar: distro features untouched"
+
+    # Capture failure fails closed BEFORE any mutation.
+    s="$(setup_pam_sandbox fedora-baseline-capturefail)"
+    _pam_fedora_fixture "$s" sssd "$enabled_features"
+    before="$(file_hex "$s/pam/sudo")"
+    export STUB_AUTHSELECT_FAIL_CMD="current"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    unset STUB_AUTHSELECT_FAIL_CMD
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fedora capture-fail: install fails closed"
+    assert_eq "$enabled_features" "$(cat "$s/authselect-features")" \
+        "#55 fedora capture-fail: authselect features untouched"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "#55 fedora capture-fail: sudo PAM untouched"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 fedora capture-fail: no baseline published"; fi
+}
+
+test_pam_suse_baseline_roundtrip() {
+    local s initial
+    for initial in enabled disabled; do
+        s="$(setup_pam_sandbox "suse-baseline-$initial")"
+        printf '%s\n' "$initial" > "$s/pamconfig-fprintd"
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        # Enabled case exercises the real `auth: debug` query variant.
+        if [ "$initial" = "enabled" ]; then
+            export STUB_PAMCONFIG_DEBUG=1
+        fi
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        unset STUB_PAMCONFIG_DEBUG
+        assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 suse/$initial: install rc 0"
+        assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+            "#55 suse/$initial: configure disables fprintd"
+        assert_contains "fprintd=$initial" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo "")" \
+            "#55 suse/$initial: baseline records the original state"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_uninstall "$s" suse
+        assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+            "#55 suse/$initial: uninstall rc 0"
+        assert_eq "$initial" "$(cat "$s/pamconfig-fprintd")" \
+            "#55 suse/$initial: uninstall restores the original state"
+        if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse/$initial: baseline consumed"; fi
+    done
+
+    # No baseline -> pam-config never called on uninstall.
+    s="$(setup_pam_sandbox suse-baseline-none)"
+    printf 'enabled\n' > "$s/pamconfig-fprintd"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" suse
+    assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse no-sidecar: uninstall rc 0"
+    assert_not_contains "pam-config" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse no-sidecar: pam-config never called"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse no-sidecar: distro state untouched"
+
+    # A restore tool failure folds into rc and retains the baseline.
+    s="$(setup_pam_sandbox suse-baseline-restorefail)"
+    printf 'enabled\n' > "$s/pamconfig-fprintd"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse restore-fail: install rc 0"
+    export STUB_PAMCONFIG_FAIL_CMD="-a --fprintd"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" suse
+    unset STUB_PAMCONFIG_FAIL_CMD
+    assert_neq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse restore-fail: tool failure folds into rc"
+    assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse restore-fail: state unchanged by the failed restore"
+    if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse restore-fail: baseline retained for retry"; fi
+}
+
 # PAM-144: on a minimal host without ACL/xattr tools the publication keeps the
 # exact bytes, mode and owner and only WARNS; it must not fail closed.
 test_pam_144_publish_metadata_without_acl_tools() {
@@ -20684,6 +21812,10 @@ test_pam_176_target_comment_during_handler_tool_is_conflict
 test_pam_177_nonroot_0700_savedir_classifies
 test_pam_178_nonroot_root_only_sudo_postcondition
 test_pam_179_target_blank_line_during_handler_tool_is_conflict
+# #55 Fedora/SUSE PAM baselines
+test_pam_fedora_baseline_roundtrip
+test_pam_fedora_baseline_first_wins_and_no_sidecar
+test_pam_suse_baseline_roundtrip
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

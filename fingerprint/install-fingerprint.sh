@@ -82,75 +82,284 @@ check_fp_status() {
     ls -la "$LIBDIR"/libfprint-2.so* 2> /dev/null || log_warn "No libfprint-2.so found in $LIBDIR."
 }
 
+# Package-manager state probe for libfprint-crfpmoc:
+#   0 = present, 1 = strictly absent, 2 = query error / unknown family.
+# Absence must be STRICT, never inferred from a bare non-zero rc:
+#  - debian (tristate, round-2 m1): `dpkg -s` exits 0 for installed AND
+#    config-files remnants, so presence is the dpkg-query Status
+#    predicate (the same idiom the prebuilt postcondition uses):
+#    rc 0 + a *-config-files Status = strictly absent (binaries gone);
+#    rc 0 + any other non-empty Status (install ok installed,
+#    half-configured, unpacked, triggers-*, ...) = present, and the
+#    removal attempt resolves the state; rc 1 (no such package) =
+#    strictly absent; any other rc (db error, 127, ...) = query error.
+#  - fedora/suse (rpm -q) and arch (pacman -Q): absent ONLY on rc 1 with
+#    the not-installed/not-found wording; any other rc or output is a
+#    query error (2), never absent — a broken rpmdb must not let us
+#    consume the ownership record.
+# All queries run LC_ALL=C so the wording/status matching is locale-proof.
+_fp_pkg_query_state() {
+    local out="" rc=0 status=""
+    case "$DISTRO_FAMILY" in
+        debian)
+            status="$(LC_ALL=C dpkg-query -W -f='${Status}' libfprint-crfpmoc 2> /dev/null)" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                case "$status" in
+                    *"config-files"*) return 1 ;;
+                    "") return 2 ;;
+                    *) return 0 ;;
+                esac
+            fi
+            if [ "$rc" -eq 1 ]; then
+                return 1
+            fi
+            return 2
+            ;;
+        fedora | suse)
+            out="$(LC_ALL=C rpm -q libfprint-crfpmoc 2>&1)" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                return 0
+            fi
+            if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q "not installed"; then
+                return 1
+            fi
+            return 2
+            ;;
+        arch)
+            out="$(LC_ALL=C pacman -Q libfprint-crfpmoc 2>&1)" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                return 0
+            fi
+            if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q "not found"; then
+                return 1
+            fi
+            return 2
+            ;;
+        *) return 2 ;;
+    esac
+}
+
+_fp_pkg_manager_name() {
+    case "$DISTRO_FAMILY" in
+        debian) echo "apt" ;;
+        fedora) echo "dnf" ;;
+        arch) echo "pacman" ;;
+        suse) echo "zypper" ;;
+        *) echo "your package manager" ;;
+    esac
+}
+
+# Remove libfprint-crfpmoc ONLY when the manifest's packages[] section
+# proves this project installed it (#55). The removal rc is captured and
+# absence is verified with the same manager query before the ownership
+# entry is consumed; any failure retains the entry for retry and returns
+# 1. A present package with no ownership record (pre-existing, or
+# installed before packages[] tracking existed) is left untouched.
+_fp_remove_owned_package() {
+    local state_rc=0 probe_rc=0 remove_rc=0 manager=""
+    manager="$(_fp_pkg_manager_name)"
+    case "$DISTRO_FAMILY" in
+        debian | fedora | arch | suse) ;;
+        *)
+            log_warn "Unknown distro family '$DISTRO_FAMILY'; cannot verify libfprint-crfpmoc state, leaving the package and its ownership record untouched."
+            return 0
+            ;;
+    esac
+    _fp_pkg_query_state || state_rc=$?
+    manifest_has_package "libfprint-crfpmoc" "fingerprint" || probe_rc=$?
+    case "$probe_rc" in
+        2)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to remove the libfprint-crfpmoc package."
+            return 1
+            ;;
+        1)
+            # No ownership record: never remove. Warn only on a STRICTLY
+            # present package (on the PAM-strand retry path the package
+            # is normally already gone, where a "leaving package" warn
+            # would be misleading); a query error warns unverified.
+            if [ "$state_rc" -eq 0 ]; then
+                log_warn "libfprint-crfpmoc is installed but has no package-ownership record in the manifest (no ownership record: pre-ownership-tracking install or a failed record write); leaving package; remove manually via $manager if desired."
+            elif [ "$state_rc" -eq 2 ]; then
+                log_warn "Cannot determine whether libfprint-crfpmoc is installed (package-manager query failed); leaving the package untouched — verify manually via $manager if desired."
+            else
+                log_info "libfprint-crfpmoc package is not installed; nothing to remove."
+            fi
+            return 0
+            ;;
+    esac
+    # probe_rc 0: this project installed the package.
+    if [ "$state_rc" -eq 1 ]; then
+        # Strictly absent (verified by the query): consume the stale
+        # ownership record without a removal attempt.
+        log_info "libfprint-crfpmoc is already absent (verified by package-manager query); consuming its stale package-ownership record."
+        if ! manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+            log_error "Could not consume the libfprint-crfpmoc package-ownership record; keeping it for retry."
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$state_rc" -eq 2 ]; then
+        # Query error is never absence: attempt the removal anyway, then
+        # re-verify strictly below; the record is retained on any doubt.
+        log_error "Package-manager query for libfprint-crfpmoc failed (state unverified); attempting removal anyway and re-verifying strictly."
+    fi
+    case "$DISTRO_FAMILY" in
+        debian)
+            log_info "Removing libfprint-crfpmoc package via apt..."
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        fedora)
+            log_info "Removing libfprint-crfpmoc package via dnf..."
+            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        arch)
+            log_info "Removing libfprint-crfpmoc package via pacman..."
+            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
+            ;;
+        suse)
+            log_info "Removing libfprint-crfpmoc package via zypper..."
+            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+    esac
+    state_rc=0
+    _fp_pkg_query_state || state_rc=$?
+    if [ "$state_rc" -eq 0 ]; then
+        log_error "libfprint-crfpmoc is still installed after the removal attempt (rc=$remove_rc); keeping its ownership record for retry."
+        return 1
+    fi
+    if [ "$state_rc" -eq 2 ]; then
+        log_error "Cannot verify libfprint-crfpmoc absence after the removal attempt (package-manager query error); keeping its ownership record for retry."
+        return 1
+    fi
+    # Absence verified by the manager query. A non-zero removal rc that
+    # still reached the goal state is a warning (the PR2 cleanup pattern),
+    # not a retained-record failure.
+    if [ "$remove_rc" -ne 0 ]; then
+        log_warn "Removal command exited rc=$remove_rc, but the package-manager query confirms libfprint-crfpmoc is no longer installed"
+    fi
+    if ! manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+        log_error "Could not consume the libfprint-crfpmoc package-ownership record; keeping it for retry."
+        return 1
+    fi
+    log_info "Removed libfprint-crfpmoc package and consumed its ownership record."
+    return 0
+}
+
+# True when a PAM restore snapshot survives next to the manifest (the
+# Debian selection sidecar halves, or a Fedora/SUSE baseline). Uses
+# lib/pam.sh's env-seam variables (this installer sources lib/pam.sh, and
+# the variables share the same manifest-dir derivation); falls back to
+# the same derived defaults when a variable is unset.
+_fp_pam_restore_pending() {
+    local sidecar="${_PAM_SEL_SIDECAR:-${MANIFEST_FILE%/*}/pam-selection}"
+    local saved="${_PAM_SAVED_SNAPSHOT_DIR:-${sidecar}.saved}"
+    local common="${_PAM_COMMON_SNAPSHOT_DIR:-${sidecar}.common}"
+    local fedora="${_PAM_FEDORA_BASELINE:-${MANIFEST_FILE%/*}/pam-fedora-baseline}"
+    local suse="${_PAM_SUSE_BASELINE:-${MANIFEST_FILE%/*}/pam-suse-baseline}"
+    local f=""
+    for f in "$sidecar" "$saved" "$common" "$fedora" "$suse"; do
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 _uninstall_fp_body() {
     log_section "Uninstalling Custom crfpmoc Driver"
+    # Ownership gate (#55) BEFORE any side effect: a corrupt manifest
+    # fails closed with zero mutations, and a manifest with no fingerprint
+    # entries (or no manifest at all) is a no-op — EXCEPT when a PAM
+    # restore snapshot is still pending (#55 strand): an earlier partial
+    # uninstall may have drained every manifest record while its PAM
+    # restore failed, and a no-op here would strand that restore forever.
+    # In that case fall through the tracked flow (rollback/group/package
+    # steps no-op on the drained manifest; disable_pam_fingerprint runs
+    # the pending restore). This probe is read-only.
+    local probe_rc=0
+    manifest_component_state "fingerprint" || probe_rc=$?
+    case "$probe_rc" in
+        0) ;;
+        1)
+            if _fp_pam_restore_pending; then
+                log_info "No fingerprint records in the manifest, but a PAM restore snapshot is pending; proceeding so the PAM restore can complete (manifest records already drained by an earlier partial uninstall)."
+            else
+                log_info "Fingerprint component was not installed by this project; nothing to do (no fingerprint records in the manifest)."
+                return 0
+            fi
+            ;;
+        *)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall fingerprint (no side effects performed)."
+            return 1
+            ;;
+    esac
     # The encryption seed is created at driver runtime (first device open),
     # not at install time, so it can only be cleaned up on uninstall.
+    # Record it BEFORE rollback so rollback deletes it; capture the rc
+    # (#55 A3) — an unrecorded seed deletion would be unrecoverable, so a
+    # failed record also gates the destructive cleanup below.
+    local seed_rc=0
     if [ -f /var/lib/fprint/crfpmoc.key ]; then
-        manifest_add_entry /var/lib/fprint/crfpmoc.key "fingerprint" "0"
-        log_warn "Will remove /var/lib/fprint/crfpmoc.key (enrolled prints must be re-enrolled after reinstall)"
+        if ! manifest_add_entry /var/lib/fprint/crfpmoc.key "fingerprint" "0"; then
+            seed_rc=1
+            log_error "Could not record the fingerprint seed /var/lib/fprint/crfpmoc.key in the manifest; refusing the destructive cleanup steps below."
+            log_error "The seed file /var/lib/fprint/crfpmoc.key remains on disk unrecorded and will not be cleaned up; if a later uninstall finds no fingerprint records it will no-op, so the stranded seed may then need manual removal."
+        else
+            log_warn "Will remove /var/lib/fprint/crfpmoc.key (enrolled prints must be re-enrolled after reinstall)"
+        fi
     fi
     # rollback_component now returns non-zero when a service/file could not be
-    # restored. With `set -e` an unguarded call would abort here and SKIP the
-    # group removal and the udev/PAM cleanup below. Capture the rc, finish
-    # every cleanup step, and propagate it at the very end of the function.
+    # restored. With `set -e` an unguarded call would abort here. Capture
+    # the rc and propagate it at the very end. When rollback (or the seed
+    # record) failed, the group/package/udev/PAM steps are SKIPPED (#55):
+    # their records stay in the manifest for a later retry instead of
+    # being consumed by cleanup that assumes the files were restored.
     local rollback_rc=0
     rollback_component "fingerprint" || rollback_rc=$?
-    # gpasswd -d failure is reported by the helper as rc 1; capture it here so
-    # `set -e` does not skip the udev/PAM cleanup below, then fold it in.
-    local group_rc=0
-    remove_group_membership "plugdev" "$(get_real_user)" "fingerprint" || group_rc=$?
-    [ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"
+    local cleanup_ok=0
+    if [ "$rollback_rc" -eq 0 ] && [ "$seed_rc" -eq 0 ]; then
+        cleanup_ok=1
+    fi
 
-    # Remove prebuilt package if installed via package manager
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        case "$DISTRO_FAMILY" in
-            debian)
-                if dpkg -s libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via apt..."
-                    sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || true
-                fi
-                ;;
-            fedora)
-                if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via dnf..."
-                    sudo dnf remove -y libfprint-crfpmoc || true
-                fi
-                ;;
-            arch)
-                if pacman -Q libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via pacman..."
-                    sudo pacman -R --noconfirm libfprint-crfpmoc || true
-                fi
-                ;;
-            suse)
-                if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via zypper..."
-                    sudo zypper --non-interactive remove -y libfprint-crfpmoc || true
-                fi
-                ;;
-        esac
+        if [ "$cleanup_ok" = "1" ]; then
+            # gpasswd -d failure is reported by the helper as rc 1; capture
+            # it here so `set -e` does not skip the udev/PAM cleanup below,
+            # then fold it in.
+            local group_rc=0
+            remove_group_membership "plugdev" "$(get_real_user)" "fingerprint" || group_rc=$?
+            [ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"
 
-        sudo udevadm control --reload-rules 2> /dev/null || true
-        log_info "Reloaded udev rules."
+            # Remove the prebuilt package only with recorded ownership
+            # (packages[]); the rc is folded and absence is verified.
+            local pkg_rc=0
+            _fp_remove_owned_package || pkg_rc=$?
+            [ "$pkg_rc" -eq 0 ] || rollback_rc="$pkg_rc"
 
-        # Revert PAM. Do not swallow a restore failure: fold its rc into the
-        # final rollback_rc, but only AFTER all cleanup below has run.
-        local pam_rc=0
-        disable_pam_fingerprint || pam_rc=$?
-        [ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"
+            sudo udevadm control --reload-rules 2> /dev/null || true
+            log_info "Reloaded udev rules."
 
-        # Re-register restored stock libraries
-        sudo ldconfig
+            # Revert PAM. Do not swallow a restore failure: fold its rc
+            # into the final rollback_rc, but only AFTER all cleanup below
+            # has run.
+            local pam_rc=0
+            disable_pam_fingerprint || pam_rc=$?
+            [ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"
 
-        log_info "To restore your distribution's stock libfprint package, run:"
-        case "$DISTRO_FAMILY" in
-            debian) echo "  sudo apt install --reinstall -y libfprint-2-2" ;;
-            fedora) echo "  sudo dnf reinstall -y libfprint" ;;
-            arch) echo "  sudo pacman -S --overwrite='*' libfprint" ;;
-            suse) echo "  sudo zypper install --force libfprint-2-2" ;;
-            *) echo "  Reinstall libfprint package via your distribution's package manager." ;;
-        esac
+            # Re-register restored stock libraries
+            sudo ldconfig
+
+            log_info "To restore your distribution's stock libfprint package, run:"
+            case "$DISTRO_FAMILY" in
+                debian) echo "  sudo apt install --reinstall -y libfprint-2-2" ;;
+                fedora) echo "  sudo dnf reinstall -y libfprint" ;;
+                arch) echo "  sudo pacman -S --overwrite='*' libfprint" ;;
+                suse) echo "  sudo zypper install --force libfprint-2-2" ;;
+                *) echo "  Reinstall libfprint package via your distribution's package manager." ;;
+            esac
+        else
+            log_error "Skipping group/package/udev/PAM cleanup because fingerprint rollback (or the seed record) failed; records are retained for retry."
+        fi
     else
         log_dryrun "Remove package libfprint-crfpmoc if present"
         log_dryrun "udevadm control --reload-rules"
@@ -158,6 +367,7 @@ _uninstall_fp_body() {
         log_dryrun "ldconfig"
         log_dryrun "Reinstall stock libfprint package via your distribution's package manager"
     fi
+    [ "$seed_rc" -eq 0 ] || rollback_rc="$seed_rc"
     # Only report success after EVERY cleanup step (rollback, group removal,
     # PAM disable) has run AND rollback succeeded. A failed rollback retains
     # state for a later retry, so a SUCCESS line here would
@@ -571,7 +781,13 @@ try_install_prebuilt_package() {
                     fi
                 fi
                 if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+                    # Real packages[] ownership (#55). A recording failure is
+                    # warn-only: the postcondition already proved the install,
+                    # so PAM must not be denied over a manifest write; the
+                    # uninstaller will then leave the package in place.
+                    if ! manifest_add_package "libfprint-crfpmoc" "fingerprint"; then
+                        log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                    fi
                 else
                     log_error "Failed to install deb package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
                     return 2
@@ -588,7 +804,13 @@ try_install_prebuilt_package() {
                     log_warn "rpm manager install exited rc=$rpm_rc; checking the recorded package state before deciding"
                 fi
                 if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+                    # Real packages[] ownership (#55). A recording failure is
+                    # warn-only: the postcondition already proved the install,
+                    # so PAM must not be denied over a manifest write; the
+                    # uninstaller will then leave the package in place.
+                    if ! manifest_add_package "libfprint-crfpmoc" "fingerprint"; then
+                        log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                    fi
                 else
                     log_error "Failed to install rpm package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
                     return 2
@@ -601,7 +823,13 @@ try_install_prebuilt_package() {
                     log_warn "pacman -U exited rc=$arch_rc; checking the recorded package state before deciding"
                 fi
                 if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+                    # Real packages[] ownership (#55). A recording failure is
+                    # warn-only: the postcondition already proved the install,
+                    # so PAM must not be denied over a manifest write; the
+                    # uninstaller will then leave the package in place.
+                    if ! manifest_add_package "libfprint-crfpmoc" "fingerprint"; then
+                        log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                    fi
                 else
                     log_error "Failed to install arch package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version (package state may be mutated/partial)"
                     return 2

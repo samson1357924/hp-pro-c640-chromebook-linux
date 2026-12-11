@@ -1264,7 +1264,7 @@ _uninstall_keyboard_body() {
     # (below) calls `systemctl disable --now keyd` BEFORE rollback_component(),
     # and both it and _normalize_keyd_link_manifest_component() would otherwise
     # trust a schema-invalid manifest (e.g. was_enabled="false" is truthy in
-    # Python). A missing manifest keeps the previous no-op behaviour.
+    # Python).
     # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
     if [ -f "$MANIFEST_FILE" ] && ! manifest_load; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change service/group state during uninstall"
@@ -1277,8 +1277,28 @@ _uninstall_keyboard_body() {
     # it, leaving a component-less record that neither
     # _prepare_keyd_link_for_rollback() nor rollback_component("keyboard") can
     # see. Doing it here is a no-op when no such record exists, and DRY_RUN
-    # only logs, so no existing uninstall behaviour changes.
+    # only logs, so no existing uninstall behaviour changes. It runs BEFORE
+    # the ownership probe because a backfilled legacy record IS keyboard
+    # ownership evidence the probe must be able to see.
     _normalize_keyd_link_manifest_component
+
+    # Ownership gate (#55): a missing manifest, or a valid manifest with
+    # no keyboard records, means this project never installed the keyboard
+    # component — a no-op (no backlight-service disable, no brightness or
+    # state-file changes). Corrupt state already returned 1 above.
+    local kbd_probe_rc=0
+    manifest_component_state "keyboard" || kbd_probe_rc=$?
+    case "$kbd_probe_rc" in
+        0) ;;
+        1)
+            log_info "Keyboard component was not installed by this project; nothing to do (no keyboard records in the manifest)."
+            return 0
+            ;;
+        *)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change service/group state during uninstall (no side effects performed)."
+            return 1
+            ;;
+    esac
 
     # Disable user service before rollback (so manifest can capture state, but we also proactively disable)
     if [ "${DRY_RUN:-0}" != "1" ]; then
