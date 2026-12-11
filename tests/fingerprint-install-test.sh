@@ -107,23 +107,31 @@ write_stubs() {
     # case picks its failure mode without rewriting the stub dir.
     # Phase 1 (#60) extensions, all backward-compatible with existing seeds:
     #   dpkg-query: one-call Status/Version/Architecture TSV form, hold
-    #     status, forced rc/stderr (STUB_DPKG_QUERY_RC/_ERR), and post-manager
-    #     query-error marker (see below); missing status file now exits 1
-    #     with the real "no packages found matching" stderr.
+    #     status, forced rc/stderr/stdout (STUB_DPKG_QUERY_RC/_ERR/_OUT),
+    #     and post-manager query-error marker (see below); missing status
+    #     file exits 1 with the real "no packages found matching" stderr.
     #   rpm -q --queryformat: emits name/epoch/version/release/arch TSV from
     #     rpm.q; a legacy plain "name-ver-rel.arch" seed is parsed into
     #     fields, a TSV seed is passed through. Absent exits 1 with the
-    #     "is not installed" stderr. Forced via STUB_RPM_Q_RC/_ERR.
+    #     "is not installed" line on STDOUT (real RPMLOG_NOTICE routing,
+    #     R72-04), stderr empty. Forced via STUB_RPM_Q_RC/_ERR/_OUT.
     #   pacman -Q: absent exits 1 with "was not found" stderr; forced via
-    #     STUB_PACMAN_Q_RC/_ERR. Remove effects via *_REMOVE_EFFECT.
+    #     STUB_PACMAN_Q_RC/_ERR/_OUT. Remove effects via *_REMOVE_EFFECT.
+    #   Forced *_OUT vars are emitted to stdout independently of *_ERR
+    #   (stderr) in the forced branch; *_OUT_POST / *_ERR_POST /
+    #   *_RC_POST do the same in the query-error-marker branch.
+    #   Precedence: forced RC > marker > seed file > default-absent
+    #   (in the dpkg-query stub, the STUB_DPKG_QUERY_FAIL_ON_CALL hook
+    #   runs above all of these).
     #   apt-get: update rc (STUB_APT_UPDATE_RC), regular install rc
     #     (STUB_APT_INSTALL_RC), remove effects removed|unchanged|half|
     #     config-files (STUB_APT_REMOVE_EFFECT).
     #   Query-error-after-manager/remove: manager stubs touch
     #     $STUB_SANDBOX/query-error.marker when STUB_QUERY_ERROR_AFTER_MANAGER
     #     / _AFTER_REMOVE is 1; query stubs then fail with a non-absent
-    #     error (STUB_DPKG_QUERY_RC_POST/_ERR_POST, STUB_RPM_Q_RC_POST/_ERR_POST,
-    #     STUB_PACMAN_Q_RC_POST/_ERR_POST), simulating a database error
+    #     error (STUB_DPKG_QUERY_RC_POST/_ERR_POST/_OUT_POST,
+    #     STUB_RPM_Q_RC_POST/_ERR_POST/_OUT_POST,
+    #     STUB_PACMAN_Q_RC_POST/_ERR_POST/_OUT_POST), simulating a database error
     #     that appears only after the install/remove attempt.
     #   Phase 3 (#60 candidate metadata, R72-05.2/.4): dpkg-deb / rpm -qp /
     #     pacman -Qp stubs derive candidate metadata from the BASENAME
@@ -374,10 +382,16 @@ if [ -n "${STUB_DPKG_QUERY_RC:-}" ]; then
     if [ -n "${STUB_DPKG_QUERY_ERR:-}" ]; then
         printf '%s\n' "$STUB_DPKG_QUERY_ERR" >&2
     fi
+    if [ -n "${STUB_DPKG_QUERY_OUT:-}" ]; then
+        printf '%s\n' "$STUB_DPKG_QUERY_OUT"
+    fi
     exit "$STUB_DPKG_QUERY_RC"
 fi
 if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
     printf '%s\n' "${STUB_DPKG_QUERY_ERR_POST:-dpkg-query: error: unable to open the dpkg database (stub)}" >&2
+    if [ -n "${STUB_DPKG_QUERY_OUT_POST:-}" ]; then
+        printf '%s\n' "$STUB_DPKG_QUERY_OUT_POST"
+    fi
     exit "${STUB_DPKG_QUERY_RC_POST:-2}"
 fi
 if [ ! -f "${STUB_PKG_STATUS_FILE:?}" ]; then
@@ -597,10 +611,16 @@ case "${1:-}" in
             if [ -n "${STUB_RPM_Q_ERR:-}" ]; then
                 printf '%s\n' "$STUB_RPM_Q_ERR" >&2
             fi
+            if [ -n "${STUB_RPM_Q_OUT:-}" ]; then
+                printf '%s\n' "$STUB_RPM_Q_OUT"
+            fi
             exit "$STUB_RPM_Q_RC"
         fi
         if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
             printf '%s\n' "${STUB_RPM_Q_ERR_POST:-error: rpmdb open failed (stub)}" >&2
+            if [ -n "${STUB_RPM_Q_OUT_POST:-}" ]; then
+                printf '%s\n' "$STUB_RPM_Q_OUT_POST"
+            fi
             exit "${STUB_RPM_Q_RC_POST:-1}"
         fi
         if [ -f "${STUB_RPM_Q_FILE:?}" ]; then
@@ -628,7 +648,7 @@ case "${1:-}" in
             esac
             exit 0
         fi
-        printf 'package libfprint-crfpmoc is not installed\n' >&2
+        printf 'package libfprint-crfpmoc is not installed\n'
         exit 1
         ;;
     *)
@@ -686,10 +706,16 @@ case "$*" in
             if [ -n "${STUB_PACMAN_Q_ERR:-}" ]; then
                 printf '%s\n' "$STUB_PACMAN_Q_ERR" >&2
             fi
+            if [ -n "${STUB_PACMAN_Q_OUT:-}" ]; then
+                printf '%s\n' "$STUB_PACMAN_Q_OUT"
+            fi
             exit "$STUB_PACMAN_Q_RC"
         fi
         if [ -n "${STUB_SANDBOX:-}" ] && [ -f "$STUB_SANDBOX/query-error.marker" ]; then
             printf '%s\n' "${STUB_PACMAN_Q_ERR_POST:-error: could not open local database (stub)}" >&2
+            if [ -n "${STUB_PACMAN_Q_OUT_POST:-}" ]; then
+                printf '%s\n' "$STUB_PACMAN_Q_OUT_POST"
+            fi
             exit "${STUB_PACMAN_Q_RC_POST:-1}"
         fi
         if [ -f "${STUB_PACMAN_Q_FILE:?}" ]; then
@@ -2287,6 +2313,9 @@ EOF
 }
 
 test_prebuilt_rpm_happy() {
+    # R72-04: the stub's default rpm absence now reports on stdout (real
+    # RPMLOG_NOTICE routing), so this happy path also proves the strict
+    # stdout-absence snapshot/postcondition handling end to end.
     setup_case_sandbox "pkg-rpm-happy"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
@@ -2870,6 +2899,218 @@ EOF
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "snapshot unknown: try rc 3 (fail closed pre-mutation)"
     assert_not_contains "install_packages" "$(calls_log "$s")" "snapshot unknown: runtime deps NEVER attempted"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "snapshot unknown: dpkg stub never invoked"
+}
+
+run_strict_query_case() {
+    # $1 = case name suffix, $2 = pkg_type, $3 = env snippet for run.sh,
+    # $4 = expected query rc, $5 = expected query class, $6 = assert label.
+    # Fresh sandbox per subcase; asserts the query ran under `|| rc=$?`
+    # (snippet rc 0), then the captured rc and class.
+    setup_case_sandbox "pkg-strict-query-$1"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    printf 'STRICT_PKG_TYPE=%s\n' "$2" >> "$s/run.sh"
+    printf '%s\n' "$3" >> "$s/run.sh"
+    cat >> "$s/run.sh" << 'EOF'
+rc=0
+query_prebuilt_package_state "$STRICT_PKG_TYPE" || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+printf '%s\n' "$PREBUILT_QUERY_CLASS" > "$SANDBOX/fn.class"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "$6: snippet rc 0 (query rc captured)"
+    assert_eq "$4" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "$6: query rc $4"
+    assert_eq "$5" "$(cat "$s/fn.class" 2> /dev/null || echo MISSING)" "$6: query class $5"
+}
+
+test_query_absence_strict_streams() {
+    # R72-04: proven absence is a strict stream/shape allowlist per family
+    # (deb: rc 1 + empty stdout + exact stderr line; rpm: rc 1 + exact
+    # line on exactly one stream; arch: rc 1 + empty stdout + exact
+    # stderr line). Any extra stream content, extra line, DB-error
+    # lookalike or rc != 1 is unknown (rc 2), never absent-clean. The rpm
+    # stderr-only exact form stays absent-clean as legacy tolerance.
+    local env_snippet=""
+
+    # Defaults: stub absence (rpm now defaults to the real stdout form).
+    run_strict_query_case "deb-default" deb "$env_snippet" 1 "absent-clean" "strict absence deb default"
+    run_strict_query_case "rpm-default" rpm "$env_snippet" 1 "absent-clean" "strict absence rpm default (stdout)"
+    run_strict_query_case "arch-default" arch "$env_snippet" 1 "absent-clean" "strict absence arch default"
+
+    # rpm variants.
+    env_snippet='export STUB_RPM_Q_RC=1
+export STUB_RPM_Q_OUT="package libfprint-crfpmoc is not installed"
+export STUB_RPM_Q_ERR="error: rpmdb open failed (stub)"'
+    run_strict_query_case "rpm-stdout-db-err" rpm "$env_snippet" 2 "unknown" "strict absence rpm exact stdout + DB stderr"
+    env_snippet='export STUB_RPM_Q_RC=2
+export STUB_RPM_Q_OUT="package libfprint-crfpmoc is not installed"'
+    run_strict_query_case "rpm-rc2-exact" rpm "$env_snippet" 2 "unknown" "strict absence rpm rc2 + exact stdout"
+    env_snippet='export STUB_RPM_Q_RC=1
+export STUB_RPM_Q_ERR="package libfprint-crfpmoc is not installed"'
+    run_strict_query_case "rpm-stderr-exact" rpm "$env_snippet" 1 "absent-clean" "strict absence rpm exact stderr only (legacy)"
+    env_snippet='export STUB_RPM_Q_RC=1
+export STUB_RPM_Q_OUT="$(printf "package libfprint-crfpmoc is not installed\nextra line")"'
+    run_strict_query_case "rpm-exact-extra-line" rpm "$env_snippet" 2 "unknown" "strict absence rpm exact + extra stdout line"
+
+    # deb variants.
+    env_snippet='export STUB_DPKG_QUERY_RC=1
+export STUB_DPKG_QUERY_ERR="$(printf "dpkg-query: no packages found matching libfprint-crfpmoc\ndpkg-query: error: unable to open the dpkg database (stub)")"'
+    run_strict_query_case "deb-exact-extra-err" deb "$env_snippet" 2 "unknown" "strict absence deb exact + extra stderr line"
+    env_snippet='export STUB_DPKG_QUERY_RC=2
+export STUB_DPKG_QUERY_ERR="dpkg-query: no packages found matching libfprint-crfpmoc"'
+    run_strict_query_case "deb-rc2-exact" deb "$env_snippet" 2 "unknown" "strict absence deb rc2 + exact stderr"
+    env_snippet='export STUB_DPKG_QUERY_RC=1
+export STUB_DPKG_QUERY_OUT="junk"
+export STUB_DPKG_QUERY_ERR="dpkg-query: no packages found matching libfprint-crfpmoc"'
+    run_strict_query_case "deb-exact-stdout-junk" deb "$env_snippet" 2 "unknown" "strict absence deb exact stderr + stdout junk"
+
+    # arch variants (exact value carries single quotes; heredoc-built).
+    env_snippet="$(
+        cat << 'EOF'
+export STUB_PACMAN_Q_RC=1
+export STUB_PACMAN_Q_OUT="junk"
+export STUB_PACMAN_Q_ERR="error: package 'libfprint-crfpmoc' was not found"
+EOF
+    )"
+    run_strict_query_case "arch-exact-stdout-junk" arch "$env_snippet" 2 "unknown" "strict absence arch exact stderr + stdout junk"
+    env_snippet="$(
+        cat << 'EOF'
+export STUB_PACMAN_Q_RC=2
+export STUB_PACMAN_Q_ERR="error: package 'libfprint-crfpmoc' was not found"
+EOF
+    )"
+    run_strict_query_case "arch-rc2-exact" arch "$env_snippet" 2 "unknown" "strict absence arch rc2 + exact stderr"
+    env_snippet="$(
+        cat << 'EOF'
+export STUB_PACMAN_Q_RC=1
+export STUB_PACMAN_Q_ERR="$(printf "error: package 'libfprint-crfpmoc' was not found\nextra line")"
+EOF
+    )"
+    run_strict_query_case "arch-exact-extra-err" arch "$env_snippet" 2 "unknown" "strict absence arch exact + extra stderr line"
+}
+
+test_query_absence_marker_out_post_absent_clean() {
+    # R72-04/F2: the rpm marker branch's STUB_RPM_Q_OUT_POST emission is
+    # exercised behaviorally, not just inspected. Pre-create the query-
+    # error marker ($STUB_SANDBOX/query-error.marker, checked by the rpm
+    # stub's -q marker branch) and set RC_POST=1 with OUT_POST=exact
+    # absence line. ERR_POST cannot be "" (the stub's ${VAR:-default}
+    # substitutes the DB-error default for unset/empty), so it is a lone
+    # newline: non-empty for the stub guard, and the installer's $()
+    # stderr capture strips trailing newlines, leaving captured stderr
+    # empty. rc1 + exact stdout + empty captured stderr is absent-clean
+    # ONLY if the marker branch emits OUT_POST (without it both streams
+    # are empty and the strict rule yields rc2 unknown), so the class
+    # assert discriminates the _POST line itself.
+    setup_case_sandbox "pkg-strict-query-marker-out-post"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    : > "$s/query-error.marker"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_RPM_Q_RC_POST=1
+export STUB_RPM_Q_ERR_POST=$'\n'
+export STUB_RPM_Q_OUT_POST="package libfprint-crfpmoc is not installed"
+rc=0
+query_prebuilt_package_state rpm || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+printf '%s\n' "$PREBUILT_QUERY_CLASS" > "$SANDBOX/fn.class"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "marker OUT_POST: snippet rc 0 (query rc captured)"
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "marker OUT_POST: query rc 1 (RC_POST=1 via marker branch)"
+    assert_eq "absent-clean" "$(cat "$s/fn.class" 2> /dev/null || echo MISSING)" "marker OUT_POST: absent-clean proves _POST stdout emission executed"
+}
+
+test_prebuilt_rpm_absence_lookalike_db_error_rc3() {
+    # R72-04 end to end: an absence-looking line alongside a DB error at
+    # snapshot time is unknown, so try fails closed rc 3 before runtime
+    # deps or any manager install — rpm subcase, then the deb twin.
+    setup_case_sandbox "pkg-rpm-lookalike-db-error"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_RPM_Q_RC=1
+export STUB_RPM_Q_OUT="package libfprint-crfpmoc is not installed"
+export STUB_RPM_Q_ERR="error: rpmdb open failed (stub)"
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "rpm lookalike DB error: snippet rc 0 (rc captured)"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "rpm lookalike DB error: try rc 3 (unknown snapshot)"
+    assert_contains "rpm -q" "$(calls_log "$s")" "rpm lookalike DB error: snapshot query ran"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "rpm lookalike DB error: runtime deps NEVER attempted"
+    assert_not_contains "dnf " "$(calls_log "$s")" "rpm lookalike DB error: dnf NEVER invoked"
+
+    setup_case_sandbox "pkg-deb-lookalike-db-error"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_QUERY_RC=1
+export STUB_DPKG_QUERY_ERR=$'dpkg-query: no packages found matching libfprint-crfpmoc\ndpkg-query: error: unable to open the dpkg database (stub)'
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "deb lookalike DB error: snippet rc 0 (rc captured)"
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb lookalike DB error: try rc 3 (unknown snapshot)"
+    assert_contains "dpkg-query" "$(calls_log "$s")" "deb lookalike DB error: snapshot query ran"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "deb lookalike DB error: runtime deps NEVER attempted"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "deb lookalike DB error: dpkg -i NEVER invoked"
+}
+
+test_auto_cleanup_remove_fails_but_absent_manual_guidance() {
+    # R72-04 tail: absent before, candidate leaves half-configured
+    # (rc 2), the cleanup removal actually removes the package but its
+    # command exits rc 1 => cleanup rc 4 (not rc 0): manual-inspection
+    # guidance with the rc value, no verified-removal claim even though
+    # the package is in fact absent, no source fallback, no PAM.
+    setup_case_sandbox "pkg-auto-cleanup-rc4-remove-fails-absent"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_REMOVE_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup rc4 remove fails but absent: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get remove" "$(calls_log "$s")" "cleanup rc4 remove fails but absent: removal attempted"
+    assert_absent "$s/pkg.status" "cleanup rc4 remove fails but absent: package actually absent"
+    assert_contains "removal command failed (rc=1)" "$(run_log "$s")" "cleanup rc4 remove fails but absent: remove rc value logged"
+    assert_contains "absent-clean by query" "$(run_log "$s")" "cleanup rc4 remove fails but absent: absent-by-query rc4 guidance logged"
+    assert_contains "inspect/repair manually" "$(run_log "$s")" "cleanup rc4 remove fails but absent: manual-inspection guidance logged"
+    assert_contains "before any --source re-run" "$(run_log "$s")" "cleanup rc4 remove fails but absent: not-safe-to-retry guidance logged"
+    assert_not_contains "has been removed and its absence verified" "$(run_log "$s")" "cleanup rc4 remove fails but absent: no rc0 removed-and-verified claim"
+    assert_not_contains "Cleanup removed the partially installed" "$(run_log "$s")" "cleanup rc4 remove fails but absent: cleanup did not claim verified removal"
+    assert_not_contains "absence verified" "$(run_log "$s")" "cleanup rc4 remove fails but absent: no verified-absence claim anywhere"
+    assert_not_contains "source" "$(cat "$s/body.log")" "cleanup rc4 remove fails but absent: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "cleanup rc4 remove fails but absent: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "cleanup rc4 remove fails but absent: no prebuilt success log"
 }
 
 test_prebuilt_rpm_tsv_seed_not_applied_rc3() {
@@ -4698,6 +4939,10 @@ test_prebuilt_real_distro_apt_update_failure
 test_prebuilt_only_rc2_cleanup_guidance
 test_cleanup_direct_preserved_and_absent_skip
 test_prebuilt_snapshot_unknown_rc3
+test_query_absence_strict_streams
+test_query_absence_marker_out_post_absent_clean
+test_prebuilt_rpm_absence_lookalike_db_error_rc3
+test_auto_cleanup_remove_fails_but_absent_manual_guidance
 test_prebuilt_rpm_tsv_seed_not_applied_rc3
 test_auto_rc3_changed_state_not_preserved
 test_auto_post_manager_query_error_rc3

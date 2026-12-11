@@ -378,6 +378,9 @@ CANDIDATE_NAME=""
 CANDIDATE_EVRA=""
 CANDIDATE_ARCH=""
 PREBUILT_SNAP_TAKEN=0
+# Removal-command rc recorded by cleanup_failed_prebuilt_package for the
+# reporter (set only when a removal was attempted; rc 4 carries it).
+PREBUILT_CLEANUP_REMOVE_RC=""
 
 query_prebuilt_package_state() {
     # $1 = pkg_type (deb|rpm|arch). Normalized tri-state query captured with
@@ -421,12 +424,14 @@ query_prebuilt_package_state() {
     case "$pkg_type" in
         deb)
             if [ "$qrc" -ne 0 ]; then
-                case "$err" in
-                    *"no packages found matching"*)
-                        PREBUILT_QUERY_CLASS="absent-clean"
-                        return 1
-                        ;;
-                esac
+                # Strict absence (R72-04): rc 1, empty stdout, and stderr
+                # exactly the single "no packages found matching" line
+                # ($() already stripped any trailing newline; an interior
+                # extra line fails this equality).
+                if [ "$qrc" -eq 1 ] && [ -z "$out" ] && [ "$err" = "dpkg-query: no packages found matching libfprint-crfpmoc" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
                 return 2
             fi
             case "$out" in
@@ -494,12 +499,19 @@ query_prebuilt_package_state() {
             ;;
         rpm)
             if [ "$qrc" -eq 1 ]; then
-                case "$err" in
-                    *"is not installed"*)
-                        PREBUILT_QUERY_CLASS="absent-clean"
-                        return 1
-                        ;;
-                esac
+                # Strict absence (R72-04): rc 1 and the exact absence line
+                # on exactly one stream with the other empty. Real RPM
+                # reports it via RPMLOG_NOTICE on stdout; the stderr form
+                # is tolerated as legacy, but an accompanying DB error on
+                # the other stream (or extra lines) fails equality.
+                if [ -z "$err" ] && [ "$out" = "package libfprint-crfpmoc is not installed" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
+                if [ -z "$out" ] && [ "$err" = "package libfprint-crfpmoc is not installed" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
                 return 2
             fi
             if [ "$qrc" -ne 0 ]; then
@@ -569,12 +581,12 @@ query_prebuilt_package_state() {
             ;;
         arch)
             if [ "$qrc" -eq 1 ]; then
-                case "$err" in
-                    *"was not found"*)
-                        PREBUILT_QUERY_CLASS="absent-clean"
-                        return 1
-                        ;;
-                esac
+                # Strict absence (R72-04): rc 1, empty stdout, stderr
+                # exactly the single "was not found" line.
+                if [ -z "$out" ] && [ "$err" = "error: package 'libfprint-crfpmoc' was not found" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
                 return 2
             fi
             if [ "$qrc" -ne 0 ]; then
@@ -1035,13 +1047,19 @@ cleanup_failed_prebuilt_package() {
     #      snapshot absent-clean and already absent-clean (no spurious rm)
     #   3  unknown: query error, no decidable snapshot, a present snapshot
     #      whose state changed, or no removal command for the family
+    #   4  removal command failed (rc recorded in PREBUILT_CLEANUP_REMOVE_RC)
+    #      yet the final query is absent-clean: the package name is gone,
+    #      but the wider transaction/database health is NOT proven, so the
+    #      reporter demands manual inspection (R72-04 tail) — never rc 0.
     # A removal is attempted ONLY when the snapshot was absent-clean and the
     # current state is not absent-clean (i.e. only a partial package this
     # candidate just introduced). A failed removal command is never
-    # downgraded to verified absence: only a final absent-clean query (rc 1
-    # from the helper) returns 0. Called from a tested context, so every rc
-    # is captured explicitly rather than relying on errexit.
+    # downgraded to verified absence: rc 0 requires remove_rc == 0 AND a
+    # final absent-clean query (rc 1 from the helper). Called from a tested
+    # context, so every rc is captured explicitly rather than relying on
+    # errexit.
     local pkg_type="${1:-${PREBUILT_SNAP_PKG_TYPE:-}}"
+    PREBUILT_CLEANUP_REMOVE_RC=""
     if [ -z "$pkg_type" ]; then
         case "${DISTRO_FAMILY:-}" in
             debian) pkg_type="deb" ;;
@@ -1098,11 +1116,13 @@ cleanup_failed_prebuilt_package() {
             return 3
             ;;
     esac
+    PREBUILT_CLEANUP_REMOVE_RC="$remove_rc"
     local final_rc=0
     query_prebuilt_package_state "$pkg_type" || final_rc=$?
     if [ "$final_rc" -eq 1 ]; then
         if [ "$remove_rc" -ne 0 ]; then
-            log_warn "Cleanup removal command exited rc=$remove_rc, but the package-manager query confirms libfprint-crfpmoc is absent-clean"
+            log_error "Cleanup removal command failed (rc=$remove_rc), but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health is NOT proven — manual inspection required"
+            return 4
         fi
         log_info "Cleanup removed the partially installed libfprint-crfpmoc; its absence verified"
         return 0
@@ -1138,6 +1158,9 @@ report_failed_prebuilt_cleanup() {
             ;;
         3)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager query error); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            ;;
+        4)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
             ;;
         *)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup returned unexpected rc=$cleanup_rc. Inspect the libfprint-crfpmoc package state manually before retrying."
