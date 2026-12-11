@@ -360,8 +360,8 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     nineteenth-re-review fixes (observed at the time of the read-only audit).
   * **Current behaviour (issue #69, stages 1–3 — implemented but opt-in):** idle-dim
     following is now implemented behind `C640_KBD_ENABLE_IDLE_DIM=1`; the default stays
-    `0` until a later stage flips it after real-machine verification, so this path is
-    **not yet hardware-verified**. To triage: check the `--check` **Idle dim** line
+    `0` until stage 5b flips it; this path was verified opt-in on this machine on
+    2026-12-12 (see [verification.md](verification.md)). To triage: check the `--check` **Idle dim** line
     (`state=` / `threshold=` / `idletime=` / `active=` / `pre_dim=` / `phase=` /
     `ttl_ticks=`), grep the journal for `idle-dim entered`, `idle-dim corrective` and
     `idle-dim restore corrective`, confirm the drop-in was not overwritten

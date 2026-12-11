@@ -174,5 +174,6 @@ sudo sed -i '/pam_fprintd\.so/d' /etc/pam.d/common-auth
 > fix（唯讀稽核時點的觀察）**——CI 的 byte-identical 檢查不是本機事實。當時螢幕黑掉時背光仍亮是已知限制
 > （idle-dim／idle-brightness 搭配 ScreenSaver 仍 inactive），非本輪 regression，
 > 且當時現行 HEAD 的真實 S3／lock-unlock 仍 pending。涵蓋該觀察的 idle-dim following 現已實作
-> （issue #69 階段 1–3），位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後，預設仍為 `0`、
-> 待真機驗證。
+> （issue #69 階段 1–3），位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後；已於
+> 2026-12-12 在本機以 opt-in 驗證（階段 5a，見 [verification.md](../verification.md)）；
+> 預設仍為 `0`、待階段 5b 翻轉。

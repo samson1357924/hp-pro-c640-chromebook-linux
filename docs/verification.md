@@ -522,9 +522,9 @@ after that push). At the time, the then-current round was also untested on hardw
 real S3 was a merge blocker; the 2026-11-22 record remains historical evidence from the
 old hook.
 **Current status:** that dim path is now implemented (issue #69 stages 1–3) as idle-dim
-following behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`; the default stays `0` pending
-real-machine verification, and flipping it is left to stage 5. The idle-dim path itself
-has **not yet been verified on real hardware**.
+following behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`; it was verified opt-in on this
+machine on 2026-12-12 (stage 5a — see the stage 5a round at the end of this document).
+The default stays `0`; flipping it is left to stage 5b.
 
 #### Twentieth re-review — hardening summary (2026-11-27)
 
@@ -1238,3 +1238,62 @@ cat /sys/power/mem_sleep
   keyboard/backlight session, `7.0.0-29-generic` for the 2026-08 evidence bundle
 * **Firmware**: MrChromebox `2606.1`
 * **Hardware**: HP Pro c640 Chromebook (`dratini`/`hatch`)
+
+### Issue #69 stage 5a real-machine verification — 2026-12-12 (retry2, HEAD `283fb00`)
+
+This round follows the stage-4 entry in "Last Verified" above and supersedes its
+"pending stage-5" todo for opt-in verification only. The stage-4 entry is unchanged.
+The default remains `0`; flipping the default is stage 5b and was not done here.
+
+* **Environment:** this machine (HP Pro c640 `Dratini`, as recorded above), GNOME
+  on Wayland, `idle-dim=true`, `idle-delay=300`, `idle-brightness=30`.
+  The daemon ran with the drop-in `C640_KBD_ENABLE_IDLE_DIM=1` (opt-in verification,
+  not the default).
+* **Iteration history (honest record):** attempt 1 hit a gsettings schema error
+  (fixed by `46f516e`); attempt 2 hit the dim-entry race (fixed by `283fb00`);
+  this round is attempt 3 (`stage5-retry2`, HEAD `283fb00`).
+* **Method and limits:** `ResetIdletime` is unavailable (`MUTTER_DEBUG_RESET_IDLETIME`
+  must be set), so activity was injected with evdev uinput `REL_X`/`REL_Y` mouse
+  events; a lone Shift keypress does not reset idletime. The wake protocol injects
+  mouse activity first (idletime 315440→3 ms, ScreenSaver still `true`), then calls
+  `SetActive(false)`. This is equivalent to a real password unlock only at the
+  IdleMonitor-reset and ScreenSaver-inactive signal level; the authentication /
+  login-screen flow was not covered.
+* **Cycle 1 (dim → blank → wake):** the effective clean start is about
+  02:44:05–06 (±1 s). Before that, from 02:37:56 to 02:44:06, idletime fell below
+  5000 ms 36 times, all with `prev < 10000 ms`; none met the formal RESET criterion
+  (`prev≥10000 ms` falling to `<5000 ms`), so the formal RESET count is 0. The
+  evdev evidence directly covers only the 02:43:22–43 sub-window (physical BT
+  mouse / keyd activity); the rest is inferred from the CSV pattern. At 02:46:36
+  the journal logged `entered: threshold=150s idletime=150093ms pre_dim=50` plus the
+  entry-fix line (`captured dimmed value 30, using last-user pre_dim 50`); the CSV
+  dim file was `50 dim`, keyboard sysfs was 30 (gsd wrote first; the daemon did not
+  corrective-write), and last-user stayed 50. At 02:49:16 ScreenSaver was `true`,
+  keyboard sysfs was 0, and the journal logged `saved brightness 50`. After wake
+  the journal logged `restoring brightness 50`; in the following 40 s window the
+  8 samples at 5 s intervals (first-to-last span 35 s) and the window-end snapshot
+  were all 50. This is sampled evidence, not continuous monitoring. After `50 exit`,
+  the dim file was first seen `ABSENT` in the 02:49:34 row; the disappearance time
+  can only be bounded to the interval between the neighbouring samples. The journal
+  also contains one `[WARN] discarding invalid saved brightness ''` line at 02:49:24
+  and duplicate ScreenSaver-handler trigger lines; the outcome was benign, the
+  lines are disclosed here, and the handler race was not investigated further.
+* **Cycle 2 (dim → mouse undim):** dim recorded `50 dim` (at 02:52:43 the CSV row
+  in the same second still showed `dim=ABSENT`; the journal entry lines show
+  brightness already at 30 (`captured dimmed value 30`, `entered … pre_dim=50`);
+  `50 dim` appears at the next tick, so the ordering resolution is insufficient).
+  After the mouse undim every sample point
+  was 50; the dim file was first seen `ABSENT` in the 02:52:58 row, with the
+  disappearance bounded to the interval between the neighbouring samples, as in
+  cycle 1.
+* **Restore path (kept separate):** cycle 1 daemon `restoring brightness 50` is
+  proven by the journal; which of gsd/daemon wrote first is not verified. Cycle 2
+  gsd-first is inferred from the code path and the absence of a corrective log, not
+  from direct gsd log evidence.
+* **Not verified:** daemon dim corrective and exit-restore corrective (not triggered
+  on this machine; covered by unit tests), real-machine suspend (not done), the full
+  real password-unlock path, and other `pre_dim` values/scenarios (one cycle each
+  on this single machine).
+* **Journal excerpt limit:** the journal evidence is a 15-line extract; the full
+  and filtered extracts are identical and the capture window was not recorded, so
+  "no corrective" rests on that extract plus the `phys == target` logic.

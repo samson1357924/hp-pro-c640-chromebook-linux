@@ -189,5 +189,7 @@ sudo sed -i '/pam_fprintd\.so/d' /etc/pam.d/common-auth
 > backlight staying on when the screen blacks out was a known limitation (idle-dim /
 > idle-brightness with ScreenSaver inactive), not a regression, and real S3 / lock-unlock
 > on that HEAD was still pending. Idle-dim following covering that observation is now
-> implemented (issue #69 stages 1–3) behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`, default
-> still `0` pending real-machine verification.
+> implemented (issue #69 stages 1–3) behind opt-in `C640_KBD_ENABLE_IDLE_DIM=1`; verified
+> opt-in on this machine on 2026-12-12 (stage 5a — see
+> [verification.md](../verification.md)); the default is still `0` pending the
+> stage 5b flip.

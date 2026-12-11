@@ -305,8 +305,8 @@
     `idle-dim=true`／`idle-brightness=30` 可能讓螢幕黑掉但 ScreenSaver 仍 inactive。當時的稽核中
     安裝的 daemon 亦對應 `a03e4a0`，早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察）。
   * **現行行為（issue #69 階段 1–3——已實作但 opt-in）：**idle-dim following 現已在
-    `C640_KBD_ENABLE_IDLE_DIM=1` 之後實作；預設仍為 `0`，待後續階段以真機驗證後翻轉，故此路徑
-    **尚無真機驗證**。排查方式：查看 `--check` 的 **Idle dim** 行（`state=`／`threshold=`／
+    `C640_KBD_ENABLE_IDLE_DIM=1` 之後實作；預設仍為 `0`，待階段 5b 翻轉；此路徑已於
+    2026-12-12 在本機以 opt-in 驗證（見 [verification.md](verification.md)）。排查方式：查看 `--check` 的 **Idle dim** 行（`state=`／`threshold=`／
     `idletime=`／`active=`／`pre_dim=`／`phase=`／`ttl_ticks=`）、在 journal 搜尋
     `idle-dim entered`、`idle-dim corrective` 與 `idle-dim restore corrective`、確認 drop-in
     是否被覆寫（`systemctl --user cat c640-kbd-backlight-sync.service`，找

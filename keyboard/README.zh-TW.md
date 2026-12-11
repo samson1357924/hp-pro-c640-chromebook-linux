@@ -576,8 +576,9 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 # 停用：sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
 ```
 
-**選用 idle-dim following**（預設關閉：以 `C640_KBD_ENABLE_IDLE_DIM=1` 啟用；預設翻轉待階段 5
-真機驗證，故此路徑**尚未經真機驗證**）。其沒有可訂閱的亮度訊號，因此 5 秒 sampler 輪詢
+**選用 idle-dim following**（預設關閉：以 `C640_KBD_ENABLE_IDLE_DIM=1` 啟用；已於 2026-12-12
+在本機以 opt-in 驗證——見 [verification.md](../docs/verification.md)；預設翻轉待階段 5b）。
+其沒有可訂閱的亮度訊號，因此 5 秒 sampler 輪詢
 gsd-power 使用的相同輸入（`org.gnome.settings-daemon.plugins.power idle-dim`、
 `org.gnome.desktop.session idle-delay`、session active 狀態、IDLE inhibitor、
 ScreenSaver 三態與 Mutter `GetIdletime`）：dim 閾值依 gsd 公式為
@@ -651,7 +652,8 @@ journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" | cat
 （每次探測後檢查；最壞 ≈ 預算 + 一次查詢）**（預設 10 秒）；
 `C640_KBD_RESUME_ALLOW_UNKNOWN=1` 選擇在答案未知時仍還原；
 `C640_KBD_GUARD_EVIDENCE_TTL` 限制 guard 證據的最大年齡（秒，預設 6），超過即重新探測；
-`C640_KBD_ENABLE_IDLE_DIM=1` 選擇啟用 idle-dim following（預設 `0`，待真機驗證）；
+`C640_KBD_ENABLE_IDLE_DIM=1` 選擇啟用 idle-dim following（預設 `0`；已於 2026-12-12 在本機
+opt-in 驗證，預設翻轉待階段 5b）；
 `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` 限制 dim record 存在時 `unknown` verdict 的連續凍結
 ticks 上限（預設 120；非數字、`<1` 或超過 10 位數的值 fallback 為 120）。
 所有實體寫入都由 `C640_KBD_WRITE_LOCK`（預設 `$STATE_DIR/c640-kbd-backlight.write.lock`）序列化。
@@ -863,7 +865,7 @@ sudo python3 keyboard/tests/capture-keyd-output.py --seconds 120
 | LED 節點權限 | 🟢 | `udevadm trigger --subsystem-match=leds` 後 `chromeos::kbd_backlight/brightness` 為 `-rw-rw---- root plugdev`；一般使用者可直接寫入，無需 sudo |
 | daemon 熄滅/恢復 | 🟢 | `--test-blank` 2 → 0、`--test-unblank` 0 → 2，state 檔 `0600` 且會清除 |
 | daemon 事件路徑 | 🟢 | `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 亮度 2 → 0 → 2，使用者 journal **完全沒有 sudo 呼叫** |
-| sleep hook | 🟢 | **2026-10-31 舊 hook 行為（僅供沿革參考，現已不適用）**：`pre suspend` 存下 6，模擬 0，`post suspend` 還原 6，state 檔清除（該 session 以直接呼叫驗證）。現行 hook 已改為**純 handoff 寫入者**，絕不寫亮度或刪 state；2026-11-22 曾以**舊 hook** 觀察到完整真實 S3 freeze/thaw（僅為歷史證據）；第二十輪 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume——分支 A locked defer＋分支 B unlocked restore，30/30/30 同步、flag/state 消耗——見 [verification.md](../docs/verification.md) 的真實 S3 驗收。本機安裝的 daemon 在唯讀稽核時點對應 `a03e4a0`（歷史安裝版本，早於第十九次 re-review 四項 fix）；現行安裝為 `c840c01`（md5 一致）；啟用 idle-dim following 時，dim 期間的 suspend handoff 由 daemon adopt 路徑依 dim record 收斂（階段 3），僅當 `0 < val < pre_dim` 時才提升至 `pre_dim`（`val=0` 沿用 Branch A 既有處理，相等或更高者保留原值），flag 關閉時的舊行為不變——idle-dim following 已實作但 opt-in（預設 `0`），尚未經真機驗證 |
+| sleep hook | 🟢 | **2026-10-31 舊 hook 行為（僅供沿革參考，現已不適用）**：`pre suspend` 存下 6，模擬 0，`post suspend` 還原 6，state 檔清除（該 session 以直接呼叫驗證）。現行 hook 已改為**純 handoff 寫入者**，絕不寫亮度或刪 state；2026-11-22 曾以**舊 hook** 觀察到完整真實 S3 freeze/thaw（僅為歷史證據）；第二十輪 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume——分支 A locked defer＋分支 B unlocked restore，30/30/30 同步、flag/state 消耗——見 [verification.md](../docs/verification.md) 的真實 S3 驗收。本機安裝的 daemon 在唯讀稽核時點對應 `a03e4a0`（歷史安裝版本，早於第十九次 re-review 四項 fix）；現行安裝為 `c840c01`（md5 一致）；啟用 idle-dim following 時，dim 期間的 suspend handoff 由 daemon adopt 路徑依 dim record 收斂（階段 3），僅當 `0 < val < pre_dim` 時才提升至 `pre_dim`（`val=0` 沿用 Branch A 既有處理，相等或更高者保留原值），flag 關閉時的舊行為不變——idle-dim following 已實作且為 opt-in（預設 `0`），已於 2026-12-12 在本機完成 opt-in 實機驗證（見 [verification.md](../docs/verification.md)） |
 | `--check` | 🟢 | 全綠，含「backlight node writable by group plugdev (mode 660)」 |
 
 **沿革（2026-10-31 已修）：** 先前 `12:49`、`13:25`、`13:26` 的被動擷取出現

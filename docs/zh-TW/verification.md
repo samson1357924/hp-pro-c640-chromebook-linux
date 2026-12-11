@@ -448,8 +448,9 @@ daemon 只把 `ScreenSaver.ActiveChanged` 當 blank 觸發，但 Wayland 在
 regression。當時現行 HEAD 的真實 S3／lock-unlock **仍 pending**（已授權，排在本輪 push 後）。
 當時，本輪也尚未經硬體驗證，真實 S3 當時是 merge blocker（不是 push blocker）；
 2026-11-22 紀錄仍是舊 hook 的歷史證據。**現況：**該 dim 路徑現已實作（issue #69 階段 1–3）為
-位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後的 idle-dim following；預設仍為 `0`，待真機驗證後
-翻轉，翻轉留待階段 5。idle-dim 路徑本身**尚未經真機驗證**。
+位在 opt-in `C640_KBD_ENABLE_IDLE_DIM=1` 之後的 idle-dim following；已於 2026-12-12
+在本機以 opt-in 完成實機驗證（階段 5a，見本文文末的階段 5a 輪次）。預設仍為 `0`，
+翻轉留待階段 5b。
 
 #### 第二十次 re-review — 修復摘要（2026-11-27）
 
@@ -1064,3 +1065,48 @@ cat /sys/power/mem_sleep
 * **OS / 核心**：Ubuntu 26.04 LTS；2026-10-31 鍵盤/背光 session 為 `7.0.0-38-generic`，2026-08 證據包為 `7.0.0-29-generic`
 * **韌體**：MrChromebox `2606.1`
 * **硬體**：HP Pro c640 Chromebook（`dratini`/`hatch`）
+
+### Issue #69 階段 5a 實機驗證 — 2026-12-12（retry2，HEAD `283fb00`）
+
+本輪接在上方「最近驗證時間」的階段 4 輪次之後，僅就 opt-in 驗證而言取代其
+「pending stage 5」待辦；階段 4 輪次原文不改。預設仍為 `0`，翻轉預設屬階段 5b，
+本輪未做。
+
+* **環境：**本機（HP Pro c640 `Dratini`，以本文既有記載為準）、GNOME Wayland、
+  `idle-dim=true`、`idle-delay=300`、`idle-brightness=30`。daemon 以
+  drop-in `C640_KBD_ENABLE_IDLE_DIM=1` 運行（opt-in 驗證，非預設）。
+* **迭代史（誠實記錄）：**第一次嘗試抓到 gsettings schema 錯誤（`46f516e` 修正）；
+  第二次抓到 dim-entry 競態（`283fb00` 修正）；此為第三次（`stage5-retry2`，
+  HEAD `283fb00`）結果。
+* **方法與限制：**`ResetIdletime` 不可用（須設 `MUTTER_DEBUG_RESET_IDLETIME`），
+  故以 evdev uinput `REL_X`/`REL_Y` 滑鼠事件注入重置 idletime；Shift 單鍵不行。
+  喚醒協議先注入 mouse（idletime 315440→3 ms、ScreenSaver 仍 `true`）後呼叫
+  `SetActive(false)`；此僅在 IdleMonitor 重置與 ScreenSaver inactive 訊號層等價於
+  真人打密碼解鎖，認證／登入畫面流程未涵蓋。
+* **週期一（dim → blank → 喚醒）：**有效起點約 02:44:05–06（±1 s）。此前
+  02:37:56–02:44:06 期間 idletime 跌回 `<5000 ms` 共 36 次，皆 `prev < 10000 ms`，
+  無一符合正式 RESET 判準（`prev≥10000 ms` 跌回 `<5000 ms`），故正式 RESET 為 0 次。
+  evdev 實證僅直接覆蓋 02:43:22–43 子窗的實體 BT Mouse／keyd 活動，其餘為
+  CSV 型態推論。02:46:36 journal 記 `entered: threshold=150s idletime=150093ms
+  pre_dim=50` 及 entry 修正 log（`captured dimmed value 30, using last-user
+  pre_dim 50`）；CSV dim 檔為 `50 dim`、鍵盤 sysfs 為 30（gsd 先寫、daemon 未
+  corrective）、last-user 維持 50。02:49:16 時 ScreenSaver 為 `true`、鍵盤 sysfs
+  為 0，journal 記 `saved brightness 50`。喚醒後 journal 記
+  `restoring brightness 50`；其後 40 秒窗內的 8 個 5 s 取樣點（首末跨度 35 s）
+  及窗末快照皆為 50——此為取樣證據，非連續監測。dim 檔經 `50 exit` 後，`ABSENT`
+  首見於 02:49:34 列，消失時刻僅能界定在前後取樣區間。journal 另有一條
+  `[WARN] discarding invalid saved brightness ''`（02:49:24）與 ScreenSaver
+  handler 重複觸發行；結果良性，但在此揭露，handler 競態未深究。
+* **週期二（dim → mouse undim）：**dim 記 `50 dim`（02:52:43 同秒 CSV 列仍為
+  `dim=ABSENT`；journal 條目行顯示亮度已 30（`captured dimmed value 30`、
+  `entered … pre_dim=50`）；次 tick 才見 `50 dim`，次序解析度不足）。mouse undim
+  後取樣點皆為 50；dim 檔 `ABSENT` 首見於 02:52:58 列，
+  消失時刻同樣僅能界定在前後取樣區間，與週期一寫法相同。
+* **還原路徑（分開寫）：**週期一的 daemon `restoring brightness 50` 已由 journal
+  證明；gsd／daemon 誰先寫未驗證。週期二依 code 路徑與無 corrective log 推論
+  gsd 先行，非直接 gsd log 證據。
+* **明確未驗證：**daemon dim corrective、exit restore corrective（真機未觸發，
+  單元測試覆蓋）、suspend 真機（未做）、真人密碼解鎖全路徑、其他 `pre_dim`
+  數值與場景（單機各一輪）。
+* **journal 摘錄範圍限制：**journal 證據為提取的 15 行，full 與 filtered 相同，
+  且擷取窗未記錄，故「無 corrective」以該摘錄＋`phys == target` 邏輯為據。
