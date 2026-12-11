@@ -309,6 +309,18 @@ C640_KBD_ENABLE_IDLEMONITOR="${C640_KBD_ENABLE_IDLEMONITOR:-0}"
 # it; see the idle-dim section).  Stage 2 also corrects a missed gsd dim or
 # undim write through set_brightness() while the sampler stays frozen.
 C640_KBD_ENABLE_IDLE_DIM="${C640_KBD_ENABLE_IDLE_DIM:-0}"
+# Stage 3: bound the sampler freeze while the idle-dim verdict stays
+# "unknown" (consecutive ticks, not mtime).  Non-numeric, <1 or >10-digit
+# values fall back to 120 at source time; the sampler re-sanitizes at use
+# time because tests assign this variable after sourcing.
+C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS="${C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS:-120}"
+case "$C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS" in
+    '' | *[!0-9]*) C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=120 ;;
+esac
+if [ "${#C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS}" -gt 10 ] \
+    || [ "$((10#$C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS))" -lt 1 ]; then
+    C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=120
+fi
 # Force the legacy sysfs/ectool write path (A/B comparison, no D-Bus at all).
 C640_KBD_FORCE_LEGACY="${C640_KBD_FORCE_LEGACY:-0}"
 # Verbose monitor/debug logging (0=off default).
@@ -360,6 +372,9 @@ last_user_brightness=""
 # Consecutive on-screen zero readings; two are required before a 0 is treated
 # as user intent rather than gsd-power's transient blank-side write.
 _C640_ZERO_STREAK=0
+# Consecutive sampler ticks whose idle-dim verdict was "unknown" while a
+# dim state file exists (Stage 3 TTL; reset on any non-unknown verdict).
+_C640_IDLE_DIM_UNKNOWN_TICKS=0
 # Latest _dim_evaluate() verdict and its witnesses.  The sampler calls
 # _dim_evaluate() directly (not via $(_dim_tristate)) so threshold/idletime
 # survive for the edge logs without a second round of queries.
@@ -1080,10 +1095,10 @@ current_restore_gen() {
 # dimmed LED to pre_dim before sampling resumes.  The entry tick itself
 # never corrects (it only creates the state file).  The pre_dim preference
 # covers ONLY the daemon's own save_state/blank storage path (handle_blank
-# and PrepareForSleep's save_state); the root system-sleep hook reads the
-# live sysfs value directly and publishes its handoff without going through
-# this path, so a handoff published while dim is left to Stage 3 and MUST
-# be converged before Stage 5 enables by default.
+# and PrepareForSleep's save_state); the root system-sleep hook still
+# publishes the live sysfs value directly without going through this path,
+# and the daemon converges it at adopt time against the dim record
+# (Stage 3, see _adopt_suspend_handoff_locked).
 #
 # _dim_evaluate() sets _C640_IDLE_DIM_STATE to one of:
 #   dim      idle time provably at/past the threshold, all guards pass
@@ -1439,7 +1454,7 @@ sample_brightness_once() {
     # idle-brightness can never be recorded as last-user.  Disabled returns
     # immediately with no queries, leaving the tick exactly as before.
     _dim_evaluate
-    local dim_pre_dim dim_phase dim_record entry_val dim_ss dim_phys
+    local dim_pre_dim dim_phase dim_record entry_val dim_ss dim_phys unknown_ttl
     dim_pre_dim=""
     dim_phase=""
     if [ "$_C640_IDLE_DIM_STATE" != "disabled" ]; then
@@ -1448,6 +1463,12 @@ sample_brightness_once() {
             dim_pre_dim="${dim_record%% *}"
             dim_phase="${dim_record##* }"
         fi
+    fi
+    # Stage 3 unknown TTL: only CONSECUTIVE unknown verdicts count.  Any
+    # other verdict (dim/nodim/disabled included) resets the streak here,
+    # before whichever branch returns or falls through.
+    if [ "$_C640_IDLE_DIM_STATE" != "unknown" ]; then
+        _C640_IDLE_DIM_UNKNOWN_TICKS=0
     fi
     case "$_C640_IDLE_DIM_STATE" in
         dim)
@@ -1506,17 +1527,46 @@ sample_brightness_once() {
         unknown)
             # Retain any dim state file: unknown evidence must not clear the
             # pre_dim a daemon save_state may still need, nor let a dimmed
-            # live value be sampled in the meantime.
-            # Known limitation: no TTL on this freeze -- if the evidence
-            # services are permanently gone the sampler stays frozen without
-            # bound.  Stage 2 has shipped (corrective writer landed) but the
-            # mtime-age/TTL cap is still deliberately deferred to Stage 3;
-            # not implemented here.
+            # live value be sampled in the meantime.  Stage 3 bounds that
+            # freeze by CONSECUTIVE unknown ticks (never mtime): reaching
+            # the TTL deletes the dim file -- that deletion is the single
+            # forcing source, so compute_save_brightness/seed need no TTL
+            # logic of their own.  The bound on stale-pre_dim winning a
+            # save is therefore TTL ticks + at most one further tick (the
+            # expiry tick itself still freezes; sampling resumes next tick).
             if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                _C640_IDLE_DIM_UNKNOWN_TICKS=$((_C640_IDLE_DIM_UNKNOWN_TICKS + 1))
+                # Re-sanitize at use time: tests (and a changed env) assign
+                # this after sourcing, bypassing the source-time sanitize.
+                unknown_ttl="${C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS:-120}"
+                case "$unknown_ttl" in
+                    '' | *[!0-9]*) unknown_ttl=120 ;;
+                esac
+                if [ "${#unknown_ttl}" -gt 10 ]; then
+                    unknown_ttl=120
+                else
+                    unknown_ttl=$((10#$unknown_ttl))
+                    if [ "$unknown_ttl" -lt 1 ]; then
+                        unknown_ttl=120
+                    fi
+                fi
+                if [ "$_C640_IDLE_DIM_UNKNOWN_TICKS" -lt "$unknown_ttl" ]; then
+                    _C640_ZERO_STREAK=0
+                    log_debug "idle-dim unknown with dim state present; retaining pre_dim='$dim_pre_dim' phase='$dim_phase' and freezing sampler"
+                    return 0
+                fi
+                rm -f "$IDLE_DIM_FILE" 2> /dev/null || true
+                if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                    log_warn_once "idle-dim-ttl-rm" "idle-dim unknown TTL reached but $IDLE_DIM_FILE could not be removed; retrying next tick"
+                    _C640_ZERO_STREAK=0
+                    return 0
+                fi
+                log_warn "idle-dim unknown TTL exhausted: ticks=$_C640_IDLE_DIM_UNKNOWN_TICKS ttl=$unknown_ttl pre_dim=${dim_pre_dim:-none} phase=${dim_phase:-none}; removing dim state and freezing this tick"
+                _C640_IDLE_DIM_UNKNOWN_TICKS=0
                 _C640_ZERO_STREAK=0
-                log_debug "idle-dim unknown with dim state present; retaining pre_dim='$dim_pre_dim' phase='$dim_phase' and freezing sampler"
                 return 0
             fi
+            _C640_IDLE_DIM_UNKNOWN_TICKS=0
             ;;
         nodim)
             if [ -n "$dim_pre_dim" ] && [ "$dim_phase" = "dim" ]; then
@@ -1658,6 +1708,7 @@ sample_brightness_once() {
 brightness_sampler_loop() {
     log "brightness sampler started (interval 5s)"
     _C640_ZERO_STREAK=0
+    _C640_IDLE_DIM_UNKNOWN_TICKS=0
     while true; do
         sample_brightness_once
         sleep 5
@@ -1727,10 +1778,13 @@ compute_save_brightness() {
     # over every live/cache source below, so a blank arriving during dim (via
     # save_state from handle_blank/PrepareForSleep) persists the pre-dim
     # value instead of the dimmed one.  This covers ONLY that daemon-internal
-    # save_state path: the root system-sleep hook reads the live sysfs value
-    # directly and publishes its handoff without passing through here, so a
-    # suspend published mid-dim still carries the dimmed value -- deferred to
-    # Stage 3 and MUST be converged before Stage 5 enables by default.
+    # save_state path: the root system-sleep hook still publishes the live
+    # sysfs value directly without passing through here, so a suspend
+    # published mid-dim still carries the dimmed value -- the daemon
+    # converges it at adopt time against the dim record (Stage 3, see
+    # _adopt_suspend_handoff_locked).  The Stage 3 unknown TTL in the
+    # sampler is the single forcing source that bounds how long a stale
+    # pre_dim can still win here (see the sampler's unknown branch).
     # Gated on the feature switch so a stale file cannot outlive an opt-out.
     if [ "$C640_KBD_ENABLE_IDLE_DIM" = "1" ]; then
         pre_dim="$(_read_idle_dim_pre_dim)"
@@ -2499,6 +2553,15 @@ schedule_restore_retries() {
                 log_debug "restore retry +${delay}s (gen=$gen): epoch superseded after probe; retry cancelled"
                 exit 0
             fi
+            # Stage 3 restore-side dim predicate (worker-local, before any
+            # stage/lock): only an explicit "dim" verdict blocks -- "unknown"
+            # passes through.  The blocked retry never stages, so STATE_FILE
+            # stays intact for the sampler's exit-pending restore of pre_dim.
+            _dim_evaluate
+            if [ "$_C640_IDLE_DIM_STATE" = "dim" ]; then
+                log "restore retry +${delay}s (gen=$gen): idle-dim dim; retry blocked before staging"
+                exit 0
+            fi
             if ! exec 202> "$STATE_LOCK"; then
                 exit 0
             fi
@@ -2701,7 +2764,7 @@ _adopt_suspend_handoff_locked() {
         log "suspend handoff adoption deferred: restore in progress (staged value pending)"
         return 2
     fi
-    local raw val val_raw committed existing tmp lu src age token tok_epoch begin_raw begin_owner adopted resume_raw
+    local raw val val_raw committed existing tmp lu src age token tok_epoch begin_raw begin_owner adopted resume_raw stage3_pre_dim stage3_pre_val
     # Strict per-cycle wire format: "<token> <value> published".  The legacy
     # bare-integer handoff is REJECTED: without a token there is nothing to
     # cross-check against a resume flag or an already-adopted cycle.
@@ -2898,6 +2961,27 @@ _adopt_suspend_handoff_locked() {
             fi
             rm -f "$HANDOFF_SUSPEND_PATH" 2> /dev/null || true
             return 0
+        fi
+    fi
+    # Stage 3 suspend-handoff convergence (adopt side, guarded): every
+    # token/commit/pair/freshness/replay check above already ran against
+    # the ORIGINAL files, so only the local value changes here.  The root
+    # hook publishes the live (possibly idle-dimmed) LED value; when idle-dim
+    # is enabled, a strict dim record exists, and the handoff value is a
+    # real brightness below pre_dim, the dimmed value is not user intent --
+    # converge it to pre_dim.  Equal values do not trigger (nothing to
+    # converge) and a higher value is kept (treated as a manual brighten
+    # after the dim).  The dim file is deliberately NOT deleted: the
+    # sampler's exit-pending flow finishes it naturally.
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = "1" ]; then
+        stage3_pre_dim="$(_read_idle_dim_pre_dim)"
+        if _is_brightness_value "$stage3_pre_dim" && [ "${#stage3_pre_dim}" -le 10 ]; then
+            stage3_pre_val=$((10#$stage3_pre_dim))
+            if [ "$val" -gt 0 ] && [ "$val" -lt "$stage3_pre_val" ]; then
+                log "suspend handoff $val adjusted to idle-dim pre_dim $stage3_pre_val"
+                val_raw="$stage3_pre_val"
+                val="$stage3_pre_val"
+            fi
         fi
     fi
     if [ -n "$existing" ] && [ "$existing" != "$val" ]; then
@@ -3406,6 +3490,16 @@ guard_unblank() {
                 log "unblank guard +${delay}s: retry epoch superseded after probe; guard cancelled"
                 exit 0
             fi
+            # Stage 3 restore-side dim predicate (worker-local, before any
+            # evidence is read; the ev_at stamp above is untouched): only
+            # an explicit "dim" verdict blocks -- "unknown" passes through.
+            # A blocked guard leaves the LED to the sampler's exit-pending
+            # restore of pre_dim (STATE may already be consumed by then).
+            _dim_evaluate
+            if [ "$_C640_IDLE_DIM_STATE" = "dim" ]; then
+                log "unblank guard +${delay}s: idle-dim dim; guard cancelled before evidence"
+                exit 0
+            fi
             local lu lu_gen rec gpct raw gsd_positive=0 gsd_changed=0 write_it=0
             # ONE read of the meta record: value and its generation stamp must
             # come from the same snapshot, otherwise a sampler rewrite between
@@ -3508,6 +3602,14 @@ guard_unblank() {
                             log "unblank guard +${delay}s: evidence aged ${age_ms}ms > TTL $((C640_KBD_GUARD_EVIDENCE_TTL * 1000))ms; re-probing ($attempts)"
                         fi
                         if [ "$(screensaver_tristate)" != "inactive" ]; then
+                            exit 0
+                        fi
+                        # Stage 3: re-evaluate the dim predicate beside the
+                        # ScreenSaver re-verification (WRITE_LOCK was already
+                        # released above); only "dim" blocks, "unknown" passes.
+                        _dim_evaluate
+                        if [ "$_C640_IDLE_DIM_STATE" = "dim" ]; then
+                            log "unblank guard +${delay}s: idle-dim dim during evidence re-probe; guard cancelled"
                             exit 0
                         fi
                         if ! _epoch_is_current "$captured_epoch"; then
@@ -4138,6 +4240,7 @@ print_help() {
     echo "Env:"
     echo "  C640_KBD_ENABLE_IDLEMONITOR=1  Enable Mutter IdleMonitor polling"
     echo "  C640_KBD_ENABLE_IDLE_DIM=1     Track/correct gsd-power idle-dim (default off)"
+    echo "  C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=N Consecutive unknown ticks before the idle-dim freeze expires (default 120; invalid/<1/>10-digit values fall back to 120)"
     echo "  C640_KBD_IDLE_DIM_FILE=PATH    Override idle-dim pre-dim file (tests)"
     echo "  C640_KBD_FORCE_LEGACY=1        Force sysfs/ectool path (no D-Bus)"
     echo "  C640_KBD_DEBUG=1               Verbose monitor/debug logging"

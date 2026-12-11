@@ -427,6 +427,21 @@ case "$*" in
         # STUB_IDLETIME_MS empty (or "fail") models a failed/unparsable query:
         # exit 1 so the daemon-side tristate must read "unknown".  Any other
         # value is echoed verbatim as the millisecond count.
+        # Stage 3 gated-timing override: when STUB_IDLETIME_FILE names an
+        # existing file, its content replaces STUB_IDLETIME_MS.  The path env
+        # is inherited by already-forked gated workers, but the file content
+        # is re-read on every call, so a test can flip nodim->dim while the
+        # worker is held in its sleep gate (an env change in the parent
+        # would NOT reach the forked worker).
+        if [ -n "${STUB_IDLETIME_FILE:-}" ] && [ -f "$STUB_IDLETIME_FILE" ]; then
+            _it_file_val="$(command cat "$STUB_IDLETIME_FILE" 2> /dev/null || printf 'fail')"
+            case "$_it_file_val" in
+                '' | fail) exit 1 ;;
+                garbled) printf '(garbled,)\n' ;;
+                *) printf '(%s,)\n' "$_it_file_val" ;;
+            esac
+            exit 0
+        fi
         case "${STUB_IDLETIME_MS:-}" in
             '' | fail) exit 1 ;;
             garbled) printf '(garbled,)\n' ;;
@@ -921,6 +936,11 @@ reset_case() {
     # a garbled/failed value from one case cannot leak into the next.
     export STUB_IDLE_BRIGHTNESS="30"
     export STUB_IDLETIME_MS="0"
+    # Stage 3 unknown TTL + the gated-timing idletime override file must
+    # never leak between cases.
+    export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=120
+    export STUB_IDLETIME_FILE=""
+    rm -f "$TMP_DIR/idletime-override" 2> /dev/null || true
     export STUB_SESSION_ACTIVE="true"
     export STUB_INHIBITED_ACTIONS="0"
     export C640_KBD_FORCE_LEGACY=0
@@ -935,6 +955,7 @@ reset_case() {
     # warnings emitted from subshells; clear them for a clean test case.
     rm -f "$D_STATE_DIR"/.warned.* 2> /dev/null || true
     _C640_ZERO_STREAK=0
+    _C640_IDLE_DIM_UNKNOWN_TICKS=0
     last_user_brightness=""
     _C640_IDLE_DIM_STATE=""
     _C640_IDLE_DIM_THRESHOLD_S=""
@@ -7338,6 +7359,34 @@ assert_absent "IDIM-9f: blank-takeover records no last-user" "$LAST_USER_FILE"
 assert_file "IDIM-9f: LED left at blank-side 30 (no write)" "$FAKE_SYSFS" "30"
 assert_absent "IDIM-9f: no sentinel" "$SELF_WRITE_SENTINEL_FILE"
 
+# IDIM-9f (known limitation, negative pin): a VALID but unequal STATE_FILE
+# (30 != pre_dim 50) still lets the blank-takeover tick drop the dim file,
+# because _state_file_valid_under_lock only proves validity, not equality
+# with pre_dim.  This pins the current behaviour deliberately; a production
+# equality fix is explicitly NOT part of Stage 3.
+reset_case
+arm_idle_dim
+printf '5\n' > "$RESTORE_GEN_FILE"
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "IDIM-9f-known-limitation: exit pending before blank" "$IDLE_DIM_FILE" "50 exit"
+write_state 30
+export STUB_IDLE_DIM=false
+export STUB_GNOME_ACTIVE=true
+_set_before="$(grep -c . "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "IDIM-9f-known-limitation: unequal-but-valid state still drops dim file (only validity is checked)" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
+assert_absent "IDIM-9f-known-limitation: dim file dropped despite STATE 30 != pre_dim 50" "$IDLE_DIM_FILE"
+assert_file "IDIM-9f-known-limitation: STATE left at unequal 30" "$STATE_FILE" "30"
+
 # IDIM-9f (no valid saved state).  Same blank takeover, but STATE_FILE is
 # missing/invalid: the exit-pending record must be RETAINED frozen (the
 # blank may never have saved, so pre_dim has no other copy).  Once a valid
@@ -7711,6 +7760,8 @@ run_fn sample_brightness_once
 assert_file "IDIM-9n2: failed re-dim flip keeps the old '50 exit' record" "$IDLE_DIM_FILE" "50 exit"
 assert_eq "IDIM-9n2: failed re-dim tick writes no LED" "$_set_before" "$(grep -c . "$SET_LOG" || true)"
 assert_absent "IDIM-9n2: failed re-dim tick stays frozen (no last-user)" "$LAST_USER_FILE"
+assert_log_matches "IDIM-9n2: failed re-dim flip logs keep-on-mismatch readback" "$DAEMON_ERR" 'keeping previous destination for retry'
+assert_log_matches "IDIM-9n2: failed re-dim flip logs re-entry publish failure" "$DAEMON_ERR" 'phase=dim publish failed'
 export STUB_GEN_MV_NOOP=0 STUB_GEN_MV_NOOP_DEST=""
 run_fn sample_brightness_once
 assert_file "IDIM-9n2: retry flips back to dim on the original pre_dim" "$IDLE_DIM_FILE" "50 dim"
@@ -7748,6 +7799,7 @@ run_fn sample_brightness_once
 assert_eq "IDIM-9o: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 assert_file "IDIM-9o: fake sysfs lands at target 7200" "$FAKE_SYSFS" "7200"
 assert_file "IDIM-9o: UPower raw lands at 7200 via repair" "$RAW_FILE" "7200"
+assert_log_matches "IDIM-9o: repair path logs forcing hardware via UPower" "$DAEMON_ERR" 'forcing hardware via UPower'
 assert_file "IDIM-9o: sentinel is '7200:5'" "$SELF_WRITE_SENTINEL_FILE" "7200:5"
 assert_file "IDIM-9o: dim state retained at original pre_dim" "$IDLE_DIM_FILE" "12000 dim"
 
@@ -7888,6 +7940,619 @@ assert_file "IDIM-9s: sentinel is '50:5'" "$SELF_WRITE_SENTINEL_FILE" "50:5"
 assert_file "IDIM-9s: fake sysfs restored to 50" "$FAKE_SYSFS" "50"
 assert_absent "IDIM-9s: dim file deleted after recovery" "$IDLE_DIM_FILE"
 assert_file "IDIM-9s: sampling records restored 50" "$LAST_USER_FILE" "50"
+
+# --- Stage 3: handoff convergence, unknown TTL, restore-side dim predicate --
+# Adopt-side helpers (pointer mode, as the root hook publishes it).
+s3_setup_pointer_handoff() {
+    write_handoff_suspend "$1"
+    write_handoff_resume_committed "$1"
+    arm_pointer "$C640_TEST_TOKEN"
+}
+
+# S3-A1. Adopt convergence: idle-dim enabled, dim record "50 dim", a
+# committed handoff of 30 must converge to pre_dim 50 at adopt time.  The
+# suspend file is consumed, the adopted marker keeps the ORIGINAL token,
+# the dim file is deliberately left for the sampler's exit-pending flow,
+# and the following handle_resume writes the converged 50.
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+write_state 50
+s3_setup_pointer_handoff 30
+rc="$(run_fn_rc adopt_suspend_handoff)"
+assert_eq "S3-A1: adopt rc done" "0" "$rc"
+assert_file "S3-A1: STATE converged to idle-dim pre_dim 50" "$STATE_FILE" "50"
+assert_absent "S3-A1: token suspend consumed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_file "S3-A1: adopted marker keeps original token" "$ADOPTED_CYCLE_FILE" "$C640_TEST_TOKEN"
+assert_file "S3-A1: dim file not deleted by adopt" "$IDLE_DIM_FILE" "50 dim"
+assert_log_matches "S3-A1: adjustment is logged" "$DAEMON_ERR" 'suspend handoff 30 adjusted to idle-dim pre_dim 50'
+run_fn handle_resume
+assert_file "S3-A1: handle_resume writes converged RAW 50" "$RAW_FILE" "50"
+
+# S3-A1 (STATE missing subcase): the same convergence creates STATE 50.
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+s3_setup_pointer_handoff 30
+run_fn adopt_suspend_handoff
+assert_file "S3-A1-missing-state: STATE created at pre_dim 50" "$STATE_FILE" "50"
+assert_absent "S3-A1-missing-state: token suspend consumed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_file "S3-A1-missing-state: adopted marker keeps original token" "$ADOPTED_CYCLE_FILE" "$C640_TEST_TOKEN"
+
+# S3-A2. Same dim record and handoff with idle-dim DISABLED: no convergence,
+# the handoff value 30 wins over the pre-existing STATE 50.
+reset_case
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+write_state 50
+s3_setup_pointer_handoff 30
+run_fn adopt_suspend_handoff
+assert_file "S3-A2: disabled flag keeps handoff STATE 30" "$STATE_FILE" "30"
+if grep -q 'adjusted to idle-dim pre_dim' "$DAEMON_ERR"; then
+    bad "S3-A2: disabled flag must not log an adjustment (stderr: $(/bin/cat "$DAEMON_ERR"))"
+else
+    ok "S3-A2: disabled flag logs no adjustment"
+fi
+
+# S3-A3. A corrupt dim record (multi-line / 11-digit pre_dim / symlink) reads
+# as NO record through the strict reader, so the handoff 30 is adopted as-is.
+for _s3_bad in multi long symlink; do
+    reset_case
+    export C640_KBD_ENABLE_IDLE_DIM=1
+    case "$_s3_bad" in
+        multi) printf '50 dim\n50 dim\n' > "$IDLE_DIM_FILE" ;;
+        long) printf '12345678901 dim\n' > "$IDLE_DIM_FILE" ;;
+        symlink)
+            printf '50 dim\n' > "$TMP_DIR/idle-dim-target"
+            ln -s "$TMP_DIR/idle-dim-target" "$IDLE_DIM_FILE"
+            ;;
+    esac
+    write_state 50
+    s3_setup_pointer_handoff 30
+    run_fn adopt_suspend_handoff
+    assert_file "S3-A3-$_s3_bad: corrupt dim record keeps handoff STATE 30" "$STATE_FILE" "30"
+    assert_absent "S3-A3-$_s3_bad: token suspend consumed" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+done
+unset _s3_bad
+
+# S3-A4. A handoff ABOVE pre_dim is treated as a manual brighten and kept.
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+write_state 50
+s3_setup_pointer_handoff 80
+run_fn adopt_suspend_handoff
+assert_file "S3-A4: handoff 80 above pre_dim 50 is kept" "$STATE_FILE" "80"
+if grep -q 'adjusted to idle-dim pre_dim' "$DAEMON_ERR"; then
+    bad "S3-A4: above-pre_dim handoff must not be adjusted (stderr: $(/bin/cat "$DAEMON_ERR"))"
+else
+    ok "S3-A4: above-pre_dim handoff logs no adjustment"
+fi
+
+# S3-A5. An EQUAL handoff does not trigger convergence (STATE is still
+# adopted, but no adjustment is logged).
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+s3_setup_pointer_handoff 50
+run_fn adopt_suspend_handoff
+assert_file "S3-A5: equal handoff adopts STATE 50" "$STATE_FILE" "50"
+if grep -q 'adjusted to idle-dim pre_dim' "$DAEMON_ERR"; then
+    bad "S3-A5: equal handoff must not log an adjustment (stderr: $(/bin/cat "$DAEMON_ERR"))"
+else
+    ok "S3-A5: equal handoff logs no adjustment"
+fi
+
+# S3-A5 (phase=exit and legacy bare record): both accepted record forms
+# converge to pre_dim 50.
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50 exit\n' > "$IDLE_DIM_FILE"
+write_state 8
+s3_setup_pointer_handoff 30
+run_fn adopt_suspend_handoff
+assert_file "S3-A5-exit: exit-phase record converges STATE to 50" "$STATE_FILE" "50"
+assert_log_matches "S3-A5-exit: adjustment is logged" "$DAEMON_ERR" 'suspend handoff 30 adjusted to idle-dim pre_dim 50'
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50\n' > "$IDLE_DIM_FILE"
+write_state 8
+s3_setup_pointer_handoff 30
+run_fn adopt_suspend_handoff
+assert_file "S3-A5-legacy: bare legacy record converges STATE to 50" "$STATE_FILE" "50"
+assert_log_matches "S3-A5-legacy: adjustment is logged" "$DAEMON_ERR" 'suspend handoff 30 adjusted to idle-dim pre_dim 50'
+
+# S3-A6. PENDING present: adoption defers (rc=2) before any convergence;
+# STATE, the handoff and the (absent) adopted marker are all untouched.
+reset_case
+export C640_KBD_ENABLE_IDLE_DIM=1
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+write_state 50
+s3_setup_pointer_handoff 30
+printf '99\n' > "$RESTORE_PENDING_FILE"
+rc="$(run_fn_rc adopt_suspend_handoff)"
+assert_eq "S3-A6: PENDING defers adoption (rc=RC_DEFER)" "2" "$rc"
+assert_file "S3-A6: STATE unchanged while PENDING" "$STATE_FILE" "50"
+assert_present "S3-A6: token suspend retained while PENDING" "$HANDOFF_DIR/$C640_TEST_TOKEN.suspend"
+assert_absent "S3-A6: no adopted marker while PENDING" "$ADOPTED_CYCLE_FILE"
+
+# S3-A7 (integration). Adopt + resume writes 50 once; the sampler then
+# drives the still-present dim record through nodim: tick 1 flips
+# dim->exit with no write, tick 2 finds phys == pre_dim, writes nothing
+# more, deletes the dim file and records last-user 50.
+reset_case
+arm_idle_dim
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+write_state 50
+s3_setup_pointer_handoff 30
+run_fn adopt_suspend_handoff
+run_fn handle_resume
+assert_file "S3-A7: resume wrote RAW 50" "$RAW_FILE" "50"
+export STUB_IDLETIME_MS=1000
+_set_before="$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_file "S3-A7: first nodim tick flips phase to exit" "$IDLE_DIM_FILE" "50 exit"
+assert_eq "S3-A7: flip tick makes no second write" "$_set_before" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_absent "S3-A7: flip tick stays frozen (no last-user)" "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_eq "S3-A7: phys==pre_dim tick makes no second write" "$_set_before" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_absent "S3-A7: exit completion deletes the dim file" "$IDLE_DIM_FILE"
+assert_file "S3-A7: sampling records restored 50" "$LAST_USER_FILE" "50"
+
+# S3-TTL helpers: enter a real dim round at pre_dim 50 (caller arms first).
+s3_enter_dim_50() {
+    printf '50\n' > "$RAW_FILE"
+    printf '50\n' > "$FAKE_SYSFS"
+    printf '50\n' > "$PCT_FILE"
+    run_fn sample_brightness_once
+}
+
+# S3-TTL (a-c). TTL=3 with GetIdletime failing (unknown verdict): ticks 1-2
+# stay frozen with the file retained, tick 3 deletes the file + logs and
+# still freezes that tick, and the NEXT unknown tick (no file) falls
+# through to sampling -- after which compute_save no longer returns the
+# stale pre_dim.
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+s3_enter_dim_50
+assert_file "S3-TTL: dim entered at 50" "$IDLE_DIM_FILE" "50 dim"
+assert_eq "S3-TTL: unknown counter starts at 0" "0" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+export STUB_IDLETIME_MS=fail
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-a: unknown tick 1 counts 1" "1" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-a: unknown tick 1 retains dim file" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "S3-TTL-a: unknown tick 1 records no last-user" "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-a: unknown tick 2 counts 2" "2" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-a: unknown tick 2 retains dim file" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "S3-TTL-a: unknown tick 2 records no last-user" "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-b: unknown tick 3 (TTL) resets the counter" "0" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_absent "S3-TTL-b: unknown tick 3 deletes the dim file" "$IDLE_DIM_FILE"
+assert_log_matches "S3-TTL-b: tick 3 logs TTL expiry with ticks/pre_dim/phase" "$DAEMON_ERR" 'idle-dim unknown TTL exhausted: ticks=3 ttl=3 pre_dim=50 phase=dim'
+assert_absent "S3-TTL-b: expiry tick itself still records no last-user" "$LAST_USER_FILE"
+printf '33\n' > "$RAW_FILE"
+printf '33\n' > "$FAKE_SYSFS"
+printf '33\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-c: post-expiry unknown tick keeps counter at 0" "0" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-c: post-expiry unknown tick resumes sampling live 33" "$LAST_USER_FILE" "33"
+assert_eq "S3-TTL-c: compute_save no longer returns stale pre_dim" "33" "$(compute_save_brightness 2> /dev/null || true)"
+
+# S3-TTL (d). A dim verdict before the deadline resets the streak: after
+# returning to unknown, a FULL new streak of 3 ticks is required to expire.
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+s3_enter_dim_50
+export STUB_IDLETIME_MS=fail
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+assert_eq "S3-TTL-d: two unknown ticks count 2 before the reset" "2" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+export STUB_IDLETIME_MS=151000
+run_fn sample_brightness_once
+assert_eq "S3-TTL-d: a dim verdict resets the unknown counter" "0" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-d: dim verdict retains the dim file" "$IDLE_DIM_FILE" "50 dim"
+export STUB_IDLETIME_MS=fail
+run_fn sample_brightness_once
+assert_eq "S3-TTL-d: renewed unknown tick 1 counts 1" "1" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-d: renewed unknown tick 2 counts 2" "2" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-d: renewed tick 2 still retains dim file (full streak required)" "$IDLE_DIM_FILE" "50 dim"
+run_fn sample_brightness_once
+assert_absent "S3-TTL-d: renewed tick 3 expires and deletes the dim file" "$IDLE_DIM_FILE"
+
+# S3-TTL (e). An exit-phase record expires under unknown the same way.
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+s3_enter_dim_50
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "S3-TTL-e: exit pending before unknown streak" "$IDLE_DIM_FILE" "50 exit"
+export STUB_IDLETIME_MS=fail
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+assert_eq "S3-TTL-e: exit-phase unknown tick 2 counts 2" "2" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-e: exit-phase record retained at tick 2" "$IDLE_DIM_FILE" "50 exit"
+run_fn sample_brightness_once
+assert_absent "S3-TTL-e: exit-phase record deleted at tick 3" "$IDLE_DIM_FILE"
+assert_log_matches "S3-TTL-e: expiry log carries phase=exit" "$DAEMON_ERR" 'pre_dim=50 phase=exit'
+assert_absent "S3-TTL-e: expiry ticks record no last-user" "$LAST_USER_FILE"
+
+# S3-TTL (f). Disabled: no counting at all and a stale dim file is never
+# deleted by the TTL path, however many ticks run.
+reset_case
+arm_idle_dim
+export C640_KBD_ENABLE_IDLE_DIM=0
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+printf '50 dim\n' > "$IDLE_DIM_FILE"
+export STUB_IDLETIME_MS=fail
+printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+assert_eq "S3-TTL-f: disabled ticks never count" "0" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-f: disabled keeps the stale dim file" "$IDLE_DIM_FILE" "50 dim"
+
+# S3-TTL (g). Negative control: age alone never expires the freeze -- an
+# ancient mtime plus a single unknown tick still retains the record
+# (the TTL counts consecutive ticks, not wall-clock age).
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+s3_enter_dim_50
+touch -t 200001010000 "$IDLE_DIM_FILE"
+export STUB_IDLETIME_MS=fail
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-g: one unknown tick counts 1 despite ancient mtime" "1" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-g: ancient mtime alone retains the dim file" "$IDLE_DIM_FILE" "50 dim"
+assert_absent "S3-TTL-g: that tick records no last-user" "$LAST_USER_FILE"
+
+# S3-TTL (sanitize). Garbage / <1 / >10-digit TTL values fall back to 120 at
+# use time, so they neither crash the tick nor expire it immediately.
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+s3_enter_dim_50
+export STUB_IDLETIME_MS=fail
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=garbage
+run_fn sample_brightness_once
+assert_file "S3-TTL-sanitize: garbage TTL does not expire tick 1" "$IDLE_DIM_FILE" "50 dim"
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=0
+run_fn sample_brightness_once
+assert_file "S3-TTL-sanitize: TTL 0 falls back instead of expiring tick 2" "$IDLE_DIM_FILE" "50 dim"
+assert_eq "S3-TTL-sanitize: ticks keep counting under sanitized TTLs" "2" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+
+# Wrap-alias subcase (fresh round, so tick 1 is the discriminating tick):
+# 2^64+1 is >10 digits; without the length guard bash arithmetic wraps it to
+# 1 and the very first tick would expire. A merely large 11-digit TTL cannot
+# distinguish that -- it would not expire on tick 1 either way. Retention
+# after tick 1 (counter=1, no expiry log) is therefore the evidence that the
+# >10-digit fallback to 120 was taken, not a direct observation of the value.
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+s3_enter_dim_50
+export STUB_IDLETIME_MS=fail
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=18446744073709551617
+run_fn sample_brightness_once
+assert_eq "S3-TTL-sanitize: wrap-alias TTL does not expire tick 1 (counter=1)" "1" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_file "S3-TTL-sanitize: wrap-alias TTL retains dim file on tick 1" "$IDLE_DIM_FILE" "50 dim"
+assert_eq "S3-TTL-sanitize: wrap-alias TTL emits no expiry log on tick 1" "0" "$(grep -c 'idle-dim unknown TTL exhausted' "$DAEMON_ERR" || true)"
+
+# S3-TTL (rm failure). A directory at the dim path makes `rm -f` fail: the
+# counter stays >= TTL (never reset), every tick stays frozen, and the
+# removal is retried on the next tick. The expiry log_warn fires only on a
+# successful removal, so failure ticks emit no "TTL exhausted" line; the
+# rm-failure warn is warn-once, so tick 4 must not repeat tick 3's line
+# (run_fn truncates DAEMON_ERR each tick, so each tick's count is asserted
+# on its own log).
+reset_case
+arm_idle_dim
+export C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=3
+mkdir "$IDLE_DIM_FILE"
+export STUB_IDLETIME_MS=fail
+printf '30\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+assert_eq "S3-TTL-rmfail: failed removal keeps counter at TTL (not reset)" "3" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_present "S3-TTL-rmfail: dim path still present after failed removal" "$IDLE_DIM_FILE"
+assert_eq "S3-TTL-rmfail: failed expiry tick warns once about the failed removal" "1" "$(grep -c 'idle-dim unknown TTL reached but' "$DAEMON_ERR" || true)"
+assert_eq "S3-TTL-rmfail: failed expiry tick emits no TTL-exhausted log" "0" "$(grep -c 'idle-dim unknown TTL exhausted' "$DAEMON_ERR" || true)"
+run_fn sample_brightness_once
+assert_eq "S3-TTL-rmfail: next tick retries with counter above TTL" "4" "$_C640_IDLE_DIM_UNKNOWN_TICKS"
+assert_eq "S3-TTL-rmfail: next failure tick does not repeat the rm-failure warn" "0" "$(grep -c 'idle-dim unknown TTL reached but' "$DAEMON_ERR" || true)"
+assert_eq "S3-TTL-rmfail: next failure tick still emits no TTL-exhausted log" "0" "$(grep -c 'idle-dim unknown TTL exhausted' "$DAEMON_ERR" || true)"
+assert_absent "S3-TTL-rmfail: failed-removal ticks record no last-user" "$LAST_USER_FILE"
+rmdir "$IDLE_DIM_FILE"
+
+# S3-RG helpers: retry premise (gen 5, STATE 50, LED desynced at 10) and the
+# guard premise (a real restore establishes gen 1, then the LED desyncs
+# while gsd still wants 50 -- a premise that WOULD re-set without the
+# dim predicate).
+s3_arm_retry() {
+    arm_idle_dim
+    printf '50 dim\n' > "$IDLE_DIM_FILE"
+    printf '5\n' > "$RESTORE_GEN_FILE"
+    write_state 50
+    printf '10\n' > "$RAW_FILE"
+    printf '10\n' > "$FAKE_SYSFS"
+    printf '30\n' > "$PCT_FILE"
+    : > "$SET_LOG"
+}
+s3_arm_guard() {
+    arm_idle_dim
+    printf '50 dim\n' > "$IDLE_DIM_FILE"
+    write_state 50
+    printf '50\n' > "$RAW_FILE"
+    printf '50\n' > "$FAKE_SYSFS"
+    printf '50\n' > "$PCT_FILE"
+    run_fn restore_state
+    printf '10\n' > "$RAW_FILE"
+    printf '10\n' > "$FAKE_SYSFS"
+    printf '50\n' > "$PCT_FILE"
+    : > "$SET_LOG"
+}
+
+# S3-RG1. Retry under a dim verdict: zero writes, STATE kept, nothing staged.
+reset_case
+s3_arm_retry
+run_fn schedule_restore_retries 5 0.5
+wait 2> /dev/null || true
+assert_eq "S3-RG1: dim retry makes zero writes" "0" "$(grep -c . "$SET_LOG" || true)"
+assert_file "S3-RG1: dim retry keeps STATE 50" "$STATE_FILE" "50"
+assert_absent "S3-RG1: dim retry stages no PENDING" "$RESTORE_PENDING_FILE"
+assert_file "S3-RG1: dim retry leaves LED at 10" "$RAW_FILE" "10"
+assert_log_matches "S3-RG1: dim retry block is logged" "$DAEMON_ERR" 'idle-dim dim; retry blocked before staging'
+
+# S3-RG1 (nodim control): exactly one retry write, STATE consumed.
+reset_case
+s3_arm_retry
+export STUB_IDLETIME_MS=1000
+run_fn schedule_restore_retries 5 0.5
+wait 2> /dev/null || true
+assert_eq "S3-RG1-nodim: nodim retry writes exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG1-nodim: nodim retry restores RAW 50" "$RAW_FILE" "50"
+assert_absent "S3-RG1-nodim: nodim retry consumes STATE" "$STATE_FILE"
+assert_absent "S3-RG1-nodim: nodim retry leaves no PENDING" "$RESTORE_PENDING_FILE"
+
+# S3-RG1 (unknown control): unknown passes the predicate, exactly one write.
+reset_case
+s3_arm_retry
+export STUB_IDLETIME_MS=fail
+run_fn schedule_restore_retries 5 0.5
+wait 2> /dev/null || true
+assert_eq "S3-RG1-unknown: unknown retry writes exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG1-unknown: unknown retry restores RAW 50" "$RAW_FILE" "50"
+assert_absent "S3-RG1-unknown: unknown retry consumes STATE" "$STATE_FILE"
+
+# S3-RG1 (disabled control): exactly one write and not one dim-observer
+# query -- _dim_evaluate short-circuits before any SessionManager or
+# GetIdletime traffic.
+reset_case
+s3_arm_retry
+export C640_KBD_ENABLE_IDLE_DIM=0
+_gdbus_before="$(grep -Ec 'SessionManager|GetIdletime' "$GDBUS_LOG" || true)"
+run_fn schedule_restore_retries 5 0.5
+wait 2> /dev/null || true
+assert_eq "S3-RG1-disabled: disabled retry writes exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_eq "S3-RG1-disabled: no SessionManager/GetIdletime query increment" "$_gdbus_before" "$(grep -Ec 'SessionManager|GetIdletime' "$GDBUS_LOG" || true)"
+
+# S3-RG2. Guard under a dim verdict: the desync premise would normally
+# re-set, but the guard is cancelled with zero writes.
+reset_case
+s3_arm_guard
+run_fn guard_unblank 50
+wait 2> /dev/null || true
+assert_eq "S3-RG2: dim guard makes zero writes" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG2: dim guard leaves LED at 10" "$RAW_FILE" "10"
+assert_log_matches "S3-RG2: dim guard block is logged" "$DAEMON_ERR" 'idle-dim dim; guard cancelled before evidence'
+
+# S3-RG2 (takeover). After the blocked guard, switching to nodim lets the
+# sampler take over: tick 1 flips dim->exit (no write), tick 2 corrective-
+# writes pre_dim exactly once, deletes the dim file, records last-user 50,
+# and no second write follows.
+export STUB_IDLETIME_MS=1000
+run_fn sample_brightness_once
+assert_file "S3-RG2-takeover: first nodim tick flips to exit" "$IDLE_DIM_FILE" "50 exit"
+assert_eq "S3-RG2-takeover: flip tick writes nothing" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+run_fn sample_brightness_once
+assert_eq "S3-RG2-takeover: exit tick corrective-writes exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG2-takeover: LED restored to pre_dim 50" "$FAKE_SYSFS" "50"
+assert_absent "S3-RG2-takeover: dim file deleted after takeover" "$IDLE_DIM_FILE"
+assert_file "S3-RG2-takeover: last-user records the restored value" "$LAST_USER_FILE" "50"
+run_fn sample_brightness_once
+assert_eq "S3-RG2-takeover: no second write on the following tick" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+
+# S3-RG2 (nodim control): exactly one guard re-set.
+reset_case
+s3_arm_guard
+export STUB_IDLETIME_MS=1000
+run_fn guard_unblank 50
+wait 2> /dev/null || true
+assert_eq "S3-RG2-nodim: nodim guard re-sets exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG2-nodim: nodim guard restores RAW 50" "$RAW_FILE" "50"
+
+# S3-RG2 (unknown control): unknown passes the predicate, exactly one re-set.
+reset_case
+s3_arm_guard
+export STUB_IDLETIME_MS=fail
+run_fn guard_unblank 50
+wait 2> /dev/null || true
+assert_eq "S3-RG2-unknown: unknown guard re-sets exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG2-unknown: unknown guard restores RAW 50" "$RAW_FILE" "50"
+
+# S3-RG3 (fire-time evaluation). The guard workers are held in the sleep
+# gate while the idletime stub flips nodim -> dim (via the file override
+# the already-forked workers re-read at fire time): the predicate must be
+# evaluated when the worker fires, not when it was armed, so the guard is
+# still blocked.
+reset_case
+s3_arm_guard
+export STUB_IDLETIME_FILE="$TMP_DIR/idletime-override"
+printf '1000\n' > "$STUB_IDLETIME_FILE"
+export STUB_IDLETIME_MS=1000
+assert_eq "S3-RG3: premise is nodim at arm time" "nodim" "$(_dim_tristate)"
+start_gated_guard guard_unblank 50
+assert_eq "S3-RG3: both guard delays gated" "0.3,0.9," "$GUARD_STARTED"
+printf '151000\n' > "$STUB_IDLETIME_FILE"
+release_guards
+assert_eq "S3-RG3: fire-time dim verdict blocks the guard (zero writes)" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG3: LED left at desynced 10" "$RAW_FILE" "10"
+assert_log_matches "S3-RG3: fire-time dim block is logged" "$GUARD_ERR" 'idle-dim dim; guard cancelled before evidence'
+
+# S3-RG4 (re-probe dim predicate). The second dim predicate inside the stale
+# evidence loop must be the ONE that blocks: deleting it must turn this case
+# red even though the first predicate (S3-RG2/RG3) still passes. G3-24's
+# skeleton manufactures stale evidence with a one-shot `date +%s` jump armed
+# on the 2nd get_brightness(). Flipping STUB_IDLETIME_FILE during the sleep
+# gate (RG3 style) cannot isolate the second predicate -- the first predicate
+# after the sleep would already see dim and block "before evidence". So the
+# flip is armed in the same get_brightness wrapper at n=2: that call is the
+# guard's in-loop LED re-read, which happens AFTER the first predicate read
+# a nodim verdict and BEFORE the stale path re-evaluates. The gdbus stub
+# re-reads STUB_IDLETIME_FILE on every GetIdletime call, so the forked worker
+# sees the flip at re-probe time. The 'evidence aged' log proves the re-probe
+# branch was entered; the '+0.3s' re-probe dim log proves which predicate
+# blocked; the absence of the '+0.3s' before-evidence log proves the first
+# predicate passed.
+reset_case
+s3_arm_guard
+export STUB_IDLETIME_FILE="$TMP_DIR/idletime-override"
+printf '1000\n' > "$STUB_IDLETIME_FILE"
+export STUB_IDLETIME_MS=1000
+assert_eq "S3-RG4: premise is nodim at arm time" "nodim" "$(_dim_tristate)"
+export C640_KBD_GUARD_EVIDENCE_TTL=6
+export C640_KBD_MONOTONIC_SOURCE=date
+: > "$TMP_DIR/g3-rg4-count"
+rm -f "$TMP_DIR/g3-date-stale-rg4"
+export STUB_GEN_DATE_STALE="$TMP_DIR/g3-date-stale-rg4" STUB_GEN_DATE_STALE_SECS=10
+declare -f get_brightness | sed '1s/^get_brightness ()/real_get_brightness_rg4 ()/' > "$TMP_DIR/rg4-getbrightness.def"
+# shellcheck disable=SC1090
+source "$TMP_DIR/rg4-getbrightness.def"
+_orig_get_brightness_rg4="$(declare -f get_brightness)"
+# shellcheck disable=SC2120  # forwarding wrapper intentionally passes caller args through
+get_brightness() {
+    local n
+    n="$(cat "$TMP_DIR/g3-rg4-count" 2> /dev/null || echo 0)"
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$TMP_DIR/g3-rg4-count"
+    if [ "$n" -eq 2 ]; then
+        : > "$TMP_DIR/g3-date-stale-rg4"
+        printf '151000\n' > "$STUB_IDLETIME_FILE"
+    fi
+    real_get_brightness_rg4 "$@"
+}
+start_gated_guard guard_unblank 50
+assert_eq "S3-RG4: both guard delays gated" "0.3,0.9," "$GUARD_STARTED"
+: > "${STUB_SLEEP_RELEASE}.0.3"
+g3_wait_n=0
+while ! grep -Fq 'idle-dim dim during evidence re-probe' "$GUARD_ERR" 2> /dev/null \
+    && [ "$g3_wait_n" -lt 300 ]; do
+    /bin/sleep 0.02
+    g3_wait_n=$((g3_wait_n + 1))
+done
+: > "${STUB_SLEEP_RELEASE}.0.9"
+wait 2> /dev/null || true
+export STUB_SLEEP_MODE=fast STUB_GEN_DATE_STALE=''
+eval "$_orig_get_brightness_rg4"
+assert_eq "S3-RG4: re-probe dim verdict blocks the guard (zero writes)" "0" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG4: re-probe dim verdict leaves LED at 10" "$RAW_FILE" "10"
+assert_file "S3-RG4: idletime stub flipped to dim during the re-probe window" "$STUB_IDLETIME_FILE" "151000"
+if grep -Fq 'evidence aged' "$GUARD_ERR"; then
+    ok "S3-RG4: stale evidence triggered the re-probe"
+else
+    bad "S3-RG4: no evidence-age log (stderr: $(cat "$GUARD_ERR"))"
+fi
+if grep -Fq 'unblank guard +0.3s: idle-dim dim during evidence re-probe; guard cancelled' "$GUARD_ERR"; then
+    ok "S3-RG4: re-probe dim predicate is the witness"
+else
+    bad "S3-RG4: no re-probe dim log (stderr: $(cat "$GUARD_ERR"))"
+fi
+if grep -Fq 'unblank guard +0.3s: idle-dim dim; guard cancelled before evidence' "$GUARD_ERR"; then
+    bad "S3-RG4: +0.3s guard blocked by the FIRST predicate, not the re-probe one"
+else
+    ok "S3-RG4: first predicate passed nodim for +0.3s (no before-evidence block)"
+fi
+
+# S3-RG4 (nodim control). Identical stale-evidence setup, but the idletime
+# verdict stays nodim at the re-probe: exactly one write proves the premise
+# above was writable and only the dim flip blocked it.
+reset_case
+s3_arm_guard
+export STUB_IDLETIME_FILE="$TMP_DIR/idletime-override"
+printf '1000\n' > "$STUB_IDLETIME_FILE"
+export STUB_IDLETIME_MS=1000
+export C640_KBD_GUARD_EVIDENCE_TTL=6
+export C640_KBD_MONOTONIC_SOURCE=date
+: > "$TMP_DIR/g3-rg4-count"
+rm -f "$TMP_DIR/g3-date-stale-rg4"
+export STUB_GEN_DATE_STALE="$TMP_DIR/g3-date-stale-rg4" STUB_GEN_DATE_STALE_SECS=10
+declare -f get_brightness | sed '1s/^get_brightness ()/real_get_brightness_rg4 ()/' > "$TMP_DIR/rg4-getbrightness.def"
+# shellcheck disable=SC1090
+source "$TMP_DIR/rg4-getbrightness.def"
+_orig_get_brightness_rg4="$(declare -f get_brightness)"
+# shellcheck disable=SC2120  # forwarding wrapper intentionally passes caller args through
+get_brightness() {
+    local n
+    n="$(cat "$TMP_DIR/g3-rg4-count" 2> /dev/null || echo 0)"
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$TMP_DIR/g3-rg4-count"
+    if [ "$n" -eq 2 ]; then
+        : > "$TMP_DIR/g3-date-stale-rg4"
+    fi
+    real_get_brightness_rg4 "$@"
+}
+start_gated_guard guard_unblank 50
+assert_eq "S3-RG4-nodim: both guard delays gated" "0.3,0.9," "$GUARD_STARTED"
+: > "${STUB_SLEEP_RELEASE}.0.3"
+g3_wait_n=0
+while [ "$(grep -c 'Properties.Set' "$SET_LOG" 2> /dev/null || true)" -eq 0 ] && [ "$g3_wait_n" -lt 300 ]; do
+    /bin/sleep 0.02
+    g3_wait_n=$((g3_wait_n + 1))
+done
+: > "${STUB_SLEEP_RELEASE}.0.9"
+wait 2> /dev/null || true
+export STUB_SLEEP_MODE=fast STUB_GEN_DATE_STALE=''
+eval "$_orig_get_brightness_rg4"
+assert_eq "S3-RG4-nodim: nodim re-probe guard re-sets exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
+assert_file "S3-RG4-nodim: nodim re-probe guard restores RAW 50" "$RAW_FILE" "50"
+if grep -Fq 'evidence aged' "$GUARD_ERR"; then
+    ok "S3-RG4-nodim: stale evidence triggered the re-probe"
+else
+    bad "S3-RG4-nodim: no evidence-age log (stderr: $(cat "$GUARD_ERR"))"
+fi
+if grep -Fq 'idle-dim dim during evidence re-probe' "$GUARD_ERR"; then
+    bad "S3-RG4-nodim: unexpected re-probe dim block (stderr: $(cat "$GUARD_ERR"))"
+else
+    ok "S3-RG4-nodim: no re-probe dim block logged"
+fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
