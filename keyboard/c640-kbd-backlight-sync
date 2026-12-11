@@ -1579,7 +1579,13 @@ sample_brightness_once() {
             # sample can be stale; in the indistinguishable case (user
             # manually set the target value just before entry) this
             # correction likewise takes last-user over the capture.
-            entry_val="$(get_brightness 2> /dev/null || echo "")"
+            # The capture itself is sysfs-first
+            # (_dim_physical_brightness): sysfs is the physical LED, so a
+            # stale UPower cache of 0 must not mask a lit LED (e.g.
+            # physical=50, UPower=0, last-user=50, idle_abs=30) and poison
+            # pre_dim with 0; the get_brightness() chain is only the
+            # fallback when sysfs yields no numeric value.
+            entry_val="$(_dim_physical_brightness 2> /dev/null || echo "")"
             entry_pre_dim="$entry_val"
             if _is_brightness_value "$entry_val" \
                 && entry_idle_pct="$(_idle_brightness_pct)"; then

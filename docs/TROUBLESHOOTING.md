@@ -335,7 +335,7 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
 
   ```bash
   journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" \
-    | grep -E 'backends probed|RECOVERED|saved brightness|replacing invalid saved brightness|restoring brightness|restore verify|not completed|adoption deferred|restore deferred|resume deferred|unblank: restore deferred|ignoring blank-side|brightness NOT saved|deferred save attempt|restore failed|another restore is in progress|\[WARN\]'
+    | grep -E 'backends probed|RECOVERED|saved brightness|replacing invalid saved brightness|restoring brightness|blank enforcer|restore verify|not completed|adoption deferred|restore deferred|resume deferred|unblank: restore deferred|ignoring blank-side|brightness NOT saved|deferred save attempt|restore failed|another restore is in progress|\[WARN\]'
   ```
 
 * **Common fixes**:
@@ -364,8 +364,8 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     opt-in on this machine on 2026-12-12 (stage 5a; see
     [verification.md](verification.md)). To triage: check the `--check` **Idle dim** line
     (`state=` / `threshold=` / `idletime=` / `active=` / `pre_dim=` / `phase=` /
-    `ttl_ticks=`), grep the journal for `idle-dim entered`, `idle-dim corrective` and
-    `idle-dim restore corrective`, confirm no opt-out drop-in overrides it
+    `ttl_ticks=`), grep the journal for `idle-dim entered`, `idle-dim corrective`,
+    `idle-dim restore corrective` and `blank enforcer`, confirm no opt-out drop-in overrides it
     (`systemctl --user cat c640-kbd-backlight-sync.service` and look for an
     `Environment=C640_KBD_ENABLE_IDLE_DIM=0` drop-in), and check the
     `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` env (default 120 ticks).

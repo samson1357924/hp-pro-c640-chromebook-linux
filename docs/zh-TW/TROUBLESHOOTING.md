@@ -286,7 +286,7 @@
 
   ```bash
   journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" \
-    | grep -E 'backends probed|RECOVERED|saved brightness|replacing invalid saved brightness|restoring brightness|restore verify|not completed|adoption deferred|restore deferred|resume deferred|unblank: restore deferred|ignoring blank-side|brightness NOT saved|deferred save attempt|restore failed|another restore is in progress|\[WARN\]'
+    | grep -E 'backends probed|RECOVERED|saved brightness|replacing invalid saved brightness|restoring brightness|blank enforcer|restore verify|not completed|adoption deferred|restore deferred|resume deferred|unblank: restore deferred|ignoring blank-side|brightness NOT saved|deferred save attempt|restore failed|another restore is in progress|\[WARN\]'
   ```
 
 * **常見修復**：
@@ -309,7 +309,7 @@
     此路徑已於 2026-12-12 在本機以 opt-in 驗證（階段 5a，見
     [verification.md](verification.md)）。排查方式：查看 `--check` 的 **Idle dim** 行（`state=`／`threshold=`／
     `idletime=`／`active=`／`pre_dim=`／`phase=`／`ttl_ticks=`）、在 journal 搜尋
-    `idle-dim entered`、`idle-dim corrective` 與 `idle-dim restore corrective`、確認停用 drop-in
+    `idle-dim entered`、`idle-dim corrective`、`idle-dim restore corrective` 與 `blank enforcer`、確認停用 drop-in
     是否誤設（`systemctl --user cat c640-kbd-backlight-sync.service`，找
     `Environment=C640_KBD_ENABLE_IDLE_DIM=0` 的 drop-in），以及檢查
     `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` env（預設 120 ticks）。

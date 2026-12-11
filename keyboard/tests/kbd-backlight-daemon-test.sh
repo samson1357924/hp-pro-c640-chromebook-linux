@@ -6892,7 +6892,7 @@ assert_eq "IDIM-2 (stage2): dimmed-zero tick at target writes no LED" "$_set_bef
 assert_eq "IDIM-2: dim freeze does not accumulate zero-streak" "0" "$_C640_ZERO_STREAK"
 assert_absent "IDIM-2: dimmed zero is not recorded as manual off" "$LAST_USER_FILE"
 
-# IDIM-R1..R7. Entry race: gsd-power dims at idle-delay/2 on the same
+# IDIM-R1..R8. Entry race: gsd-power dims at idle-delay/2 on the same
 # timeline the 5s sampler polls, so the entry tick can capture the
 # ALREADY-dimmed value.  When (and only when) that capture equals the
 # idle target (idle-brightness% of max), entry falls back to the
@@ -6999,12 +6999,47 @@ run_fn sample_brightness_once
 assert_file "IDIM-R7: scaled target entry records last-user as pre_dim" "$IDLE_DIM_FILE" "12000 dim"
 assert_log_matches "IDIM-R7: correction log carries the scaled target" "$DAEMON_ERR" 'idle-dim entry: captured dimmed value 7200, using last-user pre_dim 12000'
 
+# IDIM-R8. Entry capture is sysfs-first (_dim_physical_brightness): a
+# stale UPower cache must neither poison pre_dim nor hide a sysfs dim.
+# (i) UPower raw=0, sysfs=50, last-user=50: the sysfs-first capture is
+# 50 (!= idle_abs 30), so pre_dim is the capture read from the physical
+# LED and no correction is logged.  (A UPower-first capture would read
+# the stale 0 and record '0 dim'.)
+reset_case
+arm_idle_dim
+printf '0\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
+printf '50\n' > "$PCT_FILE"
+printf '50\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R8(i): sysfs-first capture 50 (UPower stale 0) records pre_dim=50" "$IDLE_DIM_FILE" "50 dim"
+if grep -q 'idle-dim entry: captured dimmed value' "$DAEMON_ERR"; then
+    bad "IDIM-R8(i): no correction logged when sysfs capture 50 != target"
+else
+    ok "IDIM-R8(i): no correction logged when sysfs capture 50 != target"
+fi
+
+# (ii) UPower raw=50, sysfs=30, last-user=50: the sysfs capture is the
+# already-dimmed 30 == idle_abs, so entry corrects to last-user 50 and
+# logs the correction.  (A UPower-first capture would read 50 != target
+# and log nothing.)
+reset_case
+arm_idle_dim
+printf '50\n' > "$RAW_FILE"
+printf '30\n' > "$FAKE_SYSFS"
+printf '30\n' > "$PCT_FILE"
+printf '50\n' > "$LAST_USER_FILE"
+run_fn sample_brightness_once
+assert_file "IDIM-R8(ii): sysfs dimmed capture 30 (UPower 50) corrected to last-user pre_dim=50" "$IDLE_DIM_FILE" "50 dim"
+assert_log_matches "IDIM-R8(ii): correction log explains the sysfs-first fallback" "$DAEMON_ERR" 'idle-dim entry: captured dimmed value 30, using last-user pre_dim 50'
+
 # IDIM-3. Save during dim: compute_save_brightness and save_state persist the
 # pre-dim value while live is already dimmed to 30.  Opting out afterwards
 # makes the same live value win again (stale file gated by the switch).
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 printf '30\n' > "$RAW_FILE"
 assert_eq "IDIM-3: compute_save_brightness prefers pre_dim during dim" "50" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
@@ -7025,6 +7060,7 @@ run_fn sample_brightness_once
 assert_file "IDIM-3: disabled sampler records cache=77" "$LAST_USER_FILE" "77"
 export C640_KBD_ENABLE_IDLE_DIM=1
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 printf '30\n' > "$RAW_FILE"
 assert_eq "IDIM-3: pre_dim=50 beats cache 77 and live 30" "50" "$(compute_save_brightness 2> "$DAEMON_ERR" || true)"
@@ -7095,6 +7131,7 @@ arm_idle_dim
 export STUB_IDLE_DELAY=0
 export STUB_IDLETIME_MS=61000
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 assert_file "IDIM-5c: idle-delay=0 at 61s enters dim (60s threshold)" "$IDLE_DIM_FILE" "50 dim"
 reset_case
@@ -7150,6 +7187,7 @@ assert_file "IDIM-5f: unknown without dim state sampler records live value" "$LA
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 assert_file "IDIM-5f: dim entered before idletime failure" "$IDLE_DIM_FILE" "50 dim"
 export STUB_IDLETIME_MS=""
@@ -7256,6 +7294,7 @@ assert_file "IDIM-6: seed under nodim records live value (control)" "$LAST_USER_
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 assert_file "IDIM-6: sampler really entered dim" "$IDLE_DIM_FILE" "50 dim"
 printf '3\n' > "$LAST_USER_FILE"
@@ -7283,6 +7322,7 @@ assert_file "IDIM-6: seed under nodim then records live value" "$LAST_USER_FILE"
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 printf '9\n' > "$LAST_USER_FILE"
 _C640_ZERO_STREAK=1
 export STUB_GEN_MV_FAIL=1 STUB_GEN_MV_FAIL_DEST="$IDLE_DIM_FILE"
@@ -7293,6 +7333,7 @@ assert_file "IDIM-7: failed publish freezes tick (last-user unchanged)" "$LAST_U
 assert_eq "IDIM-7: failed publish resets zero-streak (frozen tick)" "0" "$_C640_ZERO_STREAK"
 assert_log_matches "IDIM-7: failed publish is logged" "$DAEMON_ERR" 'idle-dim entered but pre_dim capture/publish failed'
 printf '51\n' > "$RAW_FILE"
+printf '51\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 assert_file "IDIM-7: retry tick publishes then-live pre_dim=51" "$IDLE_DIM_FILE" "51 dim"
 assert_file "IDIM-7: retry tick stays frozen (last-user still original)" "$LAST_USER_FILE" "9"
@@ -7305,6 +7346,7 @@ assert_file "IDIM-7: retry tick stays frozen (last-user still original)" "$LAST_
 reset_case
 arm_idle_dim
 printf '50\n' > "$RAW_FILE"
+printf '50\n' > "$FAKE_SYSFS"
 run_fn sample_brightness_once
 printf '30\n' > "$RAW_FILE"
 check_out="$(check_status 2> /dev/null || true)"

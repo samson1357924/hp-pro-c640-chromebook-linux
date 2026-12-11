@@ -689,7 +689,11 @@ is treated as nodim), and any failed or unparsable query degrades to `unknown` a
 makes no idle-dim corrective LED write (with no dim record it falls through to
 the normal last-user sampling, as before). On entering dim the sampler freezes
 last-user and records `pre_dim` with `phase=dim` (the entry tick itself never
-corrects the LED — it still writes the dim-state file). If the entry capture
+corrects the LED — it still writes the dim-state file). The entry capture is
+sysfs-first (`_dim_physical_brightness`, with the generic `get_brightness()`
+chain only as fallback when sysfs yields no numeric value), so a stale
+UPower cache of 0 cannot poison `pre_dim` while the physical LED is lit. If
+the entry capture
 already reads the dim target (`idle-brightness` of max), the sampler instead
 records the sampler's last recorded brightness (the last-user value) as
 `pre_dim` when a valid last-user value differing from the dim target exists. While
@@ -706,6 +710,16 @@ dimmed, sysfs value) is converged at daemon adopt time against the dim record
 only when `0 < val < pre_dim`, in which case it is raised to `pre_dim`;
 `val=0` keeps the existing Branch A handling, and equal or higher values are
 kept unchanged.
+
+**Blank enforcer:** independent of idle-dim following, the sampler also
+enforces blank=off on every tick: only when the ScreenSaver tristate is
+explicitly `active` and the sysfs-first physical brightness
+(`_dim_physical_brightness`) is non-zero does it log
+`blank enforcer: ss active but LED=...; arming guard` and arm `guard_blank`,
+which revalidates ScreenSaver/generation/epoch at +0.25s/+1.0s before
+writing 0. It is not gated by `C640_KBD_ENABLE_IDLE_DIM`, bumps no
+generation, and touches neither the STATE file nor the idle-dim file, so a
+stale UPower cache of 0 cannot mask a lit LED while the screen is blank.
 
 ```bash
 # Idle-dim following is on by default; disable it via drop-in (opt-out):
@@ -746,7 +760,8 @@ restore, so the user service must be running.
 `StandardError=journal`, so they are visible in the user journal (including
 `backends probed: gsd=... upower=...`, `RECOVERED (0 -> 1)`, `saved brightness`,
 `replacing invalid saved brightness with N`,
-`restoring brightness`, `restore verify (gen=...): ... not completed`,
+`restoring brightness`, `blank enforcer: ss active but LED=...; arming guard`,
+`restore verify (gen=...): ... not completed`,
 `suspend handoff adoption deferred`, `restore deferred: ScreenSaver ...`,
 `resume deferred:`, `unblank: restore deferred`, `ignoring blank-side suspend handoff 0`,
 `blank: brightness NOT saved`, `blank: deferred save attempt N failed`,
@@ -794,7 +809,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 1723 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 1764 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -836,7 +851,7 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1723 cases
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1764 cases
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
 sudo bash tests/rollback-test.sh                       # 3271 cases (root)

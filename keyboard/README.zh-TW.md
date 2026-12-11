@@ -586,7 +586,9 @@ ScreenSaver 三態與 Mutter `GetIdletime`）：dim 閾值依 gsd 公式為
 `idle-delay/2`（`idle-delay 0` → 60 秒；閾值小於 10 秒視為 nodim），任何查詢失敗或無法解析都降級為
 `unknown` 且不經 idle-dim 路徑寫 LED（無 dim record 時仍 fall through 到既有
 last-user 取樣）。進入 dim 時 sampler 凍結 last-user，並記錄 `pre_dim` 與 `phase=dim`
-（進入當 tick 本身不 corrective LED——仍寫 dim state 檔）。若進入時已讀到 dim 目標值
+（進入當 tick 本身不 corrective LED——仍寫 dim state 檔）。進入時的捕獲本身為 sysfs-first
+（`_dim_physical_brightness`，僅在 sysfs 無數值可讀時才 fallback 到一般 `get_brightness()` 鏈），
+因此 stale UPower cache=0 不會在實體 LED 亮燈時毒化 `pre_dim`。若進入時已讀到 dim 目標值
 （`idle-brightness` 佔 max 的比例），則改用 sampler 最後記錄的亮度（last-user 值）為
 `pre_dim`（當存在與 dim 目標值不同的有效 last-user 值時）。dim 期間若 gsd 的寫入未落到
 實體 LED，則經單一
@@ -599,6 +601,13 @@ ScreenSaver 明確 inactive）；人工值達 `pre_dim` 以上者保留不動。
 suspend（發布的是即時、可能已 dim 的 sysfs 值）會在 daemon adopt 時依 dim record 收斂：
 僅當 `0 < val < pre_dim` 時，該 handoff 值才會被提升至 `pre_dim`；
 `val=0` 沿用 Branch A 既有處理，相等或更高者保留原值。
+
+**Blank enforcer：**與 idle-dim following 無關，sampler 亦在每個 tick 維護 blank=off 不變量：
+僅當 ScreenSaver 三態明確為 `active`、且 sysfs-first 實體亮度（`_dim_physical_brightness`）非 0 時，
+才記錄 `blank enforcer: ss active but LED=...; arming guard` 並 arm `guard_blank`，
+後者在 +0.25s／+1.0s 重新驗證 ScreenSaver／generation／epoch 後才寫入 0。
+此路徑不受 `C640_KBD_ENABLE_IDLE_DIM` 把關、不 bump generation、也不碰 STATE 檔與 idle-dim 檔，
+因此 stale UPower cache=0 不會遮蔽螢幕 blank 時亮著的 LED。
 
 ```bash
 # idle-dim following 預設開啟；以下以 drop-in 停用之（opt-out）：
@@ -633,7 +642,8 @@ ScreenSaver／IdleMonitor 路徑。S3 盒蓋喚醒時 `system-sleep` hook
 **日誌：** daemon 訊息全部寫到 stderr；unit 設了 `StandardError=journal`，因此
 （含 `backends probed: gsd=... upower=...`、`RECOVERED (0 -> 1)`、
 `saved brightness`、`replacing invalid saved brightness with N`、
-`restoring brightness`、`restore verify (gen=...): ... not completed`、
+`restoring brightness`、`blank enforcer: ss active but LED=...; arming guard`、
+`restore verify (gen=...): ... not completed`、
 `suspend handoff adoption deferred`、`restore deferred: ScreenSaver ...`、
 `resume deferred:`、`unblank: restore deferred`、`ignoring blank-side suspend handoff 0`、
 `blank: brightness NOT saved`、`blank: deferred save attempt N failed`、
@@ -674,7 +684,7 @@ sentinel 段落）；sleep hook 接受 `C640_KBD_SLEEP_SYSFS`、`C640_KBD_SLEEP_
 `_UID` / `_BUS` / `_DELAY` bus 探測變數已忽略（hook 不再查 D-Bus、不再延遲）。
 
 **單元測試（不需 root、不碰真實 sysfs/D-Bus）**：stub 工具放在 `PATH` 最前，
-所有狀態都在暫存目錄。daemon 測試有 1723 個案例（寫入鏈、重新探測、暫存/驗證、
+所有狀態都在暫存目錄。daemon 測試有 1764 個案例（寫入鏈、重新探測、暫存/驗證、
 三態、喚醒結果碼/重試、熄滅前保存、單次取樣熄滅、無效 state 自我修復、
 經 mutation 驗證的空值 gsd pct、未確認的 sampler 零值、wall-clock 探測期限、
 explicit handoff 目錄覆寫不一致、gsd 確認的新鮮 manual0 adopt、帶 generation 戳記的
@@ -709,7 +719,7 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 執行 PAM 來回 E2E。
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1723 個案例
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1764 個案例
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
 sudo bash tests/rollback-test.sh                       # 3271 個案例（需 root）
