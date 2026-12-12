@@ -6808,6 +6808,64 @@ test_r70_r4_fp_operation_gate() {
     assert_contains "pkg:apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "R70-09(g): apt-get remove ran (gate is the only difference)"
     if [ ! -e "$journal" ]; then ok; else fail "R70-09(g): no journal in the control"; fi
+
+    # (h) P3 consistency: recovery through the CLASSIFIED branch must require
+    #     a CONFIRMED clear, not merely a durable batch. Arm an rm stub that
+    #     refuses only the journal: the batch commits its record + terminal
+    #     txn (durable), but recovery/--require-clear returns rc1 and the
+    #     gate refuses before the package branch. The journal is retained.
+    #     Removing the stub lets the next gate run replay terminally (clear
+    #     only), after which the package branch runs with no duplicate record.
+    sandbox="/tmp/rollback-test-r70-r4-gate-classified-clear-fault"
+    setup_r70_r4_fp_gate_prebuilt_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    backup="$sandbox/backups/20260101_000000000000000$dest"
+    write_r70_r4_fp_gate_journal "$sandbox" classified "$dest"
+    cat > "$sandbox/stub/rm" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "$_a" in
+        *meson-plan-journal*)
+            printf 'STUB: journal rm refused (clear fault)\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/rm "$@"
+EOF
+    chmod +x "$sandbox/stub/rm"
+    run_r70_r4_fp_gate_install "$sandbox" prebuilt
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(h) classified clear fault: install_fp rc1 (recovery requires confirmed clear)"
+    assert_contains "recovery requires a confirmed clear" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R70-09(h): require-clear refusal logged"
+    assert_eq "0" "$(grep -cE 'dpkg|apt-get|dnf|pacman|zypper|pkg:' "$sandbox/caller.log" || true)" \
+        "R70-09(h): package installer NOT called while the journal is uncleared"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-09(h): service marker must be absent"; fi
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-09(h): the durable batch still committed exactly one record"
+    assert_eq "$dest" "$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]]; print(rec[0]["target"] if len(rec)==1 else "BAD")' "$sandbox/manifest/install-manifest.json" "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-09(h): record targets the recovered source destination"
+    txn_manifest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("meson_txn",{}).get("id",""))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    txn_journal="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("txn") or "")' "$journal" 2> /dev/null || echo MISSING)"
+    assert_eq "$txn_journal" "$txn_manifest" \
+        "R70-09(h): journal txn matches the durable manifest terminal marker"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-09(h): journal retained (classified) after the failed clear"
+    assert_eq "ORIGINAL" "$(cat "$backup" 2> /dev/null || echo MISSING)" \
+        "R70-09(h): bound backup retained with ORIGINAL"
+    rm -f "$sandbox/stub/rm"
+    run_r70_r4_fp_gate_install "$sandbox" prebuilt
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(h): clear-fault-off retry rc0 (terminal replay, then package branch)"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-09(h): journal cleared by terminal replay"; fi
+    assert_eq "1" "$(grep -c '^pkg:dpkg -i ' "$sandbox/caller.log" || true)" \
+        "R70-09(h): package branch ran exactly once after the clear"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-09(h): still exactly one record (no duplicate after replay)"
+    if [ -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-09(h): service marker present after retry"; fi
 }
 
 # ---------------------------------------------------------------------------

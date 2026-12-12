@@ -3114,11 +3114,21 @@ _meson_plan_journal_recover() {
         # Fall through: journal is now classified, delegate below.
     fi
     if [ "$journal_state" = "attempted" ] || [ "$journal_state" = "classified" ]; then
+        # Recovery success means the pending journal was FULLY processed, not
+        # merely that the batch landed: --require-clear makes a failed
+        # unlink/dir-fsync a hard rc1, matching the terminal-match branch.
+        # The leftover terminal journal is still safe to replay later; direct
+        # install callers keep their warn+success terminal-cleanup contract.
         local recover_commit_rc=0
-        backup_meson_install_plan_commit --classify || recover_commit_rc=$?
+        backup_meson_install_plan_commit --classify --require-clear || recover_commit_rc=$?
+        if [ "$recover_commit_rc" -eq 0 ] \
+            && { [ -e "$journal_path" ] || [ -L "$journal_path" ]; }; then
+            log_error "Meson plan journal recovery committed the batch but journal $journal_path is still present (clear not confirmed); refusing recovery"
+            recover_commit_rc=1
+        fi
         manifest_unlock
         if [ "$recover_commit_rc" -ne 0 ]; then
-            log_error "Meson plan journal recovery (classify commit) failed for journal at $journal_path; journal retained"
+            log_error "Meson plan journal recovery (classify commit + confirmed clear) failed for journal at $journal_path; journal retained"
             return 1
         fi
         return 0
@@ -3180,22 +3190,28 @@ backup_meson_install_plan_commit() {
     # is NOT reported committed, its GC list is NOT executed, and journal +
     # backups are retained for a later recovery that re-confirms durability.
     # On success the journal (strict rm + ancestor fsync), stage file and
-    # globals are cleared; a clear failure after the DURABLE batch landed is
-    # safe-retryable terminal cleanup: it warns, keeps the journal for
-    # terminal replay, and still reports success. On any other failure a
-    # journal-bearing commit retains journal, stage file and globals for a
-    # same-process or cross-process retry. The dry-run early return validates
+    # globals are cleared. A clear failure after the DURABLE batch landed is
+    # safe-retryable terminal cleanup for a DIRECT successful install: it
+    # warns, keeps the journal for terminal replay, and still reports success.
+    # Recovery callers pass --require-clear because a recovery that claims
+    # success must have fully cleared the journal (unlink + dir fsync); with
+    # that flag a clear failure is rc1 (journal retained, terminal replay
+    # still safe on the next attempt). On a PRE-BATCH failure a journal-bearing
+    # commit retains journal, stage file and globals for a same-process or
+    # cross-process retry; a post-batch clear failure keeps the journal (the
+    # retry source) and clears the in-memory stage. The dry-run early return validates
     # the stage JSON shape (must parse to a list), touches no journal, and
     # writes nothing. Skipped-target backup deletions run AFTER
     # manifest_unlock, so the production caller MUST hold
     # run_manifest_operation across the commit to exclude concurrent
     # rollback/install races on those paths.
-    local commit_mode="all" component=""
+    local commit_mode="all" component="" require_clear=0
     local commit_arg=""
     for commit_arg in "$@"; do
         case "$commit_arg" in
             --classify | classify) commit_mode="classify" ;;
             --all | all) commit_mode="all" ;;
+            --require-clear | require-clear) require_clear=1 ;;
             *) component="$commit_arg" ;;
         esac
     done
@@ -3555,12 +3571,20 @@ for path in skipped_backups:
     # its strict manifest file+dir-chain fsync landed, so the transaction is
     # durably terminal in the manifest. A journal-clear failure here cannot
     # resurrect an untracked install: the leftover journal replays terminally
-    # (GC only) on the next operation. Warn, keep the journal, still report
-    # the landed commit as success. No other path may do this.
-    if ! _meson_plan_clear_journal; then
+    # (GC only) on the next operation. A DIRECT successful install keeps the
+    # historical warn+success contract; a RECOVERY caller passes
+    # --require-clear and gets rc1 instead, because its contract is "the
+    # pending journal was fully processed", not merely "the batch landed".
+    local clear_rc=0
+    _meson_plan_clear_journal || clear_rc=$?
+    _meson_plan_clear_stage
+    if [ "$clear_rc" -ne 0 ]; then
+        if [ "$require_clear" = "1" ]; then
+            log_error "Committed meson install plan for $component but could not durably clear journal $journal_path; recovery requires a confirmed clear (journal retained for terminal replay)"
+            return 1
+        fi
         log_warn "Committed meson install plan for $component but could not durably clear journal $journal_path; journal retained for terminal replay"
     fi
-    _meson_plan_clear_stage
     log_info "Committed $committed_count meson install plan record(s) for $component"
     return 0
 }
