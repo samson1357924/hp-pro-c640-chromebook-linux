@@ -2491,7 +2491,9 @@ _meson_plan_abort_body() {
     # contract): an ATTEMPTED journal (re-read under the lock) refuses
     # rc1 and deletes nothing (partial files may exist; recovery
     # refuses attempted journals without recorded outcomes unless
-    # force-attested, and classified journals refuse abort too).
+    # force-attested). A NON-TERMINAL classified journal also refuses
+    # abort; a classified journal whose txn already landed in the
+    # manifest is terminal and is handled GC-only above, like recovery.
     # Idempotent (rc 0 with nothing staged) so
     # callers may invoke it unconditionally on such failure paths. A
     # corrupt stage/journal file makes the reader warn and may leak its
