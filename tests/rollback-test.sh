@@ -7733,6 +7733,22 @@ setup_r70_r4_fp_gate_uninstall_sandbox() {
     mkdir -p "$sandbox/fp" "$sandbox/root/usr/lib"
     printf 'KEY\n' > "$sandbox/fp/crfpmoc.key"
     printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    # #55: seed the packages[] ownership record the prebuilt row-2 success
+    # branch now writes (the old pseudo-target wrote nothing), plus the
+    # stateful dpkg-query/apt-get fixtures the owned-package removal path
+    # probes (dpkg-query Status, never dpkg -s) and consumes on verified
+    # absence. Without the record the uninstaller must leave the package.
+    python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data.setdefault("packages", []).append(
+    {"name": "libfprint-crfpmoc", "component": "fingerprint",
+     "installed_at": "2026-01-01 00:00:00"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    : > "$sandbox/pkg-present"
+    printf 'install ok installed\n' > "$sandbox/pkg.status"
     cat > "$sandbox/stub/sudo" << 'EOF'
 #!/usr/bin/env bash
 printf 'sudo %s\n' "$*" >> "${STUB_CALL_LOG:?}"
@@ -7748,7 +7764,29 @@ EOF
 printf 'pkg:dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 exit 0
 EOF
-    for pkg_stub in apt-get dnf pacman zypper rpm; do
+    cat > "$sandbox/stub/dpkg-query" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg-query %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+[ -f "${STUB_PKG_STATUS_FILE:?}" ] || exit 1
+case "$*" in
+    *Status*) cat "${STUB_PKG_STATUS_FILE:?}" ;;
+    *) printf 'libfprint-crfpmoc\t1.94.10-2\n' ;;
+esac
+exit 0
+EOF
+    cat > "$sandbox/stub/env" << 'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/env "$@"
+EOF
+    cat > "$sandbox/stub/apt-get" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:%s %s\n' "${0##*/}" "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *remove*) rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_PRESENT_FILE:?}" ;;
+esac
+exit 0
+EOF
+    for pkg_stub in dnf pacman zypper rpm; do
         cat > "$sandbox/stub/$pkg_stub" << 'EOF'
 #!/usr/bin/env bash
 printf 'pkg:%s %s\n' "${0##*/}" "$*" >> "${STUB_CALL_LOG:?}"
@@ -7766,8 +7804,8 @@ fi
 exec /usr/bin/grep "$@"
 EOF
     mkdir -p "$sandbox/udev"
-    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/dpkg" \
-        "$sandbox/stub/apt-get" "$sandbox/stub/dnf" \
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/dpkg" "$sandbox/stub/dpkg-query" \
+        "$sandbox/stub/env" "$sandbox/stub/apt-get" "$sandbox/stub/dnf" \
         "$sandbox/stub/pacman" "$sandbox/stub/zypper" "$sandbox/stub/rpm" \
         "$sandbox/stub/grep"
     if [ "$with_journal" = "1" ]; then
@@ -7783,7 +7821,8 @@ run_r70_r4_fp_gate_uninstall() {
     local sandbox="$1" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
-            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 STUB_UDEV_DIR="$2/udev"
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 STUB_UDEV_DIR="$2/udev" \
+            STUB_PKG_STATUS_FILE="$2/pkg.status" STUB_PKG_PRESENT_FILE="$2/pkg-present"
         source "$2/install-caller-sandbox.sh"
         DISTRO_FAMILY="debian"
         DISTRO_NAME="Debian"
@@ -7930,7 +7969,9 @@ test_r70_r4_fp_operation_gate() {
         "R70-09(d): journal already cleared when the package branch ran"
 
     # (e) No-journal prebuilt success control: the same real package branch
-    #     succeeds; the package pseudo-target writes no record.
+    #     succeeds; the row-2 success branch records real packages[]
+    #     ownership (#55, replacing the old skipped pseudo-target) and
+    #     writes no file record.
     sandbox="/tmp/rollback-test-r70-r4-gate-prebuilt-control"
     setup_r70_r4_fp_gate_prebuilt_sandbox "$sandbox"
     dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
@@ -7946,9 +7987,11 @@ test_r70_r4_fp_operation_gate() {
         "R70-09(e): dpkg -i received the exact local package path"
     if [ -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-09(e): service marker present"; fi
     assert_eq "0" "$(meson_records_count "$sandbox")" \
-        "R70-09(e): package pseudo-target wrote no records"
-    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
-        "R70-09(e): manifest bytes unchanged (pseudo-target skipped)"
+        "R70-09(e): package install wrote no file records[]"
+    assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc" and p.get("component")=="fingerprint"))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "R70-09(e): row-2 success recorded packages[] ownership"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo '')" \
+        "R70-09(e): no legacy pseudo-target record"
     if [ ! -e "$journal" ]; then ok; else fail "R70-09(e): no journal in the control"; fi
 
     # (f) Uninstall gate failure: attempted journal + installed package + key
@@ -7982,17 +8025,21 @@ test_r70_r4_fp_operation_gate() {
         "R70-09(f): destination untouched"
 
     # (g) Uninstall control with NO journal: the same stubs let the body run,
-    #     so package removal IS called (dpkg -s then apt-get remove) and rc0.
+    #     so the owned-package removal IS called (dpkg-query Status probe,
+    #     then apt-get remove, #55) and rc0; the packages[] record is
+    #     consumed only after the re-query confirms absence.
     sandbox="/tmp/rollback-test-r70-r4-gate-uninstall-control"
     setup_r70_r4_fp_gate_uninstall_sandbox "$sandbox" 0
     journal="$sandbox/backups/.meson-plan-journal.json"
     run_r70_r4_fp_gate_uninstall "$sandbox"
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R70-09(g) control: uninstall_fp rc0"
-    assert_contains "pkg:dpkg -s libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R70-09(g): dpkg -s installed probe ran"
+    assert_contains "pkg:dpkg-query -W -f=\${Status} libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R70-09(g): dpkg-query Status installed probe ran"
     assert_contains "pkg:apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "R70-09(g): apt-get remove ran (gate is the only difference)"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" packages)" \
+        "R70-09(g): packages[] ownership consumed after verified absence"
     if [ ! -e "$journal" ]; then ok; else fail "R70-09(g): no journal in the control"; fi
 
     # (h) P3 consistency: recovery through the CLASSIFIED branch must require
@@ -32813,7 +32860,7 @@ test_pam_176_target_comment_during_handler_tool_is_conflict
 test_pam_177_nonroot_0700_savedir_classifies
 test_pam_178_nonroot_root_only_sudo_postcondition
 test_pam_179_target_blank_line_during_handler_tool_is_conflict
-<test_p4_traversal_target_containment
+test_p4_traversal_target_containment
 test_p4_date_failure_refuses_backup
 test_p4_fsync_failure_removes_partial
 test_p4_aware_existed_from_outcome
