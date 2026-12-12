@@ -374,7 +374,9 @@
     缺席（legacy v1），未知 key 忽略。`groups[*].added_by_project` 是**選用**的逐次安裝
     布林（缺席＝legacy `false`，代表「沒有額外證據」）；出現但型別錯誤同樣是
     `MANIFEST_INVALID` 並 fail closed，絕不會被當成權限證據。重裝前請修復或明確移除它；
-    切勿把無效的 manifest 當成空 manifest。
+    切勿把無效的 manifest 當成空 manifest。若原因為 `duplicate key ...`，代表同一
+    JSON 物件中同一 key 出現兩次：請手動移除重複的項目並保留預期的一項（失敗的執行
+    未修改 manifest 位元組），然後重跑。
   * `skipping manifest entry with non-absolute target` 代表安裝器略過了無法作為 record
     `target` 的 pseudo-target（例如指紋的 `package:libfprint-crfpmoc`），這不是錯誤。
     `rollback of <component> failed; service/file state may be partial (retained records
@@ -397,7 +399,14 @@
     `os.replace()`）。
   * `SERVICE_RESTORE_FAILED` / `ROLLBACK_INCOMPLETE` 代表至少一個 `systemctl`
     enable/disable/start/stop 回傳非 0（或 timeout／spawn 失敗），或有像找不到備份的紀錄
-    被保留；這些紀錄會保留供重試，rollback 回傳 rc 1。修好根本問題後重跑 uninstall
+    被保留；這些紀錄會保留供重試，rollback 回傳 rc 1。唯一的逐次例外是
+    `[UNIT ABSENT]`：對 disabled+inactive 紀錄（`was_enabled=false`、
+    `was_active=false`），若某次呼叫因 unit 已不存在而回傳 rc 1（systemctl 訊息中的
+    `/<unit> does not exist`、`Unit <unit> does not exist`（目前的短形式）或
+    `Unit <unit> not found`——裸名稱紀錄如 `keyd` 會在該處被正規化為
+    `keyd.service`），該次呼叫已達成目標狀態，因此會記錄
+    `[UNIT ABSENT]`、不會為該次呼叫發出 `SERVICE_RESTORE_FAILED`，也不會僅因該次
+    呼叫保留紀錄或回傳 rc 1（另一動詞仍會各自嘗試）。修好根本問題後重跑 uninstall
     即可——成功的還原會記錄 `[RESTORED SERVICE]`。只要有紀錄被保留，各最上層 uninstaller
     就會印出 `Uninstall incomplete; retained state will be retried (see FAIL/WARN lines
     above).` 並以非 0 結束，而不會印 `finished!`。

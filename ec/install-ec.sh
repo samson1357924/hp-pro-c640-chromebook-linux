@@ -154,36 +154,6 @@ enable_battery_service() {
     run_manifest_operation _enable_battery_service_body "$@"
 }
 
-# Local service-record probe (lib/backup.sh has manifest_has_package but
-# no manifest_has_service reader): 0 = the manifest holds a services[]
-# entry for c640-battery-limit.service owned by "ec" (the record
-# _enable_battery_service_body writes via manifest_add_service), 1 = no
-# such entry (a standard install without --enable-battery-limit), 2 =
-# manifest corrupt (fail closed). Mirrors manifest_has_package's
-# tristate through the validator-backed manifest_load.
-_ec_manifest_has_battery_service() {
-    if ! manifest_load; then
-        return 2
-    fi
-    # shellcheck disable=SC2154 # MANIFEST_CREATED is set by manifest_load in lib/backup.sh
-    if [ "$MANIFEST_CREATED" = "1" ]; then
-        return 1
-    fi
-    local rc=0
-    # shellcheck disable=SC2154 # MANIFEST_JSON is set by manifest_load in lib/backup.sh
-    printf '%s' "$MANIFEST_JSON" | python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-if any(isinstance(s, dict) and s.get("name") == "c640-battery-limit.service"
-       and s.get("component") == "ec"
-       for s in data.get("services", []) or []):
-    sys.exit(0)
-sys.exit(1)
-' 2> /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
-}
-
 _uninstall_ec_tools_body() {
     log_section "Uninstalling ChromeOS EC Utilities"
     # Ownership gate (#55) BEFORE executing anything: the installed
@@ -240,7 +210,7 @@ _uninstall_ec_tools_body() {
                     ;;
             esac
         fi
-        _ec_manifest_has_battery_service || svc_probe_rc=$?
+        manifest_has_service "c640-battery-limit.service" "ec" || svc_probe_rc=$?
         case "$svc_probe_rc" in
             0)
                 reset_rc=0
@@ -249,14 +219,14 @@ _uninstall_ec_tools_body() {
                 if [ "$reset_rc" -ne 0 ]; then
                     # rc 1 + the service-specific "does not exist" wording
                     # from systemctl means THIS pre-disable found no unit
-                    # file, so this step does not fold. Scoped to this
-                    # step only: rollback's own service restore below may
-                    # still fail on the same missing unit
-                    # (SERVICE_RESTORE_FAILED, record retained, rc 1) —
-                    # fixing that lib-side symmetry is a separate
-                    # follow-up. Any other failure folds here.
+                    # file, so this step does not fold. Rollback's own
+                    # service restore applies the same goal-achieved rule
+                    # for a disabled+inactive record (was_enabled=false,
+                    # was_active=false): a missing unit there logs
+                    # [UNIT ABSENT] and does not fold either. Any other
+                    # failure folds here.
                     if [ "$reset_rc" -eq 1 ] && LC_ALL=C grep -qF "c640-battery-limit.service does not exist" <<< "$disable_err"; then
-                        log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (rollback service restore may still report the missing unit)."
+                        log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (rollback service restore applies the same goal-achieved rule for a disabled+inactive unit)."
                     else
                         log_error "Failed to disable c640-battery-limit.service (rc=$reset_rc)."
                         ec_rc="$reset_rc"

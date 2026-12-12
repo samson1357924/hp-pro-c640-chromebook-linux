@@ -447,7 +447,9 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     (absent = legacy `false`, "no extra evidence"); a present field of the wrong type is
     also `MANIFEST_INVALID` and fails closed — it is never read as permission evidence.
     Repair or deliberately remove it before reinstalling; never treat an invalid manifest
-    as an empty one.
+    as an empty one. A `duplicate key ...` reason means the same JSON key appears twice
+    in one object: remove the duplicated entry by hand, keeping the intended one (the
+    manifest bytes were not modified by the failed run), then re-run.
   * `skipping manifest entry with non-absolute target` means the installer skipped a
     pseudo-target (such as the fingerprint `package:libfprint-crfpmoc`) that cannot be a
     record `target`; it is not an error.
@@ -476,7 +478,16 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
   * `SERVICE_RESTORE_FAILED` / `ROLLBACK_INCOMPLETE` means at least one `systemctl`
     enable/disable/start/stop returned non-zero (or timed out / failed to spawn), or a
     record such as a missing backup was retained; those records are kept for retry and
-    rollback returns rc 1. Re-run uninstall after fixing the underlying issue —
+    rollback returns rc 1. The one per-call exception is `[UNIT ABSENT]`: for a
+    disabled+inactive record (`was_enabled=false`, `was_active=false`), a call that
+    returns rc 1 because the unit no longer exists (`/<unit> does not exist`,
+    `Unit <unit> does not exist` (the current short form) or
+    `Unit <unit> not found` in systemctl's message; a bare record name such as `keyd`
+    is normalized there to `keyd.service`) has already achieved the target state, so
+    that call logs `[UNIT ABSENT]`, emits no `SERVICE_RESTORE_FAILED` for that call,
+    and does not by
+    itself keep the record or return rc 1 (the sibling verb is still attempted on its
+    own). Re-run uninstall after fixing the underlying issue —
     successful restores log `[RESTORED SERVICE]`. Whenever any record is retained, each
     top-level uninstaller prints `Uninstall incomplete; retained state will be retried (see
     FAIL/WARN lines above).` and exits non-zero instead of printing `finished!`.

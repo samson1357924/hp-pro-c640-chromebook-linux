@@ -12457,7 +12457,9 @@ test_manifest_field_type_payloads_fail_closed() {
         service_scope_not_string group_name_not_string \
         group_was_member_not_bool record_missing_was_existing \
         service_missing_was_enabled service_missing_was_active \
-        service_missing_both_was_flags group_missing_was_member; do
+        service_missing_both_was_flags group_missing_was_member \
+        package_empty_name package_empty_component duplicate_top_key \
+        duplicate_safety_key duplicate_package_name; do
         rm -rf "$sandbox"
         mkdir -p "$sandbox/backups" "$sandbox/manifest"
         case "$case_name" in
@@ -12524,6 +12526,21 @@ test_manifest_field_type_payloads_fail_closed() {
                 ;;
             group_missing_was_member)
                 payload='{"version":"2.0","records":[],"services":[],"groups":[{"group":"plugdev","user":"u","component":"demo"}]}'
+                ;;
+            package_empty_name)
+                payload='{"version":"2.0","records":[],"services":[],"groups":[],"packages":[{"name":"","component":"fingerprint"}]}'
+                ;;
+            package_empty_component)
+                payload='{"version":"2.0","records":[],"services":[],"groups":[],"packages":[{"name":"libfprint-crfpmoc","component":""}]}'
+                ;;
+            duplicate_top_key)
+                payload='{"version":"2.0","version":"2.0","records":[],"services":[],"groups":[],"packages":[]}'
+                ;;
+            duplicate_safety_key)
+                payload='{"version":"2.0","records":[{"target":"/tmp/x","component":"keyboard","was_existing":true,"was_existing":false}],"services":[],"groups":[]}'
+                ;;
+            duplicate_package_name)
+                payload='{"version":"2.0","records":[],"services":[],"groups":[],"packages":[{"name":"libfprint-crfpmoc","name":"other","component":"fingerprint"}]}'
                 ;;
         esac
         printf '%s' "$payload" > "$manifest"
@@ -13641,6 +13658,336 @@ test_rollback_disable_failure_keeps_record() {
     assert_eq "1" "$(manifest_count "$manifest" services)" "disable failure: record retained"
     assert_contains "SERVICE_RESTORE_FAILED name=fail.service action=disable rc=1" \
         "$(cat "$sandbox/rollback.log")" "disable failure: marker"
+}
+
+_setup_absent_unit_systemctl_stub() {
+    # $1=sandbox $2=absent|generic-stop|absent-normalized|absent-short.
+    # Sandbox-local systemctl stub with a faithful gone-unit contract:
+    # enable/disable exit 1 with the real "Unit file ... does not exist"
+    # wording, start/stop exit 1 with "Unit <name> not found". In
+    # generic-stop mode stop instead exits 1 with generic wording (pins
+    # the per-call exemption: an exempted disable must not exempt the
+    # sibling stop). In absent-normalized mode a bare unit name ("keyd")
+    # is reported the way real systemctl reports it: normalized to
+    # "keyd.service" in both message forms. absent-short is the systemd
+    # 259 form: same normalization, but enable/disable emit the SHORT
+    # "Unit <normalized> does not exist." (no unit-file path). Every
+    # other call exits 0.
+    local sandbox="$1" mode="$2"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_absent_mode=%s\n' "$mode"
+        cat << 'EOF'
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:?}"
+_last=""
+for _a in "$@"; do _last="$_a"; done
+_norm="$_last"
+if [ "$_absent_mode" = "absent-normalized" ] || [ "$_absent_mode" = "absent-short" ]; then
+    case "$_last" in
+        *.*) ;;
+        *) _norm="${_last}.service" ;;
+    esac
+fi
+_verb=""
+case "$*" in
+    *disable*) _verb="disable" ;;
+    *enable*) _verb="enable" ;;
+    *stop*) _verb="stop" ;;
+    *start*) _verb="start" ;;
+esac
+case "$_verb" in
+    disable | enable)
+        if [ "$_absent_mode" = "absent-short" ]; then
+            printf 'Failed to %s unit: Unit %s does not exist.\n' "$_verb" "$_norm" >&2
+        else
+            printf 'Failed to %s unit: Unit file /etc/systemd/system/%s does not exist.\n' "$_verb" "$_norm" >&2
+        fi
+        exit 1
+        ;;
+    stop)
+        if [ "$_absent_mode" = "generic-stop" ]; then
+            printf 'Failed to stop %s: Connection timed out.\n' "$_last" >&2
+        else
+            printf 'Failed to stop %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
+        fi
+        exit 1
+        ;;
+    start)
+        printf 'Failed to start %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
+        exit 1
+        ;;
+esac
+exit 0
+EOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+}
+
+test_rollback_absent_unit_disabled_inactive_goal_achieved() {
+    # was_enabled=false/was_active=false and the unit is gone: disable AND
+    # stop both exit 1 with faithful absent wording. Each call is exempt
+    # per-call ([UNIT ABSENT], no SERVICE_RESTORE_FAILED, nothing appended
+    # to problems[]), so rollback finishes rc 0 and consumes the record.
+    local sandbox="/tmp/rollback-test-absent-goal"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" absent
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "absent goal: rc 0 (goal already achieved)"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "absent goal: services consumed"
+    assert_contains "[UNIT ABSENT] name=absent.service action=disable" \
+        "$(cat "$sandbox/rollback.log")" "absent goal: disable marker"
+    assert_contains "[UNIT ABSENT] name=absent.service action=stop" \
+        "$(cat "$sandbox/rollback.log")" "absent goal: stop marker (per-call, not short-circuited)"
+    assert_not_contains "SERVICE_RESTORE_FAILED name=absent.service" \
+        "$(cat "$sandbox/rollback.log")" "absent goal: no SERVICE_RESTORE_FAILED for the unit"
+    assert_contains "disable absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "absent goal: disable attempted"
+    assert_contains "stop absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "absent goal: stop attempted"
+    assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
+        "absent goal: finished line printed"
+}
+
+test_rollback_absent_unit_disable_goal_stop_generic_keeps_record() {
+    # Per-call pin: disable hits the absent-goal exemption, but stop fails
+    # with generic wording, so the record is kept and rc stays 1.
+    local sandbox="/tmp/rollback-test-absent-goal-generic-stop"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" generic-stop
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "absent goal generic stop: rc 1 retained"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "absent goal generic stop: record retained"
+    assert_contains "[UNIT ABSENT] name=absent.service action=disable" \
+        "$(cat "$sandbox/rollback.log")" "absent goal generic stop: disable exempted per-call"
+    assert_not_contains "SERVICE_RESTORE_FAILED name=absent.service action=disable" \
+        "$(cat "$sandbox/rollback.log")" "absent goal generic stop: no failure marker for disable"
+    assert_contains "SERVICE_RESTORE_FAILED name=absent.service action=stop rc=1" \
+        "$(cat "$sandbox/rollback.log")" "absent goal generic stop: stop failure marker"
+    assert_contains "stop absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "absent goal generic stop: stop attempted after exempted disable"
+}
+
+test_rollback_absent_unit_disable_was_active_keeps_record() {
+    # was_active=true: the goal is NOT merely disabled+inactive, so an
+    # absent-wording disable failure is a real SERVICE_RESTORE_FAILED and
+    # start is never attempted (first-verb short-circuit).
+    local sandbox="/tmp/rollback-test-absent-disable-active"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":true,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" absent
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "absent disable was_active=true: rc 1 retained"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "absent disable was_active=true: record retained"
+    assert_contains "SERVICE_RESTORE_FAILED name=absent.service action=disable rc=1" \
+        "$(cat "$sandbox/rollback.log")" "absent disable was_active=true: failure marker"
+    assert_not_contains "[UNIT ABSENT]" \
+        "$(cat "$sandbox/rollback.log")" "absent disable was_active=true: no goal-achieved marker"
+    assert_not_contains "start absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "absent disable was_active=true: start never attempted"
+}
+
+test_rollback_absent_unit_enable_was_enabled_keeps_record() {
+    # was_enabled=true: an absent-wording enable failure cannot be the
+    # disabled+inactive goal, so it stays SERVICE_RESTORE_FAILED rc 1.
+    local sandbox="/tmp/rollback-test-absent-enable-enabled"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":true,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" absent
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "absent enable was_enabled=true: rc 1 retained"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "absent enable was_enabled=true: record retained"
+    assert_contains "SERVICE_RESTORE_FAILED name=absent.service action=enable rc=1" \
+        "$(cat "$sandbox/rollback.log")" "absent enable was_enabled=true: failure marker"
+    assert_not_contains "[UNIT ABSENT]" \
+        "$(cat "$sandbox/rollback.log")" "absent enable was_enabled=true: no goal-achieved marker"
+    assert_not_contains "stop absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "absent enable was_enabled=true: stop never attempted"
+}
+
+test_rollback_absent_unit_user_scope_goal_achieved() {
+    # User scope, was false/false: --global disable and --user stop both
+    # hit the per-call absent-goal exemption, so rc 0 and consumed. In a
+    # root-only environment with no reachable per-user manager the --user
+    # call is legitimately never attempted (was_active=false goal already
+    # achieved by the --global disable); the --user marker is then pinned
+    # by its absence from the call log instead. See the dual-path note in
+    # test_rollback_user_scope_start_failure_keeps_record.
+    local sandbox="/tmp/rollback-test-absent-goal-user"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    local uid user
+    user="${SUDO_USER:-}"
+    if [ -z "$user" ] || [ "$user" = "root" ]; then
+        user="$(id -un)"
+    fi
+    uid="$(id -u "$user" 2> /dev/null || echo 0)"
+    mkdir -p "$sandbox/run-user/$uid"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"user"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" absent
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            SUDO_USER="$4" CROS_ENABLEMENT_TEST_XDG_ROOT="$2/run-user"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' "$uid" "$user" 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "absent goal user scope: rc 0 (goal already achieved)"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "absent goal user scope: services consumed"
+    assert_contains "[UNIT ABSENT] name=absent.service action=--global disable" \
+        "$(cat "$sandbox/rollback.log")" "absent goal user scope: --global disable marker"
+    assert_not_contains "SERVICE_RESTORE_FAILED name=absent.service" \
+        "$(cat "$sandbox/rollback.log")" "absent goal user scope: no SERVICE_RESTORE_FAILED for the unit"
+    assert_contains "--global disable absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "absent goal user scope: --global disable attempted"
+    if grep -qF -- "--user stop absent.service" "$sandbox/systemctl.log"; then
+        assert_contains "[UNIT ABSENT] name=absent.service action=--user stop" \
+            "$(cat "$sandbox/rollback.log")" "absent goal user scope: --user stop marker"
+    else
+        assert_not_contains "--user stop" "$(cat "$sandbox/systemctl.log")" \
+            "absent goal user scope: no --user stop without a reachable user manager"
+    fi
+    assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
+        "absent goal user scope: finished line printed"
+}
+
+test_rollback_absent_unit_bare_name_goal_achieved() {
+    # Production records are mostly BARE names ("keyd", "thermald", "tlp":
+    # manifest_add_service stores the name verbatim). Real systemctl
+    # normalizes a bare name to "<name>.service" in BOTH absent forms
+    # ("Unit file /etc/systemd/system/keyd.service does not exist." /
+    # "Unit keyd.service not found."), so a predicate over the bare
+    # record name alone never fires. The stub's absent-normalized mode
+    # emits exactly those normalized forms for the bare record "keyd".
+    local sandbox="/tmp/rollback-test-absent-goal-bare"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"keyd","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" absent-normalized
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "absent goal bare name: rc 0 (normalized forms matched)"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "absent goal bare name: services consumed"
+    assert_contains "[UNIT ABSENT] name=keyd action=disable" \
+        "$(cat "$sandbox/rollback.log")" "absent goal bare name: disable marker"
+    assert_contains "[UNIT ABSENT] name=keyd action=stop" \
+        "$(cat "$sandbox/rollback.log")" "absent goal bare name: stop marker"
+    assert_not_contains "SERVICE_RESTORE_FAILED name=keyd" \
+        "$(cat "$sandbox/rollback.log")" "absent goal bare name: no SERVICE_RESTORE_FAILED for the unit"
+    assert_contains "disable keyd" "$(cat "$sandbox/systemctl.log")" \
+        "absent goal bare name: disable attempted with the bare argv name"
+    assert_contains "stop keyd" "$(cat "$sandbox/systemctl.log")" \
+        "absent goal bare name: stop attempted"
+    assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
+        "absent goal bare name: finished line printed"
+}
+
+test_rollback_absent_unit_short_form_goal_achieved() {
+    # systemd 259 short form: enable/disable on a missing unit emit
+    # "Failed to disable unit: Unit <normalized> does not exist." (NO
+    # unit-file path), start/stop emit "Unit <normalized> not found.".
+    # A predicate anchored only on the older path form misses verb 1
+    # for bare AND suffixed records alike. Two sub-sandboxes pin both:
+    # bare "keyd" (normalized to keyd.service by the stub) and suffixed
+    # "short.service". The absent-short stub mode emits exactly this.
+    local sandbox case_name unit_name norm_name
+    for case_name in bare suffixed; do
+        sandbox="/tmp/rollback-test-absent-goal-short-$case_name"
+        if [ "$case_name" = "bare" ]; then
+            unit_name="keyd"
+            norm_name="keyd.service"
+        else
+            unit_name="short.service"
+            norm_name="short.service"
+        fi
+        setup_keyd_caller_sandbox "$sandbox" valid
+        local manifest="$sandbox/manifest/install-manifest.json"
+        write_demo_services_manifest "$sandbox" \
+            "[{\"name\":\"$unit_name\",\"component\":\"demo\",\"was_enabled\":false,\"was_active\":false,\"scope\":\"system\"}]"
+        _setup_absent_unit_systemctl_stub "$sandbox" absent-short
+        : > "$sandbox/systemctl.log"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rc=0; rollback_component "demo" || rc=$?
+            printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        ' 2> "$sandbox/rollback.log"
+        assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+            "[$case_name] absent short form: rc 0 (goal already achieved)"
+        assert_eq "0" "$(manifest_count "$manifest" services)" \
+            "[$case_name] absent short form: services consumed"
+        assert_contains "Unit $norm_name does not exist" \
+            "$(cat "$sandbox/rollback.log")" \
+            "[$case_name] absent short form: stub emitted the short form"
+        assert_contains "[UNIT ABSENT] name=$unit_name action=disable" \
+            "$(cat "$sandbox/rollback.log")" \
+            "[$case_name] absent short form: disable marker"
+        assert_contains "[UNIT ABSENT] name=$unit_name action=stop" \
+            "$(cat "$sandbox/rollback.log")" \
+            "[$case_name] absent short form: stop marker"
+        assert_not_contains "SERVICE_RESTORE_FAILED name=$unit_name" \
+            "$(cat "$sandbox/rollback.log")" \
+            "[$case_name] absent short form: no SERVICE_RESTORE_FAILED for the unit"
+        assert_contains "disable $unit_name" "$(cat "$sandbox/systemctl.log")" \
+            "[$case_name] absent short form: disable attempted"
+        assert_contains "stop $unit_name" "$(cat "$sandbox/systemctl.log")" \
+            "[$case_name] absent short form: stop attempted"
+        assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
+            "[$case_name] absent short form: finished line printed"
+    done
 }
 
 test_rollback_stop_failure_keeps_record() {
@@ -16271,11 +16618,14 @@ test_manifest_component_state_and_packages() {
         source "$1/lib/backup.sh"
         rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-missing.rc"
         rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/haspkg-missing.rc"
+        rc=0; manifest_has_service "c640-battery-limit.service" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/hassvc-missing.rc"
     '
     assert_eq "1" "$(cat "$sandbox/state-missing.rc" 2> /dev/null || echo MISSING)" \
         "#55 probe: missing manifest is absent"
     assert_eq "1" "$(cat "$sandbox/haspkg-missing.rc" 2> /dev/null || echo MISSING)" \
         "#55 probe: missing manifest has no package record"
+    assert_eq "1" "$(cat "$sandbox/hassvc-missing.rc" 2> /dev/null || echo MISSING)" \
+        "#55 probe: missing manifest has no service record"
 
     # Audio-only manifest -> fingerprint absent, audio tracked.
     python3 - "$mp" << 'PY'
@@ -16321,14 +16671,40 @@ PY
     assert_eq "1" "$(cat "$sandbox/pkg-has2.rc" 2> /dev/null || echo MISSING)" "#55 packages: consumed"
     assert_eq "0" "$(cat "$sandbox/pkg-rm2.rc" 2> /dev/null || echo MISSING)" "#55 packages: remove-absent is a no-op rc 0"
 
+    # Service probe: owned (0), wrong component (1), wrong name (1).
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": False,
+                         "was_active": False, "scope": "system"})
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_has_service "c640-battery-limit.service" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/hassvc.rc"
+        rc=0; manifest_has_service "c640-battery-limit.service" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/hassvc-wrongcomp.rc"
+        rc=0; manifest_has_service "other.service" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/hassvc-wrongname.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/hassvc.rc" 2> /dev/null || echo MISSING)" \
+        "#55 services: owned service record rc 0"
+    assert_eq "1" "$(cat "$sandbox/hassvc-wrongcomp.rc" 2> /dev/null || echo MISSING)" \
+        "#55 services: wrong component rc 1"
+    assert_eq "1" "$(cat "$sandbox/hassvc-wrongname.rc" 2> /dev/null || echo MISSING)" \
+        "#55 services: wrong name rc 1"
+
     # Corrupt + schema-invalid packages fail closed as corrupt (2).
     printf '{not json' > "$mp"
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-corrupt.rc"
+        rc=0; manifest_has_service "c640-battery-limit.service" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/hassvc-corrupt.rc"
     '
     assert_eq "2" "$(cat "$sandbox/state-corrupt.rc" 2> /dev/null || echo MISSING)" \
         "#55 probe: corrupt manifest is corrupt, never absent"
+    assert_eq "2" "$(cat "$sandbox/hassvc-corrupt.rc" 2> /dev/null || echo MISSING)" \
+        "#55 services: corrupt manifest is corrupt (2), never absent"
     printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"packages":"bad"}' > "$mp"
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
@@ -16955,15 +17331,16 @@ test_uninstall_ownership_ec_service_record_disable_failure_folds() {
     if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC service-record: file rollback still consumed the tracked file"; fi
 }
 
-test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_folds() {
+test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved() {
     # M1 end-to-end: a service record exists (was_enabled=false,
     # was_active=false — the normal shape recorded before enable) but
     # the unit file is gone. The ec pre-disable exemption (rc 1 plus
     # the service-specific not-exist wording) is scoped to that step:
     # it logs INFO and must NOT emit the ec generic failure line or
-    # fold ec_rc. Rollback's own service restore then attempts the
-    # same disable, fails SERVICE_RESTORE_FAILED, retains the record,
-    # and the final rc is 1 with the incomplete line.
+    # fold ec_rc. Rollback's own service restore applies the same
+    # per-call goal-achieved rule for a disabled+inactive record, so
+    # its disable of the missing unit is [UNIT ABSENT] too: the record
+    # is consumed and the final rc is 0 with both success lines.
     local sandbox="/tmp/rollback-test-own-ec-unit-absent"
     setup_caller_uninstall_sandbox "$sandbox" ec
     mkdir -p "$sandbox/etc"
@@ -16976,8 +17353,8 @@ test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_folds() {
     : > "$sandbox/caller.log"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
 
-    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#55 EC unit-absent: final rc 1 (rollback restore still folds)"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC unit-absent: final rc 0 (rollback restore goal achieved)"
     assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 EC unit-absent: pre-disable attempted (exemption path exercised)"
     assert_contains "nothing for this step to disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -16986,16 +17363,16 @@ test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_folds() {
         "#55 EC unit-absent: pre-disable must not claim failure"
     assert_contains "disable c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 EC unit-absent: rollback restore disable attempted"
-    # The rollback python's SERVICE_RESTORE_FAILED WARN goes to its own
-    # stderr (terminal capture), not log.txt; the logger's rollback
-    # failure line plus the retained service record below are the
-    # log.txt evidence that the restore disable folded.
-    assert_contains "rollback of ec failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC unit-absent: rollback failure reported in log"
-    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC unit-absent: incomplete final line present"
-    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
-        "#55 EC unit-absent: service record retained for retry"
+    assert_not_contains "rollback of ec failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: rollback failure NOT reported in log"
+    assert_not_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: incomplete final line absent"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#55 EC unit-absent: service record consumed (goal achieved)"
+    assert_contains "Rollback for component [ec] finished!" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: rollback finished line present"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: EC success line present"
     if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC unit-absent: file rollback still consumed the tracked file"; fi
 }
 
@@ -18403,6 +18780,13 @@ test_rollback_systemctl_failure_keeps_record
 test_rollback_systemctl_failure_retry_consumes_record
 test_rollback_enable_failure_keeps_record
 test_rollback_disable_failure_keeps_record
+test_rollback_absent_unit_disabled_inactive_goal_achieved
+test_rollback_absent_unit_disable_goal_stop_generic_keeps_record
+test_rollback_absent_unit_disable_was_active_keeps_record
+test_rollback_absent_unit_enable_was_enabled_keeps_record
+test_rollback_absent_unit_user_scope_goal_achieved
+test_rollback_absent_unit_bare_name_goal_achieved
+test_rollback_absent_unit_short_form_goal_achieved
 test_rollback_stop_failure_keeps_record
 test_rollback_user_scope_global_failure_keeps_record
 test_rollback_user_scope_no_manager_keeps_record
@@ -18437,7 +18821,7 @@ test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_tracked_reset_failure_folds
 test_uninstall_ownership_ec_no_service_record_skips_disable
 test_uninstall_ownership_ec_service_record_disable_failure_folds
-test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_folds
+test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved
 test_uninstall_ownership_ec_binary_not_owned_skips_resets
 test_uninstall_ownership_ec_daemon_reload_failure_folds
 test_uninstall_ownership_keyboard_missing_manifest
@@ -27629,6 +28013,39 @@ EOF
     done
 }
 
+# Debian sidecar symlink nit: a pam-selection planted as a symlink to a
+# genuinely VALID crafted sidecar must fail closed in
+# _pam_verify_sidecar_content (non-symlink requirement alongside [ -f ]),
+# before any sed/pam-auth-update mutation. Pre-fix the [ -f ] followed
+# the link, the legacy target validated as a first-wins snapshot, and
+# configure proceeded to mutate. No legitimate flow plants the published
+# sidecar as a symlink (the only other symlink plant in this suite is the
+# symlink-to-dir race above, which was already invalid).
+test_pam_debian_sidecar_symlink_to_valid_fails_closed() {
+    local s before log
+    s="$(setup_pam_sandbox debian-sidecar-symlink-valid)"
+    pam_write_initial_files "$s" none none
+    before="$(file_hex "$s/pam/sudo")"
+    printf '%s\n' '# cros-enablement: PAM profile selection snapshot (first-wins; do not edit)' 'unix, fprintd' \
+        > "$s/manifest/pam-selection-target"
+    chmod 0644 "$s/manifest/pam-selection-target"
+    ln -s -- "$s/manifest/pam-selection-target" "$s/manifest/pam-selection"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" debian
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 debian-sidecar-symlink: install fails closed on a symlink-to-valid sidecar"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "#55 debian-sidecar-symlink: sudo PAM untouched"
+    assert_eq "0" "$(wc -l < "$s/publish.log")" \
+        "#55 debian-sidecar-symlink: NO sudo publication after the symlink sidecar"
+    assert_not_contains "pam-auth-update --package" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 debian-sidecar-symlink: NO pam-auth-update mutation"
+    if [ -L "$s/manifest/pam-selection" ]; then ok; else fail "#55 debian-sidecar-symlink: the planted symlink is retained"; fi
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "is a symlink; refusing to treat it as a valid snapshot" "$log" \
+        "#55 debian-sidecar-symlink: symlink refusal logged"
+}
+
 # M1 (SUSE mirror): garbage planted at the SUSE baseline destination during
 # the capture `-q` wins the publish race and must fail capture closed with
 # NO pam-config mutation and the garbage byte-identical; a VALID winner
@@ -31188,6 +31605,7 @@ test_pam_fedora_baseline_first_wins_and_no_sidecar
 test_pam_suse_baseline_roundtrip
 test_pam_baseline_race_winner_malformed_fails_closed
 test_pam_debian_sidecar_dir_race_fails_closed
+test_pam_debian_sidecar_symlink_to_valid_fails_closed
 test_pam_suse_baseline_race_winner_malformed_fails_closed
 test_pam_baseline_symlink_and_fifo_refused
 test_pam_baseline_tmp_symlink_not_followed

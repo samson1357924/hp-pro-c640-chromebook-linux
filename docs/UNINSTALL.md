@@ -70,7 +70,16 @@ above).` instead:
 * **A failed service restore keeps its record.** Every `systemctl` enable/disable/start/
   stop return code is checked (timeouts, stderr and spawn errors included). A failed
   restore logs `SERVICE_RESTORE_FAILED` / `ROLLBACK_INCOMPLETE`, keeps the service record
-  for a retry and returns non-zero instead of silently claiming success.
+  for a retry and returns non-zero instead of silently claiming success. The one
+  per-call exception is the goal-achieved case: when the recorded original state is
+  disabled+inactive (`was_enabled=false`, `was_active=false`) and a call returns rc 1
+  because the unit no longer exists (`/<unit> does not exist`,
+  `Unit <unit> does not exist` (the current short form) or
+  `Unit <unit> not found` in systemctl's message — a bare record name such as `keyd`
+  is normalized there to `keyd.service` — logged as `[UNIT ABSENT]`), that call has
+  already achieved the target state, so it does not emit `SERVICE_RESTORE_FAILED`,
+  keep the record or fail the rollback — the sibling verb is still attempted on its
+  own, and any other failure still keeps the record.
 * **Group membership is recorded before it is changed.** The installer snapshots the
   original `plugdev` membership first and only then checks `usermod` rc explicitly. If
   the change fails it removes the record it just wrote (unless an older one existed), so

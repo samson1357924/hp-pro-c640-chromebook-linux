@@ -911,9 +911,17 @@ def check(obj, key, kind, where, required=False):
                   "abspath": "an absolute path string"}[kind],
                  repr(value)[:80]))
 
+def no_dupes(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key %r" % k)
+        obj[k] = v
+    return obj
+
 try:
     with open(mp, "r") as f:
-        data = json.load(f)
+        data = json.load(f, object_pairs_hook=no_dupes)
 except Exception as e:
     invalid("cannot parse manifest: %s" % e)
 
@@ -997,6 +1005,10 @@ for i, pkg in enumerate(data.get("packages", [])):
     check(pkg, "name",      "str", where, required=True)
     check(pkg, "component", "str", where, required=True)
     check(pkg, "installed_at", "str", where)   # optional: no safety impact
+    if not pkg.get("name"):
+        invalid("%s.name must be a non-empty string" % where)
+    if not pkg.get("component"):
+        invalid("%s.component must be a non-empty string" % where)
 
 # Canonical output (unchanged): defaults are only added at the top level;
 # record-level fields are never injected/reordered, preserving first-wins.
@@ -4808,10 +4820,11 @@ manifest_add_entry() {
 # package removal on uninstall; a package that merely exists on the system
 # (pre-existing, or installed before this tracking existed) is never
 # removed. manifest_has_package mirrors manifest_has_target's tristate
-# (0=owned, 1=not owned, 2=corrupt). manifest_remove_package consumes the
-# entry and MUST only be called after the removal succeeded and the
-# package-manager query confirms absence (#55); on failure the entry is
-# retained for a later retry.
+# (0=owned, 1=not owned, 2=corrupt); manifest_has_service is the same
+# tristate over services[] (matched on name+component).
+# manifest_remove_package consumes the entry and MUST only be called after
+# the removal succeeded and the package-manager query confirms absence
+# (#55); on failure the entry is retained for a later retry.
 _manifest_add_package_body() {
     # $1=name $2=component — called with the manifest lock held.
     if ! manifest_load; then
@@ -4874,6 +4887,28 @@ data = json.load(sys.stdin)
 name, comp = sys.argv[1:3]
 if any(isinstance(p, dict) and p.get("name") == name and p.get("component") == comp
        for p in data.get("packages", []) or []):
+    sys.exit(0)
+sys.exit(1)
+' "$1" "$2" 2> /dev/null || rc=$?
+    [ "$rc" -le 1 ] || rc=2
+    return "$rc"
+}
+
+manifest_has_service() {
+    # $1=name $2=component; 0=owned, 1=not owned, 2=manifest corrupt.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+name, comp = sys.argv[1:3]
+if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+       for s in data.get("services", []) or []):
     sys.exit(0)
 sys.exit(1)
 ' "$1" "$2" 2> /dev/null || rc=$?
@@ -5069,18 +5104,45 @@ def problem(kind, detail):
     problems.append("%s %s" % (kind, detail))
     print("  [WARN] %s %s" % (kind, detail), file=sys.stderr)
 
-def run_cmd(argv, name, action):
+def run_cmd(argv, name, action, absent_goal_ok=False):
     """True only when the command exits 0; spawn errors count as failures."""
     try:
         p = subprocess.run(argv, stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, text=True,
-                           errors="replace", timeout=30)
+                           errors="replace", timeout=30,
+                           env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired) as e:
         problem("SERVICE_RESTORE_FAILED",
                 "name=%s action=%s rc=spawn-error stderr=%s" %
                 (name, action, repr(str(e))[:200]))
         return False
     if p.returncode != 0:
+        # Per-call goal-achieved exemption: the recorded original state is
+        # disabled+inactive and systemctl rc 1 says the unit is gone, so
+        # the target state already holds for THIS call. Not a problem, no
+        # problems[] entry; the sibling verb is still attempted on its own.
+        if absent_goal_ok and p.returncode == 1:
+            err = p.stderr or ""
+            # systemctl normalizes bare record names ("keyd" ->
+            # "keyd.service") in its messages, so match every candidate
+            # form, anchored: "/<cand> does not exist" (the older full
+            # unit-file path form), "Unit <cand> does not exist" (the
+            # current short enable/disable form) and "Unit <cand> not
+            # found" (the start/stop form). The anchors keep
+            # "eyd.service" from matching "keyd.service" output and
+            # "keyd" from matching "keyd-foo.service".
+            cands = {name}
+            if "." not in name:
+                cands.add(name + ".service")
+            if any(f"/{cand} does not exist" in err
+                   or f"Unit {cand} does not exist" in err
+                   or f"Unit {cand} not found" in err
+                   for cand in cands):
+                print("  [UNIT ABSENT] name=%s action=%s rc=1 stderr=%r; "
+                      "target disabled+inactive state already achieved" %
+                      (name, action, err.strip()[:200]),
+                      file=sys.stderr)
+                return True
         problem("SERVICE_RESTORE_FAILED",
                 "name=%s action=%s rc=%d stderr=%s" %
                 (name, action, p.returncode,
@@ -5141,20 +5203,21 @@ for svc in services:
         remaining_services.append(svc)
         continue
 
+    absent_goal_ok = (was_enabled is False and was_active is False)
     scope = svc.get("scope", "system")
     print("Restoring service state: %s (scope=%s)" % (name, scope))
     ok = True
     if scope == "user":
         verb = "enable" if was_enabled else "disable"
         ok = run_cmd(["systemctl", "--global", verb, name],
-                     name, "--global " + verb)
+                     name, "--global " + verb, absent_goal_ok)
         if ok:
             user, uid, xdg = user_manager()
             if xdg:
                 verb2 = "start" if was_active else "stop"
                 ok = run_cmd(["sudo", "-u", user, "env", "XDG_RUNTIME_DIR=" + xdg,
                               "systemctl", "--user", verb2, name],
-                             name, "--user " + verb2)
+                             name, "--user " + verb2, absent_goal_ok)
             elif was_active:
                 # was_active=true but no per-user bus: the original active
                 # state cannot be reached, so this record is NOT restorable.
@@ -5167,10 +5230,10 @@ for svc in services:
             # disable above prevents auto-start, so the goal is achieved.
     else:
         verb = "enable" if was_enabled else "disable"
-        ok = run_cmd(["systemctl", verb, name], name, verb)
+        ok = run_cmd(["systemctl", verb, name], name, verb, absent_goal_ok)
         if ok:
             verb = "start" if was_active else "stop"
-            ok = run_cmd(["systemctl", verb, name], name, verb)
+            ok = run_cmd(["systemctl", verb, name], name, verb, absent_goal_ok)
 
     if ok:
         consumed_service_ids.add(id(svc))

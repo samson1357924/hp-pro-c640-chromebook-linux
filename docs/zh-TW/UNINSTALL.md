@@ -62,7 +62,14 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
 * **服務還原失敗就保留紀錄。** 每一次 `systemctl` enable/disable/start/stop 都會檢查
   回傳碼（含 timeout、stderr 與 spawn error）。還原失敗時會記錄
   `SERVICE_RESTORE_FAILED` / `ROLLBACK_INCOMPLETE`、保留服務紀錄供重試，並回傳非 0，
-  而不是謊稱成功。
+  而不是謊稱成功。唯一的逐次例外是目標已達成的情況：當記錄的原始狀態為
+  disabled+inactive（`was_enabled=false`、`was_active=false`），且某次呼叫因 unit
+  已不存在而回傳 rc 1（systemctl 訊息中的 `/<unit> does not exist`、
+  `Unit <unit> does not exist`（目前的短形式）或 `Unit <unit> not found`——裸名稱
+  紀錄如 `keyd` 會在該處被正規化為 `keyd.service`，記錄為 `[UNIT ABSENT]`）時，
+  該次呼叫已達成目標狀態，因此不會發出
+  `SERVICE_RESTORE_FAILED`、不會保留紀錄、也不會讓 rollback 失敗——另一動詞仍會各自
+  嘗試，其他任何失敗仍會保留紀錄。
 * **先記錄群組 membership 再變更。** 安裝器先把原始 `plugdev` 成員資格寫入 manifest，
   之後才明確檢查 `usermod` 的 rc。若變更失敗，就移除剛寫入的紀錄（除非已有較早的
   紀錄），以免日後 uninstall 移除使用者自行取得的成員資格。

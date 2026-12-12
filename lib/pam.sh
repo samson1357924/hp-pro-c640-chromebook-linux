@@ -2235,6 +2235,10 @@ _pam_verify_sidecar_content() {
             return 1
         }
     else
+        if [ -L "$_PAM_SEL_SIDECAR" ]; then
+            log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is a symlink; refusing to treat it as a valid snapshot."
+            return 1
+        fi
         [ -f "$_PAM_SEL_SIDECAR" ] || {
             log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is missing."
             return 1
@@ -7314,7 +7318,7 @@ _pam_read_baseline_file() { # $1=file -> stdout; caller runs as root, so a
 _pam_fsync_baseline_file() { # $1=file $2=parent-dir
     if ! sudo python3 -c '# cros-pam-baseline-fsync
 import os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
+fd = os.open(sys.argv[1], os.O_RDONLY|os.O_NONBLOCK)
 try:
     os.fsync(fd)
 finally:
