@@ -10445,6 +10445,183 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 26c. A-m7 scoped-B: a sole component-less legacy KEYD_LINK record is the
+#      ONLY keyboard evidence. A failed backfill must fail closed (rc 1,
+#      zero side effects) instead of the probe no-oping rc 0 and stranding
+#      hwdb/backlight state; a successful backfill tracks and rolls back;
+#      component="other" is not pending; DRY_RUN previews the tracked flow
+#      without writing the manifest or calling systemctl.
+# ---------------------------------------------------------------------------
+_setup_keyd_sole_legacy_link_sandbox() {
+    # $1=sandbox $2=missing|other (KEYD_LINK record component shape). The
+    # rollback-eligible backup symlink exists, the live link is absent
+    # (removed by an earlier install), and the brightness node is redirected
+    # so any erroneous tracked cleanup is observable in the sandbox.
+    local sandbox="$1" comp_shape="$2"
+    setup_keyd_uninstall_sandbox "$sandbox"
+    mkdir -p "$sandbox/leds/chromeos::kbd_backlight"
+    printf '0\n' > "$sandbox/leds/chromeos::kbd_backlight/brightness"
+    printf '100\n' > "$sandbox/leds/chromeos::kbd_backlight/max_brightness"
+    sed -i "s|/sys/class/leds/chromeos::kbd_backlight|$sandbox/leds/chromeos::kbd_backlight|g" \
+        "$sandbox/install-keyboard-sandbox.sh"
+    local legacy_ts="20250101_000000000000"
+    mkdir -p "$sandbox/backups/$legacy_ts$sandbox/etc/keyd"
+    ln -s cros.conf "$sandbox/backups/$legacy_ts$sandbox/etc/keyd/default.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/keyd/default.conf" "$comp_shape" << 'PY'
+import json, sys
+mp, link, shape = sys.argv[1:4]
+record = {"target": link, "was_existing": True}
+if shape == "other":
+    record["component"] = "other"
+data = {"version": "2.0", "records": [record], "services": [], "groups": [], "packages": []}
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/log.txt"
+}
+
+test_keyd_legacy_link_backfill_failure_blocks_uninstall() {
+    local sandbox="/tmp/rollback-test-keyd-sole-backfill-fail"
+    _setup_keyd_sole_legacy_link_sandbox "$sandbox" missing
+    # Inject the failure surgically: only the normalize invocation
+    # (sudo python3 -c <script containing the component assignment>
+    # "$MANIFEST_FILE" "$KEYD_LINK" "keyboard") exits 1. Every other
+    # sudo call (notably the manifest-lock holder and plain python3
+    # validator/probes) keeps working, so the 1269 gate still passes
+    # and only the backfill fails — the case under test.
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "python3" ] && [ "${2:-}" = "-c" ] && [ "$#" -eq 6 ] \
+    && [ "${6:-}" = "keyboard" ] \
+    && [[ "${5:-}" == *"/keyd/default.conf" ]] \
+    && [[ "${3:-}" == *'record["component"] = component'* ]]; then
+    printf 'stub: forced normalize failure\n' >&2
+    exit 1
+fi
+[ "${1:-}" = "-u" ] && shift 2
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    local rc=0
+    run_keyd_uninstall "$sandbox" || rc=$?
+
+    assert_eq "1" "$rc" "A-m7 sole backfill-fails: rc 1 (fail closed, not a stranded no-op)"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "A-m7 sole backfill-fails: no systemctl side-effect calls"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "A-m7 sole backfill-fails: brightness unchanged"
+    if [ ! -e "$sandbox/etc/keyd/default.conf" ] && [ ! -L "$sandbox/etc/keyd/default.conf" ]; then
+        ok
+    else
+        fail "A-m7 sole backfill-fails: no placeholder created"
+    fi
+    assert_eq "USER_OWN_CONFIG" "$(cat "$sandbox/etc/keyd/cros.conf" 2> /dev/null || echo MISSING)" \
+        "A-m7 sole backfill-fails: cros.conf untouched"
+    local retained
+    retained="$(
+        python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/keyd/default.conf" << 'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+link = [r for r in d["records"] if r.get("target") == sys.argv[2]]
+print(len(link), link[0].get("component") if link else "no-record")
+PY
+    )"
+    assert_eq "1 None" "$retained" \
+        "A-m7 sole backfill-fails: record retained still component-less"
+    assert_contains "its component backfill failed; refusing to uninstall (no side effects performed)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 sole backfill-fails: refusal logged"
+    assert_contains "record retained for retry" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 sole backfill-fails: retention/retry guidance logged"
+    assert_contains "docs/UNINSTALL.md" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 sole backfill-fails: manual-recovery pointer logged"
+}
+
+test_keyd_legacy_link_sole_evidence_backfill_succeeds() {
+    local sandbox="/tmp/rollback-test-keyd-sole-backfill-ok"
+    _setup_keyd_sole_legacy_link_sandbox "$sandbox" missing
+    local rc=0
+    run_keyd_uninstall "$sandbox" || rc=$?
+
+    assert_eq "0" "$rc" "A-m7 sole backfill-ok: rc 0"
+    if [ -L "$sandbox/etc/keyd/default.conf" ] && [ "$(readlink "$sandbox/etc/keyd/default.conf")" = "cros.conf" ]; then
+        ok
+    else
+        fail "A-m7 sole backfill-ok: symlink restored from backup"
+    fi
+    if [ -e "$sandbox/etc/keyd/default.conf" ] && [ ! -L "$sandbox/etc/keyd/default.conf" ]; then
+        fail "A-m7 sole backfill-ok: no placeholder left behind"
+    else
+        ok
+    fi
+    local remaining
+    remaining="$(
+        python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/keyd/default.conf" << 'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(len([r for r in d.get("records", []) if r.get("target") == sys.argv[2]]))
+PY
+    )"
+    assert_eq "0" "$remaining" "A-m7 sole backfill-ok: record consumed after rollback"
+    assert_contains "Backfilled component=keyboard on 1 legacy manifest record(s)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 sole backfill-ok: backfill logged"
+}
+
+test_keyd_legacy_link_other_component_noop() {
+    local sandbox="/tmp/rollback-test-keyd-sole-other-comp"
+    _setup_keyd_sole_legacy_link_sandbox "$sandbox" other
+    local mp="$sandbox/manifest/install-manifest.json" before
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    local rc=0
+    run_keyd_uninstall "$sandbox" || rc=$?
+
+    assert_eq "0" "$rc" "A-m7 other-component: rc 0 no-op (pending predicate must not fire)"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "A-m7 other-component: manifest bytes unchanged"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "A-m7 other-component: no systemctl side-effect calls"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "A-m7 other-component: brightness unchanged"
+    if [ ! -e "$sandbox/etc/keyd/default.conf" ] && [ ! -L "$sandbox/etc/keyd/default.conf" ]; then
+        ok
+    else
+        fail "A-m7 other-component: no placeholder created"
+    fi
+    assert_contains "Keyboard component was not installed by this project; nothing to do (no keyboard records in the manifest)." \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 other-component: existing absent no-op message preserved"
+}
+
+test_keyd_legacy_link_sole_evidence_dryrun() {
+    local sandbox="/tmp/rollback-test-keyd-sole-dryrun"
+    _setup_keyd_sole_legacy_link_sandbox "$sandbox" missing
+    local mp="$sandbox/manifest/install-manifest.json" before
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    local rc=0
+    run_keyd_uninstall_dryrun "$sandbox" || rc=$?
+
+    assert_eq "0" "$rc" "A-m7 sole dry-run: rc 0 (tracked preview, not a no-op)"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "A-m7 sole dry-run: manifest bytes unchanged"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "A-m7 sole dry-run: no systemctl calls"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "A-m7 sole dry-run: brightness unchanged"
+    assert_contains "Would backfill component=keyboard on legacy" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 sole dry-run: would-backfill preview logged"
+    assert_contains "and proceed with the tracked uninstall preview" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m7 sole dry-run: tracked-flow fall-through logged"
+    if [ ! -e "$sandbox/etc/keyd/default.conf" ] && [ ! -L "$sandbox/etc/keyd/default.conf" ]; then
+        ok
+    else
+        fail "A-m7 sole dry-run: no placeholder created"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # 27. keyd_bin() falls back to keyd.rvaiya when keyd is not installed
 # ---------------------------------------------------------------------------
 test_keyd_rvaiya_fallback() {
@@ -17392,6 +17569,142 @@ PY
         "#55 strand run2: no misleading legacy-package warning for the absent package"
 }
 
+# A-m6: an unknown distro family must not report success while stranding
+# owned state. _fp_remove_owned_package probes packages[] ownership FIRST:
+# owned -> rc 1 (record retained, no manager call), not owned -> the
+# existing warn + rc 0. The PAM half lives in lib/pam.sh: a pending PAM
+# restore snapshot on an unknown family folds rc 1 into the uninstall.
+test_uninstall_ownership_fingerprint_unknown_family_owned() {
+    local sandbox="/tmp/rollback-test-own-fp-unk-owned"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 unsupported 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "A-m6 unknown owned: rc 1 (owned state must not strand behind success)"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "A-m6 unknown owned: ownership record retained for retry"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "A-m6 unknown owned: package untouched"
+    local tool
+    for tool in apt-get dnf pacman zypper; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "A-m6 unknown owned: no $tool call"
+    done
+    assert_contains "Unknown distro family 'unsupported'" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 unknown owned: unknown-family error logged"
+    assert_contains "remove libfprint-crfpmoc manually via your package manager" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 unknown owned: manual removal guidance logged"
+    assert_not_contains "Fingerprint driver uninstallation finished." \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 unknown owned: no success claim while owned package is stranded"
+}
+
+test_uninstall_ownership_fingerprint_unknown_family_unowned() {
+    local sandbox="/tmp/rollback-test-own-fp-unk-unowned"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint tracked
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 unsupported 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "A-m6 unknown unowned: rc 0 (nothing owned is stranded)"
+    assert_contains "Unknown distro family 'unsupported'; cannot verify libfprint-crfpmoc state, leaving the package and its ownership record untouched." \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 unknown unowned: existing unknown-family warn preserved"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "A-m6 unknown unowned: package untouched"
+    local tool
+    for tool in apt-get dnf pacman zypper; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "A-m6 unknown unowned: no $tool call"
+    done
+}
+
+test_uninstall_ownership_fingerprint_unknown_family_pam_pending() {
+    local sandbox="/tmp/rollback-test-own-fp-unk-pampend"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint tracked
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir' \
+        > "$sandbox/manifest/pam-fedora-baseline"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 unsupported 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "A-m6 unknown+PAM pending: rc 1 (PAM snapshot must not strand behind success)"
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then
+        ok
+    else
+        fail "A-m6 unknown+PAM pending: baseline retained for manual recovery/retry"
+    fi
+    assert_contains "manual recovery required" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 unknown+PAM pending: manual recovery logged"
+    assert_contains "pam-fedora-baseline" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 unknown+PAM pending: pending snapshot path named"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "A-m6 unknown+PAM pending: unowned package untouched"
+}
+
+# A-m6 pam.sh-direct (PAM-47 pattern): lib/pam.sh sourced standalone must
+# fail closed on an unknown family while a PAM sidecar is pending, and
+# stay rc 0 (existing manual-revert advice) with nothing pending.
+test_pam_disable_unknown_family_pending() {
+    local s
+    s="$(setup_pam_sandbox unknown-family-pending)"
+    printf '# cros-enablement: PAM profile selection snapshot (first-wins; do not edit)\n' \
+        > "$s/manifest/pam-selection"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        CROS_ENABLEMENT_PAM_SELECTION_FILE="$s/manifest/pam-selection" \
+        run_sandboxed "$s" '
+            export PATH="$2/stub:/usr/bin:/bin"
+            export STUB_SED_LOG="$2/sed.log" STUB_TOOL_LOG="$2/tool.log"
+            source "$1/lib/pam.sh"
+            DISTRO_FAMILY=unsupported DISTRO_ID=unsupported
+            rc=0
+            disable_pam_fingerprint || rc=$?
+            printf "%s\n" "$rc" > "$2/rc"
+        '
+    assert_eq "1" "$(cat "$s/rc" 2> /dev/null || echo MISSING)" \
+        "A-m6 pam-direct pending: sidecar present -> disable rc 1"
+    assert_contains "manual recovery required" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 pam-direct pending: manual recovery logged"
+    if [ -f "$s/manifest/pam-selection" ]; then
+        ok
+    else
+        fail "A-m6 pam-direct pending: sidecar retained"
+    fi
+
+    s="$(setup_pam_sandbox unknown-family-clean)"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        CROS_ENABLEMENT_PAM_SELECTION_FILE="$s/manifest/pam-selection" \
+        run_sandboxed "$s" '
+            export PATH="$2/stub:/usr/bin:/bin"
+            export STUB_SED_LOG="$2/sed.log" STUB_TOOL_LOG="$2/tool.log"
+            source "$1/lib/pam.sh"
+            DISTRO_FAMILY=unsupported DISTRO_ID=unsupported
+            rc=0
+            disable_pam_fingerprint || rc=$?
+            printf "%s\n" "$rc" > "$2/rc"
+        '
+    assert_eq "0" "$(cat "$s/rc" 2> /dev/null || echo MISSING)" \
+        "A-m6 pam-direct clean: no snapshot pending -> disable rc 0"
+    assert_contains "Please revert any manual PAM fprintd entries" \
+        "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+        "A-m6 pam-direct clean: existing manual-revert advice preserved"
+}
+
 test_uninstall_ownership_audio_power_absent() {
     # B-L10: direct absent-gate coverage for the two probe-only bodies.
     local sandbox comp fn
@@ -18980,6 +19293,10 @@ test_keyd_was_existing_false_removes_new_link
 test_keyd_legacy_manifest_without_component
 test_keyd_legacy_upgrade_link_already_removed
 test_keyd_legacy_component_normalization
+test_keyd_legacy_link_backfill_failure_blocks_uninstall
+test_keyd_legacy_link_sole_evidence_backfill_succeeds
+test_keyd_legacy_link_other_component_noop
+test_keyd_legacy_link_sole_evidence_dryrun
 test_keyd_rvaiya_fallback
 test_keyd_upgrade_failure_preserves_v1
 test_keyd_upgrade_failure_preserves_v1_with_original
@@ -19110,6 +19427,9 @@ test_uninstall_ownership_fingerprint_arch_notfound_consumes
 test_uninstall_ownership_fingerprint_arch_wrong_notfound_wording_retained
 test_uninstall_ownership_fingerprint_dryrun_preview_package_ownership
 test_uninstall_ownership_fingerprint_pam_strand_retry
+test_uninstall_ownership_fingerprint_unknown_family_owned
+test_uninstall_ownership_fingerprint_unknown_family_unowned
+test_uninstall_ownership_fingerprint_unknown_family_pam_pending
 test_uninstall_ownership_audio_power_absent
 # Re-review #9 finding #1: cross-process manifest transaction lock
 test_lock_concurrent_writers_keep_both_records
@@ -24441,6 +24761,7 @@ test_pam_44_type_and_absence_variants
 test_pam_45_common_restore_failure_keeps_all_halves
 test_pam_46_missing_common_auth_surviving_record_fails_closed
 test_pam_47_disable_propagates_probe_rc
+test_pam_disable_unknown_family_pending
 test_pam_48_legacy_missing_saved_fail_closed
 test_pam_49_root_only_savedir_nonroot
 test_pam_50_tool_order_markers

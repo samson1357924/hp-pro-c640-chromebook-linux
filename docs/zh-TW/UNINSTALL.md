@@ -196,7 +196,16 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   移除（prebuilt 安裝在通過 postcondition 後記錄；source 安裝絕不記錄），且只有在移除與
   package-manager absence 檢查都成功後才消耗該紀錄。**所有權追蹤啟用前**（或紀錄寫入
   失敗時）已安裝的 package 會原地保留，並以警告告知可透過 package manager（例如 `apt`）
-  手動移除——警告指出的是 package manager，而非確切的指令列。
+  手動移除——警告指出的是 package manager，而非確切的指令列。在**未知發行版系列**下，
+  若仍有歸屬狀態 pending（本專案擁有 `libfprint-crfpmoc` 的 package 紀錄，或 manifest 旁仍有
+  PAM restore 快照，如 `pam-selection*`／`pam-fedora-baseline`／`pam-suse-baseline`），
+  uninstall 改為 fail closed 回 rc 1，記錄手動復原指引（以 package manager 移除該 package／
+  手動還原 PAM 快照，日誌會列出確切路徑），並保留 ownership／PAM 紀錄供重試——不會在它們被
+  strand 時謊報成功；手動移除後，在可識別的發行版系列下重試即可消耗該紀錄。若無任何歸屬
+  pending，未知系列仍只發出警告並不觸碰 package（回 rc 0）。同樣地，若缺
+  `component` 的舊版 `/etc/keyd/default.conf` manifest 紀錄的 `component=keyboard`
+  回填失敗，鍵盤 uninstall 會在任何副作用之前 fail closed 回 rc 1，紀錄保留供重試——請排除
+  回填失敗、手動回填 `component=keyboard`，或移除該紀錄（見日誌）。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、

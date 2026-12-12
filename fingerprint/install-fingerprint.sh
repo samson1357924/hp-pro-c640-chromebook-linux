@@ -207,8 +207,26 @@ _fp_remove_owned_package() {
     case "$DISTRO_FAMILY" in
         debian | fedora | arch | suse) ;;
         *)
-            log_warn "Unknown distro family '$DISTRO_FAMILY'; cannot verify libfprint-crfpmoc state, leaving the package and its ownership record untouched."
-            return 0
+            # Probe ownership FIRST (A-m6): an unknown family must not
+            # report success while stranding an owned package. Only the
+            # PAM side (lib/pam.sh) judges PAM-pending state, so no
+            # pending-path check belongs here.
+            probe_rc=0
+            manifest_has_package "libfprint-crfpmoc" "fingerprint" || probe_rc=$?
+            case "$probe_rc" in
+                0)
+                    log_error "Unknown distro family '$DISTRO_FAMILY'; libfprint-crfpmoc is owned by this project (packages[] ownership record present) but cannot be removed without a known package manager — remove libfprint-crfpmoc manually via your package manager; its ownership record is retained for retry."
+                    return 1
+                    ;;
+                2)
+                    log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to remove the libfprint-crfpmoc package."
+                    return 1
+                    ;;
+                *)
+                    log_warn "Unknown distro family '$DISTRO_FAMILY'; cannot verify libfprint-crfpmoc state, leaving the package and its ownership record untouched."
+                    return 0
+                    ;;
+            esac
             ;;
     esac
     _fp_pkg_query_state || state_rc=$?

@@ -245,6 +245,21 @@ above).` instead:
   whose record write failed) is left in place with a warning telling you to
   remove it manually via your package manager (for example `apt`) if desired —
   the warning names the package manager rather than an exact command line.
+  On an **unknown distro family** the uninstall instead fails closed with
+  rc 1 while owned state is pending — an owned `libfprint-crfpmoc` package
+  record, or a PAM restore snapshot (`pam-selection*` / `pam-fedora-baseline` /
+  `pam-suse-baseline`) next to the manifest — logging manual-recovery
+  guidance (remove the package via your package manager / restore the PAM
+  snapshot manually; see the log for the exact paths) and retaining the
+  ownership/PAM records for retry, rather than reporting success while they
+  are stranded; after manual removal, a retry under a recognized family
+  consumes the record. With nothing owned pending, an unknown family still
+  just warns and leaves the package untouched (rc 0). Likewise, if
+  backfilling `component=keyboard` on a legacy component-less
+  `/etc/keyd/default.conf` manifest record fails, the
+  keyboard uninstall fails closed with rc 1 before any side effect, with
+  the record retained for retry — fix the backfill failure, backfill
+  `component=keyboard` manually, or remove the record (see the log).
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through

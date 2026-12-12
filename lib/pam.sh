@@ -8082,7 +8082,23 @@ disable_pam_fingerprint() {
             log_info "Revert the services.fprintd / PAM options in configuration.nix if needed."
             ;;
         *)
-            log_info "Please revert any manual PAM fprintd entries from /etc/pam.d/system-auth if needed."
+            # A-m6: an unknown family cannot restore (or consume) a
+            # pending PAM snapshot, so it must not report success while
+            # one is stranded. Judge pending state from this library's
+            # own seam variables only (pam.sh must source standalone;
+            # never call the fingerprint installer's pending probe).
+            local _pam_unknown_pending="" _pam_unknown_path=""
+            for _pam_unknown_path in "$_PAM_SEL_SIDECAR" "$_PAM_SAVED_SNAPSHOT_DIR" "$_PAM_COMMON_SNAPSHOT_DIR" "$_PAM_FEDORA_BASELINE" "$_PAM_SUSE_BASELINE"; do
+                if [ -e "$_pam_unknown_path" ] || [ -L "$_pam_unknown_path" ]; then
+                    _pam_unknown_pending="${_pam_unknown_pending:+$_pam_unknown_pending, }$_pam_unknown_path"
+                fi
+            done
+            if [ -n "$_pam_unknown_pending" ]; then
+                log_error "Unknown distro family '$DISTRO_FAMILY'; a PAM restore snapshot is pending ($_pam_unknown_pending) and cannot be restored automatically — manual recovery required: restore the PAM state from the snapshot(s) manually (see docs/UNINSTALL.md), then remove the snapshot(s); they are retained for retry."
+                rc=1
+            else
+                log_info "Please revert any manual PAM fprintd entries from /etc/pam.d/system-auth if needed."
+            fi
             ;;
     esac
 

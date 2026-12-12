@@ -125,6 +125,42 @@ else:
 ' 2> /dev/null || echo 0
 }
 
+# Echo 1 when the manifest holds a legacy (v1.0) $KEYD_LINK file record with
+# no (truthy) component yet — i.e. a record
+# _normalize_keyd_link_manifest_component() was supposed to backfill to
+# component=keyboard but did not (or, in DRY_RUN, would). Such a record is
+# invisible to _prepare_keyd_link_for_rollback() and
+# rollback_component("keyboard"), so treating it as "no keyboard evidence"
+# would strand the tracked uninstall. Fail-safe direction is the opposite of
+# _keyd_managed_by_us(): any load/python failure prints 1 (block, retain for
+# retry) — the uninstall gate at _uninstall_keyboard_body() has already
+# passed, so a transient failure here blocks rather than strands. A missing
+# manifest is the one "no" case (no record can exist). Read-only and
+# DRY_RUN-safe (manifest_load only fills MANIFEST_JSON).
+_keyd_legacy_link_pending() {
+    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
+    [ -f "$MANIFEST_FILE" ] || {
+        echo 0
+        return 0
+    }
+    if ! manifest_load; then
+        echo 1
+        return 0
+    fi
+    # shellcheck disable=SC2154 # MANIFEST_JSON is defined in lib/backup.sh
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+import json, sys
+target = sys.argv[1]
+data = json.load(sys.stdin)
+for record in data.get("records", []) or []:
+    if record.get("target") == target and not record.get("component"):
+        print(1)
+        break
+else:
+    print(0)
+' "$KEYD_LINK" 2> /dev/null || echo 1
+}
+
 # Resolve the backup lib/backup.sh rollback would use for $1 via the shared
 # manifest_resolve_backup_path() resolver, scoped to component=keyboard: a
 # bound record's exact backup wins, a legacy record resolves only on exactly
@@ -1247,6 +1283,20 @@ _uninstall_keyboard_body() {
     # ownership evidence the probe must be able to see.
     _normalize_keyd_link_manifest_component
 
+    # Scoped-B (A-m7): _normalize_keyd_link_manifest_component() returns 0 on
+    # EVERY failure by design, so a failed backfill is invisible above.
+    # Whenever ANY component-less legacy KEYD_LINK record remains, it is
+    # invisible to the placeholder/rollback helpers and would strand its
+    # symlink restore (and, when it is the sole keyboard evidence, the
+    # probe below would additionally no-op rc 0, stranding hwdb/backlight
+    # state). Refuse BEFORE any side effect instead; the record is
+    # retained for retry. DRY_RUN is exempt here — it previews the
+    # would-be backfill in the probe's absent branch below.
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$(_keyd_legacy_link_pending)" = "1" ]; then
+        log_error "Legacy $KEYD_LINK manifest record exists but its component backfill failed; refusing to uninstall (no side effects performed) — record retained for retry; if the failure persists, backfill component=keyboard manually or remove the record (see docs/UNINSTALL.md)."
+        return 1
+    fi
+
     # Ownership gate (#55): a missing manifest, or a valid manifest with
     # no keyboard records, means this project never installed the keyboard
     # component — a no-op (no backlight-service disable, no brightness or
@@ -1256,8 +1306,20 @@ _uninstall_keyboard_body() {
     case "$kbd_probe_rc" in
         0) ;;
         1)
-            log_info "Keyboard component was not installed by this project; nothing to do (no keyboard records in the manifest)."
-            return 0
+            if [ "${DRY_RUN:-0}" = "1" ] && [ "$(_keyd_legacy_link_pending)" = "1" ]; then
+                # A-m7 DRY_RUN: the backfill above only logged, so the probe
+                # cannot see the legacy record — but a real run would
+                # backfill and then track it. Preview that tracked flow
+                # (everything below is log-only in DRY_RUN: the service
+                # gate is manifest-service-record based, rollback and
+                # group removal return before any lock/mutation, and the
+                # placeholder helper, hwdb/udev and brightness cleanup
+                # all stay in their dry branches) instead of no-oping.
+                log_dryrun "Would backfill component=keyboard on legacy $KEYD_LINK record and proceed with the tracked uninstall preview"
+            else
+                log_info "Keyboard component was not installed by this project; nothing to do (no keyboard records in the manifest)."
+                return 0
+            fi
             ;;
         *)
             log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change service/group state during uninstall (no side effects performed)."
