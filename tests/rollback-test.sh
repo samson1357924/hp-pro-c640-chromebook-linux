@@ -6072,8 +6072,10 @@ PY
         "fp-guard(d): sudo log lacks ldconfig"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(d): service marker must be absent"; fi
 
-    # (e) Positive path: valid plan -> ninja install exactly once, /usr/local
-    #     cleanup logged, records committed, dest CUSTOM, rollback restores.
+    # (e) Positive path: valid plan -> ninja install exactly once, no
+    #     /usr/local cleanup lines (PR72 cleanup is conflict-driven; #56
+    #     has no unconditional rm), records committed, dest CUSTOM,
+    #     rollback restores.
     sandbox="/tmp/rollback-test-fp-source-guard-positive"
     setup_fp_source_guard_sandbox "$sandbox"
     dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
@@ -6084,8 +6086,10 @@ PY
         "fp-guard(e) positive: install rc 0"
     assert_eq "1" "$(grep -cxF 'ninja -C build install' "$sandbox/caller.log" || true)" \
         "fp-guard(e): ninja install exactly once in the sudo log"
-    assert_contains '/usr/local/lib' "$(cat "$sandbox/caller.log")" \
-        "fp-guard(e): /usr/local cleanup lines present"
+    # #56/PR72: /usr/local cleanup is conflict-driven only (enumerated
+    # conflicts), never an unconditional rm — no /usr/local/lib lines.
+    assert_eq "0" "$(grep -cF '/usr/local/lib' "$sandbox/caller.log" || true)" \
+        "fp-guard(e): no unconditional /usr/local cleanup lines"
     assert_eq "1" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
         "fp-guard(e): ldconfig exactly once in the sudo log"
     assert_eq "1" "$(meson_records_count "$sandbox")" \
@@ -6226,10 +6230,14 @@ PY
     python3 - "$REPO_ROOT/fingerprint/install-fingerprint.sh" "$sandbox/unfixed-source.sh" << 'PY'
 import sys
 src = open(sys.argv[1]).read()
-start = src.index('        if ! backup_meson_install_plan')
-mark = src.index('        if ! backup_meson_install_plan_mark_attempted', start)
-end = src.index('        fi\n', mark) + len('        fi\n')
-src = src[:start] + src[end:]
+def span_end(s, start):
+    return s.index('        fi\n', start) + len('        fi\n')
+stage = src.index('        if ! backup_meson_install_plan')
+stage_end = span_end(src, stage)
+mark = src.index('        if ! backup_meson_install_plan_mark_attempted')
+mark_end = span_end(src, mark)
+src = src[:mark] + src[mark_end:]
+src = src[:stage] + src[stage_end:]
 open(sys.argv[2], "w").write(src)
 PY
     prepare_caller_sandbox_script "$sandbox" fingerprint "$sandbox/unfixed-source.sh"
@@ -6377,8 +6385,10 @@ PY
     # (l) Journal mark failure: a PATH python3 wrapper refuses only the
     #     R70_R2_JOURNAL_MARK invocation. The caller must refuse the
     #     privileged install entirely (no ninja, no /usr/local cleanup, no
-    #     ldconfig) while retaining the staged journal + backup for
-    #     recovery -- nothing is deleted and nothing is installed.
+    #     ldconfig). R72-08 P3 flip: the journal is still staged at
+    #     mark time, so the best-effort abort on mark failure clears
+    #     the staged journal + its staged backup -- nothing is
+    #     installed and no records are written.
     sandbox="/tmp/rollback-test-fp-source-guard-mark-fail"
     setup_fp_source_guard_sandbox "$sandbox"
     dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
@@ -6404,10 +6414,9 @@ EOF
         "fp-guard(l): sudo log lacks ldconfig"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "fp-guard(l): dest still ORIGINAL"
-    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/backups/.meson-plan-journal.json" 2> /dev/null || echo MISSING)" \
-        "fp-guard(l): journal exists in staged state (retained for recovery)"
-    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
-        "fp-guard(l): staged backup present (retained)"
+    if [ ! -e "$sandbox/backups/.meson-plan-journal.json" ]; then ok; else fail "fp-guard(l): staged journal aborted on mark failure (absent)"; fi
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(l): staged backup deleted by mark-failure abort"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
         "fp-guard(l): no manifest records"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(l): service marker must be absent"; fi
@@ -6482,6 +6491,11 @@ EOF
     done
     # Log every invocation. On -i, record whether the pending journal still
     # existed at package time (proves the gate committed/cleared it FIRST).
+    # PR72 metadata validation (dpkg-deb -f) and the package-state
+    # postcondition (dpkg-query) need stateful dpkg tooling, so stub all
+    # three tools (mirrors the fingerprint suite precedent) instead of
+    # letting host binaries reject the placeholder .deb above.
+    mkdir -p "$sandbox/pkg-state"
     cat > "$sandbox/stub/dpkg" << 'EOF'
 #!/usr/bin/env bash
 printf 'pkg:dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?}"
@@ -6492,6 +6506,54 @@ if [ "${1:-}" = "-i" ] && [ -n "${STUB_GATE_JOURNAL:-}" ]; then
         printf 'absent\n' > "${STUB_GATE_JOURNAL}.at-pkg"
     fi
 fi
+if [ "${1:-}" = "-i" ] && [ -n "${STUB_PKG_STATE_DIR:-}" ]; then
+    mkdir -p "$STUB_PKG_STATE_DIR"
+    printf 'install ok installed\n' > "$STUB_PKG_STATE_DIR/status"
+    _base="${2##*/}"
+    _ver="${_base#libfprint-crfpmoc_}"
+    _ver="${_ver%_amd64.deb}"
+    printf '%s' "$_ver" > "$STUB_PKG_STATE_DIR/version"
+fi
+exit 0
+EOF
+    cat > "$sandbox/stub/dpkg-query" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg-query %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+if [ -z "${STUB_PKG_STATE_DIR:-}" ] || [ ! -f "$STUB_PKG_STATE_DIR/status" ]; then
+    printf 'dpkg-query: no packages found matching libfprint-crfpmoc\n' >&2
+    exit 1
+fi
+case "$*" in
+    *'${Status}'*)
+        printf 'install ok installed\t%s\tamd64\n' \
+            "$(cat "$STUB_PKG_STATE_DIR/version" 2> /dev/null)"
+        ;;
+    *Status*) cat "$STUB_PKG_STATE_DIR/status" ;;
+    *)
+        printf 'libfprint-crfpmoc\t%s\n' \
+            "$(cat "$STUB_PKG_STATE_DIR/version" 2> /dev/null)"
+        ;;
+esac
+exit 0
+EOF
+    cat > "$sandbox/stub/dpkg-deb" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg-deb %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+_file="" _prev=""
+for _a in "$@"; do
+    case "$_a" in
+        *.deb) _file="$_a"; break ;;
+    esac
+    if [ "$_prev" = "-f" ]; then _file="$_a"; break; fi
+    _prev="$_a"
+done
+_base="${_file##*/}"
+_ver="$(printf '%s\n' "$_base" | sed -n 's/^libfprint-crfpmoc_\([^_][^_]*\)_amd64\.deb$/\1/p')"
+if [ -z "$_ver" ]; then
+    _ver="${_base#libfprint-crfpmoc_}"
+    _ver="${_ver%_amd64.deb}"
+fi
+printf 'Package: libfprint-crfpmoc\nVersion: %s\nArchitecture: amd64\n' "$_ver"
 exit 0
 EOF
     local pkg_stub
@@ -6503,6 +6565,7 @@ exit 0
 EOF
     done
     chmod +x "$sandbox/stub/uname" "$sandbox/stub/dpkg" \
+        "$sandbox/stub/dpkg-query" "$sandbox/stub/dpkg-deb" \
         "$sandbox/stub/apt-get" "$sandbox/stub/dnf" \
         "$sandbox/stub/pacman" "$sandbox/stub/zypper" "$sandbox/stub/rpm" \
         "$sandbox/stub/curl" "$sandbox/stub/wget"
@@ -6515,7 +6578,8 @@ run_r70_r4_fp_gate_install() {
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
-            STUB_GATE_JOURNAL="$2/backups/.meson-plan-journal.json"
+            STUB_GATE_JOURNAL="$2/backups/.meson-plan-journal.json" \
+            STUB_PKG_STATE_DIR="$2/pkg-state"
         export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
         export CRFPMOC_DIR="$2/crfpmoc"
         SB="$2"

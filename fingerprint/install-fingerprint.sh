@@ -22,6 +22,12 @@ PKG_VERSION="${PKG_VERSION:-1.94.10}"
 RELEASE_REPO="${RELEASE_REPO:-samson1357924/hp-pro-c640-chromebook-linux}"
 RELEASE_TAG="${RELEASE_TAG:-latest}"
 INSTALL_MODE="auto" # "auto" (Hybrid), "source" (Plan A), "prebuilt" (Plan C)
+# #56 opt-in: when 1, a source install backs up (manifest-aware) and removes
+# conflicting pre-existing /usr/local libfprint artifacts instead of refusing.
+# CLI-only by design (parser below): an inherited environment value must
+# never silently opt in to deleting /usr/local artifacts, so this is reset
+# unconditionally here rather than defaulted from the environment.
+CLEAN_LOCAL_LIBFPRINT=0
 
 # Validate PKG_VERSION format (e.g. 1.94.10 or 1.94.10-2) to prevent path traversal
 if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
@@ -45,14 +51,15 @@ show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --install, -i           Install crfpmoc driver (Hybrid: prebuilt package with source fallback)"
+    echo "  --install, -i           Install crfpmoc driver (Hybrid: prebuilt package with source fallback only when a prebuilt package is safely unavailable)"
     echo "  --source, --build       Force building from source (Plan A: pinned commit + driver overlay)"
     echo "  --prebuilt, --pkg       Force installing prebuilt package only (Plan C)"
     echo "  --release-tag <TAG>     GitHub Release tag to fetch prebuilt packages from (default: latest)"
     echo "  --release-repo <REPO>   GitHub repository for releases (default: samson1357924/hp-pro-c640-chromebook-linux)"
     echo "  --check, -c             Check fingerprint hardware, node, and driver status"
     echo "  --uninstall, -u         Uninstall custom libfprint driver & restore system package"
-    echo "  --dry-run, -n           Preview steps without executing commands"
+    echo "  --clean-local-libfprint Back up and remove conflicting /usr/local libfprint artifacts before a source install (explicit opt-in, #56)"
+    echo "  --dry-run, -n           Preview steps without modifying the system"
     echo "  --help, -h              Show this help message"
 }
 
@@ -239,13 +246,19 @@ configure_udev_and_sleep_hook() {
     # Configure udev device permissions & user group
     log_info "Configuring udev permissions for /dev/cros_fp..."
     local udev_rule_dst="/etc/udev/rules.d/60-cros-fp.rules"
-    backup_file_manifest_aware "$udev_rule_dst" "fingerprint"
+    if ! backup_file_manifest_aware "$udev_rule_dst" "fingerprint"; then
+        log_error "Backup of $udev_rule_dst failed; refusing to install the udev rule without rollback coverage"
+        return 1
+    fi
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install 60-cros-fp.rules to $udev_rule_dst"
         log_dryrun "Add user '$real_user' to group plugdev"
     else
-        sudo install -D -m 0644 "$SCRIPT_DIR/60-cros-fp.rules" "$udev_rule_dst"
+        if ! sudo install -D -m 0644 "$SCRIPT_DIR/60-cros-fp.rules" "$udev_rule_dst"; then
+            log_error "Failed to install udev rule to $udev_rule_dst; refusing to continue"
+            return 1
+        fi
 
         # Ensure plugdev group exists and add user
         if ! getent group plugdev > /dev/null 2>&1; then
@@ -274,11 +287,17 @@ configure_udev_and_sleep_hook() {
     # unlock after resume gets a fresh daemon and a fully re-initialized
     # FPMCU (see docs/TROUBLESHOOTING.md §13 / gnome-shell#7791).
     local sleep_hook_dst="/usr/lib/systemd/system-sleep/fprintd-sleep.sh"
-    backup_file_manifest_aware "$sleep_hook_dst" "fingerprint"
+    if ! backup_file_manifest_aware "$sleep_hook_dst" "fingerprint"; then
+        log_error "Backup of $sleep_hook_dst failed; refusing to install the sleep hook without rollback coverage"
+        return 1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install $SCRIPT_DIR/systemd/fprintd-sleep.sh -> $sleep_hook_dst"
     else
-        sudo install -D -m 0755 "$SCRIPT_DIR/systemd/fprintd-sleep.sh" "$sleep_hook_dst"
+        if ! sudo install -D -m 0755 "$SCRIPT_DIR/systemd/fprintd-sleep.sh" "$sleep_hook_dst"; then
+            log_error "Failed to install system-sleep hook to $sleep_hook_dst; refusing to continue"
+            return 1
+        fi
         log_success "Installed fprintd system-sleep hook."
     fi
 }
@@ -297,11 +316,1064 @@ configure_service_and_pam() {
         # The device-claim race on unlock (GNOME/gdm#1071) is fixed at the
         # PAM layer by configure_pam_fingerprint (fprintd out of common-auth,
         # fingerprint in sudo only) — see docs/TROUBLESHOOTING.md §13.
-        sudo systemctl daemon-reload
+        # daemon-reload and PAM configuration are rc-checked explicitly
+        # (this runs in an errexit-suppressed tested context when called
+        # from _install_fp_body): a silent failure here must not fall
+        # through to the success banner. The fprintd restart and the
+        # fprintd-list probe stay best-effort (#71-5 deferred).
+        if ! sudo systemctl daemon-reload; then
+            log_error "systemctl daemon-reload failed; refusing to continue with fprintd/PAM configuration"
+            return 1
+        fi
         sudo systemctl restart fprintd.service 2> /dev/null || sudo systemctl restart fprintd 2> /dev/null || true
-        configure_pam_fingerprint
+        if ! configure_pam_fingerprint; then
+            log_error "PAM fingerprint configuration failed; refusing to claim a successful fingerprint setup"
+            return 1
+        fi
         fprintd-list "$real_user" || true
     fi
+    return 0
+}
+
+# Prebuilt-install return-code contract (#60, R72-01/R72-04/R72-05/R72-10/
+# R72-11, R2-P2 transaction contract).
+# try_install_prebuilt_package() is invoked from _install_fp_body() in a
+# tested context (`cmd || rc=$?`), which suppresses errexit throughout the
+# function, so every failure below is checked explicitly instead of relying
+# on set -e. It snapshots the libfprint-crfpmoc package-manager state before
+# ANY manager mutation (the initial snapshot I, before runtime deps) and
+# again immediately before the candidate transaction (the pre-candidate
+# snapshot P, after deps succeed; deb additionally observes the immediate
+# post-dpkg state D when dpkg fails, before apt repair). The outcome is
+# classified by comparing I, P, D, the final post state F and the candidate
+# identity (see the row table above the classification in
+# try_install_prebuilt_package):
+#   rc 0  success: manager_final_ok AND the verified postcondition holds
+#         AND applied evidence (see below) proves the candidate
+#         transaction, not a pre-existing/dependency-transaction package.
+#         A failed manager rc is never masked by a matching package.
+#         Only this row adds the manifest package record.
+#   rc 1  no mutation attempted; safe to fall back in auto mode: either
+#         a no-candidate disposition (invalid candidate rejected
+#         pre-mutation, or the pure download-unavailable disposition)
+#         whose snapshot proves absent-clean, or a plain
+#         pre-transaction environment refusal before any package
+#         operation and before any snapshot exists (e.g. non-x86_64
+#         architecture, invalid RELEASE_REPO/RELEASE_TAG, or an
+#         unsupported distro family with no prebuilt package format).
+#         Classification after an attempted
+#         transaction NEVER returns rc 1: an attempted-but-unsuccessful
+#         transaction with a final absent-clean state is rc 3 (below),
+#         because absence of this one package name does not prove the
+#         wider transaction left the system unchanged.
+#   rc 2  newly introduced partial mutation (the ONLY rc-2 row): the
+#         initial snapshot I AND the pre-candidate snapshot P were both
+#         absent-clean, the final state differs from both, is not
+#         absent-clean and is not the desired identity. Callers may run
+#         the snapshot-gated cleanup, which removes only this case and
+#         only when a fresh cleanup-time query still equals the
+#         recorded failed-candidate outcome F; an unknown or changed
+#         fresh state means no removal is attempted (cleanup rc 3,
+#         manual guidance). Never fall back blindly.
+#   rc 3  fail-closed stop: a dependency failure (always, cause
+#         dep-failed), an unknown pre-candidate snapshot (precand-unknown),
+#         an unknown initial snapshot (snapshot-unknown), an unknown final
+#         query, an attempted transaction ending absent-clean
+#         (attempted-absent), candidate identity recorded but not proven
+#         applied (identity-not-applied), a preserved pre-existing package,
+#         a state changed by the dependency transaction, or any other
+#         changed/unclassifiable state. Callers must not clean up by
+#         removal, fall back, or configure PAM.
+#   rc 4  (cleanup only, not a try_install_prebuilt_package outcome):
+#         the snapshot-gated cleanup's removal command failed yet its
+#         final query proves libfprint-crfpmoc absent-clean. Wider
+#         transaction/database health is NOT proven, so the cleanup
+#         returns 4 and the reporter demands guided manual inspection
+#         of transaction health before any retry/re-run; no source
+#         fallback or PAM configuration is implied.
+PREBUILT_QUERY_CLASS="unknown"
+PREBUILT_QUERY_EVRA=""
+PREBUILT_QUERY_ARCH=""
+PREBUILT_SNAP_CLASS=""
+PREBUILT_SNAP_EVRA=""
+PREBUILT_SNAP_ARCH=""
+PREBUILT_SNAP_PKG_TYPE=""
+PREBUILT_POST_CLASS="unknown"
+PREBUILT_POST_EVRA=""
+PREBUILT_POST_ARCH=""
+# R2-P2 provenance: pre-candidate snapshot P (fresh query after deps
+# succeed, immediately before the candidate transaction), deb-only
+# post-dpkg observation D (only when dpkg fails, before apt repair), the
+# attempted flag, and the failure cause recorded for rc-3 dispatch
+# guidance ("", dep-failed, precand-unknown, snapshot-unknown,
+# attempted-absent). All are reset at try_install_prebuilt_package entry.
+PREBUILT_PRECAND_CLASS="unknown"
+PREBUILT_PRECAND_EVRA=""
+PREBUILT_PRECAND_ARCH=""
+PREBUILT_PRECAND_TAKEN=0
+PREBUILT_POST_DPKG_CLASS=""
+PREBUILT_POST_DPKG_EVRA=""
+PREBUILT_POST_DPKG_ARCH=""
+PREBUILT_ATTEMPTED=0
+PREBUILT_FAILURE_CAUSE=""
+PREBUILT_EXPECTED_EVRA=""
+PREBUILT_EXPECTED_ARCH=""
+# Candidate identity derived from package METADATA (Phase 3, R72-05.2/.4):
+# set only by validate_prebuilt_candidate_metadata for the selected
+# candidate; verify_prebuilt_package_installed compares against these.
+CANDIDATE_NAME=""
+CANDIDATE_EVRA=""
+CANDIDATE_ARCH=""
+PREBUILT_SNAP_TAKEN=0
+# Removal-command rc recorded by cleanup_failed_prebuilt_package for the
+# reporter (set only when a removal was attempted; rc 4 carries it).
+PREBUILT_CLEANUP_REMOVE_RC=""
+
+query_prebuilt_package_state() {
+    # $1 = pkg_type (deb|rpm|arch). Normalized tri-state query captured with
+    # LC_ALL=C so the absent message matching is locale-independent:
+    #   rc 0  decidable present; PREBUILT_QUERY_CLASS is present-healthy or
+    #         present-dirty and PREBUILT_QUERY_EVRA/_ARCH hold its identity
+    #   rc 1  proven absent-clean (strict allowlist per family, below)
+    #   rc 2  unknown/query-error (any other rc/stderr, empty or multi-line
+    #         or malformed output); PREBUILT_QUERY_CLASS is "unknown"
+    # A query error is never treated as absence (R72-04).
+    local pkg_type="${1:-}"
+    PREBUILT_QUERY_CLASS="unknown"
+    PREBUILT_QUERY_EVRA=""
+    PREBUILT_QUERY_ARCH=""
+    case "$pkg_type" in
+        deb | rpm | arch) ;;
+        *)
+            log_error "Prebuilt package state query failed: unknown package type '$pkg_type'"
+            return 2
+            ;;
+    esac
+    local out="" err="" qrc=0 err_file=""
+    err_file="$(mktemp -t crfpmoc-query-XXXXXX 2> /dev/null)" || err_file=""
+    if [ -z "$err_file" ] || [ ! -f "$err_file" ]; then
+        log_error "Prebuilt package state query failed: cannot create a temporary file for stderr capture (package type '$pkg_type')"
+        return 2
+    fi
+    case "$pkg_type" in
+        deb)
+            out="$(LC_ALL=C dpkg-query -W -f='${Status}\t${Version}\t${Architecture}' libfprint-crfpmoc 2> "$err_file")" || qrc=$?
+            ;;
+        rpm)
+            out="$(LC_ALL=C rpm -q --queryformat '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' libfprint-crfpmoc 2> "$err_file")" || qrc=$?
+            ;;
+        arch)
+            out="$(LC_ALL=C pacman -Qi libfprint-crfpmoc 2> "$err_file")" || qrc=$?
+            ;;
+    esac
+    err="$(cat "$err_file" 2> /dev/null)" || err=""
+    rm -f "$err_file"
+    case "$pkg_type" in
+        deb)
+            if [ "$qrc" -ne 0 ]; then
+                # Strict absence (R72-04): rc 1, empty stdout, and stderr
+                # exactly the single "no packages found matching" line
+                # ($() already stripped any trailing newline; an interior
+                # extra line fails this equality).
+                if [ "$qrc" -eq 1 ] && [ -z "$out" ] && [ "$err" = "dpkg-query: no packages found matching libfprint-crfpmoc" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
+                return 2
+            fi
+            case "$out" in
+                "" | *$'\n'*)
+                    return 2
+                    ;;
+            esac
+            # Split the TSV manually (not IFS read): tab is IFS whitespace,
+            # so an IFS split would collapse empty Version/Architecture
+            # fields of a not-installed row.
+            local deb_rest="$out" deb_status="" deb_version="" deb_arch="" deb_extra=""
+            case "$deb_rest" in
+                *$'\t'*)
+                    deb_status="${deb_rest%%$'\t'*}"
+                    deb_rest="${deb_rest#*$'\t'}"
+                    case "$deb_rest" in
+                        *$'\t'*)
+                            deb_version="${deb_rest%%$'\t'*}"
+                            deb_arch="${deb_rest#*$'\t'}"
+                            case "$deb_arch" in
+                                *$'\t'*) deb_extra="1" ;;
+                            esac
+                            ;;
+                        *)
+                            return 2
+                            ;;
+                    esac
+                    ;;
+                *)
+                    return 2
+                    ;;
+            esac
+            if [ -n "$deb_extra" ]; then
+                return 2
+            fi
+            local deb_want="" deb_err="" deb_state="" deb_extra_tok=""
+            read -r deb_want deb_err deb_state deb_extra_tok <<< "$deb_status" || true
+            if [ -z "$deb_want" ] || [ -z "$deb_err" ] || [ -z "$deb_state" ] || [ -n "$deb_extra_tok" ]; then
+                return 2
+            fi
+            PREBUILT_QUERY_EVRA="$deb_version"
+            PREBUILT_QUERY_ARCH="$deb_arch"
+            case "$deb_want/$deb_err/$deb_state" in
+                install/ok/installed | hold/ok/installed)
+                    if [ -z "$deb_version" ] || [ -z "$deb_arch" ]; then
+                        PREBUILT_QUERY_EVRA=""
+                        PREBUILT_QUERY_ARCH=""
+                        return 2
+                    fi
+                    PREBUILT_QUERY_CLASS="present-healthy"
+                    return 0
+                    ;;
+                deinstall/ok/not-installed | deinstall/ok/config-files | purge/ok/not-installed | purge/ok/config-files | unknown/ok/not-installed | unknown/ok/config-files)
+                    # Clear the identity: every absent-clean state compares
+                    # equal (as rpm/arch already do), regardless of any
+                    # version retained for config-file remnants.
+                    PREBUILT_QUERY_EVRA=""
+                    PREBUILT_QUERY_ARCH=""
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                    ;;
+            esac
+            PREBUILT_QUERY_CLASS="present-dirty"
+            return 0
+            ;;
+        rpm)
+            if [ "$qrc" -eq 1 ]; then
+                # Strict absence (R72-04): rc 1 and the exact absence line
+                # on exactly one stream with the other empty. Real RPM
+                # reports it via RPMLOG_NOTICE on stdout; the stderr form
+                # is tolerated as legacy, but an accompanying DB error on
+                # the other stream (or extra lines) fails equality.
+                if [ -z "$err" ] && [ "$out" = "package libfprint-crfpmoc is not installed" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
+                if [ -z "$out" ] && [ "$err" = "package libfprint-crfpmoc is not installed" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
+                return 2
+            fi
+            if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            case "$out" in
+                "" | *$'\n'*)
+                    return 2
+                    ;;
+            esac
+            local rpm_rest="$out" rpm_name="" rpm_epoch="" rpm_version="" rpm_release="" rpm_arch="" rpm_extra=""
+            case "$rpm_rest" in
+                *$'\t'*)
+                    rpm_name="${rpm_rest%%$'\t'*}"
+                    rpm_rest="${rpm_rest#*$'\t'}"
+                    case "$rpm_rest" in
+                        *$'\t'*)
+                            rpm_epoch="${rpm_rest%%$'\t'*}"
+                            rpm_rest="${rpm_rest#*$'\t'}"
+                            case "$rpm_rest" in
+                                *$'\t'*)
+                                    rpm_version="${rpm_rest%%$'\t'*}"
+                                    rpm_rest="${rpm_rest#*$'\t'}"
+                                    case "$rpm_rest" in
+                                        *$'\t'*)
+                                            rpm_release="${rpm_rest%%$'\t'*}"
+                                            rpm_arch="${rpm_rest#*$'\t'}"
+                                            case "$rpm_arch" in
+                                                *$'\t'*) rpm_extra="1" ;;
+                                            esac
+                                            ;;
+                                        *)
+                                            return 2
+                                            ;;
+                                    esac
+                                    ;;
+                                *)
+                                    return 2
+                                    ;;
+                            esac
+                            ;;
+                        *)
+                            return 2
+                            ;;
+                    esac
+                    ;;
+                *)
+                    return 2
+                    ;;
+            esac
+            if [ -n "$rpm_extra" ] || [ "$rpm_name" != "libfprint-crfpmoc" ] || [ -z "$rpm_version" ] || [ -z "$rpm_release" ] || [ -z "$rpm_arch" ]; then
+                return 2
+            fi
+            # Normalize no-epoch spellings so EVRA compares equal across
+            # rpm builds; a real nonzero epoch stays in the EVRA prefix.
+            case "$rpm_epoch" in
+                "(none)" | "" | "0") rpm_epoch="" ;;
+            esac
+            if [ -n "$rpm_epoch" ]; then
+                PREBUILT_QUERY_EVRA="${rpm_epoch}:${rpm_version}-${rpm_release}.${rpm_arch}"
+            else
+                PREBUILT_QUERY_EVRA="${rpm_version}-${rpm_release}.${rpm_arch}"
+            fi
+            PREBUILT_QUERY_ARCH="$rpm_arch"
+            PREBUILT_QUERY_CLASS="present-healthy"
+            return 0
+            ;;
+        arch)
+            if [ "$qrc" -eq 1 ]; then
+                # Strict absence (R72-04): rc 1, empty stdout, stderr
+                # exactly the single "was not found" line.
+                if [ -z "$out" ] && [ "$err" = "error: package 'libfprint-crfpmoc' was not found" ]; then
+                    PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                fi
+                return 2
+            fi
+            if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            # pacman -Qi prints padded "Key : value" lines (R2-P3); require
+            # Name, Version and Architecture exactly once each, with the
+            # name matching. Any unparseable rc-0 output is unknown, never
+            # a guessed identity. The strict absence rule above is
+            # unchanged (it applies to the -Qi invocation identically).
+            local arch_name="" arch_version="" arch_arch=""
+            local arch_name_count=0 arch_version_count=0 arch_arch_count=0
+            local arch_line="" arch_key="" arch_value=""
+            while IFS= read -r arch_line; do
+                arch_line="${arch_line%$'\r'}"
+                [ -n "$arch_line" ] || continue
+                case "$arch_line" in
+                    *:*)
+                        arch_key="${arch_line%%:*}"
+                        arch_value="${arch_line#*:}"
+                        while [ "$arch_key" != "${arch_key#[[:space:]]}" ]; do arch_key="${arch_key#[[:space:]]}"; done
+                        while [ "$arch_key" != "${arch_key%[[:space:]]}" ]; do arch_key="${arch_key%[[:space:]]}"; done
+                        while [ "$arch_value" != "${arch_value#[[:space:]]}" ]; do arch_value="${arch_value#[[:space:]]}"; done
+                        while [ "$arch_value" != "${arch_value%[[:space:]]}" ]; do arch_value="${arch_value%[[:space:]]}"; done
+                        case "$arch_key" in
+                            Name)
+                                arch_name_count=$((arch_name_count + 1))
+                                arch_name="$arch_value"
+                                ;;
+                            Version)
+                                arch_version_count=$((arch_version_count + 1))
+                                arch_version="$arch_value"
+                                ;;
+                            Architecture)
+                                arch_arch_count=$((arch_arch_count + 1))
+                                arch_arch="$arch_value"
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$out"
+            if [ "$arch_name_count" -ne 1 ] || [ "$arch_version_count" -ne 1 ] || [ "$arch_arch_count" -ne 1 ] \
+                || [ "$arch_name" != "libfprint-crfpmoc" ] || [ -z "$arch_version" ] || [ -z "$arch_arch" ]; then
+                return 2
+            fi
+            PREBUILT_QUERY_EVRA="$arch_version"
+            PREBUILT_QUERY_ARCH="$arch_arch"
+            PREBUILT_QUERY_CLASS="present-healthy"
+            return 0
+            ;;
+    esac
+    return 2
+}
+
+snapshot_prebuilt_package_state() {
+    # $1 = pkg_type. Records PREBUILT_SNAP_CLASS/_EVRA/_ARCH (and the type)
+    # from query_prebuilt_package_state; returns that helper's tri-state rc
+    # (0 present, 1 absent-clean, 2 unknown).
+    local pkg_type="${1:-}" qrc=0
+    PREBUILT_SNAP_TAKEN=0
+    PREBUILT_SNAP_PKG_TYPE="$pkg_type"
+    # Reset the post-attempt state so rc-3 dispatch can never mistake a
+    # stale post value from an earlier attempt for this attempt's outcome.
+    PREBUILT_POST_CLASS="unknown"
+    PREBUILT_POST_EVRA=""
+    PREBUILT_POST_ARCH=""
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    PREBUILT_SNAP_CLASS="$PREBUILT_QUERY_CLASS"
+    PREBUILT_SNAP_EVRA="$PREBUILT_QUERY_EVRA"
+    PREBUILT_SNAP_ARCH="$PREBUILT_QUERY_ARCH"
+    return "$qrc"
+}
+
+take_pre_candidate_snapshot() {
+    # $1 = pkg_type. R2-P2 pre-candidate snapshot P: a FRESH query taken
+    # after the runtime-dependency transaction succeeds, immediately
+    # before the candidate transaction (never in DRY_RUN, whose preview
+    # branch returns earlier). Records into PREBUILT_PRECAND_* only — the
+    # initial snapshot I (PREBUILT_SNAP_*) remains the recorded baseline
+    # (rc2 cleanup additionally requires P absent-clean + identity
+    # revalidation in the cleanup fn) and the post globals are untouched.
+    # Returns the query tri-state rc (0 present, 1 absent-clean,
+    # 2 unknown); PREBUILT_PRECAND_TAKEN is 1
+    # only for a decidable (rc 0/1) snapshot. An unknown result fails
+    # closed in the caller BEFORE the manager is ever invoked, because
+    # the dependency transaction may have mutated state this attempt can
+    # no longer attribute.
+    local pkg_type="${1:-}" qrc=0
+    PREBUILT_PRECAND_TAKEN=0
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    PREBUILT_PRECAND_CLASS="$PREBUILT_QUERY_CLASS"
+    PREBUILT_PRECAND_EVRA="$PREBUILT_QUERY_EVRA"
+    PREBUILT_PRECAND_ARCH="$PREBUILT_QUERY_ARCH"
+    if [ "$qrc" -ne 2 ] && [ "$PREBUILT_PRECAND_CLASS" != "unknown" ]; then
+        PREBUILT_PRECAND_TAKEN=1
+    fi
+    return "$qrc"
+}
+
+candidate_filename_identity() {
+    # $1 = pkg_type, $2 = candidate package file. Sets PREBUILT_EXPECTED_EVRA
+    # /_ARCH from the candidate filename only; returns 1 when the basename
+    # does not parse for its type. Metadata validation compares against
+    # this, and the DRY_RUN preview derives its expected identity from it.
+    local pkg_type="${1:-}" pkg_file="${2:-}" base="" core=""
+    PREBUILT_EXPECTED_EVRA=""
+    PREBUILT_EXPECTED_ARCH=""
+    base="${pkg_file##*/}"
+    case "$pkg_type" in
+        deb)
+            case "$base" in
+                libfprint-crfpmoc_*_amd64.deb) ;;
+                *) return 1 ;;
+            esac
+            core="${base#libfprint-crfpmoc_}"
+            core="${core%_amd64.deb}"
+            [ -n "$core" ] || return 1
+            PREBUILT_EXPECTED_EVRA="$core"
+            PREBUILT_EXPECTED_ARCH="amd64"
+            ;;
+        rpm)
+            case "$base" in
+                libfprint-crfpmoc-*.x86_64.rpm) ;;
+                *) return 1 ;;
+            esac
+            core="${base#libfprint-crfpmoc-}"
+            core="${core%.x86_64.rpm}"
+            [ -n "$core" ] || return 1
+            PREBUILT_EXPECTED_EVRA="${core}.x86_64"
+            PREBUILT_EXPECTED_ARCH="x86_64"
+            ;;
+        arch)
+            case "$base" in
+                libfprint-crfpmoc-*-x86_64.pkg.tar.*) ;;
+                *) return 1 ;;
+            esac
+            core="${base#libfprint-crfpmoc-}"
+            core="${core%%-x86_64*}"
+            [ -n "$core" ] || return 1
+            PREBUILT_EXPECTED_EVRA="$core"
+            PREBUILT_EXPECTED_ARCH="x86_64"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+candidate_expected_identity() {
+    # $1 = pkg_type, $2 = candidate package file. Sets PREBUILT_EXPECTED_EVRA
+    # /_ARCH: from the selected candidate's validated METADATA
+    # (CANDIDATE_EVRA/_ARCH, Phase 3) whenever set; the filename-derived
+    # identity is a fallback ONLY in DRY_RUN (candidate files do not exist
+    # there). Otherwise fails closed: an unvalidated real candidate must
+    # never verify against a name-derived guess.
+    local pkg_type="${1:-}" pkg_file="${2:-}"
+    PREBUILT_EXPECTED_EVRA=""
+    PREBUILT_EXPECTED_ARCH=""
+    if [ -n "${CANDIDATE_EVRA:-}" ] && [ -n "${CANDIDATE_ARCH:-}" ]; then
+        PREBUILT_EXPECTED_EVRA="$CANDIDATE_EVRA"
+        PREBUILT_EXPECTED_ARCH="$CANDIDATE_ARCH"
+        return 0
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if candidate_filename_identity "$pkg_type" "$pkg_file"; then
+            return 0
+        fi
+        return 1
+    fi
+    return 1
+}
+
+ensure_prebuilt_snapshot() {
+    # $1 = pkg_type. Lazy snapshot (Phase 3): taken at first need — an
+    # invalid-candidate disposition or the pre-dependency snapshot in
+    # try_install_prebuilt_package — and reused afterwards. Still strictly
+    # pre-mutation: both needs arise before any manager mutation. Returns
+    # 0 when a decidable snapshot is recorded, 2 when it is unknown.
+    local pkg_type="${1:-}" snap_rc=0
+    if [ "${PREBUILT_SNAP_TAKEN:-0}" = "1" ]; then
+        return 0
+    fi
+    snapshot_prebuilt_package_state "$pkg_type" || snap_rc=$?
+    if [ "$snap_rc" -eq 2 ] || [ "$PREBUILT_SNAP_CLASS" = "unknown" ]; then
+        return 2
+    fi
+    PREBUILT_SNAP_TAKEN=1
+    return 0
+}
+
+no_candidate_prebuilt_disposition() {
+    # $1 = pkg_type, $2 = subject phrase naming why no candidate was
+    # attempted. Shared query-only core (R2-P2) for the two no-candidate
+    # dispositions that run before ANY manager mutation: a candidate
+    # rejected by metadata validation (invalid_prebuilt_candidate_disposition
+    # passes "Rejected invalid prebuilt candidate <basename>") and a pure
+    # download failure on a supported family (the caller passes a
+    # "GitHub Releases download" label, R72-10). Snapshot (lazily, via
+    # ensure_prebuilt_snapshot) then: rc 1 when the snapshot proves
+    # absent-clean (safe source fallback), rc 3 when a package is present
+    # (preserved — no mutation happened, so post == snapshot) or the
+    # snapshot is unknown. These are the snapshot-proven rc-1 returns;
+    # plain pre-transaction environment refusals in
+    # try_install_prebuilt_package also return plain 1 (see header
+    # contract).
+    local pkg_type="${1:-}" subject="${2:-}"
+    local snap_status=0
+    ensure_prebuilt_snapshot "$pkg_type" || snap_status=$?
+    if [ "$snap_status" -ne 0 ] || [ "$PREBUILT_SNAP_CLASS" = "unknown" ]; then
+        log_error "$subject; the libfprint-crfpmoc package state snapshot is unknown, refusing to mutate it or fall back (rc=3)"
+        return 3
+    fi
+    # No manager mutation has run, so the post state provably equals the
+    # snapshot just taken; record it for honest rc-3 guidance upstream.
+    PREBUILT_POST_CLASS="$PREBUILT_SNAP_CLASS"
+    PREBUILT_POST_EVRA="$PREBUILT_SNAP_EVRA"
+    PREBUILT_POST_ARCH="$PREBUILT_SNAP_ARCH"
+    if [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ]; then
+        log_error "$subject before any package-manager mutation; libfprint-crfpmoc is absent-clean, returning rc=1 for safe fallback"
+        return 1
+    fi
+    log_error "$subject before any package-manager mutation; previous libfprint-crfpmoc version $PREBUILT_SNAP_EVRA preserved unchanged (snapshot ${PREBUILT_SNAP_CLASS}), returning rc=3"
+    return 3
+}
+
+invalid_prebuilt_candidate_disposition() {
+    # $1 = pkg_type, $2 = rejected candidate (path or label). Thin wrapper
+    # over no_candidate_prebuilt_disposition preserving the exact
+    # invalid-candidate log wording and rc mapping.
+    local pkg_type="${1:-}" candidate="${2:-}"
+    local base="${candidate##*/}"
+    local disposition_rc=0
+    no_candidate_prebuilt_disposition "$pkg_type" "Rejected invalid prebuilt candidate $base" || disposition_rc=$?
+    return "$disposition_rc"
+}
+
+validate_prebuilt_candidate_metadata() {
+    # $1 = pkg_type (deb|rpm|arch), $2 = candidate package file. Derives
+    # CANDIDATE_NAME/_EVRA/_ARCH from the package METADATA and fails
+    # (return 1, candidate rejected, fail closed) on: missing tool, tool
+    # rc != 0, unparseable output, Name != libfprint-crfpmoc, architecture
+    # mismatch (deb amd64, rpm/arch x86_64; the arch metadata comes from
+    # pacman -Qip, never from the filename), or basename/metadata
+    # disagreement. Epoch handling:
+    # rpm EVRA carries a nonzero epoch prefix (matching the state query)
+    # while basename agreement compares the epoch-free VERSION-RELEASE;
+    # deb/arch agreement tolerates an epoch omitted from the filename
+    # (Debian pool filenames omit epochs), comparing the full metadata
+    # version/EVRA first and then its epoch-stripped form. The caller
+    # (try_install_prebuilt_package) owns the rc1/rc3 disposition.
+    local pkg_type="${1:-}" pkg_file="${2:-}"
+    local base="${pkg_file##*/}"
+    CANDIDATE_NAME=""
+    CANDIDATE_EVRA=""
+    CANDIDATE_ARCH=""
+    if [ ! -f "$pkg_file" ]; then
+        log_error "Prebuilt candidate $base rejected: candidate file does not exist"
+        return 1
+    fi
+    if ! candidate_filename_identity "$pkg_type" "$pkg_file"; then
+        log_error "Prebuilt candidate $base rejected: unrecognized candidate filename for package type '$pkg_type'"
+        return 1
+    fi
+    local base_evra="$PREBUILT_EXPECTED_EVRA" base_arch="$PREBUILT_EXPECTED_ARCH"
+    PREBUILT_EXPECTED_EVRA=""
+    PREBUILT_EXPECTED_ARCH=""
+    local meta_out="" meta_rc=0
+    case "$pkg_type" in
+        deb)
+            if ! command -v dpkg-deb > /dev/null 2>&1; then
+                log_error "Prebuilt candidate $base rejected: dpkg-deb is unavailable to read the candidate metadata"
+                return 1
+            fi
+            meta_out="$(dpkg-deb -f "$pkg_file" Package Version Architecture 2> /dev/null)" || meta_rc=$?
+            ;;
+        rpm)
+            if ! command -v rpm > /dev/null 2>&1; then
+                log_error "Prebuilt candidate $base rejected: rpm is unavailable to read the candidate metadata"
+                return 1
+            fi
+            meta_out="$(rpm -qp --queryformat '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' "$pkg_file" 2> /dev/null)" || meta_rc=$?
+            ;;
+        arch)
+            if ! command -v pacman > /dev/null 2>&1; then
+                log_error "Prebuilt candidate $base rejected: pacman is unavailable to read the candidate metadata"
+                return 1
+            fi
+            meta_out="$(LC_ALL=C pacman -Qip "$pkg_file" 2> /dev/null)" || meta_rc=$?
+            ;;
+        *)
+            log_error "Prebuilt candidate $base rejected: unknown package type '$pkg_type'"
+            return 1
+            ;;
+    esac
+    if [ "$meta_rc" -ne 0 ]; then
+        log_error "Prebuilt candidate $base rejected: metadata query failed (rc=$meta_rc)"
+        return 1
+    fi
+    case "$pkg_type" in
+        deb)
+            # dpkg-deb -f prints "Field: value" lines on modern dpkg and
+            # bare values (Package, Version, Architecture order) on older
+            # ones; parse line-wise and tolerate both.
+            local meta_name="" meta_version="" meta_arch="" line="" key="" value="" bare_index=0
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                case "$line" in
+                    Package:* | Version:* | Architecture:*)
+                        key="${line%%:*}"
+                        value="${line#*:}"
+                        value="${value# }"
+                        value="${value%$'\r'}"
+                        case "$key" in
+                            Package) meta_name="$value" ;;
+                            Version) meta_version="$value" ;;
+                            Architecture) meta_arch="$value" ;;
+                        esac
+                        ;;
+                    *)
+                        bare_index=$((bare_index + 1))
+                        case "$bare_index" in
+                            1) meta_name="$line" ;;
+                            2) meta_version="$line" ;;
+                            3) meta_arch="$line" ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$meta_out"
+            if [ -z "$meta_name" ] || [ -z "$meta_version" ] || [ -z "$meta_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: unparseable dpkg-deb metadata"
+                return 1
+            fi
+            if [ "$meta_name" != "libfprint-crfpmoc" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Name '$meta_name' is not libfprint-crfpmoc"
+                return 1
+            fi
+            if [ "$meta_arch" != "$base_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Architecture '$meta_arch' != expected '$base_arch'"
+                return 1
+            fi
+            local meta_version_stripped="$meta_version"
+            case "$meta_version" in
+                *:*)
+                    meta_version_stripped="${meta_version#*:}"
+                    ;;
+            esac
+            if [ "$meta_version" != "$base_evra" ] && [ "$meta_version_stripped" != "$base_evra" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Version '$meta_version' disagrees with filename version '$base_evra'"
+                return 1
+            fi
+            CANDIDATE_NAME="$meta_name"
+            CANDIDATE_EVRA="$meta_version"
+            CANDIDATE_ARCH="$meta_arch"
+            ;;
+        rpm)
+            case "$meta_out" in
+                "" | *$'\n'*)
+                    log_error "Prebuilt candidate $base rejected: unparseable rpm metadata"
+                    return 1
+                    ;;
+            esac
+            # Manual TSV split (not IFS read): tab is IFS whitespace, so an
+            # IFS split would collapse an empty EPOCH field.
+            local rpm_rest="$meta_out" meta_name="" meta_epoch="" meta_version="" meta_release="" meta_arch="" rpm_extra=""
+            case "$rpm_rest" in
+                *$'\t'*)
+                    meta_name="${rpm_rest%%$'\t'*}"
+                    rpm_rest="${rpm_rest#*$'\t'}"
+                    case "$rpm_rest" in
+                        *$'\t'*)
+                            meta_epoch="${rpm_rest%%$'\t'*}"
+                            rpm_rest="${rpm_rest#*$'\t'}"
+                            case "$rpm_rest" in
+                                *$'\t'*)
+                                    meta_version="${rpm_rest%%$'\t'*}"
+                                    rpm_rest="${rpm_rest#*$'\t'}"
+                                    case "$rpm_rest" in
+                                        *$'\t'*)
+                                            meta_release="${rpm_rest%%$'\t'*}"
+                                            meta_arch="${rpm_rest#*$'\t'}"
+                                            case "$meta_arch" in
+                                                *$'\t'*) rpm_extra="1" ;;
+                                            esac
+                                            ;;
+                                        *)
+                                            log_error "Prebuilt candidate $base rejected: unparseable rpm metadata"
+                                            return 1
+                                            ;;
+                                    esac
+                                    ;;
+                                *)
+                                    log_error "Prebuilt candidate $base rejected: unparseable rpm metadata"
+                                    return 1
+                                    ;;
+                            esac
+                            ;;
+                        *)
+                            log_error "Prebuilt candidate $base rejected: unparseable rpm metadata"
+                            return 1
+                            ;;
+                    esac
+                    ;;
+                *)
+                    log_error "Prebuilt candidate $base rejected: unparseable rpm metadata"
+                    return 1
+                    ;;
+            esac
+            if [ -n "$rpm_extra" ] || [ -z "$meta_version" ] || [ -z "$meta_release" ] || [ -z "$meta_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: unparseable rpm metadata"
+                return 1
+            fi
+            if [ "$meta_name" != "libfprint-crfpmoc" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Name '$meta_name' is not libfprint-crfpmoc"
+                return 1
+            fi
+            if [ "$meta_arch" != "$base_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata ARCH '$meta_arch' != expected '$base_arch'"
+                return 1
+            fi
+            local base_verrel="${base_evra%.x86_64}" meta_verrel="${meta_version}-${meta_release}"
+            if [ "$meta_verrel" != "$base_verrel" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata VERSION-RELEASE '$meta_verrel' disagrees with filename VERSION-RELEASE '$base_verrel'"
+                return 1
+            fi
+            case "$meta_epoch" in
+                "(none)" | "" | "0") meta_epoch="" ;;
+            esac
+            if [ -n "$meta_epoch" ]; then
+                CANDIDATE_EVRA="${meta_epoch}:${meta_verrel}.${meta_arch}"
+            else
+                CANDIDATE_EVRA="${meta_verrel}.${meta_arch}"
+            fi
+            CANDIDATE_NAME="$meta_name"
+            CANDIDATE_ARCH="$meta_arch"
+            ;;
+        arch)
+            # pacman -Qip prints padded "Key : value" lines; parse them
+            # tolerating spaces before the colon and require Name, Version
+            # and Architecture exactly once each. There is NO filename
+            # fallback for the architecture (R2-P3/R72-05): a renamed
+            # x86_64 filename is not architecture proof.
+            local meta_name="" meta_version="" meta_arch=""
+            local meta_name_count=0 meta_version_count=0 meta_arch_count=0
+            local meta_line="" meta_key="" meta_value=""
+            while IFS= read -r meta_line; do
+                meta_line="${meta_line%$'\r'}"
+                [ -n "$meta_line" ] || continue
+                case "$meta_line" in
+                    *:*)
+                        meta_key="${meta_line%%:*}"
+                        meta_value="${meta_line#*:}"
+                        while [ "$meta_key" != "${meta_key#[[:space:]]}" ]; do meta_key="${meta_key#[[:space:]]}"; done
+                        while [ "$meta_key" != "${meta_key%[[:space:]]}" ]; do meta_key="${meta_key%[[:space:]]}"; done
+                        while [ "$meta_value" != "${meta_value#[[:space:]]}" ]; do meta_value="${meta_value#[[:space:]]}"; done
+                        while [ "$meta_value" != "${meta_value%[[:space:]]}" ]; do meta_value="${meta_value%[[:space:]]}"; done
+                        case "$meta_key" in
+                            Name)
+                                meta_name_count=$((meta_name_count + 1))
+                                meta_name="$meta_value"
+                                ;;
+                            Version)
+                                meta_version_count=$((meta_version_count + 1))
+                                meta_version="$meta_value"
+                                ;;
+                            Architecture)
+                                meta_arch_count=$((meta_arch_count + 1))
+                                meta_arch="$meta_value"
+                                ;;
+                        esac
+                        ;;
+                esac
+            done <<< "$meta_out"
+            if [ "$meta_name_count" -ne 1 ] || [ "$meta_version_count" -ne 1 ] || [ "$meta_arch_count" -ne 1 ] \
+                || [ -z "$meta_name" ] || [ -z "$meta_version" ] || [ -z "$meta_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: unparseable pacman -Qip metadata"
+                return 1
+            fi
+            if [ "$meta_name" != "libfprint-crfpmoc" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Name '$meta_name' is not libfprint-crfpmoc"
+                return 1
+            fi
+            if [ "$meta_arch" != "$base_arch" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata Architecture '$meta_arch' != expected '$base_arch'"
+                return 1
+            fi
+            local meta_version_stripped="$meta_version"
+            case "$meta_version" in
+                *:*)
+                    meta_version_stripped="${meta_version#*:}"
+                    ;;
+            esac
+            if [ "$meta_version" != "$base_evra" ] && [ "$meta_version_stripped" != "$base_evra" ]; then
+                log_error "Prebuilt candidate $base rejected: metadata version '$meta_version' disagrees with filename version '$base_evra'"
+                return 1
+            fi
+            CANDIDATE_NAME="$meta_name"
+            CANDIDATE_EVRA="$meta_version"
+            CANDIDATE_ARCH="$meta_arch"
+            ;;
+    esac
+    log_info "Prebuilt candidate metadata verified: $CANDIDATE_NAME $CANDIDATE_EVRA ($CANDIDATE_ARCH) for $base"
+    return 0
+}
+
+verify_prebuilt_package_installed() {
+    # $1 = pkg_type (deb|rpm|arch), $2 = candidate package file. Reimplemented
+    # on the structured query helper: success requires a present-healthy
+    # record whose EVRA and architecture exactly equal the
+    # metadata-derived candidate identity
+    # (candidate_expected_identity; filename-derived only in DRY_RUN) —
+    # no trailing-junk wildcard. Epochs compare as part of the full
+    # EVRA string (deb Version, rpm epoch prefix, pacman version token).
+    # The caller in try_install_prebuilt_package additionally
+    # requires manager_final_ok, so a pre-existing matching package cannot
+    # mask a failed candidate transaction (R72-05).
+    local pkg_type="$1" pkg_file="$2"
+    local base="${pkg_file##*/}"
+    if ! candidate_expected_identity "$pkg_type" "$pkg_file"; then
+        log_error "Prebuilt postcondition failed: cannot derive the expected version from candidate $base (package type '$pkg_type')"
+        return 1
+    fi
+    local expected_evra="$PREBUILT_EXPECTED_EVRA" expected_arch="$PREBUILT_EXPECTED_ARCH" qrc=0
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    if [ "$qrc" -eq 1 ]; then
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc is absent-clean, expected version $expected_evra (candidate $base)"
+        return 1
+    fi
+    if [ "$qrc" -ne 0 ]; then
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc package state query is unknown, expected version $expected_evra (candidate $base)"
+        return 1
+    fi
+    if [ "$PREBUILT_QUERY_CLASS" != "present-healthy" ]; then
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc state is '${PREBUILT_QUERY_CLASS}' (${PREBUILT_QUERY_EVRA}), expected a healthy install of $expected_evra (candidate $base)"
+        return 1
+    fi
+    if [ "$PREBUILT_QUERY_EVRA" != "$expected_evra" ]; then
+        log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc identity '${PREBUILT_QUERY_EVRA}' != candidate identity '$expected_evra' (candidate $base)"
+        return 1
+    fi
+    if [ "$PREBUILT_QUERY_ARCH" != "$expected_arch" ]; then
+        log_error "Prebuilt postcondition failed: installed libfprint-crfpmoc architecture '${PREBUILT_QUERY_ARCH}' != candidate architecture '$expected_arch' (candidate $base)"
+        return 1
+    fi
+    return 0
+}
+
+cleanup_failed_prebuilt_package() {
+    # Snapshot-gated cleanup after an rc-2 failure (#60, R72-01/R72-04).
+    # $1 (optional) = pkg_type; defaults to the snapshot type, then to the
+    # distro family. Returns:
+    #   0  verified absent-clean after an eligible removal
+    #   1  still present/dirty after an attempted removal
+    #   2  preserved/no-remove: snapshot present-healthy/dirty unchanged, or
+    #      snapshot absent-clean and already absent-clean (no spurious rm)
+    #   3  unknown: query error, no decidable snapshot, a present snapshot
+    #      whose state changed, no removal command for the family, or a
+    #      state not demonstrably still the recorded failed-candidate
+    #      state (pre-candidate snapshot not absent-clean, or the fresh
+    #      query differs from the recorded post state)
+    #   4  removal command failed (rc recorded in PREBUILT_CLEANUP_REMOVE_RC)
+    #      yet the final query is absent-clean: the package name is gone,
+    #      but the wider transaction/database health is NOT proven, so the
+    #      reporter demands manual inspection (R72-04 tail) — never rc 0.
+    # A removal is attempted ONLY when the snapshot was absent-clean and the
+    # current state is not absent-clean (i.e. only a partial package this
+    # candidate just introduced); the pre-candidate snapshot P must also
+    # have been absent-clean and the fresh state must still equal the
+    # recorded failed-candidate state F, or no removal is attempted
+    # (R72-15 defense in depth). A failed removal command is never
+    # downgraded to verified absence: rc 0 requires remove_rc == 0 AND a
+    # final absent-clean query (rc 1 from the helper). Called from a tested
+    # context, so every rc is captured explicitly rather than relying on
+    # errexit.
+    local pkg_type="${1:-${PREBUILT_SNAP_PKG_TYPE:-}}"
+    PREBUILT_CLEANUP_REMOVE_RC=""
+    if [ -z "$pkg_type" ]; then
+        case "${DISTRO_FAMILY:-}" in
+            debian) pkg_type="deb" ;;
+            fedora | suse) pkg_type="rpm" ;;
+            arch) pkg_type="arch" ;;
+        esac
+    fi
+    if [ -z "${PREBUILT_SNAP_CLASS:-}" ] || [ "$PREBUILT_SNAP_CLASS" = "unknown" ]; then
+        log_error "Cleanup skipped: no decidable pre-transaction snapshot for libfprint-crfpmoc, so no removal will be attempted"
+        return 3
+    fi
+    if [ -z "$pkg_type" ]; then
+        log_error "Cleanup skipped: unknown package type for distro family '${DISTRO_FAMILY:-}'"
+        return 3
+    fi
+    local post_rc=0
+    query_prebuilt_package_state "$pkg_type" || post_rc=$?
+    local post_class="$PREBUILT_QUERY_CLASS" post_evra="$PREBUILT_QUERY_EVRA" post_arch="$PREBUILT_QUERY_ARCH"
+    if [ "$PREBUILT_SNAP_CLASS" != "absent-clean" ]; then
+        if [ "$post_rc" -eq 2 ]; then
+            log_error "Cleanup skipped: libfprint-crfpmoc state query is unknown and the snapshot was ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}; no removal will be attempted"
+            return 3
+        fi
+        if [ "$post_class" = "$PREBUILT_SNAP_CLASS" ] && [ "$post_evra" = "$PREBUILT_SNAP_EVRA" ] && [ "$post_arch" = "$PREBUILT_SNAP_ARCH" ]; then
+            log_warn "Cleanup skipped: previous libfprint-crfpmoc version ${PREBUILT_SNAP_EVRA} preserved unchanged; no removal attempted"
+            return 2
+        fi
+        log_error "Cleanup skipped: libfprint-crfpmoc state changed from snapshot (${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}) to ${post_class} ${post_evra}; manual recovery required, no removal attempted"
+        return 3
+    fi
+    if [ "$post_rc" -eq 1 ]; then
+        log_info "Cleanup skipped: libfprint-crfpmoc is already absent-clean; no removal necessary"
+        return 2
+    fi
+    if [ "$post_rc" -eq 2 ]; then
+        log_error "Cleanup skipped: libfprint-crfpmoc state query is unknown; no removal will be attempted, so the recorded failed-candidate state cannot be verified unchanged — manual recovery required, no automatic removal"
+        return 3
+    fi
+    # R72-15 Layer B (defense in depth, inside the I-absent branch and
+    # after the preserved/already-absent returns above): remove only a
+    # partial package the CANDIDATE transaction demonstrably introduced.
+    # The dependency transaction must not have introduced it (P was
+    # absent-clean), and the fresh state must still be exactly the
+    # recorded failed-candidate state F.
+    if [ "${PREBUILT_PRECAND_TAKEN:-0}" != "1" ] || [ "${PREBUILT_PRECAND_CLASS:-}" != "absent-clean" ]; then
+        log_error "Cleanup skipped: libfprint-crfpmoc pre-candidate snapshot was not absent-clean (taken=${PREBUILT_PRECAND_TAKEN:-0}, class=${PREBUILT_PRECAND_CLASS:-unknown} ${PREBUILT_PRECAND_EVRA:-}); the partial state is not demonstrably candidate-introduced, so no removal will be attempted — manual recovery required, no automatic removal"
+        return 3
+    fi
+    if [ -z "${PREBUILT_POST_CLASS:-}" ] || [ "$PREBUILT_POST_CLASS" = "unknown" ] || [ "$PREBUILT_POST_CLASS" != "$post_class" ] || [ "${PREBUILT_POST_EVRA:-}" != "$post_evra" ] || [ "${PREBUILT_POST_ARCH:-}" != "$post_arch" ]; then
+        log_error "Cleanup skipped: libfprint-crfpmoc state ${post_class} ${post_evra} ${post_arch} changed from the recorded failed-candidate state (${PREBUILT_POST_CLASS:-unknown} ${PREBUILT_POST_EVRA:-} ${PREBUILT_POST_ARCH:-}); no removal will be attempted — manual recovery required, no automatic removal"
+        return 3
+    fi
+    local remove_rc=0
+    case "${DISTRO_FAMILY:-}" in
+        debian)
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        fedora)
+            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        suse)
+            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
+            ;;
+        arch)
+            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
+            ;;
+        *)
+            log_error "Cleanup skipped: unknown distro family '${DISTRO_FAMILY:-}' (no removal command known)"
+            return 3
+            ;;
+    esac
+    PREBUILT_CLEANUP_REMOVE_RC="$remove_rc"
+    local final_rc=0
+    query_prebuilt_package_state "$pkg_type" || final_rc=$?
+    if [ "$final_rc" -eq 1 ]; then
+        if [ "$remove_rc" -ne 0 ]; then
+            log_error "Cleanup removal command failed (rc=$remove_rc), but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health is NOT proven — manual inspection required"
+            return 4
+        fi
+        log_info "Cleanup removed the partially installed libfprint-crfpmoc; its absence verified"
+        return 0
+    fi
+    if [ "$final_rc" -eq 2 ]; then
+        log_error "Cleanup failed: libfprint-crfpmoc state is unknown after a removal attempt (remove rc=$remove_rc); no clean state was verified"
+        return 3
+    fi
+    log_error "Cleanup failed: libfprint-crfpmoc is still present (${PREBUILT_QUERY_CLASS} ${PREBUILT_QUERY_EVRA}) after a removal attempt (remove rc=$remove_rc)"
+    return 1
+}
+
+report_failed_prebuilt_cleanup() {
+    # Runs the snapshot-gated cleanup for an rc-2 prebuilt failure and logs
+    # outcome-specific guidance per cleanup rc. Always returns 0 (the
+    # failure itself is reported by the caller returning 1); never falls
+    # back to a source build or configures PAM.
+    local cleanup_rc=0
+    cleanup_failed_prebuilt_package || cleanup_rc=$?
+    case "$cleanup_rc" in
+        0)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package has been removed and its absence verified. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
+            ;;
+        2)
+            if [ "${PREBUILT_SNAP_CLASS:-}" = "absent-clean" ]; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already absent-clean at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
+            else
+                log_error "Prebuilt install failed (rc=2); previous version ${PREBUILT_SNAP_EVRA:-unknown} preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
+            fi
+            ;;
+        1)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup removal was attempted but the package is still present/dirty; a clean package state could not be verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            ;;
+        3)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager query error); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            ;;
+        4)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
+            ;;
+        *)
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup returned unexpected rc=$cleanup_rc. Inspect the libfprint-crfpmoc package state manually before retrying."
+            ;;
+    esac
+    return 0
+}
+
+log_prebuilt_rc3_guidance() {
+    # Logs honest rc-3 guidance from the snapshot/post globals propagated
+    # out of try_install_prebuilt_package. The recorded failure cause is
+    # checked FIRST (R2-P2): a failed dependency transaction and an
+    # unknown pre-candidate snapshot must never be described as a
+    # preserved state, even when the single-package post query happens to
+    # equal the snapshot, because other packages may have mutated and
+    # health is unproven; an attempted transaction ending absent-clean is
+    # likewise never a safe fallback. Otherwise "preserved unchanged" is
+    # claimed ONLY when the post state provably equals the snapshot; a
+    # changed post state says the previous version is NOT intact, and an
+    # unknown post state says so. Always returns 0 (callers return 1).
+    local snap_class="${PREBUILT_SNAP_CLASS:-unknown}" snap_evra="${PREBUILT_SNAP_EVRA:-}" snap_arch="${PREBUILT_SNAP_ARCH:-}"
+    local post_class="${PREBUILT_POST_CLASS:-unknown}" post_evra="${PREBUILT_POST_EVRA:-}" post_arch="${PREBUILT_POST_ARCH:-}"
+    case "${PREBUILT_FAILURE_CAUSE:-}" in
+        dep-failed)
+            log_error "Prebuilt install failed (rc=3); runtime dependency installation failed (snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the dependency transaction may have partially mutated other packages; health unproven, so no preserved state is claimed. Refusing candidate install, source fallback and PAM; inspect the package state manually before retrying."
+            return 0
+            ;;
+        precand-unknown)
+            log_error "Prebuilt install failed (rc=3); the pre-candidate snapshot is unknown (precand-unknown; snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the dependency transaction may have partially mutated other packages; health unproven, so no preserved state is claimed and the candidate transaction was never attempted. Refusing candidate install, source fallback and PAM; inspect the package state manually before retrying."
+            return 0
+            ;;
+        attempted-absent)
+            if [ "$snap_class" != "absent-clean" ]; then
+                log_error "Prebuilt install failed (rc=3); the candidate transaction was attempted but libfprint-crfpmoc is now absent-clean (snapshot ${snap_class} ${snap_evra}, current state is absent-clean ${post_evra}) — previous version is NOT intact and wider package-manager transaction health is unproven. Refusing source fallback or PAM; inspect the package-manager state manually before retrying."
+            else
+                log_error "Prebuilt install failed (rc=3); the candidate transaction was attempted but libfprint-crfpmoc is now absent-clean (snapshot ${snap_class} ${snap_evra}, current state is absent-clean ${post_evra}); wider package-manager transaction health is unproven. Refusing source fallback or PAM; inspect the package-manager state manually before retrying."
+            fi
+            return 0
+            ;;
+    esac
+    if [ "$post_class" = "unknown" ]; then
+        log_error "Prebuilt install failed (rc=3); libfprint-crfpmoc current state unknown (snapshot ${snap_class} ${snap_evra}); refusing cleanup removal, source fallback or PAM on unknown state. Inspect the package state manually before retrying."
+    elif [ "$snap_class" != "absent-clean" ] && [ "$post_class" = "$snap_class" ] && [ "$post_evra" = "$snap_evra" ] && [ "$post_arch" = "$snap_arch" ]; then
+        log_error "Prebuilt install failed (rc=3); previous libfprint-crfpmoc version ${snap_evra} preserved unchanged (snapshot ${snap_class}), no cleanup removal, source fallback or PAM will be attempted. Fix the candidate or inspect the package state manually before retrying."
+    else
+        log_error "Prebuilt install failed (rc=3); libfprint-crfpmoc recorded ${snap_class} ${snap_evra} before the attempt, current state is ${post_class} ${post_evra} — previous version is NOT intact; refusing cleanup removal, source fallback or PAM. Inspect the package state manually before retrying."
+    fi
+    return 0
 }
 
 try_install_prebuilt_package() {
@@ -309,57 +1381,98 @@ try_install_prebuilt_package() {
     local arch_name
     arch_name="$(uname -m)"
     if [ "$arch_name" != "x86_64" ]; then
+        # Accepted residual (R2-P2): the non-x86_64 gate keeps its plain
+        # rc 1 (no candidate exists for this architecture at all, and no
+        # package state was queried or mutated).
         log_warn "Architecture '$arch_name' is not x86_64; skipping prebuilt package."
         return 1
     fi
 
     local pkg_file=""
     local pkg_type=""
+    CANDIDATE_NAME=""
+    CANDIDATE_EVRA=""
+    CANDIDATE_ARCH=""
+    PREBUILT_SNAP_TAKEN=0
+    PREBUILT_PRECAND_CLASS="unknown"
+    PREBUILT_PRECAND_EVRA=""
+    PREBUILT_PRECAND_ARCH=""
+    PREBUILT_PRECAND_TAKEN=0
+    PREBUILT_POST_DPKG_CLASS=""
+    PREBUILT_POST_DPKG_EVRA=""
+    PREBUILT_POST_DPKG_ARCH=""
+    PREBUILT_ATTEMPTED=0
+    PREBUILT_FAILURE_CAUSE=""
 
-    # 1. Search local directories first
+    # 1. Search local directories first, in the existing directory priority
+    # order; within a directory every match is enumerated version-descending
+    # (highest version first, GNU sort -V probed once; plain lexical
+    # ascending is the fallback where sort -V is unavailable) and validated
+    # against its package METADATA (Phase 3): the first VALID candidate
+    # wins. Enumeration is NUL-delimited in the current shell (no pipeline),
+    # so unusual filenames cannot split or vanish. In DRY_RUN no file
+    # metadata exists to read, so the first match is previewed as-is
+    # (expected identity then comes from the filename).
     local search_dirs=("$SCRIPT_DIR/packages" "$SCRIPT_DIR/packaging/output" "$ROOT_DIR/packages" "$PWD")
+    local local_pattern="" local_label=""
     case "$DISTRO_FAMILY" in
         debian)
-            for d in "${search_dirs[@]}"; do
-                local match
-                match="$(find "$d" -maxdepth 1 -name "libfprint-crfpmoc_*_amd64.deb" 2> /dev/null | head -n 1 || true)"
-                if [ -n "$match" ] && [ -f "$match" ]; then
-                    pkg_file="$match"
-                    pkg_type="deb"
-                    log_info "Found local Debian package: $pkg_file"
-                    break
-                fi
-            done
+            pkg_type="deb"
+            local_pattern="libfprint-crfpmoc_*_amd64.deb"
+            local_label="Debian"
             ;;
         fedora | suse)
-            for d in "${search_dirs[@]}"; do
-                local match
-                match="$(find "$d" -maxdepth 1 -name "libfprint-crfpmoc-*.x86_64.rpm" 2> /dev/null | head -n 1 || true)"
-                if [ -n "$match" ] && [ -f "$match" ]; then
-                    pkg_file="$match"
-                    pkg_type="rpm"
-                    log_info "Found local RPM package: $pkg_file"
-                    break
-                fi
-            done
+            pkg_type="rpm"
+            local_pattern="libfprint-crfpmoc-*.x86_64.rpm"
+            local_label="RPM"
             ;;
         arch)
-            for d in "${search_dirs[@]}"; do
-                local match
-                match="$(find "$d" -maxdepth 1 -name "libfprint-crfpmoc-*-x86_64.pkg.tar.*" 2> /dev/null | head -n 1 || true)"
-                if [ -n "$match" ] && [ -f "$match" ]; then
-                    pkg_file="$match"
-                    pkg_type="arch"
-                    log_info "Found local Arch package: $pkg_file"
-                    break
-                fi
-            done
+            pkg_type="arch"
+            local_pattern="libfprint-crfpmoc-*-x86_64.pkg.tar.*"
+            local_label="Arch"
             ;;
     esac
+    local local_matches_seen=0
+    local -a local_sort_args=()
+    if LC_ALL=C sort -V --version > /dev/null 2>&1; then
+        local_sort_args=(-V -r)
+    fi
+    if [ -n "$pkg_type" ]; then
+        local d="" local_match=""
+        for d in "${search_dirs[@]}"; do
+            while IFS= read -r -d '' local_match; do
+                [ -f "$local_match" ] || continue
+                local_matches_seen=1
+                if [ "${DRY_RUN:-0}" = "1" ]; then
+                    pkg_file="$local_match"
+                    break 2
+                fi
+                if validate_prebuilt_candidate_metadata "$pkg_type" "$local_match"; then
+                    pkg_file="$local_match"
+                    break 2
+                fi
+                log_error "Rejected invalid local prebuilt candidate $local_match; trying the next match"
+            done < <(find "$d" -maxdepth 1 -name "$local_pattern" -print0 2> /dev/null | LC_ALL=C sort -z "${local_sort_args[@]}")
+        done
+    fi
+    if [ -n "$pkg_file" ]; then
+        log_info "Found local $local_label package: $pkg_file"
+    fi
+    # Local matches existed but none validated: query-only disposition
+    # (snapshot now, still pre-mutation) instead of falling through to a
+    # download. No dependency install and no manager call happen here.
+    if [ -z "$pkg_file" ] && [ "$local_matches_seen" -eq 1 ]; then
+        local invalid_rc=0
+        invalid_prebuilt_candidate_disposition "$pkg_type" "$local_pattern" || invalid_rc=$?
+        return "$invalid_rc"
+    fi
 
     # 2. If no local package found, try downloading from GitHub Releases
     if [ -z "$pkg_file" ]; then
-        # Re-validate RELEASE_* (may have been overridden via CLI args)
+        # Re-validate RELEASE_* (may have been overridden via CLI args).
+        # Accepted residuals (R2-P2): bad RELEASE_* values and an
+        # unsupported distro family below keep their plain rc 1 (config
+        # error / no package format exists; nothing was queried/mutated).
         if ! [[ "$RELEASE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
             log_error "Invalid RELEASE_REPO: $RELEASE_REPO"
             return 1
@@ -402,6 +1515,7 @@ try_install_prebuilt_package() {
                 pkg_type="arch"
                 ;;
             *)
+                # Accepted residual (R2-P2): unsupported family, plain rc 1.
                 log_info "No official prebuilt package format for distro family '$DISTRO_FAMILY'."
                 return 1
                 ;;
@@ -409,9 +1523,14 @@ try_install_prebuilt_package() {
 
         local tmp_download_dir
         tmp_download_dir="$(mktemp -d -t crfpmoc-pkg-XXXXXX)"
-        # Ensure temp dir is cleaned on function return and on interrupt/exit
+        # Temp-dir cleanup (FRESH-04): RETURN cleans up as the function
+        # unwinds; EXIT cleans up only; INT/TERM clean up and exit with
+        # the conventional 128+signal codes (130/143) instead of being
+        # swallowed as a plain function return the caller might misread.
         trap 'rm -rf "${tmp_download_dir:-}"; trap - RETURN; trap - EXIT; trap - INT; trap - TERM' RETURN
-        trap 'rm -rf "${tmp_download_dir:-}"; trap - RETURN; trap - EXIT; trap - INT; trap - TERM' EXIT INT TERM
+        trap 'rm -rf "${tmp_download_dir:-}"; trap - EXIT; trap - INT; trap - TERM' EXIT
+        trap 'rm -rf "${tmp_download_dir:-}"; trap - RETURN; trap - EXIT; trap - INT; trap - TERM; exit 130' INT
+        trap 'rm -rf "${tmp_download_dir:-}"; trap - RETURN; trap - EXIT; trap - INT; trap - TERM; exit 143' TERM
         local tmp_target=""
         local download_url=""
         remote_filename=""
@@ -423,90 +1542,390 @@ try_install_prebuilt_package() {
             pkg_file="$tmp_target"
             # DRY_RUN: keep trap for cleanup on return, but do not return early
         else
-            local download_ok=0
+            # Candidates are tried in the existing preference order. A
+            # downloaded candidate whose METADATA is invalid is removed
+            # and the next candidate is tried (Phase 3); only when no
+            # downloaded candidate validates does the query-only
+            # disposition run (after the download attempts, before any
+            # mutation). A pure download failure (404/network for every
+            # candidate) runs the SAME shared disposition (R72-10): only
+            # a proven absent-clean snapshot may fall back (rc 1); a
+            # present package is preserved (rc 3) and an unknown snapshot
+            # fails closed (rc 3), instead of overlaying an existing
+            # package-managed provider with a source build.
+            local downloaded=0
+            local downloaded_invalid=0
+            local candidate=""
             for candidate in "${remote_candidates[@]}"; do
                 remote_filename="$candidate"
                 tmp_target="${tmp_download_dir}/${remote_filename}"
                 download_url="${release_base_url}/${remote_filename}"
                 log_info "Downloading prebuilt package: $remote_filename ..."
+                downloaded=0
                 if command -v curl > /dev/null 2>&1; then
                     if curl -sSL -f -o "$tmp_target" "$download_url" 2> /dev/null && [ -s "$tmp_target" ]; then
-                        download_ok=1
-                        break
+                        downloaded=1
                     fi
                 elif command -v wget > /dev/null 2>&1; then
                     if wget -q -O "$tmp_target" "$download_url" 2> /dev/null && [ -s "$tmp_target" ]; then
-                        download_ok=1
-                        break
+                        downloaded=1
                     fi
                 fi
+                if [ "$downloaded" != "1" ]; then
+                    rm -f "$tmp_target"
+                    continue
+                fi
+                if validate_prebuilt_candidate_metadata "$pkg_type" "$tmp_target"; then
+                    log_success "Downloaded prebuilt package: $remote_filename"
+                    pkg_file="$tmp_target"
+                    break
+                fi
+                log_error "Downloaded prebuilt candidate $remote_filename rejected on metadata validation; removing it and trying the next candidate"
+                downloaded_invalid=1
                 rm -f "$tmp_target"
             done
 
-            if [ "$download_ok" = "1" ] && [ -s "$tmp_target" ]; then
-                log_success "Downloaded prebuilt package: $remote_filename"
-                pkg_file="$tmp_target"
-            else
+            if [ -z "$pkg_file" ]; then
+                if [ "$downloaded_invalid" -eq 1 ]; then
+                    local invalid_rc=0
+                    invalid_prebuilt_candidate_disposition "$pkg_type" "$tmp_target" || invalid_rc=$?
+                    return "$invalid_rc"
+                fi
                 log_info "Prebuilt package not available from GitHub Releases (HTTP 404 or network unavailable)."
                 rm -rf "$tmp_download_dir"
-                return 1
+                local download_rc=0
+                no_candidate_prebuilt_disposition "$pkg_type" "No prebuilt candidate available (GitHub Releases download)" || download_rc=$?
+                return "$download_rc"
             fi
         fi
     fi
 
-    # 3. Install runtime dependencies
+    # Snapshot the package-manager state before ANY manager mutation
+    # (runtime deps below, then the candidate install). The snapshot is
+    # taken lazily via ensure_prebuilt_snapshot: an invalid-candidate
+    # disposition may already have taken it (query-only, pre-mutation),
+    # otherwise it is taken here, immediately before the dependency
+    # install, once the candidate and its pkg_type are known —
+    # searching/downloading/validating above performs no manager
+    # mutation, so this is still strictly pre-mutation, and a missing
+    # candidate keeps its rc-1 (not-available) meaning (those paths
+    # return before any snapshot). An unknown snapshot fails closed
+    # with rc 3 before anything is mutated.
+    local snap_status=0
+    ensure_prebuilt_snapshot "$pkg_type" || snap_status=$?
+    if [ "$snap_status" -ne 0 ] || [ "$PREBUILT_SNAP_CLASS" = "unknown" ]; then
+        PREBUILT_FAILURE_CAUSE="snapshot-unknown"
+        PREBUILT_POST_CLASS="$PREBUILT_SNAP_CLASS"
+        PREBUILT_POST_EVRA="$PREBUILT_SNAP_EVRA"
+        PREBUILT_POST_ARCH="$PREBUILT_SNAP_ARCH"
+        log_error "Prebuilt package state snapshot before installation is unknown for libfprint-crfpmoc (query rc=$snap_status); refusing to mutate the package state (rc=3)"
+        return 3
+    fi
+    log_info "Prebuilt package snapshot before installation: ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA} ${PREBUILT_SNAP_ARCH}"
+
+    # 3. Install runtime dependencies. Explicit rc capture: this function
+    # runs in an errexit-suppressed context at the call site, so a bare
+    # install_packages call would let execution continue into the package
+    # install after a dependency failure (#60). ANY dependency failure is
+    # rc 3 unconditionally (R72-06, conservative by design: apt/dnf/
+    # zypper/pacman have no separable pre-mutation step, and the source
+    # fallback would re-run the same failing dependency transaction). A
+    # post-dependency re-query is recorded into the POST globals for
+    # guidance text ONLY — an absent or unchanged single-package state
+    # never proves the wider transaction left other packages untouched,
+    # so the cause is dep-failed and rc-3 guidance must not claim a
+    # preserved state (see log_prebuilt_rc3_guidance).
     log_info "Installing runtime dependencies for $DISTRO_FAMILY..."
     read -r -a runtime_deps <<< "$(get_fingerprint_runtime_deps)"
-    install_packages "${runtime_deps[@]}"
+    local deps_rc=0
+    install_packages "${runtime_deps[@]}" || deps_rc=$?
+    if [ "$deps_rc" -ne 0 ]; then
+        query_prebuilt_package_state "$pkg_type" || true
+        PREBUILT_POST_CLASS="$PREBUILT_QUERY_CLASS"
+        PREBUILT_POST_EVRA="$PREBUILT_QUERY_EVRA"
+        PREBUILT_POST_ARCH="$PREBUILT_QUERY_ARCH"
+        PREBUILT_FAILURE_CAUSE="dep-failed"
+        log_error "Prebuilt install aborted for $DISTRO_FAMILY: runtime dependency installation failed (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, post-dependency ${PREBUILT_POST_CLASS} ${PREBUILT_POST_EVRA}); refusing candidate install, source fallback and PAM (rc=3)"
+        return 3
+    fi
 
-    # 4. Install native package
-    log_info "Installing package ($pkg_type): $pkg_file..."
+    # 4. Install native package. Dry-run honesty (NEW-6): a DRY_RUN
+    # preview only logs what WOULD happen and returns 0 as a preview —
+    # it must never read as an install that already happened.
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Install prebuilt package ($pkg_type): $pkg_file"
+        log_dryrun "Would install prebuilt package ($pkg_type): ${pkg_file##*/} and would verify the installed libfprint-crfpmoc identity"
     else
+        # 4a. Pre-candidate snapshot P (R2-P2/R72-05): a fresh query AFTER
+        # the dependency transaction succeeds and immediately before the
+        # candidate transaction, inside this non-dry section (the DRY_RUN
+        # preview branch above never reaches it). The dependency
+        # transaction itself may have introduced/changed the custom
+        # provider; P is the baseline candidate-applied evidence compares
+        # against, while I remains the recorded baseline (rc2 cleanup
+        # additionally requires P absent-clean + identity revalidation
+        # in the cleanup fn). An unknown P fails closed BEFORE the
+        # manager is invoked (cause precand-unknown, POST := P result);
+        # ATTEMPTED is set immediately before the manager case so an
+        # unsuccessful attempted transaction can never be rc 1.
+        local precand_rc=0
+        take_pre_candidate_snapshot "$pkg_type" || precand_rc=$?
+        if [ "$precand_rc" -eq 2 ] || [ "$PREBUILT_PRECAND_CLASS" = "unknown" ] || [ "${PREBUILT_PRECAND_TAKEN:-0}" != "1" ]; then
+            PREBUILT_POST_CLASS="$PREBUILT_PRECAND_CLASS"
+            PREBUILT_POST_EVRA="$PREBUILT_PRECAND_EVRA"
+            PREBUILT_POST_ARCH="$PREBUILT_PRECAND_ARCH"
+            PREBUILT_FAILURE_CAUSE="precand-unknown"
+            log_error "Failed to install $pkg_type package $pkg_file: pre-candidate snapshot is unknown after runtime dependencies (precand-unknown; query rc=$precand_rc, snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); refusing to attempt the candidate transaction (rc=3)"
+            return 3
+        fi
+        PREBUILT_ATTEMPTED=1
+        log_info "Installing package ($pkg_type): $pkg_file..."
+        # Capture every manager rc explicitly, run the verified
+        # postcondition, re-query the post state, then classify by
+        # snapshot/post/desired comparison (see the contract above
+        # verify_prebuilt_package_installed). Success (fall through to
+        # rc 0) requires manager_final_ok AND verify_ok AND the post state
+        # at the desired identity; a failed manager is never masked by a
+        # pre-existing matching package (R72-05).
+        local manager_final_ok=0 dpkg_rc=0 apt_rc=0 rpm_rc=0 arch_rc=0 postdpkg_rc=0
         case "$pkg_type" in
             deb)
-                local deb_ok=0
-                if sudo dpkg -i "$pkg_file"; then
-                    deb_ok=1
-                else
-                    log_info "Resolving deb dependencies with apt-get..."
-                    if sudo env DEBIAN_FRONTEND=noninteractive apt-get install -f -y; then
-                        deb_ok=1
+                sudo dpkg -i "$pkg_file" || dpkg_rc=$?
+                if [ "$dpkg_rc" -ne 0 ]; then
+                    # Post-dpkg observation D (R2-P2/R72-05): query the
+                    # immediate post-dpkg state BEFORE apt repair, so a
+                    # genuine apt repair (D differs from P, candidate
+                    # bytes already unpacked by dpkg) is distinguishable
+                    # from an apt no-op over a package the dependency
+                    # transaction (or a pre-existing install) supplied.
+                    # A failed observation query records class unknown
+                    # with empty identity. No query runs when dpkg
+                    # succeeds (dpkg rc 0 is itself applied evidence).
+                    query_prebuilt_package_state "$pkg_type" || postdpkg_rc=$?
+                    PREBUILT_POST_DPKG_CLASS="$PREBUILT_QUERY_CLASS"
+                    PREBUILT_POST_DPKG_EVRA="$PREBUILT_QUERY_EVRA"
+                    PREBUILT_POST_DPKG_ARCH="$PREBUILT_QUERY_ARCH"
+                    if [ "$postdpkg_rc" -eq 2 ]; then
+                        PREBUILT_POST_DPKG_CLASS="unknown"
+                        PREBUILT_POST_DPKG_EVRA=""
+                        PREBUILT_POST_DPKG_ARCH=""
+                    fi
+                    log_info "dpkg -i failed (rc=$dpkg_rc); attempting dependency repair with apt-get install -f (repair success alone is NOT install proof — the postcondition below decides)..."
+                    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -f -y || apt_rc=$?
+                    if [ "$apt_rc" -ne 0 ]; then
+                        log_warn "apt-get install -f repair also failed (rc=$apt_rc)"
                     fi
                 fi
-                if [ "$deb_ok" = "1" ]; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
-                else
-                    log_error "Failed to install deb package: $pkg_file"
-                    return 1
+                # Explicit final-ok assignment: dpkg success alone counts;
+                # otherwise only a successful apt repair (which ran only
+                # because dpkg failed) counts.
+                if [ "$dpkg_rc" -eq 0 ]; then
+                    manager_final_ok=1
+                elif [ "$apt_rc" -eq 0 ]; then
+                    manager_final_ok=1
                 fi
                 ;;
             rpm)
-                local rpm_ok=0
                 if [ "$DISTRO_FAMILY" = "fedora" ]; then
-                    if sudo dnf install -y "$pkg_file"; then rpm_ok=1; fi
+                    sudo dnf install -y "$pkg_file" || rpm_rc=$?
                 else
-                    if sudo zypper --non-interactive install --allow-unsigned-rpm "$pkg_file"; then rpm_ok=1; fi
+                    sudo zypper --non-interactive install --allow-unsigned-rpm "$pkg_file" || rpm_rc=$?
                 fi
-                if [ "$rpm_ok" = "1" ]; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
-                else
-                    log_error "Failed to install rpm package: $pkg_file"
-                    return 1
+                if [ "$rpm_rc" -ne 0 ]; then
+                    log_warn "rpm manager install exited rc=$rpm_rc; checking the recorded package state before deciding"
+                fi
+                if [ "$rpm_rc" -eq 0 ]; then
+                    manager_final_ok=1
                 fi
                 ;;
             arch)
-                local arch_ok=0
-                if sudo pacman -U --noconfirm --overwrite='*' "$pkg_file"; then arch_ok=1; fi
-                if [ "$arch_ok" = "1" ]; then
-                    manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
-                else
-                    log_error "Failed to install arch package: $pkg_file"
-                    return 1
+                sudo pacman -U --noconfirm --overwrite='*' "$pkg_file" || arch_rc=$?
+                if [ "$arch_rc" -ne 0 ]; then
+                    log_warn "pacman -U exited rc=$arch_rc; checking the recorded package state before deciding"
+                fi
+                if [ "$arch_rc" -eq 0 ]; then
+                    manager_final_ok=1
+                fi
+                ;;
+            *)
+                log_error "Failed to install package $pkg_file: unknown package type '$pkg_type' (rc=3)"
+                return 3
+                ;;
+        esac
+
+        local verify_ok=0
+        if verify_prebuilt_package_installed "$pkg_type" "$pkg_file"; then
+            verify_ok=1
+        fi
+        local post_rc=0
+        query_prebuilt_package_state "$pkg_type" || post_rc=$?
+        local post_class="$PREBUILT_QUERY_CLASS" post_evra="$PREBUILT_QUERY_EVRA" post_arch="$PREBUILT_QUERY_ARCH"
+        PREBUILT_POST_CLASS="$post_class"
+        PREBUILT_POST_EVRA="$post_evra"
+        PREBUILT_POST_ARCH="$post_arch"
+        local expected_ok=0 expected_evra="" expected_arch=""
+        if candidate_expected_identity "$pkg_type" "$pkg_file"; then
+            expected_ok=1
+            expected_evra="$PREBUILT_EXPECTED_EVRA"
+            expected_arch="$PREBUILT_EXPECTED_ARCH"
+        fi
+        local post_is_snapshot=0 post_is_desired=0
+        if [ "$post_class" = "$PREBUILT_SNAP_CLASS" ] && [ "$post_evra" = "$PREBUILT_SNAP_EVRA" ] && [ "$post_arch" = "$PREBUILT_SNAP_ARCH" ]; then
+            post_is_snapshot=1
+        fi
+        if [ "$expected_ok" -eq 1 ] && [ "$post_class" = "present-healthy" ] && [ "$post_evra" = "$expected_evra" ] && [ "$post_arch" = "$expected_arch" ]; then
+            post_is_desired=1
+        fi
+        # Triple (class+evra+arch) comparisons against the pre-candidate
+        # snapshot P and, for deb with a failed dpkg, the post-dpkg
+        # observation D. P was decidable (unknown fails pre-manager), so
+        # an unknown D compares unequal to P by class alone; the applied
+        # rule below nevertheless requires a decidable D (postdpkg_rc).
+        local post_is_precand=0 postdpkg_is_precand=0
+        if [ "$post_class" = "$PREBUILT_PRECAND_CLASS" ] && [ "$post_evra" = "$PREBUILT_PRECAND_EVRA" ] && [ "$post_arch" = "$PREBUILT_PRECAND_ARCH" ]; then
+            post_is_precand=1
+        fi
+        if [ "$pkg_type" = "deb" ] && [ "$dpkg_rc" -ne 0 ] && [ "$PREBUILT_POST_DPKG_CLASS" = "$PREBUILT_PRECAND_CLASS" ] && [ "$PREBUILT_POST_DPKG_EVRA" = "$PREBUILT_PRECAND_EVRA" ] && [ "$PREBUILT_POST_DPKG_ARCH" = "$PREBUILT_PRECAND_ARCH" ]; then
+            postdpkg_is_precand=1
+        fi
+        # R72-05: D is the exact candidate only when dpkg left a
+        # present (healthy or dirty) package at the expected EVRA/arch.
+        # An absent, unknown, or different-identity D proves dpkg did
+        # not unpack candidate bytes, whatever apt does afterwards.
+        local postdpkg_is_candidate=0
+        if [ "$expected_ok" -eq 1 ] && { [ "$PREBUILT_POST_DPKG_CLASS" = "present-healthy" ] || [ "$PREBUILT_POST_DPKG_CLASS" = "present-dirty" ]; } && [ "$PREBUILT_POST_DPKG_EVRA" = "$expected_evra" ] && [ "$PREBUILT_POST_DPKG_ARCH" = "$expected_arch" ]; then
+            postdpkg_is_candidate=1
+        fi
+
+        # Provenance guard (R2-P2/R72-05): rc 0 must mean the CANDIDATE
+        # transaction applied candidate bytes, not merely that the
+        # recorded version matches a package the dependency transaction
+        # (or a pre-existing install) supplied. Applied evidence compares
+        # against the PRE-CANDIDATE snapshot P (taken after deps), not
+        # the initial snapshot I:
+        #   deb: dpkg rc 0 (always applies candidate bytes, incl.
+        #        same-EVR reinstall), OR apt_rc 0 with a decidable
+        #        post-dpkg observation D that differs from P, is itself
+        #        the exact candidate (present-healthy/dirty at the
+        #        expected EVRA/arch, so dpkg unpacked candidate bytes),
+        #        and a final state at the desired identity (genuine apt
+        #        repair of dpkg-unpacked candidate bytes). An unknown
+        #        D, or a D that is absent or a different identity, is
+        #        never applied evidence (R72-05).
+        #   rpm: final state differs from P (dnf/zypper already-installed
+        #        skips and dependency-supplied packages compare equal).
+        #   arch: pacman -U rc 0 (pacman -U reinstalls the same version
+        #        by design, so rc 0 itself is the applied evidence).
+        local manager_applied=0
+        case "$pkg_type" in
+            deb)
+                if [ "$dpkg_rc" -eq 0 ]; then
+                    manager_applied=1
+                elif [ "$apt_rc" -eq 0 ] && [ "$postdpkg_rc" -ne 2 ] && [ "$postdpkg_is_precand" -eq 0 ] && [ "$postdpkg_is_candidate" -eq 1 ] && [ "$post_is_desired" -eq 1 ]; then
+                    manager_applied=1
+                fi
+                ;;
+            rpm)
+                if [ "$post_is_precand" -eq 0 ]; then
+                    manager_applied=1
+                fi
+                ;;
+            arch)
+                if [ "$arch_rc" -eq 0 ]; then
+                    manager_applied=1
                 fi
                 ;;
         esac
+
+        # Classification (first match wins; M = manager_final_ok,
+        # I = initial snapshot, P = pre-candidate snapshot, D = deb
+        # post-dpkg observation, F = final post state; rows 0 (deps) and
+        # 0b (precand-unknown) are handled before the manager runs):
+        #   1 F unknown (post query rc 2)                    -> rc 3
+        #   2 M && verify_ok && F==desired && applied       -> rc 0 (+manifest)
+        #   3 F==desired && (!M || !applied)                -> rc 3 identity-not-applied
+        #   4 F==desired && !verify_ok                      -> rc 3 flap
+        #   5 ATTEMPTED && F absent-clean                   -> rc 3 attempted-absent (direct, no cleanup)
+        #   6 F==P && F!=desired && I present && F==I       -> rc 3 preserved
+        #   7 F==P && F!=desired && !(I present && F==I)    -> rc 3 changed-by-deps
+        #   8 I present && F!=I && F not absent-clean       -> rc 3 changed (manual)
+        #   9 I absent-clean && P not absent-clean && F!=P &&
+        #     F not absent-clean && F!=desired              -> rc 3 dep-introduced-changed (manual)
+        #  10 I absent-clean && P absent-clean && F!=I && F!=P &&
+        #     F not absent-clean && F!=desired              -> rc 2 cleanup-eligible
+        #  11 else                                           -> rc 3 manual
+        # Classification NEVER returns rc 1 (see the contract above).
+        if [ "$post_rc" -eq 2 ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: post-install libfprint-crfpmoc state query is unknown (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}); refusing to claim success (rc=3)"
+            return 3
+        elif [ "$manager_final_ok" -eq 1 ] && [ "$verify_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ] && [ "$manager_applied" -eq 1 ]; then
+            manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+        elif [ "$post_is_desired" -eq 1 ] && { [ "$manager_final_ok" -ne 1 ] || [ "$manager_applied" -ne 1 ]; }; then
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc already recorded at desired version $expected_evra but candidate not confirmed installed (the attempted transaction does not prove candidate bytes were applied — manager success may reflect a pre-existing or dependency-transaction package, and for deb an unknown post-dpkg observation or a post-dpkg state that is not the exact candidate proves nothing either); not claiming success (rc=3)"
+            return 3
+        elif [ "$post_is_desired" -eq 1 ] && [ "$verify_ok" -ne 1 ]; then
+            # Query-flap guard: the postcondition read failed transiently
+            # but the post-install query shows the desired healthy
+            # package. Reads are inconsistent — fail closed with rc 3 so
+            # the snapshot/rc2 branches (and cleanup) can never remove a
+            # genuinely installed desired package.
+            log_error "Failed to install $pkg_type package $pkg_file: inconsistent libfprint-crfpmoc package-state reads (postcondition failed but post-install query shows desired version $expected_evra); refusing to claim success or remove the package (rc=3)"
+            return 3
+        elif [ "${PREBUILT_ATTEMPTED:-0}" -eq 1 ] && [ "$post_class" = "absent-clean" ]; then
+            # Row 5: the candidate transaction WAS attempted (dpkg/apt,
+            # dnf/zypper or pacman -U ran) and the final state is
+            # absent-clean. Final absence alone proves nothing about the
+            # wider transaction (conflicts replaced/removed, maintainer
+            # scripts ran, repair may have removed other packages), so
+            # this is a direct rc 3 with manual-inspection guidance —
+            # never rc 1, and no cleanup call (already absent; a removal
+            # would only pretend health was restored).
+            PREBUILT_FAILURE_CAUSE="attempted-absent"
+            log_error "Failed to install $pkg_type package $pkg_file: the candidate transaction was attempted but libfprint-crfpmoc is now absent-clean (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}, post ${post_class} ${post_evra}); wider package-manager transaction health is unproven — refusing source fallback or PAM, inspect the package-manager state manually before retrying (rc=3)"
+            return 3
+        elif [ "$post_is_precand" -eq 1 ] && [ "$post_is_desired" -ne 1 ] && [ "$PREBUILT_SNAP_CLASS" != "absent-clean" ] && [ "$post_is_snapshot" -eq 1 ]; then
+            case "$PREBUILT_SNAP_CLASS" in
+                present-healthy)
+                    log_error "Failed to install $pkg_type package $pkg_file: previous libfprint-crfpmoc version $PREBUILT_SNAP_EVRA preserved intact (unchanged healthy snapshot); candidate not installed and no removal will be attempted (rc=3)"
+                    return 3
+                    ;;
+                present-dirty)
+                    log_error "Failed to install $pkg_type package $pkg_file: previous libfprint-crfpmoc state ($PREBUILT_SNAP_EVRA) preserved unchanged (dirty snapshot); candidate not installed and no removal will be attempted (rc=3)"
+                    return 3
+                    ;;
+                *)
+                    log_error "Failed to install $pkg_type package $pkg_file: package state unchanged from an unknown snapshot; refusing to claim success (rc=3)"
+                    return 3
+                    ;;
+            esac
+        elif [ "$post_is_precand" -eq 1 ] && [ "$post_is_desired" -ne 1 ]; then
+            if [ "$PREBUILT_SNAP_CLASS" != "absent-clean" ]; then
+                log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc was ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA} initially but the runtime dependency transaction changed it before the candidate attempt (pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}) and the candidate left that state unchanged (post ${post_class} ${post_evra}) — previous version is NOT intact; manual recovery required, no automatic removal (rc=3)"
+            else
+                log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc was absent-clean initially but the runtime dependency transaction introduced ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA} before the candidate attempt and the candidate left that state unchanged (post ${post_class} ${post_evra}); manual recovery required, no automatic removal (rc=3)"
+            fi
+            return 3
+        elif [ "$PREBUILT_SNAP_CLASS" != "absent-clean" ] && [ "$post_is_snapshot" -ne 1 ] && [ "$post_class" != "absent-clean" ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc state changed from snapshot (${PREBUILT_SNAP_CLASS} $PREBUILT_SNAP_EVRA) to ${post_class} ${post_evra}; manual recovery required, no automatic removal (rc=3)"
+            return 3
+        elif [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] && [ "$PREBUILT_PRECAND_CLASS" != "absent-clean" ] && [ "$post_is_precand" -ne 1 ] && [ "$post_class" != "absent-clean" ] && [ "$post_is_desired" -ne 1 ]; then
+            # Row 9 (R72-15 Layer A): the dependency transaction
+            # introduced a package (P not absent-clean) and the
+            # candidate transaction changed it again, so the partial
+            # state is NOT demonstrably candidate-introduced and must
+            # never be removed by the snapshot-gated cleanup (which
+            # requires I and P both absent-clean and, at cleanup
+            # time, a fresh query still equal to the recorded
+            # failed outcome F). An unknown P already
+            # failed closed with rc 3 before the manager ran.
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc was absent-clean initially but the runtime dependency transaction introduced ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA} before the candidate attempt and the candidate transaction changed it (post ${post_class} ${post_evra}); the partial state is not demonstrably candidate-introduced — manual recovery required, no automatic removal (rc=3)"
+            return 3
+        elif [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] && [ "$post_is_snapshot" -ne 1 ] && [ "$post_is_precand" -ne 1 ] && [ "$post_class" != "absent-clean" ] && [ "$post_is_desired" -ne 1 ]; then
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version and a new partial state was introduced (post ${post_class} ${post_evra} differs from both absent-clean snapshots); partial mutation (rc=2)"
+            return 2
+        else
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc state could not be classified safely (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}, post ${post_class} ${post_evra}); manual recovery required, no automatic removal or fallback (rc=3)"
+            return 3
+        fi
 
         if [ -n "${tmp_download_dir:-}" ] && [ -d "$tmp_download_dir" ]; then
             rm -rf "$tmp_download_dir"
@@ -516,13 +1935,918 @@ try_install_prebuilt_package() {
     return 0
 }
 
+# --- #56 /usr/local conflict handling (Phase 2, R72-02/03/07/08) ----------
+# Global (current-shell) enumeration: callers reset by calling
+# enumerate_local_libfprint_conflicts, which rebuilds
+# LOCAL_LIBFPRINT_CONFLICTS in the CURRENT shell. No process substitution,
+# pipeline or other subshell may carry this data: a newline-delimited
+# protocol loses path identity for filenames containing newline bytes
+# (R72-07), so paths travel as Bash array elements only.
+LOCAL_LIBFPRINT_CONFLICTS=()
+CONFLICT_PARENT_REAL=""
+CONFLICT_PARENT_ERROR=""
+CONFLICT_VALIDATION_REASON=""
+CONFLICT_IDENTITY=""
+CONFLICT_CONTENT_IDENTITY=""
+LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=0
+FP_SOURCE_TEMP_DIR=""
+
+# Restore-or-clean the mktemp build tree recorded in FP_SOURCE_TEMP_DIR.
+# Installed as a RETURN trap by install_fp_from_source only when it created
+# the tree itself (is_temp_dir=1); clears itself so it cannot refire for a
+# caller function, and is a no-op after the success-path rm (idempotent).
+_install_fp_source_temp_cleanup() {
+    trap - RETURN
+    if [ -n "${FP_SOURCE_TEMP_DIR:-}" ] && [ -d "$FP_SOURCE_TEMP_DIR" ]; then
+        case "$(basename -- "$FP_SOURCE_TEMP_DIR")" in
+            crfpmoc-build-*)
+                rm -rf -- "$FP_SOURCE_TEMP_DIR"
+                ;;
+            *)
+                log_warn "Refusing to remove unexpected temporary build path '$FP_SOURCE_TEMP_DIR' (not a crfpmoc-build-* mktemp dir)"
+                ;;
+        esac
+    fi
+    FP_SOURCE_TEMP_DIR=""
+    return 0
+}
+
+# Populate LOCAL_LIBFPRINT_CONFLICTS (deduped, order-stable) with the
+# pre-existing /usr/local libfprint artifacts a source install would
+# conflict with (#56): libraries + soname symlinks, pkgconfig,
+# GIR/typelib, and the headers directory — exactly the path set the old
+# unconditional `sudo rm` block deleted. An unmatched glob stays literal
+# and is filtered out by the existence test; a dangling symlink still
+# counts (-e or -L). Candidates are NOT filtered for control characters
+# here: preflight must see (and refuse) them, never silently drop or
+# split them.
+enumerate_local_libfprint_conflicts() {
+    LOCAL_LIBFPRINT_CONFLICTS=()
+    local candidate existing
+    local duplicate=0
+    for candidate in \
+        /usr/local/lib/*/libfprint-2.so* \
+        /usr/local/lib/libfprint-2.so* \
+        /usr/local/lib/*/pkgconfig/libfprint-2.pc \
+        /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
+        /usr/local/share/gir-1.0/FPrint-2.0.gir \
+        /usr/local/include/libfprint-2; do
+        if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+            continue
+        fi
+        case "$candidate" in
+            /usr/local/*) ;;
+            *) continue ;;
+        esac
+        duplicate=0
+        for existing in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
+            if [ "$existing" = "$candidate" ]; then
+                duplicate=1
+                break
+            fi
+        done
+        if [ "$duplicate" -eq 0 ]; then
+            LOCAL_LIBFPRINT_CONFLICTS+=("$candidate")
+        fi
+    done
+    return 0
+}
+
+# Canonical parent containment: resolve ONLY the dirname with
+# `realpath -e` (the leaf itself is never resolved for this check, so a
+# leaf symlink is judged by the leaf policy below, not here). Fail closed
+# when realpath is missing/fails or the result is not a directory.
+# Sets CONFLICT_PARENT_REAL / CONFLICT_PARENT_ERROR. The literal
+# /usr/local prefix is required (R72-03): the test harness rewrites it
+# into its sandbox, and a symlinked intermediate directory escaping
+# /usr/local must make the real parent fall outside it.
+canonical_conflict_parent() {
+    # $1 = candidate path
+    local candidate="$1" parent_dir="" real_parent=""
+    CONFLICT_PARENT_REAL=""
+    CONFLICT_PARENT_ERROR=""
+    if ! command -v realpath > /dev/null 2>&1; then
+        CONFLICT_PARENT_ERROR="realpath is unavailable"
+        return 1
+    fi
+    parent_dir="$(dirname -- "$candidate")"
+    if ! real_parent="$(realpath -e -- "$parent_dir" 2> /dev/null)"; then
+        CONFLICT_PARENT_ERROR="realpath -e failed for parent $parent_dir"
+        return 1
+    fi
+    if [ ! -d "$real_parent" ]; then
+        CONFLICT_PARENT_ERROR="canonical parent is not a directory: $real_parent"
+        return 1
+    fi
+    CONFLICT_PARENT_REAL="$real_parent"
+    case "$real_parent" in
+        /usr/local | /usr/local/*)
+            return 0
+            ;;
+        *)
+            CONFLICT_PARENT_ERROR="canonical parent $real_parent escapes /usr/local"
+            return 1
+            ;;
+    esac
+}
+
+# Leaf-symlink policy: $1 (already `realpath -m`-resolved) must lie under
+# the rollback allowed prefixes (literal prefix or fnmatch glob). This
+# installer policy is deliberately stricter than lib rollback, which
+# now treats a final-component link by its parent and restores the link
+# entry itself, so it would restore even a link resolving outside the
+# prefixes. The installer instead refuses rather than `rm -rf` a link
+# whose target it did not audit — refuse it up front (R72-03 leaf case).
+conflict_leaf_within_allowed_prefixes() {
+    local resolved="$1" prefix=""
+    local allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    # Word splitting of the space-separated prefix list is intentional.
+    # shellcheck disable=SC2086
+    for prefix in $allowed_prefixes; do
+        case "$resolved" in
+            "$prefix"*)
+                return 0
+                ;;
+        esac
+        # Glob-style prefixes (rollback uses fnmatch): unquoted pattern.
+        # shellcheck disable=SC2254
+        case "$resolved" in
+            $prefix)
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# TOCTOU identity (R72-12): GNU stat without -L reports the leaf's OWN
+# inode/type (a symlink's identity is the link itself, never followed),
+# so swapping the file, or replacing a symlink with a regular file /
+# vice versa - changes this string. The leaf line is
+# dev:inode:modehex:size:mtime (the sole stat format for the leaf,
+# shared by capture and revalidation through this one helper).
+# Content is included so a same-size, same-inode in-place rewrite is
+# also detected: a regular file appends its sha256, a symlink appends
+# the sha256 of its readlink target string, and a directory appends a
+# recursive manifest (one line per entry: quoted relpath, type,
+# modehex, size, mtime, content hash / link-target hash / "-").
+# Honesty note: hashes and the manifest detect changes between the
+# capture point and the final check. The final check and the
+# subsequent `sudo rm` are separate pathname operations - no
+# atomicity is claimed against a writer (or a parent swap) racing in
+# the remaining window; canonical-parent containment is the mitigation
+# for the parent-swap part of that window, not a proof of atomicity.
+# Every failure (stat/hash/find/sort, a special top-level type, an
+# unknown descendant type) fails closed: the caller aborts before
+# removing that candidate. Sets CONFLICT_IDENTITY.
+#
+# capture_conflict_identity_content is the content-only variant used
+# for the torn-backup-copy compare (regular: "file:<sha256>", symlink:
+# "link:<hash>", directory: sorted "<rel>\t<type>\t<hash>" lines with
+# no stat fields). It sets CONFLICT_CONTENT_IDENTITY. Both entry
+# points share _capture_conflict_identity_mode so formats cannot drift.
+_conflict_identity_file_sha256() {
+    # $1 = regular file path. Print the hex digest only; rc 1 on failure.
+    local path="$1" out="" hex=""
+    if ! command -v sha256sum > /dev/null 2>&1; then
+        return 1
+    fi
+    if ! out="$(sha256sum -- "$path" 2> /dev/null)"; then
+        return 1
+    fi
+    # GNU sha256sum prepends a backslash when the filename needs quoting.
+    case "$out" in
+        \\*) out="${out#\\}" ;;
+    esac
+    hex="${out%% *}"
+    [ -n "$hex" ] || return 1
+    printf '%s' "$hex"
+}
+
+_conflict_identity_link_sha256() {
+    # $1 = symlink path. Print the sha256 of the readlink target string
+    # (the link is never followed); rc 1 on any failure.
+    local path="$1" target="" out="" hex=""
+    if ! command -v sha256sum > /dev/null 2>&1; then
+        return 1
+    fi
+    if ! target="$(readlink -- "$path" 2> /dev/null)"; then
+        return 1
+    fi
+    if ! out="$(printf '%s' "$target" | sha256sum 2> /dev/null)"; then
+        return 1
+    fi
+    hex="${out%% *}"
+    [ -n "$hex" ] || return 1
+    printf '%s' "$hex"
+}
+
+_capture_conflict_identity_mode() {
+    # $1 = candidate path, $2 = full|content. Branch order -L, -f, -d
+    # mirrors validate_local_libfprint_conflict. Rc 1 on any failure or
+    # on a special (non-regular/non-symlink/non-directory) candidate.
+    local candidate="$1" mode="$2"
+    local leaf="" hex="" result="" manifest="" line=""
+    local entry="" rel="" quoted_rel="" entry_type="" entry_hash=""
+    local entry_mode="" entry_size="" entry_mtime="" entry_stat="" prefix=""
+    local -a entries=()
+    local find_list="" find_sorted=""
+    CONFLICT_IDENTITY=""
+    CONFLICT_CONTENT_IDENTITY=""
+    # Normalize a trailing slash so find output prefixes strip cleanly.
+    while [ "${#candidate}" -gt 1 ]; do
+        case "$candidate" in
+            */) candidate="${candidate%/}" ;;
+            *) break ;;
+        esac
+    done
+    # Single leaf stat format, computed once here for full mode and
+    # reused by every branch below (capture and revalidation alike).
+    if [ "$mode" = "full" ]; then
+        if ! leaf="$(stat -c '%d:%i:%f:%s:%y' -- "$candidate" 2> /dev/null)" || [ -z "$leaf" ]; then
+            return 1
+        fi
+    fi
+    if [ -L "$candidate" ]; then
+        if ! hex="$(_conflict_identity_link_sha256 "$candidate")" || [ -z "$hex" ]; then
+            return 1
+        fi
+        if [ "$mode" = "full" ]; then
+            result="${leaf}"$'\n'"link:${hex}"
+        else
+            result="link:${hex}"
+        fi
+    elif [ -f "$candidate" ]; then
+        if ! hex="$(_conflict_identity_file_sha256 "$candidate")" || [ -z "$hex" ]; then
+            return 1
+        fi
+        if [ "$mode" = "full" ]; then
+            result="${leaf}"$'\n'"sha256:${hex}"
+        else
+            result="file:${hex}"
+        fi
+    elif [ -d "$candidate" ]; then
+        if ! find_list="$(mktemp 2> /dev/null)" || [ -z "$find_list" ]; then
+            return 1
+        fi
+        if ! find_sorted="$(mktemp 2> /dev/null)" || [ -z "$find_sorted" ]; then
+            rm -f -- "$find_list"
+            return 1
+        fi
+        if ! find "$candidate" -print0 > "$find_list" 2> /dev/null; then
+            rm -f -- "$find_list" "$find_sorted"
+            return 1
+        fi
+        if ! LC_ALL=C sort -z -- "$find_list" > "$find_sorted"; then
+            rm -f -- "$find_list" "$find_sorted"
+            return 1
+        fi
+        mapfile -d '' entries < "$find_sorted"
+        rm -f -- "$find_list" "$find_sorted"
+        if [ "${#entries[@]}" -eq 0 ]; then
+            return 1
+        fi
+        prefix="${candidate}/"
+        for entry in "${entries[@]}"; do
+            if [ "$entry" = "$candidate" ]; then
+                rel="."
+            else
+                rel="${entry#"$prefix"}"
+                if [ "$rel" = "$entry" ]; then
+                    return 1
+                fi
+            fi
+            if ! quoted_rel="$(printf '%q' "$rel")"; then
+                return 1
+            fi
+            entry_type=""
+            entry_hash=""
+            if [ -L "$entry" ]; then
+                entry_type="l"
+                if ! entry_hash="$(_conflict_identity_link_sha256 "$entry")" || [ -z "$entry_hash" ]; then
+                    return 1
+                fi
+            elif [ -d "$entry" ]; then
+                entry_type="d"
+                entry_hash="-"
+            elif [ -f "$entry" ]; then
+                entry_type="f"
+                if ! entry_hash="$(_conflict_identity_file_sha256 "$entry")" || [ -z "$entry_hash" ]; then
+                    return 1
+                fi
+            else
+                return 1
+            fi
+            if [ "$mode" = "full" ]; then
+                if ! entry_stat="$(stat -c '%f %s %y' -- "$entry" 2> /dev/null)" || [ -z "$entry_stat" ]; then
+                    return 1
+                fi
+                read -r entry_mode entry_size entry_mtime <<< "$entry_stat"
+                if [ -z "${entry_mode:-}" ] || [ -z "${entry_size:-}" ] || [ -z "${entry_mtime:-}" ]; then
+                    return 1
+                fi
+                line="$(printf '%s\t%s\t%s\t%s\t%s\t%s' "$quoted_rel" "$entry_type" "$entry_mode" "$entry_size" "$entry_mtime" "$entry_hash")"
+            else
+                line="$(printf '%s\t%s\t%s' "$quoted_rel" "$entry_type" "$entry_hash")"
+            fi
+            if [ -n "$manifest" ]; then
+                manifest="${manifest}"$'\n'"${line}"
+            else
+                manifest="$line"
+            fi
+        done
+        [ -n "$manifest" ] || return 1
+        if [ "$mode" = "full" ]; then
+            result="${leaf}"$'\n'"${manifest}"
+        else
+            result="$manifest"
+        fi
+    else
+        return 1
+    fi
+    [ -n "$result" ] || return 1
+    if [ "$mode" = "full" ]; then
+        CONFLICT_IDENTITY="$result"
+    else
+        CONFLICT_CONTENT_IDENTITY="$result"
+    fi
+    return 0
+}
+
+capture_conflict_identity() {
+    # $1 = candidate path. Sets CONFLICT_IDENTITY (full mode).
+    _capture_conflict_identity_mode "$1" full
+}
+
+capture_conflict_identity_content() {
+    # $1 = candidate path. Sets CONFLICT_CONTENT_IDENTITY (content-only).
+    _capture_conflict_identity_mode "$1" content
+}
+
+# R72-13 mount-boundary check for one candidate ($1). Refuses (rc 1,
+# CONFLICT_VALIDATION_REASON set) if any mountinfo mountpoint is the
+# candidate itself (exit 4: any root/device/bind -- `rm -rf` on a
+# mountpoint root deletes its contents before EBUSY) or lies strictly
+# inside it (exit 3: nested mountpoint). Ancestor and unrelated
+# mountpoints are allowed. Symlink candidates return 0 at once: rm
+# unlinks the link itself and never traverses its target. Fails
+# closed (rc 1) when python3/realpath is unavailable, realpath fails,
+# mountinfo is unreadable (exit 2) or malformed/empty (exit 5). The
+# mountinfo path is the literal /proc/self/mountinfo; there is no
+# environment override. Applies to file and directory candidates.
+conflict_mount_boundary_check() {
+    # $1 = candidate path
+    local candidate="$1" candidate_real="" mountinfo_file="" mount_rc=0 kind="candidate"
+    CONFLICT_VALIDATION_REASON=""
+    if [ -L "$candidate" ]; then
+        return 0
+    fi
+    if [ -d "$candidate" ]; then
+        kind="directory"
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_error "Cannot verify mount boundaries for $kind $candidate (python3 unavailable); refusing to remove it"
+        CONFLICT_VALIDATION_REASON="python3 unavailable to verify mount boundaries for $kind $candidate; refusing to remove it"
+        return 1
+    fi
+    if ! command -v realpath > /dev/null 2>&1; then
+        CONFLICT_VALIDATION_REASON="realpath is unavailable to verify mount boundaries for $kind $candidate; refusing to remove it"
+        return 1
+    fi
+    if ! candidate_real="$(realpath -- "$candidate" 2> /dev/null)" || [ -z "$candidate_real" ]; then
+        CONFLICT_VALIDATION_REASON="cannot resolve $kind $candidate (realpath failed) to verify mount boundaries; refusing to remove it"
+        return 1
+    fi
+    mountinfo_file="/proc/self/mountinfo"
+    python3 - "$mountinfo_file" "$candidate_real" << 'PY' || mount_rc=$?
+import os, re, sys
+mountinfo, candidate = sys.argv[1:3]
+def decode(value):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+try:
+    fh = open(mountinfo)
+except Exception:
+    sys.exit(2)
+candidate_norm = os.path.normpath(candidate)
+inside_prefix = candidate_norm.rstrip("/") + "/"
+line_count = 0
+with fh:
+    for raw in fh:
+        line_count += 1
+        line = raw.strip()
+        fields = line.split()
+        if "-" not in fields:
+            sys.exit(5)
+        sep = fields.index("-")
+        if sep < 5:
+            sys.exit(5)
+        mountpoint = os.path.normpath(decode(fields[4]))
+        if mountpoint == candidate_norm:
+            sys.exit(4)
+        if mountpoint.startswith(inside_prefix):
+            sys.exit(3)
+# An empty mountinfo is malformed: refuse rather than allow.
+if line_count == 0:
+    sys.exit(5)
+sys.exit(0)
+PY
+    case "$mount_rc" in
+        0) ;;
+        3)
+            CONFLICT_VALIDATION_REASON="$kind $candidate contains a nested mountpoint (mountinfo mount boundary); refusing to remove it"
+            return 1
+            ;;
+        4)
+            CONFLICT_VALIDATION_REASON="$kind $candidate is itself a mountpoint (mountinfo mount boundary); refusing to remove it"
+            return 1
+            ;;
+        5)
+            CONFLICT_VALIDATION_REASON="malformed mountinfo while verifying mount boundaries for $kind $candidate; refusing to remove it"
+            return 1
+            ;;
+        2)
+            CONFLICT_VALIDATION_REASON="cannot read mountinfo ($mountinfo_file) to verify mount boundaries for $kind $candidate; refusing to remove it"
+            return 1
+            ;;
+        *)
+            CONFLICT_VALIDATION_REASON="mount boundary check for $kind $candidate failed (mountinfo helper exited $mount_rc); refusing to remove it"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Read-only validation of one enumerated candidate. On failure sets
+# CONFLICT_VALIDATION_REASON and returns 1. Checks, in order: absolute
+# under literal /usr/local, lexists, no newline/CR/control bytes,
+# special-file allowlist (regular|symlink|directory only), directory
+# descendant checks (any descendant st_dev != top dir st_dev, any
+# descendant that is not a regular file/directory/symlink), the
+# mount-boundary check (any mountpoint at-or-inside a file or
+# directory candidate refused regardless of root/device/bind;
+# symlinks exempt — R72-13), canonical parent containment, and the
+# leaf-symlink allowed-prefix policy. Performs no writes.
+validate_local_libfprint_conflict() {
+    # $1 = candidate path
+    local candidate="$1" top_dev="" desc_dev="" desc_devs="" resolved_link=""
+    local unsupported_desc="" unsupported_first=""
+    CONFLICT_VALIDATION_REASON=""
+    case "$candidate" in
+        /usr/local/*) ;;
+        *)
+            CONFLICT_VALIDATION_REASON="candidate is not an absolute path under /usr/local: $candidate"
+            return 1
+            ;;
+    esac
+    if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+        CONFLICT_VALIDATION_REASON="candidate no longer exists: $candidate"
+        return 1
+    fi
+    # [[ == *[[:cntrl:]]* ]] covers newline, CR, tab and other control
+    # bytes without a subshell; such a path must be refused before any
+    # mutation rather than risk manifest/backup path invention (R72-07).
+    if [[ "$candidate" == *[[:cntrl:]]* ]]; then
+        CONFLICT_VALIDATION_REASON="candidate path contains newline/CR/control characters: $candidate"
+        return 1
+    fi
+    if [ -L "$candidate" ]; then
+        :
+    elif [ -f "$candidate" ]; then
+        if ! conflict_mount_boundary_check "$candidate"; then
+            return 1
+        fi
+    elif [ -d "$candidate" ]; then
+        if ! top_dev="$(stat -c '%d' -- "$candidate" 2> /dev/null)" || [ -z "$top_dev" ]; then
+            CONFLICT_VALIDATION_REASON="cannot stat directory device for $candidate; refusing to remove it"
+            return 1
+        fi
+        if ! desc_devs="$(find "$candidate" -printf '%D\n' 2> /dev/null)"; then
+            CONFLICT_VALIDATION_REASON="cannot inspect descendants of directory $candidate; refusing to remove it"
+            return 1
+        fi
+        while IFS= read -r desc_dev; do
+            if [ -z "$desc_dev" ]; then
+                continue
+            fi
+            if [ "$desc_dev" != "$top_dev" ]; then
+                CONFLICT_VALIDATION_REASON="directory $candidate contains a descendant on a different device (mount crossing); refusing to remove it"
+                return 1
+            fi
+        done <<< "$desc_devs"
+        # R72-13 descendant type walk (no -L: symlinked directories are
+        # not descended, and a symlink descendant is, by itself, an
+        # allowed type). Any descendant that is neither a regular
+        # file, directory nor symlink (FIFO, socket, device, ...) makes
+        # backup/removal unsafe; a find failure (e.g. an unreadable
+        # subdirectory) refuses fail-closed, consistent with the
+        # st_dev walk above.
+        if ! unsupported_desc="$(find "$candidate" ! -type f ! -type d ! -type l -print 2> /dev/null)"; then
+            CONFLICT_VALIDATION_REASON="cannot inspect descendants of directory $candidate; refusing to remove it"
+            return 1
+        fi
+        if [ -n "$unsupported_desc" ]; then
+            IFS= read -r unsupported_first <<< "$unsupported_desc" || unsupported_first=""
+            CONFLICT_VALIDATION_REASON="directory $candidate contains an unsupported descendant special file: $unsupported_first; refusing to remove it"
+            return 1
+        fi
+        # R72-13 mount-boundary check (see conflict_mount_boundary_check).
+        if ! conflict_mount_boundary_check "$candidate"; then
+            return 1
+        fi
+    else
+        CONFLICT_VALIDATION_REASON="candidate is a special file (only regular file, symlink or directory may be removed): $candidate"
+        return 1
+    fi
+    if ! canonical_conflict_parent "$candidate"; then
+        CONFLICT_VALIDATION_REASON="canonical parent containment failed for $candidate: $CONFLICT_PARENT_ERROR"
+        return 1
+    fi
+    if [ -L "$candidate" ]; then
+        if ! command -v realpath > /dev/null 2>&1; then
+            CONFLICT_VALIDATION_REASON="realpath is unavailable to resolve leaf symlink $candidate"
+            return 1
+        fi
+        if ! resolved_link="$(realpath -m -- "$candidate" 2> /dev/null)" || [ -z "$resolved_link" ]; then
+            CONFLICT_VALIDATION_REASON="cannot resolve leaf symlink $candidate (realpath -m failed)"
+            return 1
+        fi
+        if ! conflict_leaf_within_allowed_prefixes "$resolved_link"; then
+            CONFLICT_VALIDATION_REASON="leaf symlink $candidate resolves outside rollback allowed prefixes (to $resolved_link); remove it manually"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Read-only /usr/local conflict preflight (R72-08): enumeration +
+# per-candidate validation + (only when --clean-local-libfprint was
+# given) the tracked-restorability guard. Zero writes (the guard's
+# manifest load and python are read-only). Verdicts:
+#   validation failure                    -> refuse (always)
+#   conflicts and no opt-in               -> refuse
+#   conflicts + opt-in + unrestorable     -> refuse
+#   no conflicts / opt-in + restorable    -> proceed (rc 0)
+# In DRY_RUN it instead logs a would-refuse / would-back-up-and-remove /
+# would-refuse-invalid preview per conflict and returns 0. Call sites:
+# top of install_fp_from_source (before build deps), _install_fp_body
+# before udev for explicit --source, and authoritatively late in
+# install_fp_from_source after `ninja -C build` but BEFORE
+# backup_meson_install_plan creates any plan records (R72-08), so a
+# late refusal leaves no new plan records. Residual: a conflict
+# created during the plan backup itself, after that late validation,
+# is not enumerated (the snapshot is taken at validation); in auto
+# fallback the prebuilt attempt and udev have already run by the time
+# the source preflight fires; explicit-source refusal is early.
+preflight_local_libfprint_conflicts() {
+    enumerate_local_libfprint_conflicts
+    local -a valid_conflicts=()
+    local -a invalid_conflicts=()
+    local -a invalid_reasons=()
+    local conflict_path="" idx=0
+    if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -eq 0 ]; then
+        return 0
+    fi
+    for conflict_path in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
+        if validate_local_libfprint_conflict "$conflict_path"; then
+            valid_conflicts+=("$conflict_path")
+        else
+            invalid_conflicts+=("$conflict_path")
+            invalid_reasons+=("$CONFLICT_VALIDATION_REASON")
+        fi
+    done
+    if [ "${#invalid_conflicts[@]}" -gt 0 ]; then
+        idx=0
+        for conflict_path in "${invalid_conflicts[@]}"; do
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                    log_dryrun "would-refuse-invalid: conflict $conflict_path (${invalid_reasons[$idx]})"
+                fi
+            else
+                log_error "Refusing to install from source: invalid /usr/local libfprint conflict $conflict_path (${invalid_reasons[$idx]}); remove it manually and re-run"
+            fi
+            idx=$((idx + 1))
+        done
+        # Non-dry: refuse here. Dry-run: fall through so the valid set
+        # gets its own would-refuse / would-back-up-and-remove verdict
+        # below — a mixed preview must show BOTH sets (R2-03b).
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            return 1
+        fi
+    fi
+    LOCAL_LIBFPRINT_CONFLICTS=()
+    if [ "${#valid_conflicts[@]}" -gt 0 ]; then
+        LOCAL_LIBFPRINT_CONFLICTS=("${valid_conflicts[@]}")
+    fi
+    if [ "${CLEAN_LOCAL_LIBFPRINT}" != "1" ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                for conflict_path in "${valid_conflicts[@]}"; do
+                    log_dryrun "would-refuse: conflict $conflict_path (no --clean-local-libfprint; a real source install would refuse)"
+                done
+                LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+            fi
+            return 0
+        fi
+        log_error "Refusing to install from source: conflicting libfprint artifacts already exist under /usr/local (outside the /usr install plan; they may be a manually installed libfprint):"
+        for conflict_path in "${valid_conflicts[@]}"; do
+            log_error "  conflict: $conflict_path"
+        done
+        # NOT side-effect-free overall: this check deleted nothing and ran
+        # no install, but earlier steps may already have run (udev in
+        # auto mode, prebuilt deps, and at the late call site the
+        # build). In explicit --source mode this refusal is raised
+        # before udev/deps/plan records (R72-08); the late call site
+        # raises it before backup_meson_install_plan, so no plan
+        # records have been created by this source attempt either.
+        log_error "Nothing was deleted and no install was run by this refusal, but earlier steps (udev/dependencies/build in auto-fallback and late-validation cases) may already have run — this refusal is not a guarantee of a side-effect-free run. Re-run with --clean-local-libfprint to back up each untracked conflict and remove these /usr/local artifacts (already-tracked artifacts reuse their original first-wins backup; uninstall/rollback restores from it), or remove them manually and re-run."
+        return 1
+    fi
+    # Opt-in: every already-tracked conflict must prove a restorable
+    # original backup (first-wins would otherwise reuse a missing one).
+    local guard_failed=0
+    local -a guard_ok_conflicts=()
+    for conflict_path in "${valid_conflicts[@]}"; do
+        if tracked_conflict_has_unusable_bound_backup "$conflict_path"; then
+            guard_failed=1
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                    log_dryrun "would-refuse-invalid: tracked conflict $conflict_path is not restorable (manifest-bound backup is missing or unusable; a real install would refuse to remove it)"
+                fi
+            else
+                log_error "Refusing to remove already-tracked conflict $conflict_path: its manifest record cannot prove a restorable original backup (manifest-bound backup is missing or unusable, legacy backup missing/ambiguous, was_existing is not true, or the target is tracked only under another component); removal would be unrecoverable (restore the bound backup, or remove the artifact manually)"
+            fi
+        else
+            guard_ok_conflicts+=("$conflict_path")
+        fi
+    done
+    if [ "$guard_failed" -ne 0 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            # Mixed dry preview: restorable valid conflicts still get
+            # their would-back-up-and-remove verdict (R2-03b).
+            if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+                for conflict_path in "${guard_ok_conflicts[@]}"; do
+                    log_dryrun "would-back-up-and-remove: conflict $conflict_path"
+                done
+                LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+            fi
+            return 0
+        fi
+        log_error "Refusing to remove /usr/local libfprint conflict(s): an already-tracked conflict has no provably restorable original backup; nothing was removed by this check"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ "$LOCAL_CONFLICT_DRY_PREVIEW_LOGGED" != "1" ]; then
+            for conflict_path in "${valid_conflicts[@]}"; do
+                log_dryrun "would-back-up-and-remove: conflict $conflict_path"
+            done
+            LOCAL_CONFLICT_DRY_PREVIEW_LOGGED=1
+        fi
+        return 0
+    fi
+    return 0
+}
+
+# Tracked-restorability guard for #56 opt-in removals (R72-02), a
+# PR72-local hybrid delegate over lib/backup.sh's canonical predicates
+# (no embedded mirror to drift from rollback). Returns 0 when $1 must
+# be refused, 1 when removal may proceed.
+# backup_file_manifest_aware is component-blind first-wins: ANY record
+# for the target makes it a no-op, while a fingerprint rollback only
+# restores fingerprint records. Hence the two-step delegate:
+#   - manifest_target_state probes cross-component grouping (records
+#     grouped by canonical scope key across ANY component) plus the
+#     rollback canonical/protected/scope predicate: untracked ->
+#     usable (the backup loop tracks it); restorable -> fall through
+#     to the resolver overlay below; duplicate/unrestorable/corrupt/
+#     error (and any token/rc mismatch) -> REFUSE.
+#   - manifest_resolve_backup_path "$target" "fingerprint" overlays
+#     fingerprint-ownership and was_existing-is-true: only rc 0 with a
+#     non-empty resolved backup path proves a fingerprint-owned
+#     restorable original; anything else -> REFUSE.
+# Probe+overlay together therefore REFUSE a mixed other-component +
+# fingerprint duplicate group, a was_existing=false fingerprint
+# record, and an other-component-only record: under the current lib
+# rollback those are respectively retained (duplicate group),
+# deleted (was_false), and skipped (other component) — none restores
+# the conflict from a fingerprint-owned original, so removing it
+# would be unrecoverable through fingerprint rollback.
+#   - invalid manifest JSON / parse failure      -> REFUSE (manifest_load
+#     validator gate in the wrapper preamble below, then the probe)
+tracked_conflict_has_unusable_bound_backup() {
+    # $1 = target. Wrapper preamble (fail closed): empty backup base,
+    # manifest-load failure, and missing python3 refuse; a missing
+    # manifest file or a freshly created empty one proceeds.
+    local target="$1"
+    # shellcheck disable=SC2154 # BACKUP_BASE_DIR/MANIFEST_FILE are defined in lib/backup.sh
+    if [ -z "${BACKUP_BASE_DIR:-}" ]; then
+        log_error "Cannot verify the tracked backup for $target (backup base directory is unset/empty); refusing to remove it"
+        return 0
+    fi
+    # shellcheck disable=SC2154 # MANIFEST_FILE is defined in lib/backup.sh
+    if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
+        return 1
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_error "Cannot verify the tracked backup for $target (python3 unavailable); refusing to remove it"
+        return 0
+    fi
+    # Read-only validator gate (lib/backup.sh): a corrupt manifest can
+    # never be mistaken for "untracked".
+    if ! manifest_load; then
+        log_error "Cannot verify the tracked backup for $target (manifest is invalid/corrupt); refusing to remove it"
+        return 0
+    fi
+    # shellcheck disable=SC2154 # MANIFEST_CREATED is set by manifest_load in lib/backup.sh
+    if [ "${MANIFEST_CREATED:-0}" = "1" ]; then
+        return 1
+    fi
+    # Probe: cross-component grouping + canonical predicate (lib).
+    local probe_rc=0 probe_state=""
+    probe_state="$(manifest_target_state "$target")" || probe_rc=$?
+    if [ "$probe_rc" -eq 1 ] && [ "$probe_state" = "untracked" ]; then
+        return 1
+    elif [ "$probe_rc" -eq 0 ] && [ "$probe_state" = "restorable" ]; then
+        : # fall through to the fingerprint-ownership overlay below
+    elif [ "$probe_rc" -eq 2 ] && { [ "$probe_state" = "corrupt" ] || [ "$probe_state" = "error" ]; }; then
+        log_error "Cannot verify the tracked backup for $target (manifest_target_state rc=2 token=$probe_state: corrupt manifest or backup-lookup error); refusing to remove it"
+        return 0
+    elif [ "$probe_rc" -eq 3 ] && { [ "$probe_state" = "duplicate" ] || [ "$probe_state" = "unrestorable" ]; }; then
+        log_error "Cannot verify the tracked backup for $target (manifest_target_state rc=3 token=$probe_state: duplicate or unrestorable record); refusing to remove it"
+        return 0
+    else
+        log_error "Cannot verify the tracked backup for $target (manifest_target_state rc=$probe_rc token=${probe_state:-none} does not match the expected token for that rc); refusing to remove it"
+        return 0
+    fi
+    # Overlay: fingerprint ownership + was_existing true (lib resolver).
+    local resolved_rc=0 resolved_backup=""
+    resolved_backup="$(manifest_resolve_backup_path "$target" "fingerprint")" || resolved_rc=$?
+    if [ "$resolved_rc" -eq 0 ] && [ -n "$resolved_backup" ]; then
+        return 1
+    fi
+    log_error "Cannot verify a fingerprint-owned restorable original backup for $target (manifest_resolve_backup_path rc=$resolved_rc: no fingerprint-owned restorable backup resolved — the record may be other-component-owned, duplicated, was_existing-not-true, or its bound/legacy backup missing or ambiguous); refusing to remove it"
+    return 0
+}
+
+# Verified conflict backup (R72-14): backup_file_manifest_aware publishes
+# the manifest record inside the lib call, before the caller can compare
+# the fresh copy against the source — a torn copy or hash failure then
+# left the rejected backup bound as the first-wins restorable original
+# (retry skipped verification; rollback restored the rejected bytes over
+# the live file). This helper owns publication ordering instead:
+#   $1 = conflict target, $2 = canonical parent captured in the backup
+#   loop just before this call (identity/mount captures stay in the loop).
+# DRY_RUN delegates to backup_file_manifest_aware for parity (lib dry
+# path: no lock, helpers are no-op loggers). Otherwise the tracked-
+# restorability guard above refuses first, then the non-absolute-target
+# refusal (pre-lock, mirroring lib's bind refusal); then, under
+# manifest_lock:
+# restorable-probe keep-branch returns 0 with BACKUP_FILE_LAST_PATH=""
+# and ZERO writes (pre-existing first-wins original byte-identical);
+# untracked targets are backup_file-copied, the captured copy verified
+# (canonical parent vs $2, then backup/source content equality) still
+# UNDER THE LOCK, and only then manifest_add_entry publishes the record.
+# Any bind/verification/publish failure orphan-removes the just-created
+# copy (lib-private _remove_created_backup_orphan — same precedent as
+# the installer's _meson_plan_journal_recover delegation in the recovery
+# gate above) while no record exists for it, then refuses. Lock
+# discipline: manifest_lock is taken once, manifest_unlock runs exactly
+# once on every exit path after a successful lock (the guard-refusal,
+# non-absolute-target, dry-run and lock-failure paths return
+# before/without unlocking);
+# nested depth (operation lock held by the caller) is handled by lib's
+# depth counter. Returns 0 only on keep or verified publication.
+_backup_conflict_verified() {
+    local target="$1" captured_parent="$2"
+    local probe_rc=0 probe_state="" created="" backup_content="" source_content=""
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        local aware_rc=0
+        BACKUP_FILE_LAST_PATH=""
+        backup_file_manifest_aware "$target" "fingerprint" || aware_rc=$?
+        return "$aware_rc"
+    fi
+    if tracked_conflict_has_unusable_bound_backup "$target"; then
+        return 1
+    fi
+    # Mirror lib's non-absolute-TARGET bind refusal
+    # (_backup_file_manifest_aware_body in lib/backup.sh): standalone
+    # callers fail closed here, before any lock/backup/record. DRY_RUN
+    # is exempt above, for parity with lib's dry path.
+    case "$target" in
+        /*) ;;
+        *)
+            log_error "conflicting artifact path $target is not absolute; refusing to remove any /usr/local artifact or run 'ninja install'"
+            return 1
+            ;;
+    esac
+    manifest_lock || return 1
+    BACKUP_FILE_LAST_PATH=""
+    probe_state="$(manifest_target_state "$target")" || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ] && [ "$probe_state" = "restorable" ]; then
+        BACKUP_FILE_LAST_PATH=""
+        manifest_unlock
+        return 0
+    elif [ "$probe_rc" -eq 1 ] && [ "$probe_state" = "untracked" ]; then
+        :
+    else
+        log_error "Cannot back up conflicting artifact $target safely (manifest_target_state rc=$probe_rc token=${probe_state:-none} does not match the expected restorable/untracked token for that rc); refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    BACKUP_FILE_LAST_PATH=""
+    if ! backup_file "$target"; then
+        manifest_unlock
+        return 1
+    fi
+    created="$BACKUP_FILE_LAST_PATH"
+    # Bind derivation mirrors lib's _backup_file_manifest_aware_body /
+    # meson staging, diverged on empty: the conflict identity was just
+    # captured in the loop, so an existing artifact whose backup_file
+    # captured nothing must refuse here rather than publish a
+    # was_existing=false record for it.
+    if [ -z "$created" ]; then
+        log_error "Backup of conflicting artifact $target produced no backup path (the conflict was captured before backup, so a captured copy is required); refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if [[ "$created" != /* ]]; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "Backup of conflicting artifact $target produced a non-absolute backup path ($created); refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if ! canonical_conflict_parent "$target"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: canonical parent of conflicting artifact $target changed or escapes /usr/local after backup ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if [ "$CONFLICT_PARENT_REAL" != "$captured_parent" ]; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: canonical parent of conflicting artifact $target changed since backup ($captured_parent -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if ! capture_conflict_identity_content "$created"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: cannot hash backup copy of conflicting artifact $target; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    backup_content="$CONFLICT_CONTENT_IDENTITY"
+    if ! capture_conflict_identity_content "$target"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: cannot hash conflicting artifact $target after backup; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    source_content="$CONFLICT_CONTENT_IDENTITY"
+    if [ "$backup_content" != "$source_content" ]; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "backup copy does not match captured source (TOCTOU abort): backup copy of conflicting artifact $target differs from its current source content; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if ! manifest_add_entry "$target" "fingerprint" "1" "$created"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "Manifest write failed for $target: its backup is NOT claimed in the manifest; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    BACKUP_FILE_LAST_PATH="$created"
+    manifest_unlock
+    return 0
+}
+
+# Best-effort discard of a STAGED (never attempted) meson plan on a
+# pre-ninja failure exit (R72-08): abort deletes only the
+# journal-listed staged /usr backups and clears the journal; conflict
+# backups already recorded in the manifest remain restorable. A failed
+# abort leaves the staged journal for recovery (which drops staged
+# journals without touching destinations) — warn, never mask the
+# original failure exit.
+_abort_staged_meson_plan() { backup_meson_install_plan_abort || log_warn "Staged meson plan abort failed; staged journal retained (recovery drops staged journals; conflict backups remain restorable)"; }
+
 install_fp_from_source() {
     log_section "Compiling crfpmoc libfprint from Source (Plan A)"
+
+    # 0. Read-only #56 preflight BEFORE any build-dep/dep or plan mutation
+    # (R72-08). In DRY_RUN this logs the would-refuse /
+    # would-back-up-and-remove preview and returns 0. Errexit hardening
+    # (FRESH-01): this function is invoked in a tested context at its call
+    # sites, which suppresses errexit throughout, so every step below
+    # checks its rc explicitly instead of relying on set -e.
+    if ! preflight_local_libfprint_conflicts; then
+        log_error "Source install refused by the /usr/local libfprint conflict preflight (see above); no build dependencies were installed by this check"
+        return 1
+    fi
 
     # 1. Install build dependencies
     log_step 1 4 "Installing compilation tools and dependencies for $DISTRO_FAMILY..."
     read -r -a build_deps <<< "$(get_fingerprint_build_deps)"
-    install_packages "${build_deps[@]}"
+    if ! install_packages "${build_deps[@]}"; then
+        log_error "Failed to install build dependencies for $DISTRO_FAMILY; refusing to build crfpmoc libfprint from source"
+        return 1
+    fi
 
     # 2. Prepare crfpmoc build tree
     log_step 2 4 "Preparing crfpmoc libfprint build tree..."
@@ -539,17 +2863,33 @@ install_fp_from_source() {
             crfpmoc_dir="/tmp/crfpmoc-dryrun"
             log_dryrun "Would clone 3v1n0/libfprint (feature/crfpmoc) into secure temporary directory"
         else
-            crfpmoc_dir="$(mktemp -d -t crfpmoc-build-XXXXXX)"
+            if ! crfpmoc_dir="$(mktemp -d -t crfpmoc-build-XXXXXX 2> /dev/null)"; then
+                log_error "Failed to create a secure temporary build directory for the crfpmoc libfprint clone; refusing to continue"
+                return 1
+            fi
             is_temp_dir=1
+            FP_SOURCE_TEMP_DIR="$crfpmoc_dir"
+            # FRESH-05: remove the recorded mktemp tree on ANY return from
+            # this function (clone/fetch/checkout/build failures included).
+            # The trap handler clears itself, is idempotent with the
+            # success-path rm below, and this function owns no other
+            # RETURN trap (the prebuilt download trap is in try_*).
+            trap _install_fp_source_temp_cleanup RETURN
             log_info "Cloning crfpmoc libfprint (pinned 3v1n0/libfprint feature/crfpmoc @ 5644259) into secure directory: $crfpmoc_dir..."
-            git clone --depth 1 --branch feature/crfpmoc --single-branch https://gitlab.freedesktop.org/3v1n0/libfprint.git "$crfpmoc_dir"
+            if ! git clone --depth 1 --branch feature/crfpmoc --single-branch https://gitlab.freedesktop.org/3v1n0/libfprint.git "$crfpmoc_dir"; then
+                log_error "Failed to clone 3v1n0/libfprint (feature/crfpmoc) into $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
             git -C "$crfpmoc_dir" fetch --depth 1 origin 56442591a5c302a906289f30988fb50fc3d82ed6 || {
                 log_error "Failed to fetch pinned commit 56442591a5c302a906289f30988fb50fc3d82ed6 of 3v1n0/libfprint (feature/crfpmoc)."
                 log_info "The pinned commit may have been rewritten upstream; verify against https://gitlab.freedesktop.org/3v1n0/libfprint."
                 # return, not exit: keep the operation wrapper's unlock path.
                 return 1
             }
-            git -C "$crfpmoc_dir" checkout --detach FETCH_HEAD
+            if ! git -C "$crfpmoc_dir" checkout --detach FETCH_HEAD; then
+                log_error "Failed to check out pinned commit 56442591a5c302a906289f30988fb50fc3d82ed6 of 3v1n0/libfprint (feature/crfpmoc); refusing to continue"
+                return 1
+            fi
         fi
     fi
 
@@ -559,7 +2899,12 @@ install_fp_from_source() {
         log_dryrun "Patch meson.build: add crfpmoc-proto.c to crfpmoc sources (if not already listed)"
     elif [ -d "$SCRIPT_DIR/driver" ] && [ -d "$crfpmoc_dir/libfprint/drivers/crfpmoc" ]; then
         log_info "Syncing local audited driver source files to build tree..."
-        cp -f "$SCRIPT_DIR"/driver/crfpmoc* "$crfpmoc_dir/libfprint/drivers/crfpmoc/" 2> /dev/null || true
+        # A4: a failed sync must not silently build with a stale/partial
+        # driver overlay — fail the install instead.
+        if ! cp -f "$SCRIPT_DIR"/driver/crfpmoc* "$crfpmoc_dir/libfprint/drivers/crfpmoc/" 2> /dev/null; then
+            log_error "Failed to sync bundled crfpmoc driver sources into the build tree; refusing to build with a stale or partial driver overlay"
+            return 1
+        fi
 
         # Upstream meson.build only lists crfpmoc.c + crfpmoc-ec-transfer.c;
         # the audited driver also ships crfpmoc-proto.c (pure protocol
@@ -568,7 +2913,10 @@ install_fp_from_source() {
         if [ -f "$SCRIPT_DIR/driver/crfpmoc-proto.c" ] && [ -f "$meson_build" ] \
             && ! grep -q "drivers/crfpmoc/crfpmoc-proto.c" "$meson_build"; then
             log_info "Adding crfpmoc-proto.c to libfprint meson.build..."
-            sed -i "s|'drivers/crfpmoc/crfpmoc-ec-transfer.c',|'drivers/crfpmoc/crfpmoc-ec-transfer.c',\n        'drivers/crfpmoc/crfpmoc-proto.c',|" "$meson_build"
+            if ! sed -i "s|'drivers/crfpmoc/crfpmoc-ec-transfer.c',|'drivers/crfpmoc/crfpmoc-ec-transfer.c',\n        'drivers/crfpmoc/crfpmoc-proto.c',|" "$meson_build"; then
+                log_error "Failed to patch $meson_build to add crfpmoc-proto.c; refusing to build with an incomplete driver source list"
+                return 1
+            fi
         fi
     fi
 
@@ -580,33 +2928,92 @@ install_fp_from_source() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         # Dry-run preview only: meson install-plan validation is NOT
         # performed here (it requires a configured build tree).
+        # The read-only conflict preview (would-refuse /
+        # would-back-up-and-remove / would-refuse-invalid per conflict)
+        # already ran at the preflight above; this branch is log-only.
         log_dryrun "meson setup build --prefix=/usr --libdir=$meson_libdir in $crfpmoc_dir"
         log_dryrun "ninja -C build && sudo ninja -C build install"
     else
-        cd "$crfpmoc_dir"
+        if ! cd "$crfpmoc_dir"; then
+            log_error "Failed to enter crfpmoc build tree $crfpmoc_dir; refusing to continue"
+            return 1
+        fi
         if [ ! -f "build/build.ninja" ]; then
-            rm -rf build
-            meson setup build --prefix=/usr --libdir="$meson_libdir" \
+            if ! rm -rf build; then
+                log_error "Failed to remove the stale meson build directory in $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
+            if ! meson setup build --prefix=/usr --libdir="$meson_libdir" \
                 -Ddrivers=default -Dintrospection=true \
-                -Dgtk-examples=false -Ddoc=false
+                -Dgtk-examples=false -Ddoc=false; then
+                log_error "meson setup failed in $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
         else
-            meson setup build --reconfigure --prefix=/usr --libdir="$meson_libdir" \
+            if ! meson setup build --reconfigure --prefix=/usr --libdir="$meson_libdir" \
                 -Ddrivers=default -Dintrospection=true \
-                -Dgtk-examples=false -Ddoc=false
+                -Dgtk-examples=false -Ddoc=false; then
+                log_error "meson setup (reconfigure) failed in $crfpmoc_dir; refusing to continue"
+                return 1
+            fi
         fi
 
-        ninja -C build
+        if ! ninja -C build; then
+            log_error "ninja build failed in $crfpmoc_dir/build; refusing to back up, remove conflicts or install"
+            return 1
+        fi
 
-        # Stage -> mark attempted -> install -> commit (journal-backed):
-        # stage backups for the untracked destinations ninja install will
-        # write (libraries with soname symlinks, pkgconfig, GIR/typelib,
-        # headers, metainfo, udev rules) from meson's install plan, so
-        # uninstall can restore or remove all of them — not just
-        # libfprint-2.so*. backup_meson_install_plan validates the plan,
-        # stages backups with ZERO manifest writes and journals the stage;
-        # backup_meson_install_plan_mark_attempted then records that an
-        # install is about to happen. Immediately after ninja (any rc) this
-        # caller classify-records the live outcomes into the journal --
+        # #56 authoritative late re-validation BEFORE
+        # backup_meson_install_plan stages any backups (staging writes
+        # zero manifest records) (R72-08 reorder). Ordering: the early
+        # preflight (top of this function, and in _install_fp_body for
+        # explicit --source) refuses PRE-EXISTING conflicts before any
+        # plan records exist; a conflict appearing DURING the build is
+        # caught here, before staging, so a late refusal leaves no
+        # staged journal/backups and no new plan records, and the new
+        # conflict itself stays untouched (not backed up, removed, or
+        # installed over) when this refusal fires. The plan is still
+        # validated and staged below, before any conflict
+        # backup/removal, so an invalid plan still blocks conflict
+        # backup/removal. Residual window: the after-staging
+        # re-validation below now catches a conflict created during
+        # plan staging itself; the residual window is a conflict
+        # created after that re-validation — the same accepted
+        # check-to-use class as elsewhere.
+        # Pre-existing /usr/local artifacts are outside the /usr plan
+        # and may be a manually installed libfprint. Without the
+        # explicit --clean-local-libfprint opt-in preflight refuses (it
+        # normally already refused at the top of this function, before
+        # deps).
+        if ! preflight_local_libfprint_conflicts; then
+            log_error "Source install refused by the late /usr/local libfprint conflict re-validation (see above); refusing to back up/remove conflicts or run 'ninja install'"
+            return 1
+        fi
+        local -a local_conflicts=()
+        if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
+            local_conflicts=("${LOCAL_LIBFPRINT_CONFLICTS[@]}")
+        fi
+
+        # Stage -> cleanup -> mark attempted immediately before install
+        # -> commit (journal-backed): stage backups for the untracked
+        # destinations ninja install will write (libraries with soname
+        # symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev
+        # rules) from meson's install plan, so uninstall can restore or
+        # remove all of them — not just libfprint-2.so*.
+        # backup_meson_install_plan validates the plan, stages backups
+        # with ZERO manifest writes and journals the stage as STAGED.
+        # The journal stays staged (inert: the recovery gate ignores
+        # staged entries and drops them without touching destinations)
+        # through the /usr/local cleanup below; every failure exit
+        # between staging and ninja aborts the staged plan
+        # (_abort_staged_meson_plan) so a never-attempted install never
+        # leaves an attempted journal that recovery would treat as
+        # authoritative (R72-08). Abort deletes only the journal-listed
+        # staged /usr backups; conflict backups already recorded in the
+        # manifest remain restorable. backup_meson_install_plan_mark_attempted
+        # is called immediately before `sudo ninja -C build install`
+        # below; immediately after ninja (any rc) this caller
+        # classify-records the live outcomes into the journal --
         # trusted same-attempt snapshots that recovery later consumes
         # verbatim and never re-derives (recovery refuses attempted
         # journals without outcomes unless force-attested). Success then
@@ -621,23 +3028,240 @@ install_fp_from_source() {
             log_error "Meson install-plan staging failed; refusing to run privileged 'ninja install' without rollback coverage"
             return 1
         fi
-        # Mark BEFORE the /usr/local cleanup on purpose: a crash during
-        # cleanup must find the journal already attempted (cleanup touches
-        # only /usr/local patterns, never --prefix=/usr dests; classify-record
-        # after the attempt then records outcomes recovery can trust).
-        # Do not reorder mark after cleanup.
-        if ! backup_meson_install_plan_mark_attempted; then
-            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
+
+        # Re-validation after staging (non-dry only; this branch never
+        # runs in DRY_RUN, and dry-run staging writes no journal):
+        # a conflict created DURING plan staging itself (after the
+        # late preflight above took the local_conflicts snapshot) must
+        # refuse here, before any cleanup touches it. Re-run the
+        # preflight and compare elementwise against the snapshot in
+        # both directions (pre-cleanup shrinkage is NOT expected).
+        local revalidate_failed=0
+        if ! preflight_local_libfprint_conflicts; then
+            revalidate_failed=1
+        elif [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -ne "${#local_conflicts[@]}" ]; then
+            revalidate_failed=1
+        else
+            local revalidate_index=0 revalidate_path=""
+            while [ "$revalidate_index" -lt "${#local_conflicts[@]}" ]; do
+                revalidate_path="${local_conflicts[$revalidate_index]}"
+                if [ "${LOCAL_LIBFPRINT_CONFLICTS[$revalidate_index]}" != "$revalidate_path" ]; then
+                    revalidate_failed=1
+                    break
+                fi
+                revalidate_index=$((revalidate_index + 1))
+            done
+        fi
+        if [ "$revalidate_failed" -ne 0 ]; then
+            log_error "conflict list changed during staging; refusing to back up/remove conflicts or run 'ninja install' (staged meson plan aborted; the changed conflict was not backed up, removed, or installed over)"
+            _abort_staged_meson_plan
             return 1
         fi
 
-        # Clean any stale /usr/local artifacts
-        sudo rm -f /usr/local/lib/*/libfprint-2.so* \
-            /usr/local/lib/libfprint-2.so* \
-            /usr/local/lib/*/pkgconfig/libfprint-2.pc \
-            /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
-            /usr/local/share/gir-1.0/FPrint-2.0.gir || true
-        sudo rm -rf /usr/local/include/libfprint-2 || true
+        # Overlap check after staging (non-dry, conflicts non-empty):
+        # a staged plan destination that exactly matches a conflict
+        # path (canonical realpath(dirname)+basename, mirroring the
+        # staging canonicalization in lib/backup.sh) must refuse
+        # before cleanup: cleanup would remove a destination ninja is
+        # about to write while its staged backup was already taken.
+        # Journal-based only: intentional-skip destinations are absent
+        # from the journal and are safe. Parse failure refuses too.
+        if [ "${#local_conflicts[@]}" -gt 0 ]; then
+            local overlap_rc=0
+            python3 -c '
+import json, os, sys
+
+def canon(p):
+    return os.path.join(os.path.realpath(os.path.dirname(p) or "/"), os.path.basename(p))
+
+try:
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("journal shape invalid")
+    entries = data["entries"]
+    if not isinstance(entries, list):
+        raise ValueError("journal shape invalid")
+    targets = set()
+    for entry in entries:
+        t = entry.get("target") if isinstance(entry, dict) else None
+        if not isinstance(t, str) or not t:
+            raise ValueError("journal entry target invalid")
+        targets.add(canon(t))
+except Exception as e:
+    print("meson journal overlap parse error: %s" % e, file=sys.stderr)
+    sys.exit(2)
+for conflict in sys.argv[2:]:
+    if canon(conflict) in targets:
+        print("conflict overlaps staged meson destination: %s" % conflict, file=sys.stderr)
+        sys.exit(1)
+sys.exit(0)
+' "$BACKUP_BASE_DIR/.meson-plan-journal.json" "${local_conflicts[@]}" || overlap_rc=$?
+            if [ "$overlap_rc" -eq 2 ]; then
+                log_error "Could not parse staged meson install plan journal at $BACKUP_BASE_DIR/.meson-plan-journal.json for the conflict overlap check; refusing to back up/remove conflicts or run 'ninja install'"
+                _abort_staged_meson_plan
+                return 1
+            elif [ "$overlap_rc" -ne 0 ]; then
+                log_error "A /usr/local libfprint conflict overlaps a staged meson install plan destination; refusing to back up/remove conflicts or run 'ninja install'"
+                _abort_staged_meson_plan
+                return 1
+            fi
+        fi
+
+        # With the opt-in: capture each conflict's TOCTOU identity +
+        # canonical parent at backup time, back up ALL conflicts first
+        # via _backup_conflict_verified (regular files, symlinks via
+        # cp -a, headers directory; rollback restores all three),
+        # re-run the restorability guard, then revalidate identity +
+        # parent immediately before each removal. The helper publishes
+        # the manifest record only after a fresh copy's content identity
+        # matches the source's current content identity under the lock
+        # (torn-copy detection: a writer tearing the copy mid-cp, or
+        # changing the source after cp, aborts there unpublished).
+        # Already-tracked conflicts are NOT re-backed-up (first-wins
+        # original backup; the resulting stale-content delta is PR1
+        # first-wins semantics) and skip that compare. Honesty note:
+        # identity/content hashes detect changes between capture and
+        # the final check; the final check and `sudo rm` are separate
+        # pathname operations, so no atomicity is claimed against a
+        # writer or parent swap in the remaining window - canonical
+        # containment is the mitigation. Any backup/removal/identity
+        # failure aborts before `ninja install`; already-removed
+        # conflicts stay backed up for rollback.
+        local conflict_path=""
+        if [ "${#local_conflicts[@]}" -gt 0 ]; then
+            log_warn "--clean-local-libfprint given: backing up each untracked conflict (already-tracked artifacts reuse their first-wins backup) and removing ${#local_conflicts[@]} conflicting /usr/local libfprint artifact(s) (rollback can restore them)"
+            local -a conflict_identities=()
+            local -a conflict_parents=()
+            local captured_identity="" captured_parent="" conflict_index=0
+            for conflict_path in "${local_conflicts[@]}"; do
+                if ! capture_conflict_identity "$conflict_path"; then
+                    log_error "Cannot stat conflicting artifact $conflict_path before backup (TOCTOU identity unavailable); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                captured_identity="$CONFLICT_IDENTITY"
+                if ! canonical_conflict_parent "$conflict_path"; then
+                    log_error "Canonical parent containment failed for conflicting artifact $conflict_path before backup ($CONFLICT_PARENT_ERROR); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                captured_parent="$CONFLICT_PARENT_REAL"
+                if ! conflict_mount_boundary_check "$conflict_path"; then
+                    log_error "Mount boundary refusal for conflicting artifact $conflict_path before backup ($CONFLICT_VALIDATION_REASON); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                conflict_identities+=("$captured_identity")
+                conflict_parents+=("$captured_parent")
+                # Verified backup (R72-14): the helper resets
+                # BACKUP_FILE_LAST_PATH itself (load-bearing: lib's
+                # restorable-keep returns before any reset, so a stale
+                # value from a previous candidate or meson staging must
+                # never be mistaken for a fresh copy of this one),
+                # keeps restorable first-wins originals unpublished-
+                # free (empty LAST_PATH, zero writes), and publishes a
+                # fresh copy's record only after canonical-parent and
+                # content verification under the lock. Any helper
+                # failure aborts the staged plan (P3 invariant: every
+                # pre-ninja exit aborts) before any removal.
+                if ! _backup_conflict_verified "$conflict_path" "$captured_parent"; then
+                    log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+            done
+            # Re-run the restorability guard after the backup loop (the
+            # backups just written must themselves prove restorable)
+            # before ANY removal starts.
+            for conflict_path in "${local_conflicts[@]}"; do
+                if tracked_conflict_has_unusable_bound_backup "$conflict_path"; then
+                    log_error "Refusing to remove already-tracked conflict $conflict_path: its manifest-bound backup is missing or unusable, so removal would be unrecoverable (restore the bound backup, or remove the artifact manually)"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+            done
+            # Removal loop: canonical parent FIRST (parent-swap
+            # precedence), then exact full-identity compare. The check
+            # and the `sudo rm` below are separate pathname operations:
+            # this detects changes since capture but claims no
+            # atomicity against a writer/parent swap in the remaining
+            # window (see the capture helper's honesty note).
+            conflict_index=0
+            for conflict_path in "${local_conflicts[@]}"; do
+                if ! canonical_conflict_parent "$conflict_path"; then
+                    log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed or escapes /usr/local before removal ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                if [ "$CONFLICT_PARENT_REAL" != "${conflict_parents[$conflict_index]}" ]; then
+                    log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed since backup (${conflict_parents[$conflict_index]} -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                if ! capture_conflict_identity "$conflict_path"; then
+                    log_error "TOCTOU abort: cannot stat conflicting artifact $conflict_path before removal; refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                if [ "$CONFLICT_IDENTITY" != "${conflict_identities[$conflict_index]}" ]; then
+                    log_error "TOCTOU abort: conflicting artifact $conflict_path changed since backup (identity mismatch: ${conflict_identities[$conflict_index]} -> $CONFLICT_IDENTITY); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                if ! conflict_mount_boundary_check "$conflict_path"; then
+                    log_error "Mount boundary refusal for conflicting artifact $conflict_path before removal ($CONFLICT_VALIDATION_REASON); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                if ! sudo rm -rf -- "$conflict_path"; then
+                    log_error "Failed to remove conflicting artifact $conflict_path (a backup is recorded for it; rollback can restore it); refusing to run 'ninja install'"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+                conflict_index=$((conflict_index + 1))
+            done
+        fi
+
+        # Second revalidation after cleanup, immediately before
+        # marking attempted: re-enumerate conflicts and refuse on any
+        # NEW path beyond the snapshot set. Vanished snapshot paths
+        # are expected post-cleanup (they were legitimately removed),
+        # so shrinkage does not fail here — unlike the after-staging
+        # revalidation above, which compares both directions
+        # pre-cleanup.
+        enumerate_local_libfprint_conflicts
+        local post_cleanup_conflict="" snapshot_conflict="" post_cleanup_found=0
+        if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
+            for post_cleanup_conflict in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
+                post_cleanup_found=0
+                if [ "${#local_conflicts[@]}" -gt 0 ]; then
+                    for snapshot_conflict in "${local_conflicts[@]}"; do
+                        if [ "$snapshot_conflict" = "$post_cleanup_conflict" ]; then
+                            post_cleanup_found=1
+                            break
+                        fi
+                    done
+                fi
+                if [ "$post_cleanup_found" -ne 1 ]; then
+                    log_error "conflict list changed during cleanup: new conflict $post_cleanup_conflict appeared after cleanup; refusing to run 'ninja install' (staged meson plan aborted; conflict backups already recorded remain restorable)"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+            done
+        fi
+
+        # Mark attempted immediately before the privileged install:
+        # from here on recovery classifies deployed vs untouched
+        # destinations instead of dropping the stage. Any failure
+        # before this point aborted the staged plan above, so no
+        # attempted journal exists for an install that never ran. On
+        # mark failure, best-effort abort and never reach ninja.
+        if ! backup_meson_install_plan_mark_attempted; then
+            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (best-effort abort of the staged plan follows; the staged journal at $BACKUP_BASE_DIR/.meson-plan-journal.json and staged backups are retained only if that abort fails)"
+            _abort_staged_meson_plan
+            return 1
+        fi
 
         local ninja_install_rc=0
         sudo ninja -C build install || ninja_install_rc=$?
@@ -665,9 +3289,11 @@ install_fp_from_source() {
             return 1
         fi
 
-        # Clean up temporary build tree if generated
+        # Clean up temporary build tree if generated (the RETURN trap
+        # installed at mktemp time is idempotent with this rm).
         if [ "$is_temp_dir" = "1" ] && [ -d "$crfpmoc_dir" ]; then
             rm -rf "$crfpmoc_dir"
+            FP_SOURCE_TEMP_DIR=""
         fi
     fi
 }
@@ -694,30 +3320,113 @@ _install_fp_body() {
         fi
     fi
 
-    # Configure udev & sleep hook first
-    configure_udev_and_sleep_hook
+    # Explicit --source: run the read-only #56 preflight BEFORE udev
+    # setup, so a default/guard refusal happens before udev rules, build
+    # deps or meson-plan records (R72-08). Auto fallback residual: the
+    # prebuilt attempt (and udev below) has already run by the time the
+    # source preflight inside install_fp_from_source fires — that path
+    # cannot be retroactively side-effect-free and says so in its log,
+    # although its late re-validation now also runs before any
+    # meson-plan records are created.
+    if [ "$INSTALL_MODE" = "source" ]; then
+        if ! preflight_local_libfprint_conflicts; then
+            log_error "Explicit source install refused before udev/dependency/plan setup by the /usr/local libfprint conflict preflight (see above)"
+            return 1
+        fi
+    fi
 
-    # Select installation path (Hybrid A+C)
+    # Configure udev & sleep hook first (explicit rc capture: wrapping the
+    # call suppresses errexit inside it, so its mutating steps are checked
+    # explicitly — see configure_udev_and_sleep_hook).
+    if ! configure_udev_and_sleep_hook; then
+        log_error "udev/sleep-hook configuration failed; refusing to continue"
+        return 1
+    fi
+
+    # Select installation path (Hybrid A+C). The prebuilt rc is captured
+    # explicitly (`|| rc=$?`): try_install_prebuilt_package runs in an
+    # errexit-suppressed context, and its rc contract (see the contract
+    # above try_install_prebuilt_package) decides what may happen next —
+    # rc 0 only reaches the success log and PAM setup below; rc 1 is
+    # a no-mutation disposition (proven absent-clean snapshot for an
+    # invalid candidate / download unavailable, or a plain
+    # pre-transaction environment refusal before any package operation,
+    # before any snapshot exists — e.g. non-x86_64 architecture,
+    # invalid RELEASE_REPO/RELEASE_TAG, or unsupported distro family)
+    # that may fall back to source; rc 2 is a newly introduced partial
+    # mutation whose snapshot-gated cleanup runs before failing; rc 3 is
+    # the fail-closed stop (dep failure, precand/snapshot/final unknown,
+    # attempted transaction ending absent-clean, identity-not-applied,
+    # preserved or changed state) that must never be removed, fallen back
+    # from, or PAM-configured on top of (#60, R2-P2).
     local installed_ok=0
+    local prebuilt_rc=0
     if [ "$INSTALL_MODE" = "prebuilt" ]; then
-        if try_install_prebuilt_package; then
+        try_install_prebuilt_package || prebuilt_rc=$?
+        if [ "$prebuilt_rc" -eq 0 ]; then
             installed_ok=1
+        elif [ "$prebuilt_rc" -eq 2 ]; then
+            # NEW-5: prebuilt-only mode gets the same snapshot-aware
+            # cleanup and outcome guidance as auto mode (no fallback/PAM).
+            report_failed_prebuilt_cleanup
+            return 1
+        elif [ "$prebuilt_rc" -eq 3 ]; then
+            log_prebuilt_rc3_guidance
+            return 1
         else
-            log_error "Prebuilt package installation requested, but no matching package could be installed."
+            log_error "Prebuilt package installation requested, but no matching package could be installed (rc=$prebuilt_rc)."
             return 1
         fi
     elif [ "$INSTALL_MODE" = "source" ]; then
-        install_fp_from_source
+        if ! install_fp_from_source; then
+            log_error "Source build/install failed; refusing to configure PAM"
+            return 1
+        fi
         installed_ok=1
     else
         # "auto" (Hybrid): try prebuilt package first, fallback to source
-        if try_install_prebuilt_package; then
-            log_success "Prebuilt package installed successfully! (Plan C)"
+        try_install_prebuilt_package || prebuilt_rc=$?
+        if [ "$prebuilt_rc" -eq 0 ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                # Dry-run honesty (NEW-6): a preview rc 0 is not an
+                # install; never print the Plan C success banner.
+                log_dryrun "Would install prebuilt package (Plan C preview); no package was installed"
+            elif [ "${CLEAN_LOCAL_LIBFPRINT}" = "1" ]; then
+                log_warn "--clean-local-libfprint had no effect: the prebuilt package installed successfully, so no source-conflict cleanup was needed"
+                log_success "Prebuilt package installed successfully! (Plan C)"
+            else
+                log_success "Prebuilt package installed successfully! (Plan C)"
+            fi
+            installed_ok=1
+        elif [ "$prebuilt_rc" -eq 2 ]; then
+            # New partial mutation: attempt snapshot-gated cleanup, then
+            # fail with outcome-specific instructions instead of silently
+            # starting a source build on top of dirty package-manager
+            # state. Cleanup only ever removes a package this candidate
+            # introduced (I and P both absent-clean and the fresh
+            # cleanup-time query still equal to the recorded failed
+            # outcome F, revalidated before any removal); a
+            # dep-introduced, changed or unknown state stops at rc 3
+            # for manual recovery, and a pre-existing package is
+            # preserved by construction (it returns rc 3, not rc 2).
+            report_failed_prebuilt_cleanup
+            return 1
+        elif [ "$prebuilt_rc" -eq 3 ]; then
+            log_prebuilt_rc3_guidance
+            return 1
+        elif [ "$prebuilt_rc" -eq 1 ]; then
+            log_info "No prebuilt package available or download failed; falling back to source compilation (Plan A)..."
+            if ! install_fp_from_source; then
+                log_error "Source build/install failed after prebuilt fallback; refusing to configure PAM"
+                return 1
+            fi
             installed_ok=1
         else
-            log_info "No prebuilt package available or download failed; falling back to source compilation (Plan A)..."
-            install_fp_from_source
-            installed_ok=1
+            # Fail closed: rc outside the documented 0/1/2/3 contract means
+            # the package-manager state is unknown — never fall back to a
+            # source build on top of it, and never configure PAM.
+            log_error "Prebuilt package installation returned unexpected rc=$prebuilt_rc (expected 0, 1, 2 or 3); refusing to fall back to a source build or configure PAM on unknown package state"
+            return 1
         fi
     fi
 
@@ -726,16 +3435,27 @@ _install_fp_body() {
         return 1
     fi
 
-    # Configure PAM & restart fprintd service
-    configure_service_and_pam
+    # Configure PAM & restart fprintd service. Explicit rc capture
+    # (tested context suppresses errexit): a daemon-reload or PAM
+    # failure must not fall through to the success banner below.
+    if ! configure_service_and_pam; then
+        log_error "fprintd service/PAM configuration failed; refusing to claim a successful fingerprint setup"
+        return 1
+    fi
 
     local real_user
     real_user="$(get_real_user)"
-    log_section "Fingerprint setup completed successfully! 🎉"
-    echo "To enroll your fingerprint, run:"
-    echo "    fprintd-enroll \"$real_user\""
-    echo "To verify enrollment, run:"
-    echo "    fprintd-verify \"$real_user\""
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Dry-run honesty (R3-01): a preview must not print the success
+        # banner or imperative enrol/verify instructions.
+        log_dryrun "Dry-run preview complete; no fingerprint setup was performed"
+    else
+        log_section "Fingerprint setup completed successfully! 🎉"
+        echo "To enroll your fingerprint, run:"
+        echo "    fprintd-enroll \"$real_user\""
+        echo "To verify enrollment, run:"
+        echo "    fprintd-verify \"$real_user\""
+    fi
 }
 
 # One operation lock for udev/PAM records, driver deployment and service setup.
@@ -765,6 +3485,10 @@ while [ $# -gt 0 ]; do
         --prebuilt | --pkg)
             ACTION="install"
             INSTALL_MODE="prebuilt"
+            shift
+            ;;
+        --clean-local-libfprint)
+            CLEAN_LOCAL_LIBFPRINT=1
             shift
             ;;
         --release-tag)
@@ -816,6 +3540,15 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+# Flag applicability (direct installer): --clean-local-libfprint only has
+# an effect on a source install (--source/--build, or auto fallback). Warn
+# and reset it for check/uninstall actions and prebuilt-only installs so a
+# stray flag can never imply cleanup happened. (setup.sh warns similarly.)
+if [ "${CLEAN_LOCAL_LIBFPRINT}" = "1" ] && { [ "$ACTION" = "check" ] || [ "$ACTION" = "uninstall" ] || [ "$INSTALL_MODE" = "prebuilt" ]; }; then
+    log_warn "--clean-local-libfprint only applies to a source install (--source/--build or auto source fallback); ignoring it for ACTION=$ACTION INSTALL_MODE=$INSTALL_MODE"
+    CLEAN_LOCAL_LIBFPRINT=0
+fi
 
 case "$ACTION" in
     install)

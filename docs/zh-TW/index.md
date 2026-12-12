@@ -73,6 +73,7 @@ chmod +x setup.sh
 | **僅安裝音訊 UCM 設定** | `./setup.sh --audio` (或 `./audio/install-audio.sh`) |
 | **僅安裝指紋驅動與 PAM（混合 A+C）** | `./setup.sh --fingerprint` |
 | **強制從源碼編譯指紋驅動（Plan A）** | `./setup.sh --source` |
+| **源碼安裝指紋驅動前清理衝突的 /usr/local libfprint 檔案（明確選擇加入）** — 預設源碼安裝在存在 /usr/local libfprint 衝突時會拒絕（不刪除任何檔案）；加上 `--clean-local-libfprint` 時，衝突會先備份（可 rollback 還原）再移除 | `./setup.sh --source --clean-local-libfprint` |
 | **僅安裝頂排鍵盤映射＋背光同步** | `./setup.sh --keyboard`（加 `--with-keyd` 啟用雙重角色） |
 | **執行系統硬體綜合診斷** | `./setup.sh --check` |
 | **預覽模式（不改動系統檔案）** | `./setup.sh --all --dry-run` |
@@ -136,7 +137,7 @@ chmod +x setup.sh
 
 FPC1025 Match-on-Chip 經 `/dev/cros_fp` 與審計後的 **`crfpmoc`** 驅動：
 
-- **混合 A+C**：自 Releases 預編譯 `.deb`/`.rpm`/`.pkg.tar.zst` 秒裝 → 離線自動回退源碼編譯（Plan A）
+- **混合 A+C**：自 Releases 預編譯 `.deb`/`.rpm`/`.pkg.tar.zst` 秒裝 → 離線自動回退源碼編譯（Plan A）（僅在套件經證明不存在且未嘗試候選/相依交易時；見 fingerprint README fallback 合約）
 - 50 ms 狀態機輪詢修復 epoll 飢餓（缺少中斷）
 - 弱指標守護杜絕 Use-After-Free，`/var/lib/fprint/crfpmoc.key` `0600` 種子
 - Debian / Arch / RPM / 獨立源碼包 — 見 [fingerprint README](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/tree/main/fingerprint)

@@ -73,6 +73,7 @@ chmod +x setup.sh
 | **Install audio UCM only** | `./setup.sh --audio` (or `./audio/install-audio.sh`) |
 | **Install fingerprint driver + PAM (Hybrid A+C)** | `./setup.sh --fingerprint` |
 | **Force compile fingerprint from source (Plan A)** | `./setup.sh --source` |
+| **Clean conflicting /usr/local libfprint artifacts before source fingerprint install (explicit opt-in)** — by default a source install refuses (deletes nothing) when /usr/local libfprint conflicts exist; with `--clean-local-libfprint` they are backed up first (rollback-restorable), then removed | `./setup.sh --source --clean-local-libfprint` |
 | **Install top-row keyboard mapping + backlight sync** | `./setup.sh --keyboard` (add `--with-keyd` for Search dual-role) |
 | **Run hardware diagnostics** | `./setup.sh --check` |
 | **Preview mode (no system changes)** | `./setup.sh --all --dry-run` |
@@ -136,7 +137,7 @@ chmod +x setup.sh
 
 FPC1025 Match-on-Chip via `/dev/cros_fp` with audited **`crfpmoc`** driver:
 
-- **Hybrid A+C**: prebuilt `.deb`/`.rpm`/`.pkg.tar.zst` from Releases → fallback to source compile (Plan A)
+- **Hybrid A+C**: prebuilt `.deb`/`.rpm`/`.pkg.tar.zst` from Releases → fallback to source compile (Plan A) only when the package is proven absent and no candidate/dependency transaction was attempted (see fingerprint README fallback contract)
 - 50 ms state-machine polling fixes epoll starvation (missing IRQ)
 - Weak-pointer guard eliminates Use-After-Free, `/var/lib/fprint/crfpmoc.key` `0600` seed
 - Debian / Arch / RPM / standalone source packages — see [Fingerprint README](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/tree/main/fingerprint)
