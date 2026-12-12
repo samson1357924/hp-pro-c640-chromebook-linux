@@ -1931,7 +1931,11 @@ backup_meson_install_plan() {
     local plan="$builddir/meson-info/intro-installed.json"
     # Crash recovery first: a leftover journal from a dead process is
     # dropped (staged) or classified-committed (attempted) before this
-    # plan stages anything. Recovery failure refuses the stage.
+    # plan stages anything. Recovery failure refuses the stage. Recover
+    # is lock-acquiring/nested-safe (R70-08): it re-reads the journal
+    # state under manifest_lock (depth++ when the caller holds the
+    # operation lock this contract requires), so this lexists entry
+    # check only decides whether to call it at all.
     if [ "${DRY_RUN:-0}" != "1" ] && { [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; }; then
         local stage_recover_rc=0
         _meson_plan_journal_recover || stage_recover_rc=$?
@@ -2307,14 +2311,38 @@ with open(summary_path, "w") as f:
 }
 
 backup_meson_install_plan_abort() {
-    # Discards a staged meson install plan: deletes its staged backups and
-    # removes the stage file and journal. Only for installs that were
-    # never attempted (see the staging contract): an ATTEMPTED journal
-    # refuses rc1 and deletes nothing (partial files may exist; recovery
+    # Discards a staged meson install plan (see _meson_plan_abort_body).
+    # Locking (R70-08): the staged/attempted decision is read UNDER
+    # manifest_lock (nested-safe, depth++ when the caller already holds
+    # run_manifest_operation), never from a stale pre-lock snapshot -- a
+    # standalone abort racing mark_attempted must not read "staged",
+    # wait for the lock, and then delete the backups of a journal that
+    # has since flipped to attempted. Lock failure is rc1 and retains
+    # the journal and every staged backup. Dry-run takes no lock (its
+    # deletions are dry-guarded no-ops) and keeps the lock-free preview.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        local dry_rc=0
+        _meson_plan_abort_body || dry_rc=$?
+        return "$dry_rc"
+    fi
+    manifest_lock || {
+        log_error "Could not take the manifest lock to abort the staged meson install plan; journal and staged backups retained"
+        return 1
+    }
+    local rc=0
+    _meson_plan_abort_body || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_meson_plan_abort_body() {
+    # Abort decision + deletions, run under manifest_lock by the wrapper
+    # above (or lock-free in dry-run, where every deletion is a no-op).
+    # Only for installs that were never attempted (see the staging
+    # contract): an ATTEMPTED journal (re-read under the lock) refuses
+    # rc1 and deletes nothing (partial files may exist; recovery
     # classifies them instead). Idempotent (rc 0 with nothing staged) so
-    # callers may invoke it unconditionally on such failure paths. The
-    # deletions run outside the manifest lock, so the production caller
-    # must hold run_manifest_operation across the stage/abort sequence; a
+    # callers may invoke it unconditionally on such failure paths. A
     # corrupt stage/journal file makes the reader warn and may leak its
     # backups unclaimed rather than deleting blindly.
     local journal_path=""
@@ -2363,7 +2391,11 @@ backup_meson_install_plan_mark_attempted() {
     # runs the privileged install. From here on, recovery classifies
     # deployed vs untouched destinations instead of dropping the stage.
     # No journal -> rc1 (caller must not install). Dry-run -> preview rc0.
-    # Idempotent: an already-attempted journal is rc0.
+    # Idempotent: an already-attempted journal is rc0. Audit (R70-08):
+    # the pre-lock lexists check above the lock is fail-closed only (a
+    # journal appearing after it still refuses rc1, so no install runs);
+    # the authoritative read + state flip is the python below, which
+    # runs after manifest_lock is held and re-reads the journal inside.
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would mark staged meson install plan as attempted"
         return 0
@@ -2436,31 +2468,58 @@ except BaseException:
 }
 
 _meson_plan_journal_recover() {
-    # Crash recovery for a leftover journal (see staging contract). No
-    # journal -> rc0. Dry-run -> warn only, no mutation. Staged -> drop
-    # its backups and clear the journal. Attempted -> delegate to the
-    # classify commit (which takes its own nested-safe lock and works
-    # cross-process from the journal alone). Primary parse failure
-    # retains the journal and returns rc1; the staged-drop path's backup
-    # listing failure (`|| true`) instead clears the journal rc0, leaking
-    # those backups as harmless orphans (destinations untouched in
-    # staged state).
+    # Crash recovery for a leftover journal (see staging contract).
+    # Locking (R70-08): this function is lock-acquiring and nested-safe.
+    # It takes manifest_lock FIRST (depth++ when the caller already
+    # holds run_manifest_operation/manifest_lock -- see manifest_lock's
+    # depth counter, so no second holder is ever spawned) and (re)reads
+    # ALL journal state under that lock; the under-lock read is the only
+    # authoritative one. A pre-lock staged snapshot acted on after a
+    # lock wait would drop the backups + journal of a journal that has
+    # since flipped to attempted (the holder marks, installs, then the
+    # stale staged-drop deletes the bound ORIGINAL backup), and a
+    # pre-lock "absent" snapshot misses a journal created during the
+    # wait entirely. Lock failure is rc1 and retains everything; every
+    # path after a successful acquire unlocks exactly once. Dry-run is
+    # the top guard exception: warn-only, no lock, no mutation.
+    # No journal (under the lock) -> rc0. Staged -> drop its backups and
+    # clear the journal. Attempted -> delegate to the classify commit
+    # (which takes its own nested-safe lock and works cross-process
+    # from the journal alone) while still holding this function's lock
+    # depth, so the commit's own journal reads are serialized too.
+    # Primary parse failure retains the journal and returns rc1; the
+    # staged-drop path's backup listing failure (`|| true`) instead
+    # clears the journal rc0, leaking those backups as harmless orphans
+    # (destinations untouched in staged state).
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
-    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then return 0; fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_warn "Pending meson plan journal at $journal_path would be recovered (dry-run: no changes made)"
+        if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+            log_warn "Pending meson plan journal at $journal_path would be recovered (dry-run: no changes made)"
+        fi
+        return 0
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to recover meson plan journal at $journal_path; journal and staged backups retained"
+        return 1
+    fi
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        manifest_unlock
         return 0
     fi
     local journal_info="" journal_state=""
     if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
         log_error "Meson plan journal at $journal_path is corrupt; refusing recovery (journal retained)"
+        manifest_unlock
         return 1
     fi
     journal_state="${journal_info%%$'\t'*}"
     if [ "$journal_state" = "attempted" ]; then
         local recover_commit_rc=0
         backup_meson_install_plan_commit --classify || recover_commit_rc=$?
+        manifest_unlock
         if [ "$recover_commit_rc" -ne 0 ]; then
             log_error "Meson plan journal recovery (classify commit) failed for journal at $journal_path; journal retained"
             return 1
@@ -2469,15 +2528,13 @@ _meson_plan_journal_recover() {
     fi
     if [ "$journal_state" != "staged" ]; then
         log_error "Meson plan journal at $journal_path has unknown state '$journal_state'; refusing recovery"
+        manifest_unlock
         return 1
     fi
-    # Staged: collect backups, clear journal under the lock, then delete.
-    local lock_rc=0
-    manifest_lock || lock_rc=$?
-    if [ "$lock_rc" -ne 0 ]; then
-        log_error "Could not take the manifest lock to drop staged meson plan journal at $journal_path"
-        return 1
-    fi
+    # Staged (re-read under the lock above): collect backups, clear the
+    # journal + stage under the lock, then delete the backups after
+    # unlocking (a caller-held operation lock, when present, still
+    # covers the deletions via the remaining depth).
     local journal_backups=""
     journal_backups="$(_meson_plan_journal_backups "$journal_path" 2> /dev/null || true)"
     _meson_plan_clear_journal
@@ -3601,21 +3658,23 @@ rollback_component() {
     local target_comp="${1:-all}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
-    # A pending meson journal with no manifest yet (crash before the first
-    # commit ever landed) must still recover: fall through so manifest_load
-    # yields the created skeleton and recovery below runs before the body.
-    # With no journal either, a missing manifest is the usual rc0 no-op.
+    # Pre-lock stage (R70-08): only the A4 regular-file check, the
+    # fail-closed manifest_load below, and the dry-run return run before
+    # the lock. A missing manifest is NOT an early return here any more:
+    # "manifest absent + journal absent" observed pre-lock is exactly
+    # the stale snapshot that missed a journal created by a concurrent
+    # installer while this process waited. The authoritative absent /
+    # present check is re-done under the lock further below.
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
-    if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
-            log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
-            return 0
-        fi
-    elif [ ! -f "$MANIFEST_FILE" ]; then
+    if { [ -e "$MANIFEST_FILE" ] || [ -L "$MANIFEST_FILE" ]; } && [ ! -f "$MANIFEST_FILE" ]; then
         # A4: present but non-regular (directory, dangling symlink, FIFO, ...)
         # is NOT "missing": fail closed before any manifest_load/mutation,
         # leaving the path and every record untouched for manual repair.
+        # Keeping this check pre-lock is safe: cooperating lock holders
+        # never change the manifest's type (writers atomically replace a
+        # regular file with a regular file), and the body's under-lock
+        # load remains the authoritative fail-closed gate regardless.
         log_error "Manifest at $MANIFEST_FILE is not a regular file; refusing to roll back $target_comp"
         return 1
     fi
@@ -3625,7 +3684,8 @@ rollback_component() {
     # schema-invalid record (e.g. target=12) would mutate services and then
     # throw TypeError at os.path.realpath() — a partial rollback. Validating
     # here, before DRY_RUN and before any service/file side effect, prevents
-    # that. The python below consumes this exact validated MANIFEST_JSON.
+    # that. The body re-loads and validates again under the lock, and its
+    # python consumes that exact under-lock MANIFEST_JSON.
     if ! manifest_load; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to roll back $target_comp"
         return 1
@@ -3634,28 +3694,42 @@ rollback_component() {
     # DRY_RUN MUST return before taking the lock: no lock file / sudo side
     # effect in a dry run. The fail-closed load above deliberately stays ahead
     # of this return (a missing python3 cannot be mistaken for a valid gate).
+    # The pending-journal note is warn-only in dry-run (no recovery lock).
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        if [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; then
-            log_warn "Pending meson plan journal at $(_meson_plan_journal_path) would be recovered before rollback (dry-run: no changes made)"
+        if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+            log_warn "Pending meson plan journal at $journal_path would be recovered before rollback (dry-run: no changes made)"
         fi
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
         return 0
     fi
 
-    # Crash recovery BEFORE the rollback body (and its lock): a leftover
-    # attempted journal is classify-committed first so deployed files gain
-    # records the rollback below can then undo; a staged journal is
-    # dropped. Recovery failure refuses the rollback with no mutation.
-    if [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; then
-        local recover_rc=0
-        _meson_plan_journal_recover || recover_rc=$?
-        if [ "$recover_rc" -ne 0 ]; then
-            log_error "Meson plan journal recovery failed; refusing to roll back $target_comp (no rollback mutation performed)"
-            return 1
-        fi
-    fi
-
+    # Lock-correct recovery + body (R70-08): take manifest_lock FIRST,
+    # then recover inside it. _meson_plan_journal_recover re-reads all
+    # journal state under its own nested lock acquisition (depth++ when
+    # this wrapper -- or a caller's run_manifest_operation -- already
+    # holds the lock), so a journal that appeared, or flipped
+    # staged->attempted, while this process blocked on the lock is
+    # classified from its current under-lock state: attempted is
+    # classify-committed first so deployed files gain records the body
+    # below can then undo, staged is dropped. Recovery failure unlocks
+    # and refuses the rollback with no body mutation.
     manifest_lock || return 1
+    local recover_rc=0
+    _meson_plan_journal_recover || recover_rc=$?
+    if [ "$recover_rc" -ne 0 ]; then
+        log_error "Meson plan journal recovery failed; refusing to roll back $target_comp (no rollback mutation performed)"
+        manifest_unlock
+        return 1
+    fi
+    # Still absent under the lock -> the usual rc0 no-op. (Attempted
+    # recovery may have created the manifest via the batch skeleton;
+    # a staged drop creates none, and no cooperating holder can create
+    # one while this process holds the lock.)
+    if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
+        log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
+        manifest_unlock
+        return 0
+    fi
     local rc=0
     _rollback_component_body "$target_comp" || rc=$?
     manifest_unlock # even when python returns non-zero

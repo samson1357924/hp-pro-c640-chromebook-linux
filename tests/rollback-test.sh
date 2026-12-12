@@ -4050,6 +4050,216 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# 6e1. R70-08 journal recovery lock race: standalone rollback must take
+#      manifest_lock BEFORE deciding journal state. P1 is an installer
+#      holding the lock via run_manifest_operation across stage -> mark
+#      -> write -> commit; P2 is the REAL scripts/backup-restore.sh
+#      --rollback entry point launched while P1 holds the lock. FIFO
+#      ready/go rendezvous plus a flock-signal stub prove P2 reached the
+#      real flock (and blocks on it) before P1 is released; every wait is
+#      timeout-bounded and both workers are reaped via worker_wait_pid.
+# ---------------------------------------------------------------------------
+setup_r70_journal_race_sandbox() {
+    # $1=sandbox (from make_manifest_lock_sandbox) $2=with-manifest (0/1)
+    local sb="$1"
+    mkdir -p "$sb/build/meson-info" "$sb/root/usr/lib"
+    printf 'ORIGINAL\n' > "$sb/root/usr/lib/foo.so"
+    printf '{"a.c":"%s"}' "$sb/root/usr/lib/foo.so" > "$sb/build/meson-info/intro-installed.json"
+    if [ "$2" = "1" ]; then
+        printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[]}' \
+            > "$sb/manifest/install-manifest.json"
+    fi
+    # sudo stub: journal batch-fault seam (same marker/argv as the
+    # commit-fail journal tests) over the lock-sandbox passthrough.
+    cat > "$sb/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "-u" ] && shift 2
+if [ "${STUB_FAIL_BATCH:-0}" = "1" ] && [ "${1:-}" = "python3" ] && [[ "${3:-}" == *"R70_PHASE2_BATCH"* ]]; then
+    printf 'STUB: batch commit refused\n' >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    # flock stub: touching the signal file proves the caller reached the
+    # real flock (and is about to block on it), then delegates unchanged.
+    cat > "$sb/stub/flock" << 'EOF'
+#!/usr/bin/env bash
+if [ -n "${STUB_FLOCK_SIGNAL:-}" ]; then
+    : > "$STUB_FLOCK_SIGNAL"
+fi
+exec /usr/bin/flock "$@"
+EOF
+    chmod +x "$sb/stub/sudo" "$sb/stub/flock"
+    manifest_lock_barrier_init "$sb"
+}
+
+r70_journal_race_orchestrate() {
+    # $1=sandbox $2=P1 mode $3=P1 STUB_FAIL_BATCH $4=P1 worker snippet.
+    # Launches P1 (holds the operation lock, signals ready, waits go),
+    # then the real P2 entry point; releases P1 only after P2's flock
+    # signal proves it blocked on the lock. Bounded at every step.
+    local sb="$1" mode="$2" failbatch="$3" worker="$4" p1="" p2=""
+    unset RB_TEST_TIMEOUT
+    run_sandboxed "$sb" "$worker" "$mode" "$failbatch" &
+    p1=$!
+    if read -r -t 20 _ < "$sb/ready"; then
+        ok
+    else
+        fail "R70-08 race ($mode): P1 ready signal timed out"
+    fi
+    rm -f -- "$sb/flock-fired"
+    (
+        export PATH="$sb/stub:$PATH" STUB_FAIL_BATCH=0 \
+            STUB_FLOCK_SIGNAL="$sb/flock-fired" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sb/backups" \
+            CROS_ENABLEMENT_MANIFEST_DIR="$sb/manifest" \
+            CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/root/usr/lib/" \
+            CROS_ENABLEMENT_MANIFEST_LOCK_TIMEOUT=30 \
+            LOG_FILE="$sb/log.txt"
+        timeout 60 bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback fingerprint \
+            > "$sb/p2.log" 2>&1
+        printf "%s\n" "$?" > "$sb/p2.rc"
+    ) &
+    p2=$!
+    if op_wait_for_file "$sb/flock-fired" 200; then
+        ok
+    else
+        fail "R70-08 race ($mode): P2 never reached/blocked on the flock"
+    fi
+    # Only write go while P1 lives (it holds the FIFO read fd): writing
+    # to a readerless FIFO would block instead of failing the case.
+    if kill -0 "$p1" 2> /dev/null; then
+        printf 'g\n' > "$sb/go" || true
+    fi
+    op_wait_for_file "$sb/p1-done" 200 || true
+    worker_wait_pid "$p1"
+    worker_wait_pid "$p2"
+}
+
+test_r70_journal_recovery_lock_race() {
+    local sandbox="" dest="" journal=""
+    # P1 installer: run_manifest_operation around stage -> mark -> write
+    # CUSTOM -> commit. Mode "absent" signals ready BEFORE staging; any
+    # other mode signals ready after staging (journal staged, lock held).
+    # $3=mode $4=STUB_FAIL_BATCH (1 = commit fails, journal attempted kept).
+    local p1_worker='
+        export PATH="$2/stub:$PATH" STUB_FAIL_BATCH="$4" \
+            STUB_FLOCK_SIGNAL="$2/flock-fired" \
+            CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/" \
+            CROS_ENABLEMENT_MANIFEST_LOCK_TIMEOUT=30
+        source "$1/lib/backup.sh"
+        SB="$2"
+        installer_body() {
+            local mode="$1" rc=0 mrc=0 crc=0
+            if [ "$mode" = "absent" ]; then
+                printf "r\n" >&3
+                read -r -t 20 _ <&4 || true
+            fi
+            rc=0; backup_meson_install_plan "$SB/build" "fingerprint" || rc=$?
+            printf "%s\n" "$rc" > "$SB/plan-rc.txt"
+            if [ "$mode" != "absent" ]; then
+                printf "r\n" >&3
+                read -r -t 20 _ <&4 || true
+            fi
+            mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+            printf "%s\n" "$mrc" > "$SB/mark-rc.txt"
+            printf "CUSTOM\n" > "$SB/root/usr/lib/foo.so"
+            crc=0; backup_meson_install_plan_commit || crc=$?
+            printf "%s\n" "$crc" > "$SB/commit-rc.txt"
+            : > "$SB/p1-done"
+            sleep 1
+            return 0
+        }
+        exec 3<>"$SB/ready" 4<>"$SB/go"
+        rc=0; run_manifest_operation installer_body "$3" "$4" || rc=$?
+        printf "%s\n" "$rc" > "$SB/installer-rc.txt"
+    '
+
+    # Main race: P2 starts while P1 holds the lock with the journal
+    # STAGED, then P1 marks attempted + writes CUSTOM + commit fails
+    # (journal attempted retained). Pre-fix P2 acted on its stale staged
+    # snapshot after the lock wait and deleted the bound ORIGINAL backup;
+    # fixed P2 re-reads attempted under the lock, classify-commits, and
+    # rolls back to ORIGINAL.
+    sandbox="$(make_manifest_lock_sandbox r70race-main)"
+    setup_r70_journal_race_sandbox "$sandbox" 1
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    r70_journal_race_orchestrate "$sandbox" staged 1 "$p1_worker"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: P1 stage rc0"
+    assert_eq "0" "$(cat "$sandbox/mark-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: P1 mark rc0"
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: P1 commit rc1 (batch fault, journal attempted retained)"
+    assert_eq "0" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: P2 standalone rollback rc0"
+    assert_eq "ORIGINAL" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: dest restored ORIGINAL (stale staged-drop would delete the bound backup)"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-08 main: journal cleared by recovery"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-08 main: recovery record consumed by rollback"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-08 main: bound backup intact after rollback"
+    if grep -rq 'ORIGINAL' "$sandbox/backups"; then
+        ok
+    else
+        fail "R70-08 main: bound backup still holds ORIGINAL bytes"
+    fi
+
+    # Absent-observation race: P2 starts BEFORE P1 creates any journal
+    # (and with no manifest), blocks on P1's pre-stage lock, and only
+    # then P1 stages+marks+writes+commit-fails. Fixed P2 re-checks the
+    # journal inside the lock and recovers the attempted journal;
+    # pre-fix P2 missed the journal entirely and no-opped rc0 with
+    # CUSTOM left in place.
+    sandbox="$(make_manifest_lock_sandbox r70race-absent)"
+    setup_r70_journal_race_sandbox "$sandbox" 0
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    r70_journal_race_orchestrate "$sandbox" absent 1 "$p1_worker"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: P1 stage rc0"
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: P1 commit rc1 (batch fault, journal attempted retained)"
+    assert_eq "0" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: P2 standalone rollback rc0"
+    assert_eq "ORIGINAL" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: dest restored ORIGINAL (pre-fix missed journal left CUSTOM)"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-08 absent: journal cleared by recovery"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-08 absent: recovery record consumed by rollback"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-08 absent: bound backup intact after rollback"
+
+    # Successful-commit control: P1 completes its commit while P2 waits
+    # on the lock (journal already cleared by the commit). P2 recovery is
+    # then a no-op and the normal rollback restores ORIGINAL; the bound
+    # backup must survive recovery untouched.
+    sandbox="$(make_manifest_lock_sandbox r70race-control)"
+    setup_r70_journal_race_sandbox "$sandbox" 1
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    r70_journal_race_orchestrate "$sandbox" control 0 "$p1_worker"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-08 control: P1 commit rc0"
+    assert_eq "0" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
+        "R70-08 control: P2 standalone rollback rc0"
+    assert_eq "ORIGINAL" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-08 control: dest restored ORIGINAL by normal rollback"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-08 control: journal cleared by P1 commit"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-08 control: committed record consumed by rollback"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-08 control: bound backup not deleted by recovery"
+    if grep -rq 'ORIGINAL' "$sandbox/backups"; then
+        ok
+    else
+        fail "R70-08 control: bound backup still holds ORIGINAL bytes"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # 6e. Phase 2 fingerprint caller guard: the REAL install_fp wrapper
 #     (run_manifest_operation around _install_fp_body, sourced from a
 #     sandbox copy truncated at ACTION=, mirroring
@@ -14026,6 +14236,7 @@ test_meson_plan_fail_closed
 test_meson_plan_batch_backup_failure
 test_meson_plan_parent_symlink_cases
 test_r70_journal_recovery
+test_r70_journal_recovery_lock_race
 test_fp_source_plan_guard
 test_service_manifest
 test_group_manifest
