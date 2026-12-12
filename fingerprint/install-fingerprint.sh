@@ -59,7 +59,7 @@ show_help() {
     echo "  --check, -c             Check fingerprint hardware, node, and driver status"
     echo "  --uninstall, -u         Uninstall custom libfprint driver & restore system package"
     echo "  --clean-local-libfprint Back up and remove conflicting /usr/local libfprint artifacts before a source install (explicit opt-in, #56)"
-    echo "  --dry-run, -n           Preview steps without executing commands"
+    echo "  --dry-run, -n           Preview steps without modifying the system"
     echo "  --help, -h              Show this help message"
 }
 
@@ -353,11 +353,15 @@ configure_service_and_pam() {
 #         transaction, not a pre-existing/dependency-transaction package.
 #         A failed manager rc is never masked by a matching package.
 #         Only this row adds the manifest package record.
-#   rc 1  no mutation attempted and proven absent: ONLY the no-candidate
-#         dispositions (invalid candidate rejected pre-mutation, or the
-#         pure download-unavailable disposition) return rc 1, and only
-#         when their snapshot proves absent-clean, so the auto-mode source
-#         fallback stays safe. Classification after an attempted
+#   rc 1  no mutation attempted; safe to fall back in auto mode: either
+#         a no-candidate disposition (invalid candidate rejected
+#         pre-mutation, or the pure download-unavailable disposition)
+#         whose snapshot proves absent-clean, or a plain
+#         pre-transaction environment refusal before any package
+#         operation and before any snapshot exists (e.g. non-x86_64
+#         architecture, invalid RELEASE_REPO/RELEASE_TAG, or an
+#         unsupported distro family with no prebuilt package format).
+#         Classification after an attempted
 #         transaction NEVER returns rc 1: an attempted-but-unsuccessful
 #         transaction with a final absent-clean state is rc 3 (below),
 #         because absence of this one package name does not prove the
@@ -366,8 +370,11 @@ configure_service_and_pam() {
 #         initial snapshot I AND the pre-candidate snapshot P were both
 #         absent-clean, the final state differs from both, is not
 #         absent-clean and is not the desired identity. Callers may run
-#         the snapshot-gated cleanup, which removes only this case;
-#         never fall back blindly.
+#         the snapshot-gated cleanup, which removes only this case and
+#         only when a fresh cleanup-time query still equals the
+#         recorded failed-candidate outcome F; an unknown or changed
+#         fresh state means no removal is attempted (cleanup rc 3,
+#         manual guidance). Never fall back blindly.
 #   rc 3  fail-closed stop: a dependency failure (always, cause
 #         dep-failed), an unknown pre-candidate snapshot (precand-unknown),
 #         an unknown initial snapshot (snapshot-unknown), an unknown final
@@ -377,6 +384,13 @@ configure_service_and_pam() {
 #         a state changed by the dependency transaction, or any other
 #         changed/unclassifiable state. Callers must not clean up by
 #         removal, fall back, or configure PAM.
+#   rc 4  (cleanup only, not a try_install_prebuilt_package outcome):
+#         the snapshot-gated cleanup's removal command failed yet its
+#         final query proves libfprint-crfpmoc absent-clean. Wider
+#         transaction/database health is NOT proven, so the cleanup
+#         returns 4 and the reporter demands guided manual inspection
+#         of transaction health before any retry/re-run; no source
+#         fallback or PAM configuration is implied.
 PREBUILT_QUERY_CLASS="unknown"
 PREBUILT_QUERY_EVRA=""
 PREBUILT_QUERY_ARCH=""
@@ -822,8 +836,10 @@ no_candidate_prebuilt_disposition() {
     # ensure_prebuilt_snapshot) then: rc 1 when the snapshot proves
     # absent-clean (safe source fallback), rc 3 when a package is present
     # (preserved — no mutation happened, so post == snapshot) or the
-    # snapshot is unknown. These disposition paths are the ONLY rc-1
-    # returns in the prebuilt flow.
+    # snapshot is unknown. These are the snapshot-proven rc-1 returns;
+    # plain pre-transaction environment refusals in
+    # try_install_prebuilt_package also return plain 1 (see header
+    # contract).
     local pkg_type="${1:-}" subject="${2:-}"
     local snap_status=0
     ensure_prebuilt_snapshot "$pkg_type" || snap_status=$?
@@ -1897,12 +1913,14 @@ try_install_prebuilt_package() {
             # candidate transaction changed it again, so the partial
             # state is NOT demonstrably candidate-introduced and must
             # never be removed by the snapshot-gated cleanup (which
-            # keys ownership off I alone). An unknown P already
+            # requires I and P both absent-clean and, at cleanup
+            # time, a fresh query still equal to the recorded
+            # failed outcome F). An unknown P already
             # failed closed with rc 3 before the manager ran.
             log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc was absent-clean initially but the runtime dependency transaction introduced ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA} before the candidate attempt and the candidate transaction changed it (post ${post_class} ${post_evra}); the partial state is not demonstrably candidate-introduced — manual recovery required, no automatic removal (rc=3)"
             return 3
         elif [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] && [ "$post_is_snapshot" -ne 1 ] && [ "$post_is_precand" -ne 1 ] && [ "$post_class" != "absent-clean" ] && [ "$post_is_desired" -ne 1 ]; then
-            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version and a new partial state was introduced (post ${post_class} ${post_evra} differs from the absent-clean snapshot); partial mutation (rc=2)"
+            log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc is not recorded installed at the candidate version and a new partial state was introduced (post ${post_class} ${post_evra} differs from both absent-clean snapshots); partial mutation (rc=2)"
             return 2
         else
             log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc state could not be classified safely (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}, post ${post_class} ${post_evra}); manual recovery required, no automatic removal or fallback (rc=3)"
@@ -2957,9 +2975,11 @@ install_fp_from_source() {
         # installed over) when this refusal fires. The plan is still
         # validated and staged below, before any conflict
         # backup/removal, so an invalid plan still blocks conflict
-        # backup/removal. Residual window: a conflict created during
-        # plan staging itself, after this validation, is not
-        # enumerated — the snapshot below is taken at validation time.
+        # backup/removal. Residual window: the after-staging
+        # re-validation below now catches a conflict created during
+        # plan staging itself; the residual window is a conflict
+        # created after that re-validation — the same accepted
+        # check-to-use class as elsewhere.
         # Pre-existing /usr/local artifacts are outside the /usr plan
         # and may be a manually installed libfprint. Without the
         # explicit --clean-local-libfprint opt-in preflight refuses (it
@@ -3328,14 +3348,17 @@ _install_fp_body() {
     # errexit-suppressed context, and its rc contract (see the contract
     # above try_install_prebuilt_package) decides what may happen next —
     # rc 0 only reaches the success log and PAM setup below; rc 1 is
-    # ONLY a no-mutation disposition with a proven absent-clean snapshot
-    # (invalid candidate / download unavailable) that may fall back to
-    # source; rc 2 is a newly introduced partial mutation whose
-    # snapshot-gated cleanup runs before failing; rc 3 is the fail-closed
-    # stop (dep failure, precand/snapshot/final unknown, attempted
-    # transaction ending absent-clean, identity-not-applied, preserved or
-    # changed state) that must never be removed, fallen back from, or
-    # PAM-configured on top of (#60, R2-P2).
+    # a no-mutation disposition (proven absent-clean snapshot for an
+    # invalid candidate / download unavailable, or a plain
+    # pre-transaction environment refusal before any package operation,
+    # before any snapshot exists — e.g. non-x86_64 architecture,
+    # invalid RELEASE_REPO/RELEASE_TAG, or unsupported distro family)
+    # that may fall back to source; rc 2 is a newly introduced partial
+    # mutation whose snapshot-gated cleanup runs before failing; rc 3 is
+    # the fail-closed stop (dep failure, precand/snapshot/final unknown,
+    # attempted transaction ending absent-clean, identity-not-applied,
+    # preserved or changed state) that must never be removed, fallen back
+    # from, or PAM-configured on top of (#60, R2-P2).
     local installed_ok=0
     local prebuilt_rc=0
     if [ "$INSTALL_MODE" = "prebuilt" ]; then
@@ -3380,8 +3403,12 @@ _install_fp_body() {
             # fail with outcome-specific instructions instead of silently
             # starting a source build on top of dirty package-manager
             # state. Cleanup only ever removes a package this candidate
-            # introduced (snapshot absent-clean); a pre-existing package
-            # is preserved by construction (it returns rc 3, not rc 2).
+            # introduced (I and P both absent-clean and the fresh
+            # cleanup-time query still equal to the recorded failed
+            # outcome F, revalidated before any removal); a
+            # dep-introduced, changed or unknown state stops at rc 3
+            # for manual recovery, and a pre-existing package is
+            # preserved by construction (it returns rc 3, not rc 2).
             report_failed_prebuilt_cleanup
             return 1
         elif [ "$prebuilt_rc" -eq 3 ]; then
