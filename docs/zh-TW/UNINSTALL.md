@@ -188,6 +188,10 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   也只有在 manifest 持有其 ec service 紀錄時才會被 disable，因此沒有啟用 battery-limit 選項的標準安裝
   不會試著 disable 一個從未部署的 unit）。**損毀的** manifest 則以 rc 1 fail closed 且零副作用。一個例外：若 manifest 紀錄已
   排空但 PAM restore 快照仍 pending，指紋 uninstaller 會繼續執行，讓 pending 的還原完成。
+  當指紋 rollback（或 seed 紀錄）失敗時，group/package/udev/ldconfig 清理仍會被 gate
+  （紀錄保留供 retry），但 PAM restore 仍會被嘗試：`lib/pam.sh` 會以自身 gate 判斷，
+  當仍有 PAM manifest 紀錄存活時拒絕執行，因此非 PAM 的 rollback 失敗不會讓 PAM
+  sidecar/baseline 被 strand。
   `libfprint-crfpmoc` package 僅在 manifest 的 `packages[]` 區段記錄本專案安裝過它時才
   移除（prebuilt 安裝在通過 postcondition 後記錄；source 安裝絕不記錄），且只有在移除與
   package-manager absence 檢查都成功後才消耗該紀錄。**所有權追蹤啟用前**（或紀錄寫入

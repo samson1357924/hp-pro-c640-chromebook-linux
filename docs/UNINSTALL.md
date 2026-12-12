@@ -232,7 +232,12 @@ above).` instead:
   manifest fails closed with rc 1 and zero side
   effects. One exception: if the manifest records are already drained but a PAM
   restore snapshot is still pending, the fingerprint uninstaller proceeds so that
-  pending restore can complete. The `libfprint-crfpmoc` package is removed **only**
+  pending restore can complete. When fingerprint rollback (or the seed record)
+  fails, the group/package/udev/ldconfig cleanup remains gated (records retained
+  for retry), but the PAM restore is still attempted: `lib/pam.sh` self-gates it
+  and refuses to run while PAM manifest records survive, so a non-PAM rollback
+  failure does not strand the PAM sidecar/baseline. The `libfprint-crfpmoc`
+  package is removed **only**
   when the manifest's `packages[]` section records that this project installed it
   (prebuilt installs record it after a postcondition check; source installs never
   do), and the record is consumed only after the removal and a package-manager

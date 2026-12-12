@@ -176,7 +176,7 @@ _fp_pkg_query_state() {
             if [ "$rc" -eq 0 ]; then
                 return 0
             fi
-            if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q "not found"; then
+            if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -qF "package 'libfprint-crfpmoc' was not found"; then
                 return 1
             fi
             return 2
@@ -368,9 +368,13 @@ _uninstall_fp_body() {
     # rollback_component now returns non-zero when a service/file could not be
     # restored. With `set -e` an unguarded call would abort here. Capture
     # the rc and propagate it at the very end. When rollback (or the seed
-    # record) failed, the group/package/udev/PAM steps are SKIPPED (#55):
-    # their records stay in the manifest for a later retry instead of
-    # being consumed by cleanup that assumes the files were restored.
+    # record) failed, the group/package/udev/ldconfig steps are SKIPPED
+    # (#55): their records stay in the manifest for a later retry instead
+    # of being consumed by cleanup that assumes the files were restored.
+    # The PAM restore below is still attempted in that case: lib/pam.sh
+    # self-gates it via _pam_rollback_complete (it refuses to run while
+    # PAM manifest records survive), so a purely non-PAM rollback failure
+    # no longer strands the PAM sidecar/baseline.
     local rollback_rc=0
     rollback_component "fingerprint" || rollback_rc=$?
     local cleanup_ok=0
@@ -395,14 +399,23 @@ _uninstall_fp_body() {
 
             sudo udevadm control --reload-rules 2> /dev/null || true
             log_info "Reloaded udev rules."
+        else
+            log_error "Skipping group/package/udev/ldconfig cleanup because fingerprint rollback (or the seed record) failed; records are retained for retry. Attempting the PAM restore, which itself refuses to run while PAM manifest records survive."
+        fi
 
-            # Revert PAM. Do not swallow a restore failure: fold its rc
-            # into the final rollback_rc, but only AFTER all cleanup below
-            # has run.
-            local pam_rc=0
-            disable_pam_fingerprint || pam_rc=$?
-            [ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"
+        # Revert PAM. Hoisted out of the cleanup_ok gate above: lib/pam.sh
+        # self-gates the sidecar/baseline restore via
+        # _pam_rollback_complete, so it is safe (and necessary, lest a
+        # non-PAM rollback failure strand it) to attempt it even when
+        # rollback failed, while it still refuses to run whenever a PAM
+        # manifest record survives. Do not swallow a restore failure:
+        # fold its rc into the final rollback_rc, but only AFTER all
+        # cleanup below has run.
+        local pam_rc=0
+        disable_pam_fingerprint || pam_rc=$?
+        [ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"
 
+        if [ "$cleanup_ok" = "1" ]; then
             # Re-register restored stock libraries
             sudo ldconfig
 
@@ -414,11 +427,19 @@ _uninstall_fp_body() {
                 suse) echo "  sudo zypper install --force libfprint-2-2" ;;
                 *) echo "  Reinstall libfprint package via your distribution's package manager." ;;
             esac
-        else
-            log_error "Skipping group/package/udev/PAM cleanup because fingerprint rollback (or the seed record) failed; records are retained for retry."
         fi
     else
-        log_dryrun "Remove package libfprint-crfpmoc if present"
+        # Owned-aware preview: manifest_has_package is read-only and
+        # lock-free, so it is safe to probe in DRY_RUN; a corrupt manifest
+        # was already refused closed by the probe gate above, but stay
+        # fail-closed in wording if that state is somehow reached here.
+        local pkg_probe_rc=0
+        manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_probe_rc=$?
+        case "$pkg_probe_rc" in
+            0) log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present)" ;;
+            1) log_dryrun "Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)" ;;
+            *) log_dryrun "Cannot preview package ownership for libfprint-crfpmoc (manifest corrupt); a real uninstall would fail closed before any package removal" ;;
+        esac
         log_dryrun "udevadm control --reload-rules"
         log_dryrun "disable_pam_fingerprint"
         log_dryrun "ldconfig"

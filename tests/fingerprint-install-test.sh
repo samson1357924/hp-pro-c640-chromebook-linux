@@ -6844,6 +6844,56 @@ test_cli_uninstall_clean_local_warns() {
     assert_absent "$cli_manifest_dir/install-manifest.json" "CLI uninstall warn: dry run wrote no manifest"
 }
 
+test_cli_uninstall_dryrun_package_preview() {
+    # C-MINOR2 CLI variant: a real --uninstall --dry-run subprocess with
+    # a pre-seeded tracked manifest previews the package step from the
+    # packages[] ownership record (owned -> "Remove ...", tracked-only
+    # -> "Leave ..."), rc 0, manifest bytes unchanged. Dry safety is
+    # the same audit as test_cli_uninstall_clean_local_warns above:
+    # run_manifest_operation and rollback_component return before any
+    # lock/mutation in DRY_RUN, manifest_add_entry is a dry logger at
+    # the (sandbox-irrelevant) seed path, and the new preview probe
+    # (manifest_has_package) is read-only/lock-free manifest_load only.
+    local variant cli_manifest_dir cli_backup_dir cli_out cli_log cli_mp before after cli_rc expected
+    for variant in owned tracked; do
+        cli_manifest_dir="$SANDBOX_ROOT/cli-dry-preview-$variant-manifest"
+        cli_backup_dir="$SANDBOX_ROOT/cli-dry-preview-$variant-backups"
+        cli_out="$SANDBOX_ROOT/cli-dry-preview-$variant.out"
+        cli_log="$SANDBOX_ROOT/cli-dry-preview-$variant.log"
+        cli_mp="$cli_manifest_dir/install-manifest.json"
+        mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
+        python3 - "$cli_mp" "$variant" "$SANDBOX_ROOT/cli-dry-preview-$variant/etc/fingerprint.conf" << 'PY'
+import json, sys
+mp, variant, target = sys.argv[1:4]
+data = {"version": "2.0",
+        "records": [{"target": target, "component": "fingerprint",
+                     "was_existing": False}],
+        "services": [], "groups": [], "packages": []}
+if variant == "owned":
+    data["packages"].append({"name": "libfprint-crfpmoc",
+                             "component": "fingerprint"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+        before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$cli_mp")"
+        cli_rc=0
+        timeout 15 env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+            CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+            LOG_FILE="$cli_log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+            --uninstall --dry-run > "$cli_out" 2>&1 || cli_rc=$?
+        after="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$cli_mp")"
+        assert_eq "0" "$cli_rc" "CLI dry preview ($variant): rc 0"
+        assert_eq "$before" "$after" "CLI dry preview ($variant): manifest bytes unchanged (dry run wrote nothing)"
+        if [ "$variant" = "owned" ]; then
+            expected='Remove package libfprint-crfpmoc (owned: packages[] ownership record present)'
+        else
+            expected='Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)'
+        fi
+        assert_contains "$expected" "$(cat "$cli_out")" "CLI dry preview ($variant): ownership-aware preview line"
+        assert_not_contains "Remove package libfprint-crfpmoc if present" \
+            "$(cat "$cli_out")" "CLI dry preview ($variant): old unconditional preview gone"
+    done
+}
+
 test_setup_dryrun_all_no_success_banner() {
     # N2/R4a-03 setup banner, STATIC fallback (safety first): a real
     # `setup.sh --all --dry-run` subprocess would spawn the keyboard,
@@ -7749,6 +7799,7 @@ test_auto_rc2_cleanup_still_installed_fedora
 test_auto_rc2_cleanup_still_installed_arch
 test_auto_rc2_cleanup_removes_verified_fedora
 test_cli_uninstall_clean_local_warns
+test_cli_uninstall_dryrun_package_preview
 test_setup_dryrun_all_no_success_banner
 test_configure_service_and_pam_success_banner
 test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3
