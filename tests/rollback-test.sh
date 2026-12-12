@@ -5947,7 +5947,7 @@ run_fp_source_call() {
         install_packages() { return 0; }
         try_install_prebuilt_package() { return 1; }
         check_cros_fp_device() { return 0; }
-        configure_udev_and_sleep_hook() { return 0; }
+        configure_udev_and_sleep_hook() { : > "$SB/udev-marker.txt"; return 0; }
         configure_service_and_pam() { : > "$SB/service-marker.txt"; return 0; }
         get_real_user() { echo "testuser"; }
         install_fp
@@ -6411,6 +6411,403 @@ EOF
     assert_eq "0" "$(meson_records_count "$sandbox")" \
         "fp-guard(l): no manifest records"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(l): service marker must be absent"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 6e2. R70-09 (PR70 round-4): the global fingerprint operation-entry recovery
+#      gate. A pending source install-plan journal must gate EVERY install
+#      mode (auto/source/prebuilt) and uninstall BEFORE any mutation; a
+#      classified journal must complete its terminal classify commit before
+#      the package branch. These cases use the REAL install_fp/uninstall_fp
+#      wrappers (run_manifest_operation path), a real local dummy package so
+#      try_install_prebuilt_package's package branch is genuinely reached,
+#      and PATH stubs only for external commands.
+# ---------------------------------------------------------------------------
+write_r70_r4_fp_gate_journal() {
+    # $1=sandbox $2=attempted|classified $3=target (canonical, in scope).
+    # Writes a valid v2 journal directly with ONE bound entry whose backup is
+    # $BACKUP_BASE_DIR/<timestamp><target>, exists, and is a regular file.
+    local sandbox="$1" state="$2" target="$3"
+    local journal="$sandbox/backups/.meson-plan-journal.json"
+    local backup="$sandbox/backups/20260101_000000000000000$target"
+    mkdir -p "$(dirname "$backup")"
+    printf 'ORIGINAL\n' > "$backup"
+    python3 - "$journal" "$target" "$backup" "$state" << 'PY'
+import json, sys
+journal, target, backup, state = sys.argv[1:5]
+entry = {
+    "target": target,
+    "was_existing": True,
+    "backup": backup,
+    "pre": {"exists": True, "type": "file"},
+    "outcome": None,
+}
+data = {
+    "version": 2,
+    "txn": None,
+    "component": "fingerprint",
+    "state": state,
+    "entries": [entry],
+}
+if state == "classified":
+    data["txn"] = "r70r4fpgate0000000000000001"
+    entry["outcome"] = {"result": "deployed",
+                        "post": {"exists": True, "type": "file"}}
+with open(journal, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    chmod 0600 "$journal"
+}
+
+setup_r70_r4_fp_gate_prebuilt_sandbox() {
+    # $1=sandbox. The base guard sandbox pre-creates the lock and its sudo
+    # stub only execs PATH-stubbed commands. Add a real local dummy .deb and
+    # package-manager stubs that log to STUB_CALL_LOG, so
+    # try_install_prebuilt_package's package branch is genuinely reached.
+    local sandbox="$1"
+    setup_fp_source_guard_sandbox "$sandbox"
+    mkdir -p "$sandbox/fingerprint/packages"
+    printf 'PKG\n' > "$sandbox/fingerprint/packages/libfprint-crfpmoc_1.0_amd64.deb"
+    printf '#!/usr/bin/env bash\nprintf "x86_64\\n"\n' > "$sandbox/stub/uname"
+    # Local discovery must satisfy the branch. If it ever regresses, these
+    # stubs fail the download attempt instead of reaching the network.
+    local net_stub
+    for net_stub in curl wget; do
+        cat > "$sandbox/stub/$net_stub" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:%s %s\n' "${0##*/}" "$*" >> "${STUB_CALL_LOG:?}"
+exit 1
+EOF
+    done
+    # Log every invocation. On -i, record whether the pending journal still
+    # existed at package time (proves the gate committed/cleared it FIRST).
+    cat > "$sandbox/stub/dpkg" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+if [ "${1:-}" = "-i" ] && [ -n "${STUB_GATE_JOURNAL:-}" ]; then
+    if [ -e "$STUB_GATE_JOURNAL" ]; then
+        printf 'present\n' > "${STUB_GATE_JOURNAL}.at-pkg"
+    else
+        printf 'absent\n' > "${STUB_GATE_JOURNAL}.at-pkg"
+    fi
+fi
+exit 0
+EOF
+    local pkg_stub
+    for pkg_stub in apt-get dnf pacman zypper rpm; do
+        cat > "$sandbox/stub/$pkg_stub" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:%s %s\n' "${0##*/}" "$*" >> "${STUB_CALL_LOG:?}"
+exit 0
+EOF
+    done
+    chmod +x "$sandbox/stub/uname" "$sandbox/stub/dpkg" \
+        "$sandbox/stub/apt-get" "$sandbox/stub/dnf" \
+        "$sandbox/stub/pacman" "$sandbox/stub/zypper" "$sandbox/stub/rpm" \
+        "$sandbox/stub/curl" "$sandbox/stub/wget"
+}
+
+run_r70_r4_fp_gate_install() {
+    # $1=sandbox $2=INSTALL_MODE (auto|source|prebuilt). Calls the REAL
+    # install_fp wrapper (run_manifest_operation) as a plain command.
+    local sandbox="$1" mode="$2" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
+            STUB_GATE_JOURNAL="$2/backups/.meson-plan-journal.json"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        export CRFPMOC_DIR="$2/crfpmoc"
+        SB="$2"
+        source "$2/install-caller-sandbox.sh"
+        DISTRO_FAMILY="debian"
+        DISTRO_NAME="Debian"
+        INSTALL_MODE="$3"
+        install_packages() { return 0; }
+        check_cros_fp_device() { return 0; }
+        configure_udev_and_sleep_hook() { : > "$SB/udev-marker.txt"; return 0; }
+        configure_service_and_pam() { : > "$SB/service-marker.txt"; return 0; }
+        get_real_user() { echo "testuser"; }
+        install_fp
+    ' "$mode" > "$sandbox/install.log" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/install-rc.txt"
+}
+
+setup_r70_r4_fp_gate_uninstall_sandbox() {
+    # $1=sandbox $2=with attempted journal (0/1). The generic uninstall
+    # sandbox sudo stub swallows `env apt-get`; override it here to log and
+    # EXEC the lock holder, the env wrapper, and every PATH-stubbed command,
+    # so package removal is observable (and never reaches the host).
+    local sandbox="$1" with_journal="$2" pkg_stub=""
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/root/usr/lib"
+    printf 'KEY\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+printf 'sudo %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+[ "${1:-}" = "-u" ] && shift 2
+cmd="${1:-}"
+if [ "$cmd" = "bash" ] || [ "$cmd" = "env" ] || [ -x "${STUB_DIR:?}/$cmd" ]; then
+    exec "$@"
+fi
+exit 0
+EOF
+    cat > "$sandbox/stub/dpkg" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+exit 0
+EOF
+    for pkg_stub in apt-get dnf pacman zypper rpm; do
+        cat > "$sandbox/stub/$pkg_stub" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:%s %s\n' "${0##*/}" "$*" >> "${STUB_CALL_LOG:?}"
+exit 0
+EOF
+    done
+    # R5b-style hermetic udev probe: redirect only the production
+    # `grep -rl GROUP=... /etc/udev/rules.d/` scan to the sandbox.
+    cat > "$sandbox/stub/grep" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-rl" ] && [[ "${2:-}" == GROUP=* ]] && \
+   [ "${3:-}" = "/etc/udev/rules.d/" ]; then
+    exec /usr/bin/grep -rl -- "$2" "${STUB_UDEV_DIR:-/nonexistent-udev}" 2>/dev/null
+fi
+exec /usr/bin/grep "$@"
+EOF
+    mkdir -p "$sandbox/udev"
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/dpkg" \
+        "$sandbox/stub/apt-get" "$sandbox/stub/dnf" \
+        "$sandbox/stub/pacman" "$sandbox/stub/zypper" "$sandbox/stub/rpm" \
+        "$sandbox/stub/grep"
+    if [ "$with_journal" = "1" ]; then
+        write_r70_r4_fp_gate_journal "$sandbox" attempted \
+            "$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    fi
+}
+
+run_r70_r4_fp_gate_uninstall() {
+    # $1=sandbox. Calls the REAL uninstall_fp wrapper (run_manifest_operation).
+    # disable_pam_fingerprint is neutralized so the case isolates the gate /
+    # package-removal difference from host /var/lib/pam state.
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 STUB_UDEV_DIR="$2/udev"
+        source "$2/install-caller-sandbox.sh"
+        DISTRO_FAMILY="debian"
+        DISTRO_NAME="Debian"
+        get_real_user() { echo "testuser"; }
+        disable_pam_fingerprint() { return 0; }
+        uninstall_fp
+    ' > "$sandbox/uninstall.log" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+test_r70_r4_fp_operation_gate() {
+    local sandbox="" dest="" journal="" backup="" before=""
+
+    # (a) Pending attempted journal + prebuilt available: the gate refuses
+    #     INSTALL_MODE=prebuilt BEFORE udev/service/package work.
+    sandbox="/tmp/rollback-test-r70-r4-gate-prebuilt-attempted"
+    setup_r70_r4_fp_gate_prebuilt_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    backup="$sandbox/backups/20260101_000000000000000$dest"
+    write_r70_r4_fp_gate_journal "$sandbox" attempted "$dest"
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_r70_r4_fp_gate_install "$sandbox" prebuilt
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(a) attempted+prebuilt: install_fp rc1"
+    assert_contains "Pending meson install-plan journal recovery failed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R70-09(a): clear gate refusal logged"
+    assert_contains "is attempted (crash before outcome recorded)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R70-09(a): refusal came from the attempted journal"
+    assert_eq "0" "$(grep -cE 'dpkg|apt-get|dnf|pacman|zypper|pkg:' "$sandbox/caller.log" || true)" \
+        "R70-09(a): package installer NOT called"
+    if [ ! -e "$sandbox/udev-marker.txt" ] && [ ! -e "$sandbox/service-marker.txt" ]; then
+        ok
+    else
+        fail "R70-09(a): udev/service markers must be absent"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-09(a): dest still ORIGINAL"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-09(a): journal retained attempted"
+    if [ -f "$backup" ]; then ok; else fail "R70-09(a): bound backup retained"; fi
+    assert_eq "ORIGINAL" "$(cat "$backup" 2> /dev/null || echo MISSING)" \
+        "R70-09(a): retained bound backup still holds ORIGINAL"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R70-09(a): manifest bytes unchanged"
+
+    # (b) Same attempted journal + INSTALL_MODE=auto: refused with no package
+    #     attempt and no source fallback (ninja/meson never run).
+    sandbox="/tmp/rollback-test-r70-r4-gate-auto-attempted"
+    setup_r70_r4_fp_gate_prebuilt_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    backup="$sandbox/backups/20260101_000000000000000$dest"
+    write_r70_r4_fp_gate_journal "$sandbox" attempted "$dest"
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_r70_r4_fp_gate_install "$sandbox" auto
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(b) attempted+auto: install_fp rc1"
+    assert_contains "is attempted (crash before outcome recorded)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R70-09(b): refusal came from the attempted journal"
+    assert_eq "0" "$(grep -cE 'dpkg|apt-get|dnf|pacman|zypper|pkg:' "$sandbox/caller.log" || true)" \
+        "R70-09(b): package installer NOT called"
+    assert_eq "0" "$(grep -cE 'ninja-stub|meson-stub|ninja -C build' "$sandbox/caller.log" || true)" \
+        "R70-09(b): no source fallback (ninja/meson not called)"
+    if [ ! -e "$sandbox/udev-marker.txt" ] && [ ! -e "$sandbox/service-marker.txt" ]; then
+        ok
+    else
+        fail "R70-09(b): udev/service markers must be absent"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-09(b): dest still ORIGINAL"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-09(b): journal retained attempted"
+    if [ -f "$backup" ]; then ok; else fail "R70-09(b): bound backup retained"; fi
+    assert_eq "ORIGINAL" "$(cat "$backup" 2> /dev/null || echo MISSING)" \
+        "R70-09(b): retained bound backup still holds ORIGINAL"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R70-09(b): manifest bytes unchanged"
+
+    # (c) Same attempted journal + INSTALL_MODE=source through the REAL source
+    #     caller harness: rc1 before ninja/meson/udev, journal+backup retained.
+    sandbox="/tmp/rollback-test-r70-r4-gate-source-attempted"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    backup="$sandbox/backups/20260101_000000000000000$dest"
+    write_r70_r4_fp_gate_journal "$sandbox" attempted "$dest"
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(c) attempted+source: install_fp rc1"
+    assert_contains "is attempted (crash before outcome recorded)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R70-09(c): refusal came from the attempted journal"
+    assert_eq "0" "$(grep -cE 'ninja-stub|meson-stub|/usr/local|ldconfig|pkg:' "$sandbox/caller.log" || true)" \
+        "R70-09(c): no ninja/meson/install/ldconfig work"
+    if [ ! -e "$sandbox/udev-marker.txt" ]; then ok; else fail "R70-09(c): udev marker must be absent (gate ran before udev)"; fi
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-09(c): service marker must be absent"; fi
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-09(c): dest still ORIGINAL"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-09(c): journal retained attempted"
+    if [ -f "$backup" ]; then ok; else fail "R70-09(c): bound backup retained"; fi
+    assert_eq "ORIGINAL" "$(cat "$backup" 2> /dev/null || echo MISSING)" \
+        "R70-09(c): retained bound backup still holds ORIGINAL"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R70-09(c): manifest bytes unchanged"
+
+    # (d) Pending CLASSIFIED journal + prebuilt: the gate completes the
+    #     terminal classify commit FIRST (exactly one bound record, journal
+    #     cleared), then the package branch runs and the install succeeds.
+    sandbox="/tmp/rollback-test-r70-r4-gate-prebuilt-classified"
+    setup_r70_r4_fp_gate_prebuilt_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    backup="$sandbox/backups/20260101_000000000000000$dest"
+    write_r70_r4_fp_gate_journal "$sandbox" classified "$dest"
+    run_r70_r4_fp_gate_install "$sandbox" prebuilt
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(d) classified+prebuilt: install_fp rc0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-09(d): exactly one recovery record"
+    assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d["records"] if r.get("target")==sys.argv[2] and r.get("backup")))' "$sandbox/manifest/install-manifest.json" "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-09(d): exactly one BOUND record for the source target"
+    assert_eq "$backup" "$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-09(d): record bound to the journal backup"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-09(d): journal cleared by terminal commit"; fi
+    assert_eq "1" "$(grep -c '^pkg:dpkg -i ' "$sandbox/caller.log" || true)" \
+        "R70-09(d): package branch ran (dpkg -i once)"
+    assert_contains "pkg:dpkg -i $sandbox/fingerprint/packages/libfprint-crfpmoc_1.0_amd64.deb" \
+        "$(cat "$sandbox/caller.log")" \
+        "R70-09(d): dpkg -i received the exact local package path"
+    assert_contains "dpkg -i " "$(cat "$sandbox/caller.log")" \
+        "R70-09(d): dpkg -i visible in the sudo log"
+    if [ -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-09(d): service marker present"; fi
+    assert_eq "absent" "$(cat "$journal.at-pkg" 2> /dev/null || echo MISSING)" \
+        "R70-09(d): journal already cleared when the package branch ran"
+
+    # (e) No-journal prebuilt success control: the same real package branch
+    #     succeeds; the package pseudo-target writes no record.
+    sandbox="/tmp/rollback-test-r70-r4-gate-prebuilt-control"
+    setup_r70_r4_fp_gate_prebuilt_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_r70_r4_fp_gate_install "$sandbox" prebuilt
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(e) control: install_fp rc0"
+    assert_eq "1" "$(grep -c '^pkg:dpkg -i ' "$sandbox/caller.log" || true)" \
+        "R70-09(e): dpkg -i called once"
+    assert_contains "pkg:dpkg -i $sandbox/fingerprint/packages/libfprint-crfpmoc_1.0_amd64.deb" \
+        "$(cat "$sandbox/caller.log")" \
+        "R70-09(e): dpkg -i received the exact local package path"
+    if [ -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-09(e): service marker present"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-09(e): package pseudo-target wrote no records"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R70-09(e): manifest bytes unchanged (pseudo-target skipped)"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-09(e): no journal in the control"; fi
+
+    # (f) Uninstall gate failure: attempted journal + installed package + key
+    #     file -> rc1 BEFORE the key ownership record, rollback, group/PAM/
+    #     package/udev/ldconfig cleanup; everything is retained.
+    sandbox="/tmp/rollback-test-r70-r4-gate-uninstall-attempted"
+    setup_r70_r4_fp_gate_uninstall_sandbox "$sandbox" 1
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    backup="$sandbox/backups/20260101_000000000000000$dest"
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_r70_r4_fp_gate_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(f) uninstall attempted: uninstall_fp rc1"
+    assert_contains "refusing fingerprint operation uninstall" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R70-09(f): uninstall gate refusal logged"
+    assert_eq "0" "$(grep -cE 'dpkg|apt-get|dnf|pacman|zypper|pkg:' "$sandbox/caller.log" || true)" \
+        "R70-09(f): package probes/removal NOT called"
+    assert_eq "0" "$(grep -cE 'gpasswd|udevadm|ldconfig' "$sandbox/caller.log" || true)" \
+        "R70-09(f): gpasswd/udevadm/ldconfig NOT called"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R70-09(f): manifest bytes unchanged (no crfpmoc.key ownership record)"
+    if [ -f "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "R70-09(f): key file retained"; fi
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-09(f): journal retained attempted"
+    if [ -f "$backup" ]; then ok; else fail "R70-09(f): bound backup retained"; fi
+    assert_eq "ORIGINAL" "$(cat "$backup" 2> /dev/null || echo MISSING)" \
+        "R70-09(f): retained bound backup still holds ORIGINAL"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-09(f): destination untouched"
+
+    # (g) Uninstall control with NO journal: the same stubs let the body run,
+    #     so package removal IS called (dpkg -s then apt-get remove) and rc0.
+    sandbox="/tmp/rollback-test-r70-r4-gate-uninstall-control"
+    setup_r70_r4_fp_gate_uninstall_sandbox "$sandbox" 0
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    run_r70_r4_fp_gate_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-09(g) control: uninstall_fp rc0"
+    assert_contains "pkg:dpkg -s libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R70-09(g): dpkg -s installed probe ran"
+    assert_contains "pkg:apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R70-09(g): apt-get remove ran (gate is the only difference)"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-09(g): no journal in the control"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -15575,6 +15972,7 @@ test_meson_plan_parent_symlink_cases
 test_r70_journal_recovery
 test_r70_journal_recovery_lock_race
 test_r70_r4_durability
+test_r70_r4_fp_operation_gate
 test_fp_source_plan_guard
 test_service_manifest
 test_group_manifest

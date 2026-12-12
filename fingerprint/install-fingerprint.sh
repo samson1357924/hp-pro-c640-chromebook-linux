@@ -75,7 +75,64 @@ check_fp_status() {
     ls -la "$LIBDIR"/libfprint-2.so* 2> /dev/null || log_warn "No libfprint-2.so found in $LIBDIR."
 }
 
+# ---------------------------------------------------------------------------
+# R70-09 (PR70 round-4): global fingerprint operation-entry recovery gate.
+#
+# The meson install-plan journal is the transaction boundary for the source
+# install, but the other fingerprint install modes write the SAME /usr
+# destinations: auto and explicit prebuilt both install libfprint-crfpmoc
+# through dpkg/dnf/pacman and can overwrite files while a source journal is
+# still pending. Uninstall likewise removes/restores those destinations.
+# Recovery therefore cannot live only inside backup_meson_install_plan
+# (source staging) and rollback_component: it must run at the fingerprint
+# operation entry for EVERY install mode AND uninstall, BEFORE udev/sleep
+# hook mutation, mode selection, package install, the crfpmoc.key ownership
+# record, group removal, package removal or PAM/ldconfig cleanup.
+#
+# The callers run under run_manifest_operation's operation lock; the
+# recovery function takes manifest_lock itself but is nested-safe (depth
+# counter), so it re-reads the authoritative under-lock journal state.
+# Semantics:
+#  - no journal            -> rc0 (nothing to recover);
+#  - staged                -> recovery drops it (install never ran);
+#  - classified            -> recovery completes the terminal classify
+#                             commit BEFORE mode selection or removal;
+#  - terminal matching txn -> recovery clears journal + recorded GC only;
+#  - attempted-without-outcome / corrupt / failed recovery -> refuse the
+#    WHOLE fingerprint operation rc1, retaining journal and backups.
+# This is a PREFLIGHT only: a rollback_component failure AFTER the gate
+# keeps the existing "rollback started; a single service/file restore
+# failure is best-effort cleanup" contract in _uninstall_fp_body.
+# DRY_RUN keeps _meson_plan_journal_recover's warn-only rc0 behavior and
+# performs no mutation. Source staging keeps its own recovery call as
+# defense in depth; this gate makes the isolation boundary global.
+# Fail-closed asymmetry (safe, intentional): a durable-terminal journal whose
+# replay clear cannot fsync the backup directory refuses the operation until
+# that fsync problem is repaired. The durable batch is GC-only (nothing is
+# lost), but an unconfirmed clear is never treated as cleared.
+# ---------------------------------------------------------------------------
+_fingerprint_recovery_gate() {
+    local operation="${1:-operation}" gate_rc=0
+    _meson_plan_journal_recover || gate_rc=$?
+    if [ "$gate_rc" -ne 0 ]; then
+        log_error "Pending meson install-plan journal recovery failed; refusing fingerprint operation ${operation} (journal and backups retained)"
+        return 1
+    fi
+    return 0
+}
+
 _uninstall_fp_body() {
+    # Global operation-entry recovery gate (see _fingerprint_recovery_gate).
+    # It MUST run before the crfpmoc.key ownership record, rollback_component,
+    # group removal, package removal and udev/PAM/ldconfig cleanup below: an
+    # ambiguous pending source transaction must refuse the WHOLE uninstall
+    # before anything (especially package removal) can mutate the destinations
+    # its journal still needs to classify. The gate is a preflight only;
+    # rollback_component failures AFTER it still take the existing
+    # best-effort-cleanup path below.
+    if ! _fingerprint_recovery_gate "uninstall"; then
+        return 1
+    fi
     log_section "Uninstalling Custom crfpmoc Driver"
     # The encryption seed is created at driver runtime (first device open),
     # not at install time, so it can only be cleaned up on uninstall.
@@ -164,6 +221,12 @@ _uninstall_fp_body() {
     return "$rollback_rc"
 }
 
+# One operation lock for udev/PAM records, driver deployment and service setup.
+# The body itself starts with _fingerprint_recovery_gate, which completes or
+# clears any pending source install-plan transaction BEFORE any uninstall
+# mutation, and refuses the whole operation (no key record, no package/group/
+# PAM cleanup) when recovery is ambiguous. rollback_component keeps its own
+# nested recovery as defense in depth.
 # shellcheck disable=SC2120 # thin wrapper forwards caller args
 uninstall_fp() {
     run_manifest_operation _uninstall_fp_body "$@"
@@ -610,6 +673,16 @@ install_fp_from_source() {
 }
 
 _install_fp_body() {
+    # Global operation-entry recovery gate (see _fingerprint_recovery_gate).
+    # This runs BEFORE check_dmi_board/check_cros_fp_device,
+    # configure_udev_and_sleep_hook, mode selection and both
+    # try_install_prebuilt_package and install_fp_from_source. A pending
+    # attempted source journal must refuse all three modes; a classified one
+    # must complete its terminal classify commit before the package branch can
+    # overwrite the same /usr destinations.
+    if ! _fingerprint_recovery_gate "install"; then
+        return 1
+    fi
     log_section "Installing crfpmoc Fingerprint Driver for HP Pro c640 ($DISTRO_NAME)"
 
     # 0. Preflight checks
@@ -666,6 +739,11 @@ _install_fp_body() {
 }
 
 # One operation lock for udev/PAM records, driver deployment and service setup.
+# The body itself starts with _fingerprint_recovery_gate: every install mode
+# (auto/source/prebuilt) completes or clears a pending source install-plan
+# transaction before any udev mutation or package/source deployment, and an
+# ambiguous recovery refuses the operation with journal+backups retained.
+# backup_meson_install_plan keeps its own recovery call as defense in depth.
 # shellcheck disable=SC2120 # thin wrapper forwards caller args
 install_fp() {
     run_manifest_operation _install_fp_body "$@"
