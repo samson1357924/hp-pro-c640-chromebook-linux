@@ -6230,10 +6230,14 @@ PY
     python3 - "$REPO_ROOT/fingerprint/install-fingerprint.sh" "$sandbox/unfixed-source.sh" << 'PY'
 import sys
 src = open(sys.argv[1]).read()
-start = src.index('        if ! backup_meson_install_plan')
-mark = src.index('        if ! backup_meson_install_plan_mark_attempted', start)
-end = src.index('        fi\n', mark) + len('        fi\n')
-src = src[:start] + src[end:]
+def span_end(s, start):
+    return s.index('        fi\n', start) + len('        fi\n')
+stage = src.index('        if ! backup_meson_install_plan')
+stage_end = span_end(src, stage)
+mark = src.index('        if ! backup_meson_install_plan_mark_attempted')
+mark_end = span_end(src, mark)
+src = src[:mark] + src[mark_end:]
+src = src[:stage] + src[stage_end:]
 open(sys.argv[2], "w").write(src)
 PY
     prepare_caller_sandbox_script "$sandbox" fingerprint "$sandbox/unfixed-source.sh"
@@ -6381,8 +6385,10 @@ PY
     # (l) Journal mark failure: a PATH python3 wrapper refuses only the
     #     R70_R2_JOURNAL_MARK invocation. The caller must refuse the
     #     privileged install entirely (no ninja, no /usr/local cleanup, no
-    #     ldconfig) while retaining the staged journal + backup for
-    #     recovery -- nothing is deleted and nothing is installed.
+    #     ldconfig). R72-08 P3 flip: the journal is still staged at
+    #     mark time, so the best-effort abort on mark failure clears
+    #     the staged journal + its staged backup -- nothing is
+    #     installed and no records are written.
     sandbox="/tmp/rollback-test-fp-source-guard-mark-fail"
     setup_fp_source_guard_sandbox "$sandbox"
     dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
@@ -6408,10 +6414,9 @@ EOF
         "fp-guard(l): sudo log lacks ldconfig"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "fp-guard(l): dest still ORIGINAL"
-    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/backups/.meson-plan-journal.json" 2> /dev/null || echo MISSING)" \
-        "fp-guard(l): journal exists in staged state (retained for recovery)"
-    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
-        "fp-guard(l): staged backup present (retained)"
+    if [ ! -e "$sandbox/backups/.meson-plan-journal.json" ]; then ok; else fail "fp-guard(l): staged journal aborted on mark failure (absent)"; fi
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(l): staged backup deleted by mark-failure abort"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
         "fp-guard(l): no manifest records"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(l): service marker must be absent"; fi

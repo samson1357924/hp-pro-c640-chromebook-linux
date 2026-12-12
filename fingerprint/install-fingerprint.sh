@@ -698,9 +698,11 @@ take_pre_candidate_snapshot() {
     # after the runtime-dependency transaction succeeds, immediately
     # before the candidate transaction (never in DRY_RUN, whose preview
     # branch returns earlier). Records into PREBUILT_PRECAND_* only — the
-    # initial snapshot I (PREBUILT_SNAP_*, cleanup ownership) and the
-    # post globals are untouched. Returns the query tri-state rc (0
-    # present, 1 absent-clean, 2 unknown); PREBUILT_PRECAND_TAKEN is 1
+    # initial snapshot I (PREBUILT_SNAP_*) remains the recorded baseline
+    # (rc2 cleanup additionally requires P absent-clean + identity
+    # revalidation in the cleanup fn) and the post globals are untouched.
+    # Returns the query tri-state rc (0 present, 1 absent-clean,
+    # 2 unknown); PREBUILT_PRECAND_TAKEN is 1
     # only for a decidable (rc 0/1) snapshot. An unknown result fails
     # closed in the caller BEFORE the manager is ever invoked, because
     # the dependency transaction may have mutated state this attempt can
@@ -1643,8 +1645,9 @@ try_install_prebuilt_package() {
         # preview branch above never reaches it). The dependency
         # transaction itself may have introduced/changed the custom
         # provider; P is the baseline candidate-applied evidence compares
-        # against, while the initial snapshot I stays the cleanup
-        # ownership baseline. An unknown P fails closed BEFORE the
+        # against, while I remains the recorded baseline (rc2 cleanup
+        # additionally requires P absent-clean + identity revalidation
+        # in the cleanup fn). An unknown P fails closed BEFORE the
         # manager is invoked (cause precand-unknown, POST := P result);
         # ATTEMPTED is set immediately before the manager case so an
         # unsuccessful attempted transaction can never be rc 1.
@@ -2666,6 +2669,15 @@ tracked_conflict_has_unusable_bound_backup() {
     return 0
 }
 
+# Best-effort discard of a STAGED (never attempted) meson plan on a
+# pre-ninja failure exit (R72-08): abort deletes only the
+# journal-listed staged /usr backups and clears the journal; conflict
+# backups already recorded in the manifest remain restorable. A failed
+# abort leaves the staged journal for recovery (which drops staged
+# journals without touching destinations) — warn, never mask the
+# original failure exit.
+_abort_staged_meson_plan() { backup_meson_install_plan_abort || log_warn "Staged meson plan abort failed; staged journal retained (recovery drops staged journals; conflict backups remain restorable)"; }
+
 install_fp_from_source() {
     log_section "Compiling crfpmoc libfprint from Source (Plan A)"
 
@@ -2832,16 +2844,26 @@ install_fp_from_source() {
             local_conflicts=("${LOCAL_LIBFPRINT_CONFLICTS[@]}")
         fi
 
-        # Stage -> mark attempted -> install -> commit (journal-backed):
-        # stage backups for the untracked destinations ninja install will
-        # write (libraries with soname symlinks, pkgconfig, GIR/typelib,
-        # headers, metainfo, udev rules) from meson's install plan, so
-        # uninstall can restore or remove all of them — not just
-        # libfprint-2.so*. backup_meson_install_plan validates the plan,
-        # stages backups with ZERO manifest writes and journals the stage;
-        # backup_meson_install_plan_mark_attempted then records that an
-        # install is about to happen. Immediately after ninja (any rc) this
-        # caller classify-records the live outcomes into the journal --
+        # Stage -> cleanup -> mark attempted immediately before install
+        # -> commit (journal-backed): stage backups for the untracked
+        # destinations ninja install will write (libraries with soname
+        # symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev
+        # rules) from meson's install plan, so uninstall can restore or
+        # remove all of them — not just libfprint-2.so*.
+        # backup_meson_install_plan validates the plan, stages backups
+        # with ZERO manifest writes and journals the stage as STAGED.
+        # The journal stays staged (inert: the recovery gate ignores
+        # staged entries and drops them without touching destinations)
+        # through the /usr/local cleanup below; every failure exit
+        # between staging and ninja aborts the staged plan
+        # (_abort_staged_meson_plan) so a never-attempted install never
+        # leaves an attempted journal that recovery would treat as
+        # authoritative (R72-08). Abort deletes only the journal-listed
+        # staged /usr backups; conflict backups already recorded in the
+        # manifest remain restorable. backup_meson_install_plan_mark_attempted
+        # is called immediately before `sudo ninja -C build install`
+        # below; immediately after ninja (any rc) this caller
+        # classify-records the live outcomes into the journal --
         # trusted same-attempt snapshots that recovery later consumes
         # verbatim and never re-derives (recovery refuses attempted
         # journals without outcomes unless force-attested). Success then
@@ -2856,19 +2878,84 @@ install_fp_from_source() {
             log_error "Meson install-plan staging failed; refusing to run privileged 'ninja install' without rollback coverage"
             return 1
         fi
-        # Mark BEFORE the /usr/local cleanup on purpose: a crash during
-        # cleanup must find the journal already attempted (cleanup touches
-        # only /usr/local patterns, never --prefix=/usr dests; classify-record
-        # after the attempt then records outcomes recovery can trust).
-        # Do not reorder mark after cleanup.
-        # No plan abort on the failure returns below: the journal is
-        # already attempted, so abort would refuse and delete nothing
-        # (lib/backup.sh); recovery classify-commits deployed dests and
-        # drops undeployed staged backups at the next stage/rollback,
-        # and conflict backups already recorded stay restorable.
-        if ! backup_meson_install_plan_mark_attempted; then
-            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
+
+        # Re-validation after staging (non-dry only; this branch never
+        # runs in DRY_RUN, and dry-run staging writes no journal):
+        # a conflict created DURING plan staging itself (after the
+        # late preflight above took the local_conflicts snapshot) must
+        # refuse here, before any cleanup touches it. Re-run the
+        # preflight and compare elementwise against the snapshot in
+        # both directions (pre-cleanup shrinkage is NOT expected).
+        local revalidate_failed=0
+        if ! preflight_local_libfprint_conflicts; then
+            revalidate_failed=1
+        elif [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -ne "${#local_conflicts[@]}" ]; then
+            revalidate_failed=1
+        else
+            local revalidate_index=0 revalidate_path=""
+            while [ "$revalidate_index" -lt "${#local_conflicts[@]}" ]; do
+                revalidate_path="${local_conflicts[$revalidate_index]}"
+                if [ "${LOCAL_LIBFPRINT_CONFLICTS[$revalidate_index]}" != "$revalidate_path" ]; then
+                    revalidate_failed=1
+                    break
+                fi
+                revalidate_index=$((revalidate_index + 1))
+            done
+        fi
+        if [ "$revalidate_failed" -ne 0 ]; then
+            log_error "conflict list changed during staging; refusing to back up/remove conflicts or run 'ninja install' (staged meson plan aborted; the changed conflict was not backed up, removed, or installed over)"
+            _abort_staged_meson_plan
             return 1
+        fi
+
+        # Overlap check after staging (non-dry, conflicts non-empty):
+        # a staged plan destination that exactly matches a conflict
+        # path (canonical realpath(dirname)+basename, mirroring the
+        # staging canonicalization in lib/backup.sh) must refuse
+        # before cleanup: cleanup would remove a destination ninja is
+        # about to write while its staged backup was already taken.
+        # Journal-based only: intentional-skip destinations are absent
+        # from the journal and are safe. Parse failure refuses too.
+        if [ "${#local_conflicts[@]}" -gt 0 ]; then
+            local overlap_rc=0
+            python3 -c '
+import json, os, sys
+
+def canon(p):
+    return os.path.join(os.path.realpath(os.path.dirname(p) or "/"), os.path.basename(p))
+
+try:
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("journal shape invalid")
+    entries = data["entries"]
+    if not isinstance(entries, list):
+        raise ValueError("journal shape invalid")
+    targets = set()
+    for entry in entries:
+        t = entry.get("target") if isinstance(entry, dict) else None
+        if not isinstance(t, str) or not t:
+            raise ValueError("journal entry target invalid")
+        targets.add(canon(t))
+except Exception as e:
+    print("meson journal overlap parse error: %s" % e, file=sys.stderr)
+    sys.exit(2)
+for conflict in sys.argv[2:]:
+    if canon(conflict) in targets:
+        print("conflict overlaps staged meson destination: %s" % conflict, file=sys.stderr)
+        sys.exit(1)
+sys.exit(0)
+' "$BACKUP_BASE_DIR/.meson-plan-journal.json" "${local_conflicts[@]}" || overlap_rc=$?
+            if [ "$overlap_rc" -eq 2 ]; then
+                log_error "Could not parse staged meson install plan journal at $BACKUP_BASE_DIR/.meson-plan-journal.json for the conflict overlap check; refusing to back up/remove conflicts or run 'ninja install'"
+                _abort_staged_meson_plan
+                return 1
+            elif [ "$overlap_rc" -ne 0 ]; then
+                log_error "A /usr/local libfprint conflict overlaps a staged meson install plan destination; refusing to back up/remove conflicts or run 'ninja install'"
+                _abort_staged_meson_plan
+                return 1
+            fi
         fi
 
         # With the opt-in: capture each conflict's TOCTOU identity +
@@ -2899,16 +2986,19 @@ install_fp_from_source() {
             for conflict_path in "${local_conflicts[@]}"; do
                 if ! capture_conflict_identity "$conflict_path"; then
                     log_error "Cannot stat conflicting artifact $conflict_path before backup (TOCTOU identity unavailable); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 captured_identity="$CONFLICT_IDENTITY"
                 if ! canonical_conflict_parent "$conflict_path"; then
                     log_error "Canonical parent containment failed for conflicting artifact $conflict_path before backup ($CONFLICT_PARENT_ERROR); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 captured_parent="$CONFLICT_PARENT_REAL"
                 if ! conflict_mount_boundary_check "$conflict_path"; then
                     log_error "Mount boundary refusal for conflicting artifact $conflict_path before backup ($CONFLICT_VALIDATION_REASON); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 conflict_identities+=("$captured_identity")
@@ -2926,6 +3016,7 @@ install_fp_from_source() {
                 BACKUP_FILE_LAST_PATH=""
                 if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then
                     log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 # Fresh copy made: it must match the source's current
@@ -2935,24 +3026,29 @@ install_fp_from_source() {
                 if [ -n "$BACKUP_FILE_LAST_PATH" ]; then
                     if ! canonical_conflict_parent "$conflict_path"; then
                         log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed or escapes /usr/local after backup ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
+                        _abort_staged_meson_plan
                         return 1
                     fi
                     if [ "$CONFLICT_PARENT_REAL" != "$captured_parent" ]; then
                         log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed since backup ($captured_parent -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+                        _abort_staged_meson_plan
                         return 1
                     fi
                     if ! capture_conflict_identity_content "$BACKUP_FILE_LAST_PATH"; then
                         log_error "TOCTOU abort: cannot hash backup copy of conflicting artifact $conflict_path; refusing to remove any /usr/local artifact or run 'ninja install'"
+                        _abort_staged_meson_plan
                         return 1
                     fi
                     backup_content="$CONFLICT_CONTENT_IDENTITY"
                     if ! capture_conflict_identity_content "$conflict_path"; then
                         log_error "TOCTOU abort: cannot hash conflicting artifact $conflict_path after backup; refusing to remove any /usr/local artifact or run 'ninja install'"
+                        _abort_staged_meson_plan
                         return 1
                     fi
                     source_content="$CONFLICT_CONTENT_IDENTITY"
                     if [ "$backup_content" != "$source_content" ]; then
                         log_error "backup copy does not match captured source (TOCTOU abort): backup copy of conflicting artifact $conflict_path differs from its current source content; refusing to remove any /usr/local artifact or run 'ninja install'"
+                        _abort_staged_meson_plan
                         return 1
                     fi
                 fi
@@ -2963,6 +3059,7 @@ install_fp_from_source() {
             for conflict_path in "${local_conflicts[@]}"; do
                 if tracked_conflict_has_unusable_bound_backup "$conflict_path"; then
                     log_error "Refusing to remove already-tracked conflict $conflict_path: its manifest-bound backup is missing or unusable, so removal would be unrecoverable (restore the bound backup, or remove the artifact manually)"
+                    _abort_staged_meson_plan
                     return 1
                 fi
             done
@@ -2976,30 +3073,76 @@ install_fp_from_source() {
             for conflict_path in "${local_conflicts[@]}"; do
                 if ! canonical_conflict_parent "$conflict_path"; then
                     log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed or escapes /usr/local before removal ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 if [ "$CONFLICT_PARENT_REAL" != "${conflict_parents[$conflict_index]}" ]; then
                     log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed since backup (${conflict_parents[$conflict_index]} -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 if ! capture_conflict_identity "$conflict_path"; then
                     log_error "TOCTOU abort: cannot stat conflicting artifact $conflict_path before removal; refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 if [ "$CONFLICT_IDENTITY" != "${conflict_identities[$conflict_index]}" ]; then
                     log_error "TOCTOU abort: conflicting artifact $conflict_path changed since backup (identity mismatch: ${conflict_identities[$conflict_index]} -> $CONFLICT_IDENTITY); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 if ! conflict_mount_boundary_check "$conflict_path"; then
                     log_error "Mount boundary refusal for conflicting artifact $conflict_path before removal ($CONFLICT_VALIDATION_REASON); refusing to remove it or run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 if ! sudo rm -rf -- "$conflict_path"; then
                     log_error "Failed to remove conflicting artifact $conflict_path (a backup is recorded for it; rollback can restore it); refusing to run 'ninja install'"
+                    _abort_staged_meson_plan
                     return 1
                 fi
                 conflict_index=$((conflict_index + 1))
             done
+        fi
+
+        # Second revalidation after cleanup, immediately before
+        # marking attempted: re-enumerate conflicts and refuse on any
+        # NEW path beyond the snapshot set. Vanished snapshot paths
+        # are expected post-cleanup (they were legitimately removed),
+        # so shrinkage does not fail here — unlike the after-staging
+        # revalidation above, which compares both directions
+        # pre-cleanup.
+        enumerate_local_libfprint_conflicts
+        local post_cleanup_conflict="" snapshot_conflict="" post_cleanup_found=0
+        if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
+            for post_cleanup_conflict in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
+                post_cleanup_found=0
+                if [ "${#local_conflicts[@]}" -gt 0 ]; then
+                    for snapshot_conflict in "${local_conflicts[@]}"; do
+                        if [ "$snapshot_conflict" = "$post_cleanup_conflict" ]; then
+                            post_cleanup_found=1
+                            break
+                        fi
+                    done
+                fi
+                if [ "$post_cleanup_found" -ne 1 ]; then
+                    log_error "conflict list changed during cleanup: new conflict $post_cleanup_conflict appeared after cleanup; refusing to run 'ninja install' (staged meson plan aborted; conflict backups already recorded remain restorable)"
+                    _abort_staged_meson_plan
+                    return 1
+                fi
+            done
+        fi
+
+        # Mark attempted immediately before the privileged install:
+        # from here on recovery classifies deployed vs untouched
+        # destinations instead of dropping the stage. Any failure
+        # before this point aborted the staged plan above, so no
+        # attempted journal exists for an install that never ran. On
+        # mark failure, best-effort abort and never reach ninja.
+        if ! backup_meson_install_plan_mark_attempted; then
+            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
+            _abort_staged_meson_plan
+            return 1
         fi
 
         local ninja_install_rc=0

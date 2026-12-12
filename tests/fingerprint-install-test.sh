@@ -202,7 +202,11 @@ write_stubs() {
     #   (STUB_CP_MUTATE_DIR_ADD_BASENAME + _NAME), and symlink retarget
     #   (STUB_CP_MUTATE_SYMLINK_BASENAME + _TARGET); R72-13 mountinfo
     #   hook (STUB_CP_MUTATE_MOUNTINFO_BASENAME + _LINE appends a line
-    #   to the sandbox mountinfo fixture after backup); dpkg-query fails
+    #   to the sandbox mountinfo fixture after backup); staging-time
+    #   late-conflict hook (STUB_CP_CREATE_ON_BACKUP_BASENAME +
+    #   STUB_CP_CREATE_FILE (+_CONTENT) creates the file after a
+    #   successful cp -a of the named source basename, exactly once);
+    #   dpkg-query fails
     #   call N (STUB_DPKG_QUERY_
     #   FAIL_ON_CALL, counting only TSV queries in
     #   $STUB_SANDBOX/dpkg-query.counter) with a transient non-absent
@@ -341,6 +345,20 @@ if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_MOUNTINF
     && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-mountinfo.done" ]; then
     : > "$STUB_SANDBOX/cp-mutate-mountinfo.done"
     printf '%s\n' "$STUB_CP_MUTATE_MOUNTINFO_LINE" >> "$STUB_SANDBOX/mountinfo.fixture"
+fi
+# Late-conflict-during-staging hook (R72-08 P3): after a successful
+# cp -a of the named source basename, create STUB_CP_CREATE_FILE
+# exactly once. Meson plan staging backs up an existing plan dest via
+# backup_file -> sudo cp -a, so naming that dest's basename creates
+# the conflict deterministically DURING staging (after the late
+# preflight snapshot, before cleanup), for the after-staging
+# revalidation to refuse.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_CREATE_ON_BACKUP_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_CREATE_FILE:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_CREATE_ON_BACKUP_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-create-late.done" ]; then
+    : > "$STUB_SANDBOX/cp-create-late.done"
+    printf '%s\n' "${STUB_CP_CREATE_CONTENT:-CREATED-DURING-STAGING}" > "$STUB_CP_CREATE_FILE"
 fi
 exit "$_cp_rc"
 EOF
@@ -2584,6 +2602,173 @@ EOF
     assert_eq "MANUAL-SO-2.0.0" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0")" "2nd rm fails: failed target intact"
     assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "2nd rm fails: later conflicts intact"
     assert_present "$s/usrlocal/include/libfprint-2" "2nd rm fails: headers dir intact"
+}
+
+test_source_backup_failure_aborts_staged_plan_rollback_sentinel_survives() {
+    # R72-08 P3 (T1): a conflict-backup failure AFTER staging must
+    # abort the staged meson plan (journal cleared, ninja never ran),
+    # not leave an attempted journal. An independent file created at
+    # a plan dest afterwards (absent at staging, never recorded) must
+    # survive a fresh rollback byte-intact — including a repeat
+    # rollback with force-classify attested.
+    setup_case_sandbox "src-staged-abort-backup-fail"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_BACKUP_FAIL=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "P3 T1 backup failure: rc 1"
+    assert_absent "$s/ninja-install.called" "P3 T1 backup failure: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "P3 T1 backup failure: staged journal aborted (absent)"
+    assert_conflict_tree_intact "$s"
+    printf 'INDEPENDENT\n' > "$s/usr/lib/libfprint-2.so.2"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "P3 T1 backup failure: rollback rc 0"
+    assert_eq "INDEPENDENT" "$(cat "$s/usr/lib/libfprint-2.so.2")" "P3 T1 backup failure: independent plan dest byte-intact after rollback"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+    assert_conflict_tree_intact "$s"
+    assert_absent "$s/backups/.meson-plan-journal.json" "P3 T1 backup failure: journal still absent after rollback"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "P3 T1 backup failure: force-classify rollback rc 0"
+    assert_eq "INDEPENDENT" "$(cat "$s/usr/lib/libfprint-2.so.2")" "P3 T1 backup failure: independent plan dest byte-intact after force-classify rollback"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+}
+
+test_source_partial_removal_aborts_staged_plan_rollback_restores_first() {
+    # R72-08 P3 (T2): a second-removal failure (first conflict already
+    # removed) must abort the staged plan (journal cleared, ninja
+    # never ran) while the recorded conflict backups stay restorable:
+    # rollback restores the first conflict byte-for-byte, later
+    # conflicts stay intact, and an independent plan-dest file
+    # created afterwards survives.
+    setup_case_sandbox "src-staged-abort-partial-rm"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_RM_FAIL_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "P3 T2 partial removal: rc 1"
+    assert_absent "$s/ninja-install.called" "P3 T2 partial removal: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "P3 T2 partial removal: staged journal aborted (absent)"
+    assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2" "P3 T2 partial removal: first conflict was removed (backed up)"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0")" "P3 T2 partial removal: failed target intact"
+    assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "P3 T2 partial removal: later conflicts intact"
+    printf 'INDEPENDENT\n' > "$s/usr/lib/libfprint-2.so.2"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "P3 T2 partial removal: rollback rc 0"
+    assert_eq "libfprint-2.so.2.0.0" "$(readlink "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2")" "P3 T2 partial removal: first conflict restored (symlink target byte-intact)"
+    assert_conflict_tree_intact "$s"
+    assert_eq "INDEPENDENT" "$(cat "$s/usr/lib/libfprint-2.so.2")" "P3 T2 partial removal: independent plan dest byte-intact after rollback"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+}
+
+test_source_torn_backup_aborts_staged_plan_rollback_sentinel_survives() {
+    # R72-08 P3 (T3): torn-copy variant — the cp stub replaces the
+    # second conflict source after its backup, so the torn compare
+    # aborts. Same contract as T1: staged journal aborted (absent),
+    # ninja never invoked, independent plan-dest file survives
+    # rollback with no manifest record.
+    setup_case_sandbox "src-staged-abort-torn"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_SOURCE_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "P3 T3 torn backup: rc 1"
+    assert_absent "$s/ninja-install.called" "P3 T3 torn backup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "P3 T3 torn backup: staged journal aborted (absent)"
+    assert_eq "MUTATED-AFTER-BACKUP" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0")" "P3 T3 torn backup: mutated file intact (not removed)"
+    printf 'INDEPENDENT\n' > "$s/usr/lib/libfprint-2.so.2"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "P3 T3 torn backup: rollback rc 0"
+    assert_eq "INDEPENDENT" "$(cat "$s/usr/lib/libfprint-2.so.2")" "P3 T3 torn backup: independent plan dest byte-intact after rollback"
+    assert_no_manifest_record "$s" "$s/usr/lib/libfprint-2.so.2"
+}
+
+test_source_conflict_created_during_staging_refused() {
+    # R72-08 P3 (T4): a conflict created DURING meson plan staging
+    # (after the late preflight snapshot) must be refused by the
+    # after-staging revalidation. Hook: an existing plan dest
+    # ($s/usr/lib/libfprint-2.so.2, ORIGINAL) makes staging fire
+    # backup_file -> sudo cp -a; the cp stub hook creates the late
+    # conflict on that cp (deterministic, no sleeps). Cleanup never
+    # runs: original conflicts intact, late file intact and never
+    # backed up/removed, staged journal aborted, ninja never ran.
+    setup_case_sandbox "src-conflict-during-staging"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    printf 'ORIGINAL-PLAN-DEST\n' > "$s/usr/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_CREATE_ON_BACKUP_BASENAME=libfprint-2.so.2
+export STUB_CP_CREATE_FILE="$SANDBOX/usrlocal/lib/libfprint-2.so.stagedlate"
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "P3 T4 created during staging: rc 1 (revalidation refusal)"
+    assert_absent "$s/ninja-install.called" "P3 T4 created during staging: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "P3 T4 created during staging: staged journal aborted (absent)"
+    assert_contains "conflict list changed during staging" "$(run_log "$s")" "P3 T4 created during staging: refusal logged"
+    assert_eq "CREATED-DURING-STAGING" "$(cat "$s/usrlocal/lib/libfprint-2.so.stagedlate" 2> /dev/null || echo MISSING)" "P3 T4 created during staging: late file intact"
+    assert_not_contains "libfprint-2.so.stagedlate" "$(calls_log "$s")" "P3 T4 created during staging: late file never backed up or removed (no cp/rm call)"
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/libfprint-2.so.stagedlate"; then
+        fail "P3 T4 created during staging: no manifest backup record may exist for the late target"
+    else
+        ok
+    fi
+    assert_eq "ORIGINAL-PLAN-DEST" "$(cat "$s/usr/lib/libfprint-2.so.2")" "P3 T4 created during staging: existing plan dest untouched"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0")" "P3 T4 created during staging: original .so conflict intact"
+    assert_eq "libfprint-2.so.2.0.0" "$(readlink "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2")" "P3 T4 created during staging: original symlink conflict intact"
+    assert_eq "MANUAL-SO-DIRECT" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "P3 T4 created during staging: original direct .so conflict intact"
+    assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "P3 T4 created during staging: original pkgconfig conflict intact"
+    assert_eq "MANUAL-TYPELIB" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0/FPrint-2.0.typelib")" "P3 T4 created during staging: original typelib conflict intact"
+    assert_eq "MANUAL-GIR" "$(cat "$s/usrlocal/share/gir-1.0/FPrint-2.0.gir")" "P3 T4 created during staging: original gir conflict intact"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "P3 T4 created during staging: original headers conflict intact (cleanup never ran)"
 }
 
 test_source_dryrun_conflict_preview() {
@@ -6598,6 +6783,10 @@ test_source_mount_real_boundary_refuses
 test_source_nested_ordinary_tree_proceeds_rollback_restores
 test_source_second_backup_failure_blocks_removal
 test_source_second_removal_failure_blocks_ninja
+test_source_backup_failure_aborts_staged_plan_rollback_sentinel_survives
+test_source_partial_removal_aborts_staged_plan_rollback_restores_first
+test_source_torn_backup_aborts_staged_plan_rollback_sentinel_survives
+test_source_conflict_created_during_staging_refused
 test_source_dryrun_conflict_preview
 test_install_fp_body_source_failure_blocks_pam
 test_source_build_step_failures_hardened
