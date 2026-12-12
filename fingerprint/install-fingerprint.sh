@@ -555,6 +555,10 @@ install_fp_from_source() {
             log_error "Meson install-plan staging failed; refusing to run privileged 'ninja install' without rollback coverage"
             return 1
         fi
+        # Mark BEFORE the /usr/local cleanup on purpose: a crash during
+        # cleanup must find the journal already attempted (cleanup touches
+        # only /usr/local patterns; --prefix=/usr dests classify as
+        # undeployed-skip correctly). Do not reorder mark after cleanup.
         if ! backup_meson_install_plan_mark_attempted; then
             log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
             return 1

@@ -971,7 +971,7 @@ manifest_target_state() {
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local rc=0 state=""
-    state="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, sys
+    state="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, stat, sys
 backup_base = sys.argv[2]
 target = sys.argv[1]
 allowed_prefixes = tuple(os.environ.get(
@@ -1005,6 +1005,11 @@ def in_scope_cand(cand):
 journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
 if os.path.lexists(journal_path):
     try:
+        # Type gate before open: our writer only ever creates a regular
+        # file (lstat S_ISREG required; a symlink even to a regular file
+        # is corrupt here), so a fifo/device/dir journal can never block.
+        if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+            raise ValueError("journal is not a regular file")
         with open(journal_path, "r") as jf:
             journal = json.load(jf)
         if (not isinstance(journal, dict) or journal.get("version") != 1
@@ -1137,7 +1142,7 @@ manifest_resolve_backup_path() {
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local rc=0 out=""
-    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, sys
+    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, stat, sys
 backup_base = sys.argv[2]
 target = sys.argv[1]
 component = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -1171,6 +1176,11 @@ def in_scope_cand(cand):
 journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
 if os.path.lexists(journal_path):
     try:
+        # Type gate before open: our writer only ever creates a regular
+        # file (lstat S_ISREG required; a symlink even to a regular file
+        # is corrupt here), so a fifo/device/dir journal can never block.
+        if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+            raise ValueError("journal is not a regular file")
         with open(journal_path, "r") as jf:
             journal = json.load(jf)
         if (not isinstance(journal, dict) or journal.get("version") != 1
@@ -1464,8 +1474,10 @@ _meson_plan_journal_info() {
     # or shape failure (callers fail closed and retain the journal).
     python3 -c '
 # R70_R2_JOURNAL_INFO
-import json, sys
+import json, os, stat, sys
 try:
+    if not stat.S_ISREG(os.lstat(sys.argv[1]).st_mode):
+        raise ValueError("journal is not a regular file")
     with open(sys.argv[1], "r") as f:
         data = json.load(f)
 except Exception as e:
@@ -1486,8 +1498,10 @@ _meson_plan_journal_backups() {
     # rc1 on any parse/shape failure (same validation as journal_info).
     python3 -c '
 # R70_R2_JOURNAL_BACKUPS
-import json, sys
+import json, os, stat, sys
 try:
+    if not stat.S_ISREG(os.lstat(sys.argv[1]).st_mode):
+        raise ValueError("journal is not a regular file")
     with open(sys.argv[1], "r") as f:
         data = json.load(f)
 except Exception as e:
@@ -1506,7 +1520,10 @@ for entry in data["entries"]:
 
 _meson_plan_clear_journal() {
     # Removes the journal file (rm + best-effort directory fsync) so a
-    # committed/dropped plan can never be replayed. Never deletes backups.
+    # committed/dropped plan is not replayed. Caveat: the rm is warn-only
+    # on failure, so a journal may survive a clear -- replay is
+    # idempotent-safe regardless (classify tracked-skip keeps bound
+    # backups in every mode). Never deletes backups.
     # Dry-run guard: a dry abort/commit preview deletes nothing (the
     # orphan helper is likewise dry-guarded), so a staged journal from a
     # real run survives any dry-run invocation untouched.
@@ -1544,6 +1561,11 @@ _meson_plan_journal_write() {
 import hashlib, json, os, stat, sys, tempfile
 stage_path, journal_path, comp = sys.argv[1:4]
 
+# snapshot() mirror (keep copies in sync): dir snapshots capture entry
+# names/types only (mode/owner not captured); file content is covered by
+# sha256, so only identical-content rewrites and dir-content edits escape
+# -- production-unreachable-ish
+# (the parser rejects dir dests and do_copyfile replaces the inode).
 def snapshot(path):
     if not os.path.lexists(path):
         return {"exists": False}
@@ -1683,7 +1705,11 @@ def snapshot(path):
     # differs by mtime/ino and classifies as changed -> committed, which
     # is safe (was_true restores identical bytes; was_false existence
     # dominates). An external mtime-only touch likewise reads as changed
-    # (conservative coverage).
+    # (conservative coverage). Caveats: dir snapshots capture entry
+    # names/types only (mode/owner not captured); file content is covered
+    # by sha256, so only identical-content rewrites and dir-content edits
+    # escape -- production-unreachable-ish
+    # (the parser rejects dir dests and do_copyfile replaces the inode).
     if not os.path.lexists(path):
         return {"exists": False}
     st = os.lstat(path)
@@ -1870,10 +1896,15 @@ backup_meson_install_plan() {
     # kill after mark -> recovery classifies deployed dests; kill during
     # the commit batch -> the atomic manifest either landed (recovery sees
     # the targets tracked and keeps already-bound backups) or not (journal
-    # retained, retry classifies). The only remaining loss windows are
-    # power loss DURING the journal's initial atomic write (mktemp+replace
-    # lands either nothing or the complete journal) and a filesystem lying
-    # about fsync. Snapshot TOCTOU: each dest's pre snapshot is taken at
+    # retained, retry classifies). Loss windows by kill point: during the
+    # staging loop before the journal write -> staged backups orphaned
+    # (including a possible partial cp), destinations untouched, no
+    # journal (a safe leak; any later legacy ambiguity fails closed);
+    # during the journal's initial atomic write -> nothing or the complete
+    # staged journal; during the mark write -> the complete staged journal
+    # (install never ran); during the commit batch -> landed-or-retained
+    # as above. Only a filesystem lying about fsync defeats all of these.
+    # Snapshot TOCTOU: each dest's pre snapshot is taken at
     # append time, immediately after its backup copy in the same staging
     # loop; an external writer mutating a dest between its backup and its
     # snapshot would snapshot the mutated state while the backup holds the
@@ -1901,7 +1932,7 @@ backup_meson_install_plan() {
     # Crash recovery first: a leftover journal from a dead process is
     # dropped (staged) or classified-committed (attempted) before this
     # plan stages anything. Recovery failure refuses the stage.
-    if [ "${DRY_RUN:-0}" != "1" ] && [ -f "$(_meson_plan_journal_path)" ]; then
+    if [ "${DRY_RUN:-0}" != "1" ] && { [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; }; then
         local stage_recover_rc=0
         _meson_plan_journal_recover || stage_recover_rc=$?
         if [ "$stage_recover_rc" -ne 0 ]; then
@@ -2288,7 +2319,7 @@ backup_meson_install_plan_abort() {
     # backups unclaimed rather than deleting blindly.
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
-    if [ -f "$journal_path" ]; then
+    if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
         local journal_info="" journal_state=""
         if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
             log_error "Meson plan journal at $journal_path is corrupt; refusing to abort (backups and journal retained for recovery)"
@@ -2339,7 +2370,7 @@ backup_meson_install_plan_mark_attempted() {
     fi
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
-    if [ ! -f "$journal_path" ]; then
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
         log_error "No meson plan journal at $journal_path; refusing to mark attempted (stage first)"
         return 1
     fi
@@ -2352,9 +2383,11 @@ backup_meson_install_plan_mark_attempted() {
     local mark_rc=0
     python3 -c '
 # R70_R2_JOURNAL_MARK
-import json, os, sys, tempfile
+import json, os, stat, sys, tempfile
 journal_path = sys.argv[1]
 try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
     with open(journal_path, "r") as f:
         data = json.load(f)
 except Exception as e:
@@ -2407,11 +2440,14 @@ _meson_plan_journal_recover() {
     # journal -> rc0. Dry-run -> warn only, no mutation. Staged -> drop
     # its backups and clear the journal. Attempted -> delegate to the
     # classify commit (which takes its own nested-safe lock and works
-    # cross-process from the journal alone). Any parse failure retains
-    # the journal and returns rc1.
+    # cross-process from the journal alone). Primary parse failure
+    # retains the journal and returns rc1; the staged-drop path's backup
+    # listing failure (`|| true`) instead clears the journal rc0, leaking
+    # those backups as harmless orphans (destinations untouched in
+    # staged state).
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
-    [ -f "$journal_path" ] || return 0
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then return 0; fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_warn "Pending meson plan journal at $journal_path would be recovered (dry-run: no changes made)"
         return 0
@@ -2493,7 +2529,7 @@ backup_meson_install_plan_commit() {
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     local journal_existed=0
-    if [ -f "$journal_path" ]; then
+    if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
         journal_existed=1
     fi
     if [ "${DRY_RUN:-0}" != "1" ] && [ "$journal_existed" = "0" ] \
@@ -2633,7 +2669,11 @@ def snapshot(path):
     # differs by mtime/ino and classifies as changed -> committed, which
     # is safe (was_true restores identical bytes; was_false existence
     # dominates). An external mtime-only touch likewise reads as changed
-    # (conservative coverage).
+    # (conservative coverage). Caveats: dir snapshots capture entry
+    # names/types only (mode/owner not captured); file content is covered
+    # by sha256, so only identical-content rewrites and dir-content edits
+    # escape -- production-unreachable-ish
+    # (the parser rejects dir dests and do_copyfile replaces the inode).
     if not os.path.lexists(path):
         return {"exists": False}
     st = os.lstat(path)
@@ -2706,8 +2746,12 @@ if commit_mode not in ("all", "classify"):
 # would silently commit zero records after a successful install) and never
 # reach atomic_write_json with an unvalidated stage.
 try:
+    if not stat.S_ISREG(os.lstat(stage_path).st_mode):
+        fail_stage("source is not a regular file")
     with open(stage_path, "r") as f:
         source_data = json.load(f)
+except SystemExit:
+    raise
 except Exception as e:
     fail_stage("cannot parse JSON: %s" % e)
 journal_state = None
@@ -3564,7 +3608,7 @@ rollback_component() {
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        if [ ! -f "$journal_path" ]; then
+        if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
             log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
             return 0
         fi
@@ -3591,7 +3635,7 @@ rollback_component() {
     # effect in a dry run. The fail-closed load above deliberately stays ahead
     # of this return (a missing python3 cannot be mistaken for a valid gate).
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        if [ -f "$(_meson_plan_journal_path)" ]; then
+        if [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; then
             log_warn "Pending meson plan journal at $(_meson_plan_journal_path) would be recovered before rollback (dry-run: no changes made)"
         fi
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
@@ -3602,7 +3646,7 @@ rollback_component() {
     # attempted journal is classify-committed first so deployed files gain
     # records the rollback below can then undo; a staged journal is
     # dropped. Recovery failure refuses the rollback with no mutation.
-    if [ -f "$(_meson_plan_journal_path)" ]; then
+    if [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; then
         local recover_rc=0
         _meson_plan_journal_recover || recover_rc=$?
         if [ "$recover_rc" -ne 0 ]; then

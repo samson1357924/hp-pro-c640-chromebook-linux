@@ -3332,6 +3332,8 @@ test_r70_journal_recovery() {
     if [ -f "$journal" ]; then ok; else fail "journal staged-kill: journal exists after stage"; fi
     assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
         "journal staged-kill: journal state staged"
+    assert_eq "600" "$(stat -c '%a' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal staged-kill: journal mode 0600"
     assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
         "journal staged-kill: one staged backup after A"
     run_sandboxed "$sandbox" '
@@ -3929,6 +3931,122 @@ EOF
         "journal gate-nomanifest: gate rc3 (attempted journal overrides missing-manifest shortcut)"
     assert_eq "unrestorable" "$(cat "$sandbox/gate-token.txt" 2> /dev/null || echo MISSING)" \
         "journal gate-nomanifest: gate token unrestorable"
+
+    # Resolver attempted discriminating pin: a was_true record with a valid
+    # bound backup resolves rc0+path normally, but an ATTEMPTED journal
+    # entry for the same target (crafted here) forces rc1 empty. Removing
+    # the journal restores rc0 -- the journal branch is the only difference.
+    sandbox="/tmp/rollback-test-journal-resolver-attempted"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    bound="$sandbox/backups/20260101_000000000000000$sandbox/root/usr/lib/foo.so"
+    printf 'ORIGINAL\n' > "$bound"
+    printf 'CUSTOM\n' > "$dest"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$dest\",\"component\":\"demo\",\"was_existing\":true,\"backup\":\"$bound\"}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    python3 - "$journal" "$dest" "$bound" << 'PY'
+import json, sys
+journal, target, backup = sys.argv[1:4]
+json.dump({"version": 1, "component": "demo", "state": "attempted",
+           "entries": [{"target": target, "was_existing": True,
+                        "backup": backup, "pre": {"exists": False}}]},
+          open(journal, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rrc=0; out="$(manifest_resolve_backup_path "$2/root/usr/lib/foo.so" "demo")" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/resolver-rc.txt"
+        printf "%s" "$out" > "$2/resolver-out.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal resolver-attempted: resolver rc1 despite valid bound record"
+    assert_eq "" "$(cat "$sandbox/resolver-out.txt" 2> /dev/null || echo MISSING)" \
+        "journal resolver-attempted: resolver stdout empty"
+    rm -f -- "$journal"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rrc=0; out="$(manifest_resolve_backup_path "$2/root/usr/lib/foo.so" "demo")" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/resolver-rc.txt"
+        printf "%s" "$out" > "$2/resolver-out.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal resolver-attempted control: without journal resolver rc0"
+    assert_eq "$bound" "$(cat "$sandbox/resolver-out.txt" 2> /dev/null || echo MISSING)" \
+        "journal resolver-attempted control: resolver returns bound path"
+
+    # FIFO journal: every consumer fails fast via the lstat type gate
+    # (never opens the fifo). Snippets are timeout-bounded via
+    # RB_TEST_TIMEOUT so a regression to a blocking open fails, not hangs.
+    sandbox="/tmp/rollback-test-journal-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[]}' \
+        > "$sandbox/manifest/install-manifest.json"
+    mkfifo "$journal"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        grc=0; state="$(manifest_target_state "$2/root/usr/lib/foo.so")" || grc=$?
+        printf "%s\n" "$grc" > "$2/gate-rc.txt"
+        rrc=0; out="$(manifest_resolve_backup_path "$2/root/usr/lib/foo.so" "demo")" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/resolver-rc.txt"
+        src_rc=0; backup_meson_install_plan "$2/build" "demo" || src_rc=$?
+        printf "%s\n" "$src_rc" > "$2/stage-rc.txt"
+        rrc2=0; rollback_component "demo" || rrc2=$?
+        printf "%s\n" "$rrc2" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox/gate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal fifo: gate rc2 (type gate, no block)"
+    assert_eq "2" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal fifo: resolver rc2"
+    assert_eq "1" "$(cat "$sandbox/stage-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal fifo: stage rc1 (entry recovery refused)"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal fifo: rollback rc1"
+    if [ -p "$journal" ]; then ok; else fail "journal fifo: fifo intact after all consumers"; fi
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "journal fifo: dest untouched"
+
+    # Dangling-symlink journal: lexists entry checks treat it as present
+    # (stage refuses via recovery type gate; gate rc2), link intact.
+    sandbox="/tmp/rollback-test-journal-dangling"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[]}' \
+        > "$sandbox/manifest/install-manifest.json"
+    ln -s "$sandbox/backups/no-such-journal-target" "$journal"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        src_rc=0; backup_meson_install_plan "$2/build" "demo" || src_rc=$?
+        printf "%s\n" "$src_rc" > "$2/stage-rc.txt"
+        grc=0; state="$(manifest_target_state "$2/root/usr/lib/foo.so")" || grc=$?
+        printf "%s\n" "$grc" > "$2/gate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/stage-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal dangling: stage rc1 (lexists entry, recovery type gate refuses)"
+    assert_eq "2" "$(cat "$sandbox/gate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal dangling: gate rc2"
+    if [ -L "$journal" ]; then ok; else fail "journal dangling: symlink intact"; fi
+    assert_eq "$sandbox/backups/no-such-journal-target" "$(readlink "$journal" 2> /dev/null || echo MISSING)" \
+        "journal dangling: link target unchanged"
 }
 
 # ---------------------------------------------------------------------------
@@ -3941,10 +4059,13 @@ EOF
 # ---------------------------------------------------------------------------
 write_faithful_ninja_stub() {
     # $1=path to write the executable ninja stub to. Faithful python
-    # simulation of upstream minstall (meson 1.0.1-1.10.1), dispatched
-    # by mintro flat-dict KEY FORM (bare basename = InstallSymlinkData
-    # / do_symlink; absolute or other slash-containing key =
-    # do_copyfile for targets/data/headers/man):
+    # simulation of upstream mininstall, dispatched by mintro flat-dict
+    # KEY FORM (bare basename = InstallSymlinkData / do_symlink;
+    # absolute or other slash-containing key = do_copyfile for
+    # targets/data/headers/man). Claim split: the mintro key-form
+    # dispatch is verified identical across meson 1.0.1-1.10.1; the
+    # do_copyfile/do_symlink behavior list below is transcribed from
+    # upstream mininstall as-is (not separately version-verified):
     #  - do_copyfile: remove dest only when exists(dest) (and isfile,
     #    else raise rc 1 like the MesonException), else makedirs the
     #    dest dir; then src-islink+existing -> copy2(src, dest) with
