@@ -17034,7 +17034,14 @@ test_uninstall_ownership_fingerprint_absent() {
         "#55 FP absent: pre-existing seed untouched"
     assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" "#55 FP absent: pre-existing package untouched"
     local tool
-    for tool in apt-get dnf authselect pam-config ldconfig udevadm dpkg; do
+    # Only tokens genuinely discriminating in THESE fixtures (4a-e2
+    # fixer): rpm is queried on the fedora path (its stub logs), and
+    # udevadm/ldconfig would be logged by the sudo stub's argv record
+    # if the tracked-flow cleanup ran. pam-config is never called on
+    # fedora, authselect is not called without a baseline sidecar,
+    # and dnf is not called without a packages[] ownership record —
+    # asserting their absence here proved nothing.
+    for tool in rpm ldconfig udevadm; do
         assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
             "#55 FP absent: zero $tool calls"
     done
@@ -17060,7 +17067,14 @@ test_uninstall_ownership_fingerprint_corrupt() {
     assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
         "#55 FP corrupt: manifest bytes unchanged"
     local tool
-    for tool in apt-get dnf authselect pam-config ldconfig udevadm dpkg; do
+    # Only tokens genuinely discriminating in THESE fixtures (4a-e2
+    # fixer): rpm is queried on the fedora path (its stub logs), and
+    # udevadm/ldconfig would be logged by the sudo stub's argv record
+    # if the tracked-flow cleanup ran. pam-config is never called on
+    # fedora, authselect is not called without a baseline sidecar,
+    # and dnf is not called without a packages[] ownership record —
+    # asserting their absence here proved nothing.
+    for tool in rpm ldconfig udevadm; do
         assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
             "#55 FP corrupt: zero $tool calls"
     done
@@ -17565,6 +17579,8 @@ PY
     if [ ! -e "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 strand run2: baseline consumed"; fi
     assert_eq "with-mkhomedir with-fingerprint" "$(cat "$sandbox/authselect-features" 2> /dev/null || echo MISSING)" \
         "#55 strand run2: baseline feature list restored"
+    assert_contains "authselect apply-changes" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 strand run2: authselect restore actually invoked in run 2 (apply-changes ran)"
     assert_not_contains "leaving package" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 strand run2: no misleading legacy-package warning for the absent package"
 }
@@ -17706,25 +17722,41 @@ test_pam_disable_unknown_family_pending() {
 }
 
 test_uninstall_ownership_audio_power_absent() {
-    # B-L10: direct absent-gate coverage for the two probe-only bodies.
-    local sandbox comp fn
-    for comp in audio power; do
-        sandbox="/tmp/rollback-test-own-$comp-absent"
-        setup_caller_uninstall_sandbox "$sandbox" "$comp"
-        _write_ownership_manifest "$sandbox" "$comp" absent
-        if [ "$comp" = "audio" ]; then fn=uninstall_audio; else fn=uninstall_power; fi
-        run_ownership_uninstall "$sandbox" "$comp" "$fn" 0 debian 0 removed 0
-        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-            "#55 $comp absent: rc 0 no-op"
-        assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-            "#55 $comp absent: no-op logged"
-        if [ "$comp" = "audio" ]; then
-            assert_not_contains "rmdir /usr/share/alsa" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-                "#55 audio absent: no rmdir call"
-        else
-            assert_not_contains "Reboot (or log out and back in)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-                "#55 power absent: no reboot-tail log from the tracked flow"
-        fi
+    # B-L10: direct absent-gate coverage for the two probe-only bodies,
+    # plus the corrupt gate (4a-c1): corrupt must fail closed rc 1 with
+    # the refusing line and WITHOUT either body's tracked-flow tail
+    # (audio rmdir cleanup, power reboot notice) or its success line.
+    local sandbox comp fn variant expect_rc
+    for variant in absent corrupt; do
+        expect_rc=0
+        [ "$variant" = "corrupt" ] && expect_rc=1
+        for comp in audio power; do
+            sandbox="/tmp/rollback-test-own-$comp-$variant"
+            setup_caller_uninstall_sandbox "$sandbox" "$comp"
+            _write_ownership_manifest "$sandbox" "$comp" "$variant"
+            if [ "$comp" = "audio" ]; then fn=uninstall_audio; else fn=uninstall_power; fi
+            run_ownership_uninstall "$sandbox" "$comp" "$fn" 0 debian 0 removed 0
+            assert_eq "$expect_rc" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+                "#55 $comp $variant: rc $expect_rc"
+            if [ "$variant" = "absent" ]; then
+                assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                    "#55 $comp absent: no-op logged"
+            else
+                assert_contains "refusing to uninstall $comp profiles (no side effects performed)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                    "#55 $comp corrupt: refusal logged"
+            fi
+            if [ "$comp" = "audio" ]; then
+                assert_not_contains "rmdir /usr/share/alsa" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                    "#55 audio $variant: no rmdir call"
+                assert_not_contains "Audio UCM profiles removed successfully." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                    "#55 audio $variant: no success claim"
+            else
+                assert_not_contains "Reboot (or log out and back in)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                    "#55 power $variant: no reboot-tail log from the tracked flow"
+                assert_not_contains "Power optimization profiles removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                    "#55 power $variant: no success claim"
+            fi
+        done
     done
 }
 
@@ -17789,12 +17821,15 @@ PY
 }
 
 _setup_ec_systemctl_stub() {
-    # $1=sandbox $2=nonexistent|fail|reload-fail. Overrides the caller
-    # sandbox's always-0 systemctl stub with a faithful contract for
-    # c640-battery-limit.service: nonexistent = rc 1 plus the real
-    # "Unit file ... does not exist" wording; fail = rc 1 plus generic
-    # wording; reload-fail = daemon-reload exits 1. Every other verb
-    # (stop, ...) exits 0.
+    # $1=sandbox $2=nonexistent|other-nonexistent|fail|reload-fail.
+    # Overrides the caller sandbox's always-0 systemctl stub with a
+    # faithful contract for c640-battery-limit.service: nonexistent =
+    # rc 1 plus the real "Unit file ... does not exist" wording for
+    # THIS unit; other-nonexistent = rc 1 plus the same wording naming
+    # a DIFFERENT unit (must not satisfy the ec exemption grep, which
+    # is anchored on c640-battery-limit.service); fail = rc 1 plus
+    # generic wording; reload-fail = daemon-reload exits 1. Every
+    # other verb (stop, ...) exits 0.
     local sandbox="$1" mode="$2"
     {
         printf '#!/usr/bin/env bash\n'
@@ -17806,6 +17841,10 @@ case "$*" in
         case "$_disable_mode" in
             nonexistent)
                 printf 'Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist.\n' >&2
+                exit 1
+                ;;
+            other-nonexistent)
+                printf 'Failed to disable unit: Unit file /etc/systemd/system/other.service does not exist.\n' >&2
                 exit 1
                 ;;
             fail)
@@ -17963,6 +18002,40 @@ test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieve
     if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC unit-absent: file rollback still consumed the tracked file"; fi
 }
 
+test_uninstall_ownership_ec_other_unit_not_exist_not_exempt() {
+    # 4a-f2 grep negative: the pre-disable exemption greps the
+    # service-specific wording "c640-battery-limit.service does not
+    # exist" (ec/install-ec.sh). rc 1 with ANOTHER unit's
+    # does-not-exist wording must NOT take the exemption: the generic
+    # failure line logs, the failure folds rc 1, and the service
+    # record is retained (rollback's anchored per-candidate restore
+    # likewise refuses the other unit's wording).
+    local sandbox="/tmp/rollback-test-own-ec-other-unit"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1
+    _setup_ec_systemctl_stub "$sandbox" other-nonexistent
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC other-unit: rc 1 (other unit's wording folds, not exempt)"
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC other-unit: pre-disable attempted"
+    assert_not_contains "nothing for this step to disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC other-unit: exemption INFO must NOT appear for another unit's wording"
+    assert_contains "Failed to disable c640-battery-limit.service (rc=1)." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC other-unit: generic pre-disable failure line logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC other-unit: incomplete uninstall logged explicitly"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#55 EC other-unit: service record retained for retry"
+}
+
 test_uninstall_ownership_ec_binary_not_owned_skips_resets() {
     # m5: an ec record for some OTHER target must not authorize executing
     # whatever binary sits at the ec-control path (it could be foreign).
@@ -18040,6 +18113,48 @@ test_uninstall_ownership_keyboard_missing_manifest() {
         "#55 KBD missing-manifest: foreign cros.conf unchanged"
     assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 KBD missing-manifest: no-op logged"
+}
+
+test_uninstall_ownership_keyboard_absent_unrelated_manifest() {
+    # 4a-c2: a VALID manifest holding only another component's record is
+    # absent-for-keyboard via the probe's scan branch (lib/backup.sh
+    # records/services/groups/packages), distinct from the missing-file
+    # branch covered above. The pre-probe keyd-link normalization must
+    # not invent keyboard tracking from the unrelated record: the
+    # manifest stays byte-identical.
+    local sandbox="/tmp/rollback-test-own-kbd-unrelated"
+    setup_keyd_uninstall_sandbox "$sandbox"
+    mkdir -p "$sandbox/leds/chromeos::kbd_backlight"
+    printf '0\n' > "$sandbox/leds/chromeos::kbd_backlight/brightness"
+    printf '100\n' > "$sandbox/leds/chromeos::kbd_backlight/max_brightness"
+    sed -i "s|/sys/class/leds/chromeos::kbd_backlight|$sandbox/leds/chromeos::kbd_backlight|g" \
+        "$sandbox/install-keyboard-sandbox.sh"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'PY'
+import json, sys
+mp, sandbox = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": sandbox + "/etc/other.conf",
+                        "component": "audio", "was_existing": False}],
+           "services": [], "groups": [], "packages": []},
+          open(mp, "w"), indent=2)
+PY
+    local before
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    : > "$sandbox/systemctl.log"
+    local rc=0
+    run_keyd_uninstall "$sandbox" || rc=$?
+
+    assert_eq "0" "$rc" "#55 KBD unrelated-manifest: rc 0 no-op"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#55 KBD unrelated-manifest: brightness unchanged at 0"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#55 KBD unrelated-manifest: backlight service never disabled"
+    assert_eq "USER_OWN_CONFIG" "$(cat "$sandbox/etc/keyd/cros.conf" 2> /dev/null || echo MISSING)" \
+        "#55 KBD unrelated-manifest: foreign cros.conf unchanged"
+    assert_contains "was not installed by this project" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 KBD unrelated-manifest: no-op logged"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "#55 KBD unrelated-manifest: manifest bytes unchanged (normalization invented no keyboard record)"
 }
 
 # ---------------------------------------------------------------------------
@@ -19415,9 +19530,11 @@ test_uninstall_ownership_ec_tracked_reset_failure_folds
 test_uninstall_ownership_ec_no_service_record_skips_disable
 test_uninstall_ownership_ec_service_record_disable_failure_folds
 test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved
+test_uninstall_ownership_ec_other_unit_not_exist_not_exempt
 test_uninstall_ownership_ec_binary_not_owned_skips_resets
 test_uninstall_ownership_ec_daemon_reload_failure_folds
 test_uninstall_ownership_keyboard_missing_manifest
+test_uninstall_ownership_keyboard_absent_unrelated_manifest
 test_uninstall_ownership_fingerprint_configfiles_consumed
 test_uninstall_ownership_fingerprint_dpkg_query_error
 test_uninstall_ownership_fingerprint_half_configured
@@ -21713,7 +21830,7 @@ EOF
 #!/usr/bin/env bash
 for _a in "$@"; do
     case "$_a" in
-        *pam-selection.tmp.*) printf 'STUB: chmod refused\n' >&2; exit 1 ;;
+        *pam-selection.tmp.*|*pam-*-baseline.tmp.*) printf 'STUB: chmod refused\n' >&2; exit 1 ;;
     esac
 done
 exec /usr/bin/chmod "$@"
@@ -29020,7 +29137,7 @@ EOF
 # remain covered by test_pam_suse_baseline_roundtrip.)
 test_pam_suse_garbage_query_fails_closed() {
     local s i
-    for i in 1 2 3; do
+    for i in 1 2 3 4; do
         s="$(setup_pam_sandbox "suse-garbage-$i")"
         printf 'enabled\n' > "$s/pamconfig-fprintd"
         printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
@@ -29028,6 +29145,7 @@ test_pam_suse_garbage_query_fails_closed() {
             1) printf 'hello\nworld\n' > "$s/pamconfig-garbage" ;;
             2) printf 'auth:\ngarbage\n' > "$s/pamconfig-garbage" ;;
             3) printf 'auth: debug\ngarbage line\n' > "$s/pamconfig-garbage" ;;
+            4) printf 'garbage verdict\n' > "$s/pamconfig-garbage" ;;
         esac
         cat > "$s/stub/pam-config" << 'EOF'
 #!/usr/bin/env bash
@@ -29051,6 +29169,177 @@ EOF
             "#55 suse-garbage/$i: pam-config state untouched (zero mutation)"
         assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
             "#55 suse-garbage/$i: NO pam-config mutation"
+    done
+}
+
+# 4a-c3: `pam-config -q --fprintd` exiting NON-ZERO at capture is
+# inconclusive (reader rc!=0 branch) — capture fails closed before any
+# mutation, exactly like the rc0-garbage variants above. The seam is
+# the existing STUB_PAMCONFIG_FAIL_CMD substring injection, here aimed
+# at the capture query (previously only ever aimed at "-a" restore).
+test_pam_suse_capture_query_failure_fails_closed() {
+    local s log
+    s="$(setup_pam_sandbox suse-capture-qfail)"
+    printf 'enabled\n' > "$s/pamconfig-fprintd"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    export STUB_PAMCONFIG_FAIL_CMD="-q --fprintd"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    unset STUB_PAMCONFIG_FAIL_CMD
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse-capture-qfail: install fails closed when -q exits non-zero"
+    if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse-capture-qfail: no baseline published"; fi
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse-capture-qfail: pam-config state untouched (zero mutation)"
+    assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse-capture-qfail: NO pam-config mutation"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Could not determine the pam-config fprintd state" "$log" \
+        "#55 suse-capture-qfail: capture refusal logged"
+}
+
+# 4a-f1: a failing `chmod 0600` on the baseline publish temp
+# (_pam_publish_baseline_file chmod branch) fails capture closed, the
+# temp is cleaned up, and no authselect mutation happens. The fault
+# stub is pam_snapshot_fault_stub's chmod mode, whose glob now also
+# matches *pam-*-baseline.tmp.* (the mktemp publish temps).
+test_pam_baseline_publish_chmod_failure_fails_closed() {
+    local s log
+    s="$(setup_pam_sandbox baseline-chmod-fail)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    pam_snapshot_fault_stub "$s" chmod
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 baseline-chmod: install fails closed when publish chmod fails"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 baseline-chmod: no baseline published"; fi
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name 'pam-fedora-baseline.tmp.*' | wc -l)" \
+        "#55 baseline-chmod: no leftover publish temp"
+    assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 baseline-chmod: NO authselect mutation"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+        "#55 baseline-chmod: authselect features untouched"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Could not set mode 0600 on PAM baseline temp file" "$log" \
+        "#55 baseline-chmod: chmod failure logged"
+}
+
+# 4a-c5 helpers: seed a malformed baseline sidecar (valid-looking
+# except for the one defect named) at an exact destination.
+seed_malformed_fedora_baseline() { # $1=file $2=variant
+    local magic='# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)'
+    case "$2" in
+        bad-magic) printf '%s\n' '# cros-enablement: WRONG magic' 'profile=sssd' 'features=with-mkhomedir' > "$1" ;;
+        dup-profile) printf '%s\n' "$magic" 'profile=sssd' 'profile=sssd' 'features=with-mkhomedir' > "$1" ;;
+        dup-features) printf '%s\n' "$magic" 'profile=sssd' 'features=with-mkhomedir' 'features=with-fingerprint' > "$1" ;;
+        dup-feature-token) printf '%s\n' "$magic" 'profile=sssd' 'features=with-mkhomedir with-mkhomedir' > "$1" ;;
+        missing-features) printf '%s\n' "$magic" 'profile=sssd' > "$1" ;;
+    esac
+    chmod 0600 "$1"
+}
+
+seed_malformed_suse_baseline() { # $1=file $2=variant
+    local magic='# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)'
+    case "$2" in
+        dup-fprintd) printf '%s\n' "$magic" 'fprintd=enabled' 'fprintd=enabled' > "$1" ;;
+        bogus-value) printf '%s\n' "$magic" 'fprintd=bogus' > "$1" ;;
+    esac
+    chmod 0600 "$1"
+}
+
+# 4a-c5: a malformed baseline seeded BEFORE capture (capture-existing
+# check) or overwritten after a good install (restore parsers) fails
+# closed at both entry points: no distro-tool mutation/call, the
+# malformed file byte-identical and retained. This is distinct from
+# the Stage-2 race-winner tests, which exercise the publish-time
+# validator on files planted mid-publish.
+test_pam_malformed_seeded_baseline_fails_closed() {
+    local s variant before log
+    for variant in bad-magic dup-profile dup-features dup-feature-token missing-features; do
+        # Install drive: seeded malformed baseline blocks capture.
+        s="$(setup_pam_sandbox "malformed-fed-$variant")"
+        _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+        seed_malformed_fedora_baseline "$s/manifest/pam-fedora-baseline" "$variant"
+        before="$(file_hex "$s/manifest/pam-fedora-baseline")"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" fedora
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 malformed-fed/$variant install: fails closed on seeded malformed baseline"
+        assert_eq "$before" "$(file_hex "$s/manifest/pam-fedora-baseline")" \
+            "#55 malformed-fed/$variant install: malformed baseline byte-identical"
+        assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 malformed-fed/$variant install: NO authselect mutation"
+        assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+            "#55 malformed-fed/$variant install: authselect features untouched"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "Existing Fedora authselect baseline" "$log" \
+            "#55 malformed-fed/$variant install: existing-baseline refusal logged"
+
+        # Restore drive: good install, then overwrite its baseline.
+        s="$(setup_pam_sandbox "malformed-fed-restore-$variant")"
+        _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" fedora
+        assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 malformed-fed/$variant restore: setup install rc 0"
+        seed_malformed_fedora_baseline "$s/manifest/pam-fedora-baseline" "$variant"
+        before="$(file_hex "$s/manifest/pam-fedora-baseline")"
+        : > "$s/tool.log"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_uninstall "$s" fedora
+        assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+            "#55 malformed-fed/$variant restore: uninstall rc 1 on malformed baseline"
+        assert_eq "$before" "$(file_hex "$s/manifest/pam-fedora-baseline")" \
+            "#55 malformed-fed/$variant restore: malformed baseline retained byte-identical"
+        assert_not_contains "authselect" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 malformed-fed/$variant restore: authselect never called"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "refusing to touch authselect" "$log" \
+            "#55 malformed-fed/$variant restore: restore refusal logged"
+    done
+    for variant in dup-fprintd bogus-value; do
+        # Install drive.
+        s="$(setup_pam_sandbox "malformed-suse-$variant")"
+        printf 'enabled\n' > "$s/pamconfig-fprintd"
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        seed_malformed_suse_baseline "$s/manifest/pam-suse-baseline" "$variant"
+        before="$(file_hex "$s/manifest/pam-suse-baseline")"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 malformed-suse/$variant install: fails closed on seeded malformed baseline"
+        assert_eq "$before" "$(file_hex "$s/manifest/pam-suse-baseline")" \
+            "#55 malformed-suse/$variant install: malformed baseline byte-identical"
+        assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 malformed-suse/$variant install: NO pam-config mutation"
+        assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+            "#55 malformed-suse/$variant install: pam-config state untouched"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "Existing SUSE pam-config baseline" "$log" \
+            "#55 malformed-suse/$variant install: existing-baseline refusal logged"
+
+        # Restore drive.
+        s="$(setup_pam_sandbox "malformed-suse-restore-$variant")"
+        printf 'enabled\n' > "$s/pamconfig-fprintd"
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 malformed-suse/$variant restore: setup install rc 0"
+        seed_malformed_suse_baseline "$s/manifest/pam-suse-baseline" "$variant"
+        before="$(file_hex "$s/manifest/pam-suse-baseline")"
+        : > "$s/tool.log"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_uninstall "$s" suse
+        assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+            "#55 malformed-suse/$variant restore: uninstall rc 1 on malformed baseline"
+        assert_eq "$before" "$(file_hex "$s/manifest/pam-suse-baseline")" \
+            "#55 malformed-suse/$variant restore: malformed baseline retained byte-identical"
+        assert_not_contains "pam-config" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 malformed-suse/$variant restore: pam-config never called"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "refusing to touch pam-config" "$log" \
+            "#55 malformed-suse/$variant restore: restore refusal logged"
     done
 }
 
@@ -32215,6 +32504,9 @@ test_pam_fedora_post_select_profile_mismatch_aborts
 test_pam_baseline_token_validator_via_capture
 test_pam_authselect_duplicate_lines_fail_closed
 test_pam_suse_garbage_query_fails_closed
+test_pam_suse_capture_query_failure_fails_closed
+test_pam_baseline_publish_chmod_failure_fails_closed
+test_pam_malformed_seeded_baseline_fails_closed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

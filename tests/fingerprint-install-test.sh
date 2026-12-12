@@ -1307,20 +1307,66 @@ assert_manifest_unchanged() {
     fi
 }
 
-# True iff the manifest's packages[] section records libfprint-crfpmoc
-# ownership for the fingerprint component (#55).
-manifest_package_record_ok() {
+# Tristate probe of the manifest's packages[] record for
+# libfprint-crfpmoc/fingerprint (#55): rc 0 = recorded, 1 = absent in a
+# valid manifest, 2 = invalid (unparseable / wrong shape), 3 = manifest
+# file missing. The old boolean helper conflated 1/2/3 into exit 1, so
+# negative assertions built on it false-passed on a corrupt or missing
+# manifest (B-m3).
+manifest_package_state() {
     python3 - "$1/manifest/install-manifest.json" << 'PY'
 import json, sys
 try:
     data = json.load(open(sys.argv[1]))
+except FileNotFoundError:
+    sys.exit(3)
 except Exception:
-    sys.exit(1)
-for p in data.get("packages", []) or []:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+pkgs = data.get("packages", [])
+if not isinstance(pkgs, list):
+    sys.exit(2)
+for p in pkgs:
+    if not isinstance(p, dict):
+        sys.exit(2)
     if p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
         sys.exit(0)
 sys.exit(1)
 PY
+}
+
+# True iff the manifest's packages[] section records libfprint-crfpmoc
+# ownership for the fingerprint component (#55). Safe for positive
+# sites only: every non-zero state (absent/invalid/missing) fails.
+manifest_package_record_ok() {
+    local rc=0
+    manifest_package_state "$1" || rc=$?
+    [ "$rc" -eq 0 ]
+}
+
+# Assert NO package record in a manifest that exists and parses: the
+# tristate must be exactly 1 (absent-in-valid). A recorded (0), invalid
+# (2) or missing (3) manifest fails — seed a valid manifest first with
+# seed_empty_manifest where the fixture would otherwise have none.
+assert_no_package_record() {
+    # $1 = sandbox, $2 = label
+    local rc=0
+    manifest_package_state "$1" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        ok
+    else
+        fail "$2 (manifest_package_state rc=$rc; want 1 absent-in-valid, got recorded/invalid/missing)"
+    fi
+}
+
+# Seed a minimal valid empty manifest (the shape manifest_load itself
+# synthesizes for a missing file, lib/backup.sh) so the
+# exists-and-parses half of assert_no_package_record is meaningful.
+seed_empty_manifest() {
+    # $1 = sandbox (its manifest/ dir must already exist).
+    printf '%s\n' '{"records":[],"services":[],"version":"2.0","groups":[],"packages":[]}' \
+        > "$1/manifest/install-manifest.json"
 }
 
 assert_conflicts_backed_up() {
@@ -1567,6 +1613,7 @@ test_source_no_conflicts_proceeds() {
     setup_case_sandbox "src-clean"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
@@ -1578,11 +1625,7 @@ EOF
     assert_eq "0" "$(cat "$s/run.rc")" "#56 no conflicts: install proceeds rc 0"
     assert_present "$s/ninja-install.called" "#56 no conflicts: ninja install invoked"
     # #55: a source install records NO package ownership.
-    if manifest_package_record_ok "$s"; then
-        fail "#55 source install: no package record may be written"
-    else
-        ok
-    fi
+    assert_no_package_record "$s" "#55 source install: no package record may be written"
 }
 
 test_source_invalid_plan_blocks_everything() {
@@ -3923,6 +3966,7 @@ test_auto_apt_repair_noop_after_dpkg_reject_rc3() {
     setup_case_sandbox "pkg-auto-apt-repair-noop"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -3950,7 +3994,7 @@ EOF
     assert_contains "not claiming success" "$(run_log "$s")" "#60 apt repair noop: not-claiming-success logged"
     assert_contains "Status" "$(calls_log "$s")" "#60 apt repair noop: dpkg-query Status postcondition ran"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair noop: apt repair attempted"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 apt repair noop: no manifest package record added"
+    assert_no_package_record "$s" "#60 apt repair noop: no manifest package record added"
 }
 
 test_auto_preserved_healthy_old_deb() {
@@ -4089,6 +4133,35 @@ EOF
     fi
 }
 
+test_prebuilt_deb_happy_add_package_failure_warn_only() {
+    # C-NIT1: row 2 proved the candidate applied, so a failing
+    # manifest_add_package is warn-only (installer fp:2007): try still
+    # returns 0 and PAM is not denied, but no ownership record exists
+    # afterwards — the uninstaller will leave the package in place.
+    setup_case_sandbox "pkg-deb-happy-addpkg-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+manifest_add_package() { return 1; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy deb addpkg-fail: rc 0 (record failure is warn-only)"
+    assert_contains "Status" "$(calls_log "$s")" "#60 happy deb addpkg-fail: dpkg-query Status postcondition ran"
+    assert_contains "recording its package ownership in the manifest failed" "$(run_log "$s")" "#60 happy deb addpkg-fail: warn-only failure logged"
+    assert_contains "uninstall will leave this package in place" "$(run_log "$s")" "#60 happy deb addpkg-fail: leave-in-place consequence logged"
+    assert_no_package_record "$s" "#60 happy deb addpkg-fail: no package ownership record written"
+}
+
 test_prebuilt_rpm_happy() {
     # R72-04: the stub's default rpm absence now reports on stdout (real
     # RPMLOG_NOTICE routing), so this happy path also proves the strict
@@ -4122,6 +4195,7 @@ test_prebuilt_rpm_not_installed_stops_no_fallback() {
     setup_case_sandbox "pkg-rpm-missing"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=fedora
@@ -4136,7 +4210,7 @@ EOF
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 rpm manager ok but not recorded unchanged absent: rc 3 (attempted-absent, stops)"
     assert_not_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "#60 rpm not installed: no rc1 safe-fallback claim"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 rpm not installed: attempted-transaction refusal logged"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 rpm not installed: no manifest package record added"
+    assert_no_package_record "$s" "#60 rpm not installed: no manifest package record added"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 rpm not installed: rpm -q postcondition ran"
 }
 
@@ -4165,6 +4239,7 @@ EOF
     setup_case_sandbox "pkg-arch-missing"
     s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=arch
@@ -4179,7 +4254,7 @@ EOF
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 arch missing: attempted-transaction refusal logged"
     assert_contains "pacman -Qip" "$(calls_log "$s")" "#60 arch missing: pacman -Qip candidate metadata query ran"
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "#60 arch missing: pacman -Qi installed query ran"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 arch missing: no manifest package record added"
+    assert_no_package_record "$s" "#60 arch missing: no manifest package record added"
 }
 
 test_auto_preserved_healthy_old_rpm() {
@@ -4409,6 +4484,7 @@ test_prebuilt_deb_apt_noop_same_version_rc3() {
     setup_case_sandbox "pkg-deb-apt-noop-same-version"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
@@ -4441,7 +4517,7 @@ EOF
     assert_contains "1.94.10-2" "$(run_log "$s")" "apt noop same-version deb: desired EVR logged"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "apt noop same-version deb: no prebuilt success log"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "apt noop same-version deb: no final success banner (stderr, not log.txt)"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "apt noop same-version deb: no manifest package record added"
+    assert_no_package_record "$s" "apt noop same-version deb: no manifest package record added"
 }
 
 test_prebuilt_rpm_dnf_noop_same_version_rc3() {
@@ -4454,6 +4530,7 @@ test_prebuilt_rpm_dnf_noop_same_version_rc3() {
     setup_case_sandbox "pkg-rpm-dnf-noop-same-version"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
     seed_rpm_pkg "$s" $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64'
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
@@ -4482,7 +4559,7 @@ EOF
     assert_contains "not claiming success" "$(run_log "$s")" "dnf noop same-version rpm: not-claiming-success logged"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "dnf noop same-version rpm: no prebuilt success log"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "dnf noop same-version rpm: no final success banner (stderr, not log.txt)"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "dnf noop same-version rpm: no manifest package record added"
+    assert_no_package_record "$s" "dnf noop same-version rpm: no manifest package record added"
 }
 
 test_prebuilt_arch_pacman_reinstall_same_version_rc0() {
@@ -6460,6 +6537,7 @@ test_prebuilt_arch_installed_arch_mismatch_rc3() {
     setup_case_sandbox "pkg-arch-installed-arch-mismatch"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
+    seed_empty_manifest "$s"
     seed_arch_pkg "$s" "1.94.10-2" "armv7h"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
@@ -6476,11 +6554,7 @@ EOF
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "arch installed arch mismatch: pacman -Qi installed query ran"
     assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed version intact"
     assert_eq "armv7h" "$(cat "$s/pacman.arch" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed arch intact"
-    if manifest_package_record_ok "$s"; then
-        fail "arch installed arch mismatch: packages[] must NOT record libfprint-crfpmoc/fingerprint"
-    else
-        ok
-    fi
+    assert_no_package_record "$s" "arch installed arch mismatch: packages[] must NOT record libfprint-crfpmoc/fingerprint"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "arch installed arch mismatch: no prebuilt success claim"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "arch installed arch mismatch: no final success banner (stderr, not log.txt)"
 }
@@ -6970,6 +7044,7 @@ test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3() {
     setup_case_sandbox "pkg-deb-dep-desired"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -6991,7 +7066,7 @@ EOF
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb dep-desired: apt repair attempted"
     assert_contains "candidate not confirmed installed" "$(run_log "$s")" "deb dep-desired: candidate-not-confirmed logged"
     assert_contains "not claiming success" "$(run_log "$s")" "deb dep-desired: not-claiming-success logged"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb dep-desired: no manifest package record added"
+    assert_no_package_record "$s" "deb dep-desired: no manifest package record added"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb dep-desired: dep-effect status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb dep-desired: dep-effect version intact"
 }
@@ -7003,6 +7078,7 @@ test_prebuilt_rpm_dep_transaction_establishes_desired_dnf_noop_rc3() {
     setup_case_sandbox "pkg-rpm-dep-desired"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=fedora
@@ -7021,7 +7097,7 @@ EOF
     assert_contains "dnf install" "$(calls_log "$s")" "rpm dep-desired: dnf attempted"
     assert_contains "candidate not confirmed installed" "$(run_log "$s")" "rpm dep-desired: candidate-not-confirmed logged"
     assert_contains "not claiming success" "$(run_log "$s")" "rpm dep-desired: not-claiming-success logged"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "rpm dep-desired: no manifest package record added"
+    assert_no_package_record "$s" "rpm dep-desired: no manifest package record added"
     assert_eq $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64' "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "rpm dep-desired: dep-effect seed intact"
 }
 
@@ -7062,7 +7138,6 @@ EOF
     else
         fail "deb apt repair positive: packages[] must contain libfprint-crfpmoc/fingerprint (row 2 only)"
     fi
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb apt repair positive: no legacy pseudo-record"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb apt repair positive: repaired status installed"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb apt repair positive: candidate version recorded"
 }
@@ -7127,6 +7202,7 @@ test_prebuilt_deb_repair_fail_absent_stops() {
     setup_case_sandbox "pkg-deb-repair-fail-absent"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -7144,7 +7220,7 @@ EOF
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "deb repair fail absent: attempted-transaction refusal logged"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb repair fail absent: apt repair attempted"
     assert_not_contains "apt-get remove" "$(calls_log "$s")" "deb repair fail absent: NO cleanup removal attempted"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb repair fail absent: no manifest package record added"
+    assert_no_package_record "$s" "deb repair fail absent: no manifest package record added"
 }
 
 test_prebuilt_deb_dep_introduced_changed_no_cleanup_rc3() {
@@ -7724,6 +7800,7 @@ test_auto_unexpected_prebuilt_rc_fails_closed
 test_prebuilt_half_configured_rc2
 test_prebuilt_version_mismatch_rc2
 test_prebuilt_deb_happy
+test_prebuilt_deb_happy_add_package_failure_warn_only
 test_prebuilt_rpm_happy
 test_prebuilt_rpm_not_installed_stops_no_fallback
 test_prebuilt_arch_happy_and_missing_stops
