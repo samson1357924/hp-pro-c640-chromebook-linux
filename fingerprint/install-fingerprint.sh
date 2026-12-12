@@ -1985,10 +1985,12 @@ canonical_conflict_parent() {
 }
 
 # Leaf-symlink policy: $1 (already `realpath -m`-resolved) must lie under
-# the rollback allowed prefixes, mirroring lib/backup.sh:1663 (literal
-# prefix or fnmatch glob). Rollback refuses out-of-scope targets, so a
-# leaf symlink resolving outside them could be backed up but never
-# auto-restored — refuse it up front instead (R72-03 leaf case).
+# the rollback allowed prefixes (literal prefix or fnmatch glob). This
+# installer policy is deliberately stricter than lib rollback, which
+# now treats a final-component link by its parent and restores the link
+# entry itself, so it would restore even a link resolving outside the
+# prefixes. The installer instead refuses rather than `rm -rf` a link
+# whose target it did not audit — refuse it up front (R72-03 leaf case).
 conflict_leaf_within_allowed_prefixes() {
     local resolved="$1" prefix=""
     local allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
@@ -2527,35 +2529,36 @@ preflight_local_libfprint_conflicts() {
 }
 
 # Tracked-restorability guard for #56 opt-in removals (R72-02), a
-# PR72-local mirror of rollback_component's record resolution in
-# lib/backup.sh (bound_backup_ok / find_backups / was_existing branch).
-# Returns 0 when $1 must be refused, 1 when removal may proceed.
+# PR72-local hybrid delegate over lib/backup.sh's canonical predicates
+# (no embedded mirror to drift from rollback). Returns 0 when $1 must
+# be refused, 1 when removal may proceed.
 # backup_file_manifest_aware is component-blind first-wins: ANY record
 # for the target makes it a no-op, while a fingerprint rollback only
-# restores fingerprint records. Hence:
-#   - untracked                                  -> usable (backup loop tracks it)
-#   - tracked ONLY under other component(s)      -> REFUSE (fingerprint
-#     rollback would skip it; documented choice)
-#   - duplicate fingerprint records              -> REFUSE (writers never
-#     legitimately duplicate a target; anomalous state, fail closed)
-#   - every fingerprint record must prove restorable, else REFUSE:
-#       was_existing is exactly JSON true (false/absent/wrong-type refused
-#       when the current file exists — rollback would delete, not restore);
-#       a present "backup" key must be a non-empty string whose normalized
-#       shape is <backup_base>/<one component>/<target without leading />
-#       with realpath(dirname) contained in realpath(backup_base) and
-#       lexists(bound) — mirrors bound_backup_ok;
-#       a legacy record (no "backup" key) must have exactly one
-#       <backup_base>/*/<target relpath> match whose real parent is
-#       contained in the backup base — mirrors find_backups + ambiguity.
+# restores fingerprint records. Hence the two-step delegate:
+#   - manifest_target_state probes cross-component grouping (records
+#     grouped by canonical scope key across ANY component) plus the
+#     rollback canonical/protected/scope predicate: untracked ->
+#     usable (the backup loop tracks it); restorable -> fall through
+#     to the resolver overlay below; duplicate/unrestorable/corrupt/
+#     error (and any token/rc mismatch) -> REFUSE.
+#   - manifest_resolve_backup_path "$target" "fingerprint" overlays
+#     fingerprint-ownership and was_existing-is-true: only rc 0 with a
+#     non-empty resolved backup path proves a fingerprint-owned
+#     restorable original; anything else -> REFUSE.
+# Probe+overlay together therefore REFUSE a mixed other-component +
+# fingerprint duplicate group, a was_existing=false fingerprint
+# record, and an other-component-only record: under the current lib
+# rollback those are respectively retained (duplicate group),
+# deleted (was_false), and skipped (other component) — none restores
+# the conflict from a fingerprint-owned original, so removing it
+# would be unrecoverable through fingerprint rollback.
 #   - invalid manifest JSON / parse failure      -> REFUSE (manifest_load
-#     validator gate first, then this python mirror)
+#     validator gate in the wrapper preamble below, then the probe)
 tracked_conflict_has_unusable_bound_backup() {
-    # $1 = target. Python exit codes (distinct pass code, fail closed):
-    # 10 = usable / untracked, 0 = unusable (refuse),
-    # 2 = read/parse failure (refuse); any other rc (including 1 from an
-    # unhandled python exception) is REFUSED by the bash wrapper below.
-    local target="$1" guard_rc=0
+    # $1 = target. Wrapper preamble (fail closed): empty backup base,
+    # manifest-load failure, and missing python3 refuse; a missing
+    # manifest file or a freshly created empty one proceeds.
+    local target="$1"
     # shellcheck disable=SC2154 # BACKUP_BASE_DIR/MANIFEST_FILE are defined in lib/backup.sh
     if [ -z "${BACKUP_BASE_DIR:-}" ]; then
         log_error "Cannot verify the tracked backup for $target (backup base directory is unset/empty); refusing to remove it"
@@ -2579,80 +2582,30 @@ tracked_conflict_has_unusable_bound_backup() {
     if [ "${MANIFEST_CREATED:-0}" = "1" ]; then
         return 1
     fi
-    # shellcheck disable=SC2154 # BACKUP_BASE_DIR/MANIFEST_FILE are defined in lib/backup.sh
-    python3 - "$MANIFEST_FILE" "$BACKUP_BASE_DIR" "$target" "fingerprint" << 'PY' || guard_rc=$?
-import glob, json, os, sys
-manifest, backup_base, target, component = sys.argv[1:5]
-if not backup_base:
-    sys.exit(2)
-try:
-    with open(manifest) as fh:
-        data = json.load(fh)
-except Exception:
-    sys.exit(2)
-if not isinstance(data, dict):
-    sys.exit(2)
-records = data.get("records", [])
-if not isinstance(records, list):
-    sys.exit(2)
-target_records = [r for r in records
-                  if isinstance(r, dict) and r.get("target") == target]
-if not target_records:
-    sys.exit(10)
-fp_records = [r for r in target_records if r.get("component") == component]
-if not fp_records:
-    sys.exit(0)
-if len(fp_records) > 1:
-    sys.exit(0)
-base_norm = os.path.normpath(os.path.abspath(backup_base))
-base_real = os.path.realpath(backup_base)
-target_norm = os.path.normpath(os.path.abspath(target))
-target_rel = target_norm.lstrip("/")
-def contained_in_base(real_parent):
-    try:
-        return os.path.commonpath([base_real, real_parent]) == base_real
-    except ValueError:
-        return False
-for rec in fp_records:
-    if rec.get("was_existing") is not True:
-        sys.exit(0)
-    if "backup" in rec:
-        bound = rec.get("backup")
-        if not isinstance(bound, str) or not bound or "\x00" in bound:
-            sys.exit(0)
-        if not os.path.isabs(bound):
-            sys.exit(0)
-        bound_norm = os.path.normpath(os.path.abspath(bound))
-        prefix = base_norm + "/" if base_norm != "/" else "/"
-        if not bound_norm.startswith(prefix):
-            sys.exit(0)
-        rel = bound_norm[len(prefix):]
-        ts_component, sep, rest = rel.partition("/")
-        if not sep or not ts_component:
-            sys.exit(0)
-        if rest != target_rel:
-            sys.exit(0)
-        if not contained_in_base(os.path.realpath(os.path.dirname(bound_norm))):
-            sys.exit(0)
-        if not os.path.lexists(bound_norm):
-            sys.exit(0)
-    else:
-        pattern = os.path.join(backup_base, "*", glob.escape(target_rel))
-        matches = sorted(glob.glob(pattern))
-        if len(matches) != 1:
-            sys.exit(0)
-        if not contained_in_base(os.path.realpath(os.path.dirname(matches[0]))):
-            sys.exit(0)
-sys.exit(10)
-PY
-    if [ "$guard_rc" -eq 10 ]; then
+    # Probe: cross-component grouping + canonical predicate (lib).
+    local probe_rc=0 probe_state=""
+    probe_state="$(manifest_target_state "$target")" || probe_rc=$?
+    if [ "$probe_rc" -eq 1 ] && [ "$probe_state" = "untracked" ]; then
+        return 1
+    elif [ "$probe_rc" -eq 0 ] && [ "$probe_state" = "restorable" ]; then
+        : # fall through to the fingerprint-ownership overlay below
+    elif [ "$probe_rc" -eq 2 ] && { [ "$probe_state" = "corrupt" ] || [ "$probe_state" = "error" ]; }; then
+        log_error "Cannot verify the tracked backup for $target (manifest_target_state rc=2 token=$probe_state: corrupt manifest or backup-lookup error); refusing to remove it"
+        return 0
+    elif [ "$probe_rc" -eq 3 ] && { [ "$probe_state" = "duplicate" ] || [ "$probe_state" = "unrestorable" ]; }; then
+        log_error "Cannot verify the tracked backup for $target (manifest_target_state rc=3 token=$probe_state: duplicate or unrestorable record); refusing to remove it"
+        return 0
+    else
+        log_error "Cannot verify the tracked backup for $target (manifest_target_state rc=$probe_rc token=${probe_state:-none} does not match the expected token for that rc); refusing to remove it"
+        return 0
+    fi
+    # Overlay: fingerprint ownership + was_existing true (lib resolver).
+    local resolved_rc=0 resolved_backup=""
+    resolved_backup="$(manifest_resolve_backup_path "$target" "fingerprint")" || resolved_rc=$?
+    if [ "$resolved_rc" -eq 0 ] && [ -n "$resolved_backup" ]; then
         return 1
     fi
-    if [ "$guard_rc" -eq 2 ]; then
-        log_error "Cannot verify the tracked backup for $target (manifest read/parse failure in the restorability guard); refusing to remove it"
-    elif [ "$guard_rc" -ne 0 ]; then
-        log_error "Cannot verify the tracked backup for $target (restorability guard exited with unexpected rc=$guard_rc); refusing to remove it"
-    fi
+    log_error "Cannot verify a fingerprint-owned restorable original backup for $target (manifest_resolve_backup_path rc=$resolved_rc: no fingerprint-owned restorable backup resolved — the record may be other-component-owned, duplicated, was_existing-not-true, or its bound/legacy backup missing or ambiguous); refusing to remove it"
     return 0
 }
 
@@ -2851,6 +2804,11 @@ install_fp_from_source() {
         # only /usr/local patterns, never --prefix=/usr dests; classify-record
         # after the attempt then records outcomes recovery can trust).
         # Do not reorder mark after cleanup.
+        # No plan abort on the failure returns below: the journal is
+        # already attempted, so abort would refuse and delete nothing
+        # (lib/backup.sh); recovery classify-commits deployed dests and
+        # drops undeployed staged backups at the next stage/rollback,
+        # and conflict backups already recorded stay restorable.
         if ! backup_meson_install_plan_mark_attempted; then
             log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
             return 1
@@ -2894,11 +2852,15 @@ install_fp_from_source() {
                 captured_parent="$CONFLICT_PARENT_REAL"
                 conflict_identities+=("$captured_identity")
                 conflict_parents+=("$captured_parent")
-                # LOAD-BEARING reset: lib/backup.sh's tracked-target
-                # early return happens BEFORE backup_file() (which is
-                # where the lib resets BACKUP_FILE_LAST_PATH), so a
-                # stale value from a previous candidate would otherwise
-                # be mistaken for a fresh copy of this one. Clear it
+                # LOAD-BEARING reset: lib/backup.sh's manifest-aware
+                # wrapper returns EARLY before its own
+                # BACKUP_FILE_LAST_PATH reset — the restorable rc0 keep
+                # and the rc2/rc3 refusals all precede the reset that
+                # sits just before backup_file() — so a stale value
+                # (from a previous conflict candidate, or left behind
+                # by meson plan staging, which publishes each staged
+                # backup through the same global) would otherwise be
+                # mistaken for a fresh copy of this one. Clear it
                 # immediately before every backup call.
                 BACKUP_FILE_LAST_PATH=""
                 if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then

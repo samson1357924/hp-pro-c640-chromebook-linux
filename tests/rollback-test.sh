@@ -6072,8 +6072,10 @@ PY
         "fp-guard(d): sudo log lacks ldconfig"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(d): service marker must be absent"; fi
 
-    # (e) Positive path: valid plan -> ninja install exactly once, /usr/local
-    #     cleanup logged, records committed, dest CUSTOM, rollback restores.
+    # (e) Positive path: valid plan -> ninja install exactly once, no
+    #     /usr/local cleanup lines (PR72 cleanup is conflict-driven; #56
+    #     has no unconditional rm), records committed, dest CUSTOM,
+    #     rollback restores.
     sandbox="/tmp/rollback-test-fp-source-guard-positive"
     setup_fp_source_guard_sandbox "$sandbox"
     dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
@@ -6084,8 +6086,10 @@ PY
         "fp-guard(e) positive: install rc 0"
     assert_eq "1" "$(grep -cxF 'ninja -C build install' "$sandbox/caller.log" || true)" \
         "fp-guard(e): ninja install exactly once in the sudo log"
-    assert_contains '/usr/local/lib' "$(cat "$sandbox/caller.log")" \
-        "fp-guard(e): /usr/local cleanup lines present"
+    # #56/PR72: /usr/local cleanup is conflict-driven only (enumerated
+    # conflicts), never an unconditional rm — no /usr/local/lib lines.
+    assert_eq "0" "$(grep -cF '/usr/local/lib' "$sandbox/caller.log" || true)" \
+        "fp-guard(e): no unconditional /usr/local cleanup lines"
     assert_eq "1" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
         "fp-guard(e): ldconfig exactly once in the sudo log"
     assert_eq "1" "$(meson_records_count "$sandbox")" \

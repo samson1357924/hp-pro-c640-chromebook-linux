@@ -325,6 +325,14 @@ printf 'ninja %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case " $* " in
     *" install "*)
         : > "${STUB_NINJA_INSTALL_MARKER:?STUB_NINJA_INSTALL_MARKER unset}"
+        # Partial-deploy hook: materialize the fixture install-plan
+        # dests before exiting (models a failed install that deployed
+        # files, so the lib classify commit records them).
+        if [ "${STUB_NINJA_INSTALL_WRITE_DESTS:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ]; then
+            mkdir -p "$STUB_SANDBOX/usr/lib" "$STUB_SANDBOX/usr/include/libfprint-2"
+            printf 'INSTALLED-BY-NINJA-STUB\n' > "$STUB_SANDBOX/usr/lib/libfprint-2.so.2"
+            printf 'INSTALLED-BY-NINJA-STUB\n' > "$STUB_SANDBOX/usr/include/libfprint-2/fprint.h"
+        fi
         exit "${STUB_NINJA_INSTALL_RC:-0}"
         ;;
 esac
@@ -1078,6 +1086,25 @@ sys.exit(1)
 PY
 }
 
+manifest_has_record() {
+    # $1 = sandbox, $2 = target. True iff a record with
+    # was_existing exactly False exists for the target (meson
+    # install-plan destinations are committed with no pre-existing
+    # file, hence no backup is required).
+    python3 - "$1/manifest/install-manifest.json" "$2" << 'PY'
+import json, sys
+mp, target = sys.argv[1:3]
+try:
+    data = json.load(open(mp))
+except Exception:
+    sys.exit(1)
+for r in data.get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        sys.exit(0 if r.get("was_existing") is False else 1)
+sys.exit(1)
+PY
+}
+
 assert_no_manifest_record() {
     # $1 = sandbox, $2 = target. Passes when the manifest is absent or
     # contains no record for the target (any component).
@@ -1292,6 +1319,7 @@ test_source_optin_ninja_failure_rollback_restores() {
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
 CLEAN_LOCAL_LIBFPRINT=1
 export STUB_NINJA_INSTALL_RC=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
 install_fp_from_source
 EOF
     run_snippet "$s"
@@ -1300,6 +1328,19 @@ EOF
     assert_present "$s/ninja-install.called" "#56 opt-in: ninja install was attempted"
     assert_conflict_tree_removed "$s"
     assert_conflicts_backed_up "$s"
+    # Commit-on-failure: the classify commit records the deployed
+    # fixture install-plan destinations (stub wrote them before
+    # failing) with was_existing:false; undeployed dests would skip.
+    if manifest_has_record "$s" "$s/usr/lib/libfprint-2.so.2"; then
+        ok
+    else
+        fail "#56 opt-in ninja-fail: plan record was_existing:false for libfprint-2.so.2"
+    fi
+    if manifest_has_record "$s" "$s/usr/include/libfprint-2/fprint.h"; then
+        ok
+    else
+        fail "#56 opt-in ninja-fail: plan record was_existing:false for fprint.h"
+    fi
 
     # Rollback (the uninstall restore path) must bring every artifact back
     # byte-for-byte, including the symlink and the headers directory.
@@ -1329,6 +1370,18 @@ EOF
     assert_present "$s/ninja-install.called" "#56 opt-in happy: ninja install invoked"
     assert_conflict_tree_removed "$s"
     assert_conflicts_backed_up "$s"
+    # Commit-on-success: the plain commit records both fixture
+    # install-plan destinations with was_existing:false.
+    if manifest_has_record "$s" "$s/usr/lib/libfprint-2.so.2"; then
+        ok
+    else
+        fail "#56 opt-in happy: plan record was_existing:false for libfprint-2.so.2"
+    fi
+    if manifest_has_record "$s" "$s/usr/include/libfprint-2/fprint.h"; then
+        ok
+    else
+        fail "#56 opt-in happy: plan record was_existing:false for fprint.h"
+    fi
 }
 
 test_source_no_conflicts_proceeds() {
@@ -4119,11 +4172,13 @@ EOF
 }
 
 test_download_trap_int_exit130() {
-    # FRESH-04 static: INT/TERM traps exit 130/143; guard pass-code 10.
+    # FRESH-04 static: INT/TERM traps exit 130/143; the restorability
+    # guard is a hybrid delegate (probe + resolver overlay), so there
+    # is no embedded python pass-code to pin any more.
     assert_contains "exit 130" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "trap static: INT trap exits 130"
     assert_contains "exit 143" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "trap static: TERM trap exits 143"
-    assert_contains "sys.exit(10)" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "guard static: python usable pass-code is 10"
-    assert_contains '[ "$guard_rc" -eq 10 ]' "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "guard static: bash wrapper accepts only rc 10 as usable"
+    assert_contains 'manifest_target_state "$target"' "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "guard static: probe delegates to manifest_target_state"
+    assert_contains 'manifest_resolve_backup_path "$target" "fingerprint"' "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "guard static: overlay delegates to manifest_resolve_backup_path (fingerprint)"
 
     # Behavioral: the curl stub SIGINTs the snippet shell mid-download;
     # the download trap must clean the temp dir and exit 130 without
@@ -4454,11 +4509,16 @@ test_source_parent_symlink_external_typelib_refuses() {
     assert_absent "$s/manifest/install-manifest.json" "G4 parent alias typelib: no plan records (early preflight)"
 }
 
-test_source_guard_mixed_other_component_valid_proceeds() {
+test_source_guard_mixed_other_component_refuses() {
     # G5: the same target tracked under keyboard AND fingerprint, both
-    # with valid bound backups: the guard validates the fingerprint
-    # record and proceeds; a fingerprint rollback restores the FP bound
-    # bytes (component-filtered), not the keyboard ones.
+    # with valid bound backups. Under the current lib rollback,
+    # records group by canonical scope key across ANY component and a
+    # duplicate group is retained untouched, so neither bound is a
+    # fingerprint-owned restorable original the fingerprint rollback
+    # would restore. The hybrid guard (probe duplicate rc3) therefore
+    # refuses at the early preflight, before build deps or staging:
+    # rc 1, no ninja install, seeded tree and manifest byte-identical,
+    # and nothing removed.
     setup_case_sandbox "src-guard-mixed-components"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
@@ -4471,20 +4531,12 @@ test_source_guard_mixed_other_component_valid_proceeds() {
     printf 'KB-BOUND\n' > "$kb_bound"
     append_manifest_record "$s" "$target" "fingerprint" "true" "$fp_bound"
     append_manifest_record "$s" "$target" "keyboard" "true" "$kb_bound"
+    snapshot_manifest "$s"
     write_runner_header "$s"
     append_optin_source_snippet "$s"
     run_snippet "$s"
 
-    assert_eq "0" "$(cat "$s/run.rc")" "G5 mixed components: opt-in install rc 0 (valid FP record governs)"
-    assert_present "$s/ninja-install.called" "G5 mixed components: ninja install invoked"
-    assert_conflict_tree_removed "$s"
-    write_runner_header "$s"
-    cat >> "$s/run.sh" << 'EOF'
-rollback_component fingerprint
-EOF
-    run_snippet "$s"
-    assert_eq "0" "$(cat "$s/run.rc")" "G5 mixed components: rollback rc 0"
-    assert_eq "ORIGINAL-FP-BOUND" "$(cat "$target")" "G5 mixed components: rollback restored the FP bound bytes"
+    assert_guard_refusal_common "$s" "G5 mixed components"
 }
 
 test_source_dryrun_would_refuse_invalid_preview() {
@@ -6085,7 +6137,7 @@ test_source_toctou_parent_swap_aborts
 test_install_fp_body_udev_failure_blocks_all
 test_source_parent_symlink_external_pkgconfig_refuses
 test_source_parent_symlink_external_typelib_refuses
-test_source_guard_mixed_other_component_valid_proceeds
+test_source_guard_mixed_other_component_refuses
 test_source_dryrun_would_refuse_invalid_preview
 test_source_newline_intermediate_dir_refuses
 test_source_guard_legacy_parent_escape_refuses
