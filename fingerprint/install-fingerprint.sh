@@ -2669,6 +2669,122 @@ tracked_conflict_has_unusable_bound_backup() {
     return 0
 }
 
+# Verified conflict backup (R72-14): backup_file_manifest_aware publishes
+# the manifest record inside the lib call, before the caller can compare
+# the fresh copy against the source — a torn copy or hash failure then
+# left the rejected backup bound as the first-wins restorable original
+# (retry skipped verification; rollback restored the rejected bytes over
+# the live file). This helper owns publication ordering instead:
+#   $1 = conflict target, $2 = canonical parent captured in the backup
+#   loop just before this call (identity/mount captures stay in the loop).
+# DRY_RUN delegates to backup_file_manifest_aware for parity (lib dry
+# path: no lock, helpers are no-op loggers). Otherwise the tracked-
+# restorability guard above refuses first; then, under manifest_lock:
+# restorable-probe keep-branch returns 0 with BACKUP_FILE_LAST_PATH=""
+# and ZERO writes (pre-existing first-wins original byte-identical);
+# untracked targets are backup_file-copied, the captured copy verified
+# (canonical parent vs $2, then backup/source content equality) still
+# UNDER THE LOCK, and only then manifest_add_entry publishes the record.
+# Any bind/verification/publish failure orphan-removes the just-created
+# copy (lib-private _remove_created_backup_orphan — same precedent as
+# the installer's _meson_plan_journal_recover delegation in the recovery
+# gate above) while no record exists for it, then refuses. Lock
+# discipline: manifest_lock is taken once, manifest_unlock runs exactly
+# once on every exit path after a successful lock (the guard-refusal,
+# dry-run and lock-failure paths return before/without unlocking);
+# nested depth (operation lock held by the caller) is handled by lib's
+# depth counter. Returns 0 only on keep or verified publication.
+_backup_conflict_verified() {
+    local target="$1" captured_parent="$2"
+    local probe_rc=0 probe_state="" created="" backup_content="" source_content=""
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        local aware_rc=0
+        BACKUP_FILE_LAST_PATH=""
+        backup_file_manifest_aware "$target" "fingerprint" || aware_rc=$?
+        return "$aware_rc"
+    fi
+    if tracked_conflict_has_unusable_bound_backup "$target"; then
+        return 1
+    fi
+    manifest_lock || return 1
+    BACKUP_FILE_LAST_PATH=""
+    probe_state="$(manifest_target_state "$target")" || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ] && [ "$probe_state" = "restorable" ]; then
+        BACKUP_FILE_LAST_PATH=""
+        manifest_unlock
+        return 0
+    elif [ "$probe_rc" -eq 1 ] && [ "$probe_state" = "untracked" ]; then
+        :
+    else
+        log_error "Cannot back up conflicting artifact $target safely (manifest_target_state rc=$probe_rc token=${probe_state:-none} does not match the expected restorable/untracked token for that rc); refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    BACKUP_FILE_LAST_PATH=""
+    if ! backup_file "$target"; then
+        manifest_unlock
+        return 1
+    fi
+    created="$BACKUP_FILE_LAST_PATH"
+    # Bind derivation mirrors lib's _backup_file_manifest_aware_body /
+    # meson staging, diverged on empty: the conflict identity was just
+    # captured in the loop, so an existing artifact whose backup_file
+    # captured nothing must refuse here rather than publish a
+    # was_existing=false record for it.
+    if [ -z "$created" ]; then
+        log_error "Backup of conflicting artifact $target produced no backup path (the conflict was captured before backup, so a captured copy is required); refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if [[ "$created" != /* ]]; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "Backup of conflicting artifact $target produced a non-absolute backup path ($created); refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if ! canonical_conflict_parent "$target"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: canonical parent of conflicting artifact $target changed or escapes /usr/local after backup ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if [ "$CONFLICT_PARENT_REAL" != "$captured_parent" ]; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: canonical parent of conflicting artifact $target changed since backup ($captured_parent -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if ! capture_conflict_identity_content "$created"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: cannot hash backup copy of conflicting artifact $target; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    backup_content="$CONFLICT_CONTENT_IDENTITY"
+    if ! capture_conflict_identity_content "$target"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "TOCTOU abort: cannot hash conflicting artifact $target after backup; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    source_content="$CONFLICT_CONTENT_IDENTITY"
+    if [ "$backup_content" != "$source_content" ]; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "backup copy does not match captured source (TOCTOU abort): backup copy of conflicting artifact $target differs from its current source content; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    if ! manifest_add_entry "$target" "fingerprint" "1" "$created"; then
+        _remove_created_backup_orphan "$created" "$target"
+        log_error "Manifest write failed for $target: its backup is NOT claimed in the manifest; refusing to remove any /usr/local artifact or run 'ninja install'"
+        manifest_unlock
+        return 1
+    fi
+    BACKUP_FILE_LAST_PATH="$created"
+    manifest_unlock
+    return 0
+}
+
 # Best-effort discard of a STAGED (never attempted) meson plan on a
 # pre-ninja failure exit (R72-08): abort deletes only the
 # journal-listed staged /usr backups and clears the journal; conflict
@@ -2960,13 +3076,14 @@ sys.exit(0)
 
         # With the opt-in: capture each conflict's TOCTOU identity +
         # canonical parent at backup time, back up ALL conflicts first
-        # via backup_file_manifest_aware (regular files, symlinks via
+        # via _backup_conflict_verified (regular files, symlinks via
         # cp -a, headers directory; rollback restores all three),
         # re-run the restorability guard, then revalidate identity +
-        # parent immediately before each removal. After a fresh backup
-        # copy, its content identity must match the source's current
-        # content identity (torn-copy detection: a writer tearing the
-        # copy mid-cp, or changing the source after cp, aborts here).
+        # parent immediately before each removal. The helper publishes
+        # the manifest record only after a fresh copy's content identity
+        # matches the source's current content identity under the lock
+        # (torn-copy detection: a writer tearing the copy mid-cp, or
+        # changing the source after cp, aborts there unpublished).
         # Already-tracked conflicts are NOT re-backed-up (first-wins
         # original backup; the resulting stale-content delta is PR1
         # first-wins semantics) and skip that compare. Honesty note:
@@ -2982,7 +3099,7 @@ sys.exit(0)
             log_warn "--clean-local-libfprint given: backing up each untracked conflict (already-tracked artifacts reuse their first-wins backup) and removing ${#local_conflicts[@]} conflicting /usr/local libfprint artifact(s) (rollback can restore them)"
             local -a conflict_identities=()
             local -a conflict_parents=()
-            local captured_identity="" captured_parent="" conflict_index=0 backup_content="" source_content=""
+            local captured_identity="" captured_parent="" conflict_index=0
             for conflict_path in "${local_conflicts[@]}"; do
                 if ! capture_conflict_identity "$conflict_path"; then
                     log_error "Cannot stat conflicting artifact $conflict_path before backup (TOCTOU identity unavailable); refusing to remove any /usr/local artifact or run 'ninja install'"
@@ -3003,54 +3120,21 @@ sys.exit(0)
                 fi
                 conflict_identities+=("$captured_identity")
                 conflict_parents+=("$captured_parent")
-                # LOAD-BEARING reset: lib/backup.sh's manifest-aware
-                # wrapper returns EARLY before its own
-                # BACKUP_FILE_LAST_PATH reset — the restorable rc0 keep
-                # and the rc2/rc3 refusals all precede the reset that
-                # sits just before backup_file() — so a stale value
-                # (from a previous conflict candidate, or left behind
-                # by meson plan staging, which publishes each staged
-                # backup through the same global) would otherwise be
-                # mistaken for a fresh copy of this one. Clear it
-                # immediately before every backup call.
-                BACKUP_FILE_LAST_PATH=""
-                if ! backup_file_manifest_aware "$conflict_path" "fingerprint"; then
+                # Verified backup (R72-14): the helper resets
+                # BACKUP_FILE_LAST_PATH itself (load-bearing: lib's
+                # restorable-keep returns before any reset, so a stale
+                # value from a previous candidate or meson staging must
+                # never be mistaken for a fresh copy of this one),
+                # keeps restorable first-wins originals unpublished-
+                # free (empty LAST_PATH, zero writes), and publishes a
+                # fresh copy's record only after canonical-parent and
+                # content verification under the lock. Any helper
+                # failure aborts the staged plan (P3 invariant: every
+                # pre-ninja exit aborts) before any removal.
+                if ! _backup_conflict_verified "$conflict_path" "$captured_parent"; then
                     log_error "Backup of conflicting artifact $conflict_path failed; refusing to remove any /usr/local artifact or run 'ninja install'"
                     _abort_staged_meson_plan
                     return 1
-                fi
-                # Fresh copy made: it must match the source's current
-                # content. Canonical-parent precedence comes first
-                # (mirroring the removal loop), then the torn compare.
-                # Already-tracked (empty after the reset above): skip.
-                if [ -n "$BACKUP_FILE_LAST_PATH" ]; then
-                    if ! canonical_conflict_parent "$conflict_path"; then
-                        log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed or escapes /usr/local after backup ($CONFLICT_PARENT_ERROR); refusing to remove it or run 'ninja install'"
-                        _abort_staged_meson_plan
-                        return 1
-                    fi
-                    if [ "$CONFLICT_PARENT_REAL" != "$captured_parent" ]; then
-                        log_error "TOCTOU abort: canonical parent of conflicting artifact $conflict_path changed since backup ($captured_parent -> $CONFLICT_PARENT_REAL); refusing to remove it or run 'ninja install'"
-                        _abort_staged_meson_plan
-                        return 1
-                    fi
-                    if ! capture_conflict_identity_content "$BACKUP_FILE_LAST_PATH"; then
-                        log_error "TOCTOU abort: cannot hash backup copy of conflicting artifact $conflict_path; refusing to remove any /usr/local artifact or run 'ninja install'"
-                        _abort_staged_meson_plan
-                        return 1
-                    fi
-                    backup_content="$CONFLICT_CONTENT_IDENTITY"
-                    if ! capture_conflict_identity_content "$conflict_path"; then
-                        log_error "TOCTOU abort: cannot hash conflicting artifact $conflict_path after backup; refusing to remove any /usr/local artifact or run 'ninja install'"
-                        _abort_staged_meson_plan
-                        return 1
-                    fi
-                    source_content="$CONFLICT_CONTENT_IDENTITY"
-                    if [ "$backup_content" != "$source_content" ]; then
-                        log_error "backup copy does not match captured source (TOCTOU abort): backup copy of conflicting artifact $conflict_path differs from its current source content; refusing to remove any /usr/local artifact or run 'ninja install'"
-                        _abort_staged_meson_plan
-                        return 1
-                    fi
                 fi
             done
             # Re-run the restorability guard after the backup loop (the
@@ -3140,7 +3224,7 @@ sys.exit(0)
         # attempted journal exists for an install that never ran. On
         # mark failure, best-effort abort and never reach ninja.
         if ! backup_meson_install_plan_mark_attempted; then
-            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
+            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (best-effort abort of the staged plan follows; the staged journal at $BACKUP_BASE_DIR/.meson-plan-journal.json and staged backups are retained only if that abort fails)"
             _abort_staged_meson_plan
             return 1
         fi

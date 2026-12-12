@@ -206,6 +206,16 @@ write_stubs() {
     #   late-conflict hook (STUB_CP_CREATE_ON_BACKUP_BASENAME +
     #   STUB_CP_CREATE_FILE (+_CONTENT) creates the file after a
     #   successful cp -a of the named source basename, exactly once);
+    #   torn-backup dest hook (R72-14, STUB_CP_MUTATE_BACKUP_DEST_BASENAME
+    #   same-size X-fills the backup DEST ($3) after a successful
+    #   cp -a of the named source — the torn copy itself, unlike the
+    #   source hooks above which mutate $2; once-only via
+    #   $STUB_SANDBOX/cp-mutate-backup-dest.done, delete that marker to
+    #   re-arm for a retry run); sha256sum fail-once hook
+    #   (STUB_SHA256SUM_FAIL_BACKUP_ONCE=1 fails once when an argument
+    #   path is under $STUB_SANDBOX/backups/, marker
+    #   $STUB_SANDBOX/sha256sum-fail-backup-once.done, delete to re-arm;
+    #   every other call passes through to /usr/bin/sha256sum);
     #   dpkg-query fails
     #   call N (STUB_DPKG_QUERY_
     #   FAIL_ON_CALL, counting only TSV queries in
@@ -346,6 +356,18 @@ if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_MOUNTINF
     : > "$STUB_SANDBOX/cp-mutate-mountinfo.done"
     printf '%s\n' "$STUB_CP_MUTATE_MOUNTINFO_LINE" >> "$STUB_SANDBOX/mountinfo.fixture"
 fi
+# Torn-backup dest hook (R72-14): after a successful backup cp of the
+# named source basename, same-size X-fill the backup DEST ($3) in place
+# (the torn copy itself; source hooks above mutate $2). Exactly once via
+# $STUB_SANDBOX/cp-mutate-backup-dest.done — delete that marker to
+# re-arm the hook for a retry run.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_BACKUP_DEST_BASENAME:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_BACKUP_DEST_BASENAME" ] \
+    && [ -n "${3:-}" ] && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-backup-dest.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-backup-dest.done"
+    _cp_sz="$(stat -c %s -- "$3")"
+    head -c "$_cp_sz" /dev/zero | tr '\0' 'X' > "$3"
+fi
 # Late-conflict-during-staging hook (R72-08 P3): after a successful
 # cp -a of the named source basename, create STUB_CP_CREATE_FILE
 # exactly once. Meson plan staging backs up an existing plan dest via
@@ -437,6 +459,27 @@ case "$*" in
         ;;
 esac
 exec /usr/bin/sed "$@"
+EOF
+
+    cat > "$stub/sha256sum" << 'EOF'
+#!/usr/bin/env bash
+printf 'sha256sum %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
+# Fail-once hook (R72-14): with STUB_SHA256SUM_FAIL_BACKUP_ONCE=1, the
+# first call carrying an argument path under $STUB_SANDBOX/backups/
+# fails (marker $STUB_SANDBOX/sha256sum-fail-backup-once.done; delete
+# the marker to re-arm). Every other call passes through unchanged.
+if [ "${STUB_SHA256SUM_FAIL_BACKUP_ONCE:-0}" = "1" ] && [ -n "${STUB_SANDBOX:-}" ] \
+    && [ ! -e "$STUB_SANDBOX/sha256sum-fail-backup-once.done" ]; then
+    for _sha_a in "$@"; do
+        case "$_sha_a" in
+            *"$STUB_SANDBOX/backups/"*)
+                : > "$STUB_SANDBOX/sha256sum-fail-backup-once.done"
+                exit 1
+                ;;
+        esac
+    done
+fi
+exec /usr/bin/sha256sum "$@"
 EOF
 
     cat > "$stub/ldconfig" << 'EOF'
@@ -2092,15 +2135,276 @@ EOF
     assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU mutation: mutated target never rm-targeted"
     # R2-P5: the torn-copy compare now aborts at the backup stage for
     # this candidate (second in enumeration order), so only the
-    # candidates backed up up to it have manifest backup records;
+    # candidates backed up before it have manifest backup records;
     # later conflicts are simply not reached (and not removed).
-    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2" \
-        && manifest_record_backup_ok "$s" "$target"; then
+    # R72-14: the aborted candidate itself is UNPUBLISHED — no manifest
+    # record may bind its rejected backup as the restorable original.
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2"; then
         ok
     else
-        fail "TOCTOU mutation: backups up to the mutated candidate recorded"
+        fail "TOCTOU mutation: earlier symlink backup recorded before the mutated candidate"
     fi
+    assert_no_manifest_record "$s" "$target"
     assert_eq "MANUAL-PC" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc")" "TOCTOU mutation: later conflicts intact"
+}
+
+test_source_torn_backup_dest_aborts_unpublished() {
+    # R72-14: the cp stub X-fills the backup DEST itself after a
+    # successful copy of libfprint-2.so.2.0.0 (source untouched). The
+    # verified-backup compare must abort rc 1 UNPUBLISHED: live file
+    # intact at its inode and never rm-targeted, no ninja install, no
+    # manifest record for the torn target, its rejected backup copy
+    # orphan-removed from under backups/, staged journal aborted, and
+    # the earlier symlink conflict's record present.
+    setup_case_sandbox "src-torn-backup-dest-unpublished"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local inode_before=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_BACKUP_DEST_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "torn backup dest: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "torn backup dest: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "torn backup dest: staged journal aborted (absent)"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$target")" "torn backup dest: live bytes intact (not removed)"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "torn backup dest: live inode unchanged"
+    assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "torn backup dest: live target never rm-targeted"
+    assert_contains "backup copy does not match captured source (TOCTOU abort)" "$(run_log "$s")" "torn backup dest: torn-copy abort logged"
+    assert_no_manifest_record "$s" "$target"
+    if find "$s/backups" -path "*libfprint-2.so.2.0.0*" -print | grep -q .; then
+        fail "torn backup dest: rejected backup copy absent under backups/"
+    else
+        ok
+    fi
+    if manifest_record_backup_ok "$s" "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2"; then
+        ok
+    else
+        fail "torn backup dest: earlier conflict backup recorded before the torn candidate"
+    fi
+}
+
+test_source_torn_backup_retry_reverifies() {
+    # R72-14 retry: a torn-backup abort publishes nothing for the torn
+    # target, so a retry must copy + verify it FRESH (not skip on a
+    # bound first-wins record). Attempt 1 torn-aborts; the dest hook is
+    # re-armed by deleting its marker and attempt 2 torn-aborts again
+    # (cp count for the source proves the fresh copy); attempt 3 with
+    # the hook off succeeds: backed up, removed, ninja install runs.
+    # P3 aborts the staged journal on each abort, so retries need no
+    # force-classify handling.
+    setup_case_sandbox "src-torn-backup-retry"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local marker="$s/cp-mutate-backup-dest.done"
+    local inode_before=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    local cp_count=""
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_BACKUP_DEST_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "torn retry attempt 1: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "torn retry attempt 1: ninja install never invoked"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$target")" "torn retry attempt 1: live bytes intact"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "torn retry attempt 1: live inode unchanged"
+    assert_no_manifest_record "$s" "$target"
+    assert_absent "$s/backups/.meson-plan-journal.json" "torn retry attempt 1: staged journal aborted (absent)"
+    assert_present "$marker" "torn retry: dest hook marker present (delete it to re-arm)"
+
+    rm -f -- "$marker"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_BACKUP_DEST_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "torn retry attempt 2 (hook re-armed): rc 1 (fresh copy torn-aborts again)"
+    assert_absent "$s/ninja-install.called" "torn retry attempt 2: ninja install never invoked"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$target")" "torn retry attempt 2: live bytes intact (not deleted)"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "torn retry attempt 2: live inode unchanged"
+    assert_no_manifest_record "$s" "$target"
+    assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "torn retry attempt 2: live target never rm-targeted"
+    cp_count="$(grep -c "^cp -a $target " "$s/calls.log" || true)"
+    if [ "$cp_count" -ge 2 ]; then
+        ok
+    else
+        fail "torn retry attempt 2: fresh backup cp per attempt (cp count >= 2, got $cp_count)"
+    fi
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "torn retry attempt 3 (hook off): rc 0"
+    assert_present "$s/ninja-install.called" "torn retry attempt 3: ninja install invoked"
+    assert_conflict_tree_removed "$s"
+    assert_conflicts_backed_up "$s"
+}
+
+test_source_torn_backup_rollback_alone_does_not_overwrite() {
+    # R72-14: single-conflict seed torn-aborts unpublished; a lone
+    # rollback_component afterwards must leave the live bytes exactly
+    # as they were (the rejected X-filled backup is bound to no
+    # record, so rollback has nothing to restore over the live file).
+    setup_case_sandbox "src-torn-backup-rollback-alone"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    local target="$s/usrlocal/lib/libfprint-2.so"
+    printf 'SINGLE-LIVE-BYTES\n' > "$target"
+    local inode_before=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_BACKUP_DEST_BASENAME=libfprint-2.so
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "torn rollback-alone: rc 1 (torn abort)"
+    assert_absent "$s/ninja-install.called" "torn rollback-alone: ninja install never invoked"
+    assert_eq "SINGLE-LIVE-BYTES" "$(cat "$target")" "torn rollback-alone: live bytes intact after abort"
+    assert_no_manifest_record "$s" "$target"
+    if find "$s/backups" -path "*usrlocal/lib/libfprint-2.so" -print | grep -q .; then
+        fail "torn rollback-alone: rejected backup copy absent under backups/"
+    else
+        ok
+    fi
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "torn rollback-alone: rollback rc 0"
+    assert_eq "SINGLE-LIVE-BYTES" "$(cat "$target")" "torn rollback-alone: live bytes unchanged by rollback (no overwrite)"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "torn rollback-alone: live inode unchanged by rollback"
+    assert_no_manifest_record "$s" "$target"
+}
+
+test_source_hash_failure_backup_aborts_unpublished() {
+    # R72-14: sha256sum fails once for a backup-copy path
+    # (STUB_SHA256SUM_FAIL_BACKUP_ONCE=1). The verified backup must
+    # abort rc 1 at "cannot hash backup copy" UNPUBLISHED (live intact,
+    # no record, no staged backup/journal); the retry succeeds rc 0
+    # because the hook is once-only (its marker persists).
+    setup_case_sandbox "src-hash-failure-backup-unpublished"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    local target="$s/usrlocal/lib/libfprint-2.so"
+    printf 'HASH-LIVE-BYTES\n' > "$target"
+    local inode_before=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_SHA256SUM_FAIL_BACKUP_ONCE=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "hash failure backup: rc 1 (cannot hash backup copy abort)"
+    assert_absent "$s/ninja-install.called" "hash failure backup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "hash failure backup: staged journal aborted (absent)"
+    assert_contains "cannot hash backup copy" "$(run_log "$s")" "hash failure backup: cannot-hash-backup reason logged"
+    assert_eq "HASH-LIVE-BYTES" "$(cat "$target")" "hash failure backup: live bytes intact"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "hash failure backup: live inode unchanged"
+    assert_no_manifest_record "$s" "$target"
+    if find "$s/backups" -path "*usrlocal/lib/libfprint-2.so" -print | grep -q .; then
+        fail "hash failure backup: rejected backup copy absent under backups/"
+    else
+        ok
+    fi
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_SHA256SUM_FAIL_BACKUP_ONCE=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "hash failure backup retry: rc 0 (hook once-only)"
+    assert_present "$s/ninja-install.called" "hash failure backup retry: ninja install invoked"
+    assert_absent "$target" "hash failure backup retry: conflict removed after verified backup"
+    if manifest_record_backup_ok "$s" "$target"; then
+        ok
+    else
+        fail "hash failure backup retry: manifest backup record for the conflict"
+    fi
+}
+
+test_source_torn_abort_preserves_preexisting_first_wins() {
+    # R72-14: a legitimately bound first-wins record (seeded for the
+    # soname symlink conflict, bound backup a cp -a-style symlink)
+    # must stay byte-identical — record JSON (whole-manifest snapshot),
+    # bound backup link and inode, and the tracked live link — when a
+    # torn abort on the NEXT conflict (.so.2.0.0) fires. The torn
+    # target itself stays unpublished and intact.
+    setup_case_sandbox "src-torn-abort-preserves-first-wins"
+    local s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    local tracked="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2"
+    local bound="$s/backups/20260101_000000$tracked"
+    mkdir -p "$(dirname "$bound")"
+    ln -s libfprint-2.so.2.0.0 "$bound"
+    append_manifest_record "$s" "$tracked" "fingerprint" "true" "$bound"
+    snapshot_manifest "$s"
+    local bound_inode_before="" bound_link_before=""
+    bound_inode_before="$(stat -c '%i' -- "$bound")"
+    bound_link_before="$(readlink "$bound")"
+    local target="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    local inode_before=""
+    inode_before="$(stat -c '%i' -- "$target")"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_BACKUP_DEST_BASENAME=libfprint-2.so.2.0.0
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "torn preserves first-wins: rc 1 (torn abort on next conflict)"
+    assert_absent "$s/ninja-install.called" "torn preserves first-wins: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "torn preserves first-wins: staged journal aborted (absent)"
+    assert_manifest_unchanged "$s"
+    assert_no_manifest_record "$s" "$target"
+    assert_eq "$bound_link_before" "$(readlink "$bound" 2> /dev/null || echo MISSING)" "torn preserves first-wins: bound backup link byte-identical"
+    assert_eq "$bound_inode_before" "$(stat -c '%i' -- "$bound" 2> /dev/null || echo MISSING)" "torn preserves first-wins: bound backup inode unchanged (zero writes)"
+    assert_eq "libfprint-2.so.2.0.0" "$(readlink "$tracked" 2> /dev/null || echo MISSING)" "torn preserves first-wins: tracked live link intact"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$target")" "torn preserves first-wins: torn target live bytes intact"
+    assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "torn preserves first-wins: torn target inode unchanged"
+    if find "$s/backups" -path "*libfprint-2.so.2.0.0*" -print | grep -q .; then
+        fail "torn preserves first-wins: rejected backup copy absent under backups/"
+    else
+        ok
+    fi
 }
 
 test_source_fifo_conflict_refuses() {
@@ -4827,15 +5131,15 @@ EOF
 test_source_toctou_parent_swap_aborts() {
     # G2: after the backup cp of FPrint-2.0.typelib (the last conflict
     # under lib/<arch>; triggering on an earlier .so would abort at a
-    # later backup's pre-backup parent capture instead of in the
-    # removal loop), the cp stub renames dirname(source) -- the
-    # girepository-1.0 dir -- aside and symlinks an external dir
-    # containing a same-named FPrint-2.0.typelib into its place. Earlier
-    # conflicts (already backed up, parents untouched) are removed
-    # normally; the removal loop's canonical-parent revalidation must
-    # then abort (rc 1) at the typelib candidate, before removing
-    # anything through the swapped parent. External bytes and the
-    # renamed-aside original stay intact; no ninja install.
+    # later backup's pre-backup parent capture instead), the cp stub
+    # renames dirname(source) -- the girepository-1.0 dir -- aside and
+    # symlinks an external dir containing a same-named
+    # FPrint-2.0.typelib into its place. Earlier conflicts are already
+    # backed up (parents untouched); R72-14's verified backup must then
+    # abort (rc 1) at the typelib candidate's post-copy canonical-parent
+    # verification, unpublished and before removing anything through
+    # the swapped parent (the removal loop is never reached). External
+    # bytes and the renamed-aside original stay intact; no ninja.
     setup_case_sandbox "src-toctou-parent-swap"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
@@ -4854,7 +5158,7 @@ install_fp_from_source
 EOF
     run_snippet "$s"
 
-    assert_eq "1" "$(cat "$s/run.rc")" "G2 parent swap: rc 1 (removal-loop parent revalidation abort)"
+    assert_eq "1" "$(cat "$s/run.rc")" "G2 parent swap: rc 1 (backup-stage parent verification abort)"
     assert_absent "$s/ninja-install.called" "G2 parent swap: ninja install never invoked"
     assert_eq "EXTERNAL-SO" "$(cat "$s/external-lib/libfprint-2.so.2.0.0")" "G2 parent swap: external .so bytes intact"
     assert_eq "EXTERNAL-TYPELIB" "$(cat "$s/external-lib/FPrint-2.0.typelib")" "G2 parent swap: external typelib bytes intact"
@@ -4863,6 +5167,7 @@ EOF
     assert_contains "TOCTOU abort" "$(run_log "$s")" "G2 parent swap: TOCTOU abort logged"
     assert_contains "canonical parent" "$(run_log "$s")" "G2 parent swap: canonical-parent reason logged"
     assert_not_contains "rm -rf -- $s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0/FPrint-2.0.typelib" "$(calls_log "$s")" "G2 parent swap: swapped-parent candidate never rm-targeted"
+    assert_no_manifest_record "$s" "$s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0/FPrint-2.0.typelib"
 }
 
 test_install_fp_body_udev_failure_blocks_all() {
@@ -5082,6 +5387,7 @@ EOF
     assert_eq "$(printf 'MANUAL-SO-2.0.0\nAPPENDED-AFTER-BACKUP')" "$(cat "$target")" "TOCTOU append: mutated content intact with appended bytes"
     assert_contains "TOCTOU abort" "$(run_log "$s")" "TOCTOU append: abort logged"
     assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU append: mutated target never rm-targeted"
+    assert_no_manifest_record "$s" "$target"
 }
 
 test_source_toctou_samesize_mutation_aborts() {
@@ -5117,6 +5423,7 @@ EOF
     assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "TOCTOU samesize: inode unchanged (in-place rewrite)"
     assert_eq "$size_before" "$(stat -c '%s' -- "$target" 2> /dev/null || echo MISSING)" "TOCTOU samesize: size unchanged (same-size rewrite)"
     assert_not_contains "rm -rf -- $target" "$(calls_log "$s")" "TOCTOU samesize: mutated target never rm-targeted"
+    assert_no_manifest_record "$s" "$target"
 }
 
 test_source_toctou_nested_mutation_aborts() {
@@ -5153,6 +5460,7 @@ EOF
     assert_eq "$size_before" "$(stat -c '%s' -- "$extra" 2> /dev/null || echo MISSING)" "TOCTOU nested: extra.h size unchanged (same-size rewrite)"
     assert_eq "MANUAL-HDR" "$(cat "$headers/fprint.h")" "TOCTOU nested: fprint.h intact"
     assert_not_contains "rm -rf -- $headers" "$(calls_log "$s")" "TOCTOU nested: headers dir never rm-targeted"
+    assert_no_manifest_record "$s" "$headers"
 }
 
 test_source_toctou_dir_add_aborts() {
@@ -5181,6 +5489,7 @@ EOF
     assert_eq "MANUAL-HDR" "$(cat "$headers/fprint.h")" "TOCTOU dir-add: fprint.h intact"
     assert_eq "MANUAL-HDR-SUB" "$(cat "$headers/sub/extra.h")" "TOCTOU dir-add: extra.h intact"
     assert_not_contains "rm -rf -- $headers" "$(calls_log "$s")" "TOCTOU dir-add: headers dir never rm-targeted"
+    assert_no_manifest_record "$s" "$headers"
 }
 
 test_source_toctou_symlink_retarget_aborts() {
@@ -5214,6 +5523,7 @@ EOF
     else
         ok
     fi
+    assert_no_manifest_record "$s" "$link"
 }
 
 # ---------------------------------------------------------------------------
@@ -6776,6 +7086,11 @@ test_source_newline_conflict_refuses
 test_source_default_refusal_no_side_effects
 test_source_env_inherited_clean_flag_refused
 test_source_toctou_mutation_aborts
+test_source_torn_backup_dest_aborts_unpublished
+test_source_torn_backup_retry_reverifies
+test_source_torn_backup_rollback_alone_does_not_overwrite
+test_source_hash_failure_backup_aborts_unpublished
+test_source_torn_abort_preserves_preexisting_first_wins
 test_source_fifo_conflict_refuses
 test_source_nested_fifo_in_headers_refuses
 test_source_mount_boundary_refuses
