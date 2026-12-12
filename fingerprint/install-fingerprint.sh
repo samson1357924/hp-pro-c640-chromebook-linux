@@ -534,24 +534,29 @@ install_fp_from_source() {
 
         ninja -C build
 
-        # Stage-then-commit (Phase 2): stage backups for the untracked
-        # destinations ninja install will write (libraries with soname
-        # symlinks, pkgconfig, GIR/typelib, headers, metainfo, udev rules)
-        # from meson's install plan, so uninstall can restore or remove all
-        # of them — not just libfprint-2.so*. backup_meson_install_plan
-        # validates the plan and stages those backups with ZERO manifest
-        # writes; the records are committed by
-        # backup_meson_install_plan_commit after ANY install attempt
-        # (success or failure -- records for unwritten destinations are
-        # safe, and aborting would strand partial installs untracked);
-        # backup_meson_install_plan_abort is only for an install that was
-        # never attempted. install_fp holds run_manifest_operation across
-        # stage -> install -> commit.
+        # Stage -> mark attempted -> install -> commit (journal-backed):
+        # stage backups for the untracked destinations ninja install will
+        # write (libraries with soname symlinks, pkgconfig, GIR/typelib,
+        # headers, metainfo, udev rules) from meson's install plan, so
+        # uninstall can restore or remove all of them — not just
+        # libfprint-2.so*. backup_meson_install_plan validates the plan,
+        # stages backups with ZERO manifest writes and journals the stage;
+        # backup_meson_install_plan_mark_attempted then records that an
+        # install is about to happen (a crash from here on is classified
+        # by recovery instead of dropped). Success commits everything
+        # staged (plain commit); a failed install commits only deployed
+        # destinations (--classify) so unwritten dests stay untracked and
+        # their staged backups are deleted. install_fp holds
+        # run_manifest_operation across the whole sequence.
         # The plan/stage check must validate before ANY privileged mutation
         # below; the /usr/local cleanup's removal/refusal is #56/PR2, but it
         # must not run ahead of a failed plan check either.
         if ! backup_meson_install_plan "$crfpmoc_dir/build" "fingerprint"; then
             log_error "Meson install-plan staging failed; refusing to run privileged 'ninja install' without rollback coverage"
+            return 1
+        fi
+        if ! backup_meson_install_plan_mark_attempted; then
+            log_error "Could not mark staged meson install plan as attempted; refusing to run privileged 'ninja install' (staged journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json for recovery; staged backups remain)"
             return 1
         fi
 
@@ -566,16 +571,16 @@ install_fp_from_source() {
         local ninja_install_rc=0
         sudo ninja -C build install || ninja_install_rc=$?
         if [ "$ninja_install_rc" -ne 0 ]; then
-            log_error "Privileged 'ninja install' failed (rc=$ninja_install_rc); committing staged meson install plan to cover partially installed files"
-            if backup_meson_install_plan_commit; then
+            log_error "Privileged 'ninja install' failed (rc=$ninja_install_rc); classifying staged meson install plan to commit only deployed files"
+            if backup_meson_install_plan_commit --classify; then
                 log_info "Meson install-plan records committed covering partially installed files"
             else
-                log_error "Meson install-plan commit failed after failed install: staged backups remain unclaimed under the backup base (stage file cleared by commit); manual recovery may be required"
+                log_error "Meson install-plan classify commit failed after failed install: journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json; staged backups remain unclaimed under the backup base; manual recovery may be required"
             fi
             return 1
         fi
         if ! backup_meson_install_plan_commit; then
-            log_error "Meson install-plan commit failed: files installed but rollback records not committed"
+            log_error "Meson install-plan commit failed: files installed but rollback records not committed; journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json"
             return 1
         fi
         local ldconfig_rc=0

@@ -958,9 +958,13 @@ manifest_target_state() {
         printf '%s\n' "corrupt"
         return 2
     fi
-    if [ "$MANIFEST_CREATED" = "1" ]; then
-        # No manifest exists yet: untracked, and no python3 dependency
-        # (mirrors manifest_has_target; covers DRY_RUN with no manifest).
+    if [ "$MANIFEST_CREATED" = "1" ] \
+        && [ ! -e "$BACKUP_BASE_DIR/.meson-plan-journal.json" ] \
+        && [ ! -L "$BACKUP_BASE_DIR/.meson-plan-journal.json" ]; then
+        # No manifest and no pending journal: untracked, and no python3
+        # dependency (mirrors manifest_has_target; covers DRY_RUN with no
+        # manifest). A leftover journal falls through to python below so
+        # an attempted entry still refuses rc3 instead of reading untracked.
         printf '%s\n' "untracked"
         return 1
     fi
@@ -992,6 +996,32 @@ def prefix_match(cand, patterns):
 
 def in_scope_cand(cand):
     return prefix_match(cand, allowed_prefixes)
+
+# Pending-journal gate: an ATTEMPTED journal entry for this target means a
+# crashed/failed install may already have deployed over the staged
+# original -- not safely trackable. Staged-state entries are ignored (the
+# install was never attempted, destinations untouched). A corrupt journal
+# fails closed as error/rc2.
+journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
+if os.path.lexists(journal_path):
+    try:
+        with open(journal_path, "r") as jf:
+            journal = json.load(jf)
+        if (not isinstance(journal, dict) or journal.get("version") != 1
+                or journal.get("state") not in ("staged", "attempted")
+                or not isinstance(journal.get("entries"), list)):
+            raise ValueError("journal shape invalid")
+    except Exception:
+        print("error")
+        sys.exit(2)
+    if journal["state"] == "attempted":
+        query_key = scope_key(target)
+        if query_key is not None:
+            for jentry in journal["entries"]:
+                if (isinstance(jentry, dict)
+                        and scope_key(jentry.get("target")) == query_key):
+                    print("unrestorable")
+                    sys.exit(3)
 
 query_key = scope_key(target)
 matches = []
@@ -1133,6 +1163,29 @@ def prefix_match(cand, patterns):
 
 def in_scope_cand(cand):
     return prefix_match(cand, allowed_prefixes)
+
+# Pending-journal gate: an ATTEMPTED journal entry for this target means
+# the install outcome is undecided (recovery will classify/commit), so no
+# backup path may be handed out yet. Staged-state entries are ignored. A
+# corrupt journal fails closed rc2.
+journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
+if os.path.lexists(journal_path):
+    try:
+        with open(journal_path, "r") as jf:
+            journal = json.load(jf)
+        if (not isinstance(journal, dict) or journal.get("version") != 1
+                or journal.get("state") not in ("staged", "attempted")
+                or not isinstance(journal.get("entries"), list)):
+            raise ValueError("journal shape invalid")
+    except Exception:
+        sys.exit(2)
+    if journal["state"] == "attempted":
+        query_key = scope_key(target)
+        if query_key is not None:
+            for jentry in journal["entries"]:
+                if (isinstance(jentry, dict)
+                        and scope_key(jentry.get("target")) == query_key):
+                    sys.exit(1)
 
 def group_key(t):
     k = scope_key(t)
@@ -1402,14 +1455,300 @@ backup_file_manifest_aware() {
     return "$rc"
 }
 
+_meson_plan_journal_path() {
+    printf '%s\n' "$BACKUP_BASE_DIR/.meson-plan-journal.json"
+}
+
+_meson_plan_journal_info() {
+    # $1 = journal path. Prints "<state>\t<component>"; rc1 on any parse
+    # or shape failure (callers fail closed and retain the journal).
+    python3 -c '
+# R70_R2_JOURNAL_INFO
+import json, sys
+try:
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal parse error: %s" % e, file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 1
+        or data.get("state") not in ("staged", "attempted")
+        or not isinstance(data.get("entries"), list)
+        or not isinstance(data.get("component"), str)):
+    print("meson journal shape invalid", file=sys.stderr)
+    sys.exit(1)
+print("%s\t%s" % (data["state"], data["component"]))
+' "$1"
+}
+
+_meson_plan_journal_backups() {
+    # $1 = journal path. Prints each entry backup path, one per line;
+    # rc1 on any parse/shape failure (same validation as journal_info).
+    python3 -c '
+# R70_R2_JOURNAL_BACKUPS
+import json, sys
+try:
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal parse error: %s" % e, file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 1
+        or data.get("state") not in ("staged", "attempted")
+        or not isinstance(data.get("entries"), list)):
+    print("meson journal shape invalid", file=sys.stderr)
+    sys.exit(1)
+for entry in data["entries"]:
+    if isinstance(entry, dict) and entry.get("backup"):
+        print(entry["backup"])
+' "$1"
+}
+
+_meson_plan_clear_journal() {
+    # Removes the journal file (rm + best-effort directory fsync) so a
+    # committed/dropped plan can never be replayed. Never deletes backups.
+    # Dry-run guard: a dry abort/commit preview deletes nothing (the
+    # orphan helper is likewise dry-guarded), so a staged journal from a
+    # real run survives any dry-run invocation untouched.
+    [ "${DRY_RUN:-0}" = "1" ] && return 0
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+        rm -f -- "$journal_path" \
+            || log_warn "Could not remove meson plan journal $journal_path"
+        python3 -c '
+import os, sys
+try:
+    dfd = os.open(sys.argv[1], os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+except OSError:
+    pass
+' "$(dirname "$journal_path")" 2> /dev/null || true
+    fi
+    return 0
+}
+
+_meson_plan_journal_write() {
+    # $1 = stage file, $2 = component. Writes the staged-state journal
+    # atomically (same-dir mkstemp 0600 + fsync + replace + dir fsync).
+    # Entries carry the per-dest pre-install snapshot computed at append
+    # time; a missing pre is snapshotted now (snapshot() copies are
+    # mirrored in append/journal-write/batch; keep them in sync).
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    python3 -c '
+# R70_R2_JOURNAL_WRITE
+import hashlib, json, os, stat, sys, tempfile
+stage_path, journal_path, comp = sys.argv[1:4]
+
+def snapshot(path):
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
+        # special file) between lstat and open must never block the
+        # snapshot; a type mismatch classifies as "other" (changed).
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+try:
+    with open(stage_path, "r") as f:
+        staged = json.load(f)
+except Exception as e:
+    print("meson journal write: cannot parse stage %s: %s" % (stage_path, e), file=sys.stderr)
+    sys.exit(1)
+if not isinstance(staged, list):
+    print("meson journal write: stage %s is not a list" % stage_path, file=sys.stderr)
+    sys.exit(1)
+entries = []
+for entry in staged:
+    if not isinstance(entry, dict):
+        print("meson journal write: stage entry is not an object: %r" % (entry,), file=sys.stderr)
+        sys.exit(1)
+    target = entry.get("target")
+    was_existing = entry.get("was_existing")
+    if not isinstance(target, str) or not target or not isinstance(was_existing, bool):
+        print("meson journal write: stage entry malformed: %r" % (entry,), file=sys.stderr)
+        sys.exit(1)
+    pre = entry.get("pre")
+    if not isinstance(pre, dict):
+        pre = snapshot(target)
+    entries.append({
+        "target": target,
+        "was_existing": was_existing,
+        "backup": entry.get("backup"),
+        "pre": pre,
+    })
+data = {"version": 1, "component": comp, "state": "staged", "entries": entries}
+d = os.path.dirname(os.path.abspath(journal_path))
+os.makedirs(d, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, journal_path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$1" "$journal_path" "$2"
+}
+
 _meson_plan_stage_append() {
     # $1 = stage file, $2 = target, $3 = was_existing (0/1), $4 = backup or ""
     # Appends one staged record to the JSON stage file (load-or-empty), so
     # targets containing spaces survive staging intact.
     python3 -c '
 # R70_PHASE2_STAGE_APPEND
-import json, os, sys, tempfile
+import hashlib, json, os, stat, sys, tempfile
 path, target, was_existing, backup = sys.argv[1:5]
+
+def snapshot(path):
+    # Mirror of the other snapshot() copies (append/journal-write/batch;
+    # keep in sync). Equality is
+    # dict equality INCLUDING ino/mtime_ns: an identical-content rewrite
+    # differs by mtime/ino and classifies as changed -> committed, which
+    # is safe (was_true restores identical bytes; was_false existence
+    # dominates). An external mtime-only touch likewise reads as changed
+    # (conservative coverage).
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
+        # special file) between lstat and open must never block the
+        # snapshot; a type mismatch classifies as "other" (changed).
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
 data = []
 if os.path.exists(path) and os.path.getsize(path) > 0:
     with open(path, "r") as f:
@@ -1420,6 +1759,7 @@ data.append({
     "target": target,
     "was_existing": was_existing == "1",
     "backup": backup if backup else None,
+    "pre": snapshot(target),
 })
 # Atomic same-directory replace (mirror of _MANIFEST_ATOMIC_WRITE_PY): a
 # crash mid-append can never leave a torn stage file for the commit/abort
@@ -1509,48 +1849,6 @@ _meson_plan_clear_stage() {
     return 0
 }
 
-_meson_plan_stage_counts() {
-    # $1 = stage file; stdin is the validated manifest JSON. Prints
-    # "<staged> <already-recorded>", where the second count is how many staged
-    # targets the manifest already records (the commit batch skips those).
-    python3 -c '
-# R70_PHASE2_STAGE_COUNTS
-# Counts are cosmetic ONLY (the committed-count log line): the batch commit
-# script re-validates the stage fail-closed, so a parse failure here may
-# degrade to zeroes without affecting the real commit decision.
-import json, os, sys
-stage_path = sys.argv[1]
-data = json.load(sys.stdin)
-
-def scope_key(t):
-    if not isinstance(t, str) or not t:
-        return None
-    lex = os.path.normpath(t)
-    if os.path.basename(lex) in ("", "/"):
-        return os.path.realpath(lex)
-    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
-                        os.path.basename(lex))
-
-existing = set()
-for rec in data.get("records", []):
-    if isinstance(rec, dict):
-        k = scope_key(rec.get("target"))
-        if k is not None:
-            existing.add(k)
-try:
-    with open(stage_path, "r") as f:
-        staged = json.load(f)
-except Exception:
-    staged = []
-if not isinstance(staged, list):
-    staged = []
-targets = [r.get("target") for r in staged if isinstance(r, dict)]
-skipped = len([scope_key(t) for t in targets
-               if scope_key(t) is not None and scope_key(t) in existing])
-print("%d %d" % (len(targets), skipped))
-' "$1"
-}
-
 backup_meson_install_plan() {
     # $1 = build dir, $2 = component
     # meson writes the full install plan (absolute destinations incl. soname
@@ -1558,25 +1856,35 @@ backup_meson_install_plan() {
     # intro-installed.json. Back up every destination that ninja install will
     # write, so uninstall can restore or remove all of them.
     #
-    # Two-phase contract (Phase 2): this function validates the plan and
-    # STAGES backups with ZERO manifest writes. The caller MUST call
-    # backup_meson_install_plan_commit after ANY install attempt (success
-    # or failure): records for destinations the failed install never wrote
-    # are safe to commit (was_existing=true restores the identical
-    # original; was_existing=false is a no-op when the file stayed absent),
-    # while aborting would leave partially installed files with no rollback
-    # record. backup_meson_install_plan_abort is only for when the install
-    # was never attempted. On any staging failure this function aborts
-    # itself (deleting the backups it staged) and returns 1. Crash/kill
-    # residual: process death between stage and commit loses the in-memory
-    # stage state (staged backups remain on disk unclaimed), and power loss
-    # during install may leave a partial tree whose next-run originals
-    # could be mislabelled -- an accepted residual requiring manual
-    # recovery. Lock contract (N5): this function takes no lock itself; a
-    # standalone caller MUST hold run_manifest_operation/manifest_lock
-    # across stage -> install -> commit (unlocked staging is visible to a
-    # concurrent legacy rollback), and the commit takes manifest_lock
-    # (nested-safe) for its own write.
+    # Journal lifecycle (Phase 2 contract, Phase 3 recovery): this function
+    # validates the plan, STAGES backups with ZERO manifest writes, and on
+    # success writes the on-disk journal ($BACKUP_BASE_DIR/.meson-plan-
+    # journal.json, state=staged, per-entry pre-install snapshots).
+    # The caller MUST then mark_attempted before installing, plain-commit
+    # after a successful install, or classify-commit after a failed one
+    # (--classify commits only destinations whose current snapshot differs
+    # from pre; undeployed entries skip and their backups are deleted).
+    # Abort is only for a never-attempted stage. On any staging failure
+    # this function aborts itself and returns 1. Crash windows are now
+    # recoverable: kill before mark -> journal staged, recovery drops it;
+    # kill after mark -> recovery classifies deployed dests; kill during
+    # the commit batch -> the atomic manifest either landed (recovery sees
+    # the targets tracked and keeps already-bound backups) or not (journal
+    # retained, retry classifies). The only remaining loss windows are
+    # power loss DURING the journal's initial atomic write (mktemp+replace
+    # lands either nothing or the complete journal) and a filesystem lying
+    # about fsync. Snapshot TOCTOU: each dest's pre snapshot is taken at
+    # append time, immediately after its backup copy in the same staging
+    # loop; an external writer mutating a dest between its backup and its
+    # snapshot would snapshot the mutated state while the backup holds the
+    # earlier bytes -- standalone callers holding the operation lock across
+    # stage -> mark -> install -> commit close this window, callers that
+    # violate the lock contract accept it. Lock contract (N5): this
+    # function takes no lock itself;
+    # a standalone caller MUST hold run_manifest_operation/manifest_lock
+    # across stage -> mark -> install -> commit (unlocked staging is
+    # visible to a concurrent legacy rollback), and the commit takes
+    # manifest_lock (nested-safe) for its own write.
     #
     # Fail closed (#57): a missing/empty/malformed/wrong-shaped plan, a
     # failed introspect, any non-string/non-canonical/non-absolute/
@@ -1590,6 +1898,17 @@ backup_meson_install_plan() {
     # errexit inside the function.
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
+    # Crash recovery first: a leftover journal from a dead process is
+    # dropped (staged) or classified-committed (attempted) before this
+    # plan stages anything. Recovery failure refuses the stage.
+    if [ "${DRY_RUN:-0}" != "1" ] && [ -f "$(_meson_plan_journal_path)" ]; then
+        local stage_recover_rc=0
+        _meson_plan_journal_recover || stage_recover_rc=$?
+        if [ "$stage_recover_rc" -ne 0 ]; then
+            log_error "Pending meson plan journal recovery failed; refusing to stage $component"
+            return 1
+        fi
+    fi
     # Re-stage guard: a prior unfinished stage is abandoned (its staged
     # backups deleted) before a new plan stages anything.
     if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ]; then
@@ -1940,39 +2259,266 @@ with open(summary_path, "w") as f:
         backup_meson_install_plan_abort
         return 1
     fi
+    # Journal the staged plan (skipped in dry-run: dry creates no journal):
+    # from here on a process death is recoverable from disk instead of
+    # losing the stage state.
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+        local journal_write_rc=0
+        _meson_plan_journal_write "$_MESON_PLAN_STAGE_FILE" "$component" || journal_write_rc=$?
+        if [ "$journal_write_rc" -ne 0 ]; then
+            log_error "Could not write meson plan journal for $component; aborting staged meson install plan"
+            backup_meson_install_plan_abort
+            return 1
+        fi
+    fi
     log_info "Meson install plan for $component: $total_count destination(s), $skipped_count installed-tests destination(s) skipped, $staged_count staged, $tracked_skip already tracked, $dup_count duplicate destination(s)"
     return 0
 }
 
 backup_meson_install_plan_abort() {
     # Discards a staged meson install plan: deletes its staged backups and
-    # removes the stage file. Only for installs that were never attempted
-    # (see the staging contract). Idempotent (rc 0 with nothing staged) so
+    # removes the stage file and journal. Only for installs that were
+    # never attempted (see the staging contract): an ATTEMPTED journal
+    # refuses rc1 and deletes nothing (partial files may exist; recovery
+    # classifies them instead). Idempotent (rc 0 with nothing staged) so
     # callers may invoke it unconditionally on such failure paths. The
     # deletions run outside the manifest lock, so the production caller
     # must hold run_manifest_operation across the stage/abort sequence; a
-    # corrupt stage file makes the reader warn and may leak its backups
-    # unclaimed rather than deleting blindly.
+    # corrupt stage/journal file makes the reader warn and may leak its
+    # backups unclaimed rather than deleting blindly.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ -f "$journal_path" ]; then
+        local journal_info="" journal_state=""
+        if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
+            log_error "Meson plan journal at $journal_path is corrupt; refusing to abort (backups and journal retained for recovery)"
+            return 1
+        fi
+        journal_state="${journal_info%%$'\t'*}"
+        if [ "$journal_state" = "attempted" ]; then
+            log_error "Meson plan journal at $journal_path is already attempted; refusing to abort (install may be partial; use commit --classify/recovery)"
+            return 1
+        fi
+        if [ "$journal_state" != "staged" ]; then
+            log_error "Meson plan journal at $journal_path has unknown state '$journal_state'; refusing to abort"
+            return 1
+        fi
+        # Staged journal: drop its backups (from the journal when this
+        # process holds no stage globals, e.g. cross-process abort).
+        if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ] && [ -f "$_MESON_PLAN_STAGE_FILE" ]; then
+            _meson_plan_delete_staged_backups
+        else
+            local journal_backup=""
+            local journal_backups=""
+            journal_backups="$(_meson_plan_journal_backups "$journal_path" 2> /dev/null || true)"
+            if [ -n "$journal_backups" ]; then
+                printf '%s\n' "$journal_backups" | while IFS= read -r journal_backup || [ -n "$journal_backup" ]; do
+                    [ -n "$journal_backup" ] || continue
+                    _remove_created_backup_orphan "$journal_backup" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
+                done
+            fi
+        fi
+        _meson_plan_clear_journal
+        _meson_plan_clear_stage
+        return 0
+    fi
     _meson_plan_delete_staged_backups
     _meson_plan_clear_stage
     return 0
 }
 
+backup_meson_install_plan_mark_attempted() {
+    # Marks the staged journal attempted, immediately before the caller
+    # runs the privileged install. From here on, recovery classifies
+    # deployed vs untouched destinations instead of dropping the stage.
+    # No journal -> rc1 (caller must not install). Dry-run -> preview rc0.
+    # Idempotent: an already-attempted journal is rc0.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would mark staged meson install plan as attempted"
+        return 0
+    fi
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -f "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; refusing to mark attempted (stage first)"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to mark the meson plan journal attempted at $journal_path"
+        return 1
+    fi
+    local mark_rc=0
+    python3 -c '
+# R70_R2_JOURNAL_MARK
+import json, os, sys, tempfile
+journal_path = sys.argv[1]
+try:
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal mark: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 1
+        or data.get("state") not in ("staged", "attempted")
+        or not isinstance(data.get("entries"), list)):
+    print("meson journal mark: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(1)
+if data["state"] == "attempted":
+    sys.exit(0)
+data["state"] = "attempted"
+d = os.path.dirname(os.path.abspath(journal_path))
+fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, journal_path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$journal_path" || mark_rc=$?
+    manifest_unlock
+    if [ "$mark_rc" -ne 0 ]; then
+        [ "$mark_rc" -le 1 ] || mark_rc=1
+        log_error "Could not mark meson plan journal at $journal_path as attempted (rc=$mark_rc); journal retained"
+        return "$mark_rc"
+    fi
+    return 0
+}
+
+_meson_plan_journal_recover() {
+    # Crash recovery for a leftover journal (see staging contract). No
+    # journal -> rc0. Dry-run -> warn only, no mutation. Staged -> drop
+    # its backups and clear the journal. Attempted -> delegate to the
+    # classify commit (which takes its own nested-safe lock and works
+    # cross-process from the journal alone). Any parse failure retains
+    # the journal and returns rc1.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    [ -f "$journal_path" ] || return 0
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_warn "Pending meson plan journal at $journal_path would be recovered (dry-run: no changes made)"
+        return 0
+    fi
+    local journal_info="" journal_state=""
+    if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
+        log_error "Meson plan journal at $journal_path is corrupt; refusing recovery (journal retained)"
+        return 1
+    fi
+    journal_state="${journal_info%%$'\t'*}"
+    if [ "$journal_state" = "attempted" ]; then
+        local recover_commit_rc=0
+        backup_meson_install_plan_commit --classify || recover_commit_rc=$?
+        if [ "$recover_commit_rc" -ne 0 ]; then
+            log_error "Meson plan journal recovery (classify commit) failed for journal at $journal_path; journal retained"
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$journal_state" != "staged" ]; then
+        log_error "Meson plan journal at $journal_path has unknown state '$journal_state'; refusing recovery"
+        return 1
+    fi
+    # Staged: collect backups, clear journal under the lock, then delete.
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to drop staged meson plan journal at $journal_path"
+        return 1
+    fi
+    local journal_backups=""
+    journal_backups="$(_meson_plan_journal_backups "$journal_path" 2> /dev/null || true)"
+    _meson_plan_clear_journal
+    _meson_plan_clear_stage
+    manifest_unlock
+    local journal_backup=""
+    if [ -n "$journal_backups" ]; then
+        printf '%s\n' "$journal_backups" | while IFS= read -r journal_backup || [ -n "$journal_backup" ]; do
+            [ -n "$journal_backup" ] || continue
+            _remove_created_backup_orphan "$journal_backup" "meson-journal-recovery"
+        done
+    fi
+    log_info "Dropped staged meson plan journal at $journal_path (install was never attempted)"
+    return 0
+}
+
 backup_meson_install_plan_commit() {
     # Commits a staged meson install plan (see backup_meson_install_plan for
-    # the two-phase contract). Takes manifest_lock (nested-safe when the
-    # caller already holds run_manifest_operation) and re-reads the manifest
-    # inside it; records are appended only for targets the manifest does not
-    # already record, and staged backups of skipped targets are deleted.
-    # The dry-run early return validates the stage JSON shape (must parse
-    # to a list) and writes nothing. Skipped-target backup deletions run
-    # AFTER manifest_unlock, so the production caller MUST hold
-    # run_manifest_operation across the commit to exclude concurrent
-    # rollback/install races on those paths.
-    local component="${1:-${_MESON_PLAN_STAGE_COMPONENT:-}}"
-    if [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; then
+    # the journal lifecycle). Modes: plain (default) commits every staged
+    # entry not already tracked -- the caller asserts the install completed
+    # (fingerprint marks attempted before installing, then plain-commits on
+    # rc0 regardless of journal state). --classify is crash/failed-install
+    # recovery: already-tracked entries skip (their staged backup is
+    # deleted unless an existing record already binds that exact backup),
+    # entries whose current snapshot equals the staged pre-state are
+    # undeployed skips (backup deleted), and differing entries commit.
+    # Source: the journal when one exists (component taken from it when
+    # this process has no stage globals, so recovery works cross-process),
+    # else the in-memory stage file. Takes manifest_lock (nested-safe when
+    # the caller already holds run_manifest_operation) and re-reads the
+    # manifest inside it. On success the journal (rm + dir fsync), stage
+    # file and globals are cleared; on failure a journal-bearing commit
+    # retains journal, stage file and globals for a same-process or
+    # cross-process retry. The dry-run early return validates the stage
+    # JSON shape (must parse to a list), touches no journal, and writes
+    # nothing. Skipped-target backup deletions run AFTER manifest_unlock,
+    # so the production caller MUST hold run_manifest_operation across the
+    # commit to exclude concurrent rollback/install races on those paths.
+    local commit_mode="all" component=""
+    local commit_arg=""
+    for commit_arg in "$@"; do
+        case "$commit_arg" in
+            --classify | classify) commit_mode="classify" ;;
+            --all | all) commit_mode="all" ;;
+            *) component="$commit_arg" ;;
+        esac
+    done
+    component="${component:-${_MESON_PLAN_STAGE_COMPONENT:-}}"
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    local journal_existed=0
+    if [ -f "$journal_path" ]; then
+        journal_existed=1
+    fi
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$journal_existed" = "0" ] \
+        && { [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; }; then
         log_error "No staged meson install plan to commit for ${component:-<unknown>}; refusing to commit"
         return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ] \
+        && { [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; }; then
+        log_error "No staged meson install plan to commit for ${component:-<unknown>}; refusing to commit"
+        return 1
+    fi
+    local entries_source=""
+    if [ "$journal_existed" = "1" ]; then
+        entries_source="$journal_path"
+        if [ -z "$component" ]; then
+            local journal_info=""
+            if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
+                log_error "Meson plan journal at $journal_path is corrupt; refusing to commit (journal retained)"
+                return 1
+            fi
+            component="${journal_info##*$'\t'}"
+        fi
+    else
+        entries_source="${_MESON_PLAN_STAGE_FILE:-}"
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         # Dry-run still validates the stage shape (JSON list) so a corrupt
@@ -2003,38 +2549,42 @@ if not isinstance(stage_data, list):
     local lock_rc=0
     manifest_lock || lock_rc=$?
     if [ "$lock_rc" -ne 0 ]; then
-        log_error "Could not take the manifest lock to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
-        _meson_plan_clear_stage
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Could not take the manifest lock to commit the staged meson install plan for $component; journal retained at $journal_path for recovery (stage file and globals retained)"
+        else
+            log_error "Could not take the manifest lock to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
         return 1
     fi
     if ! manifest_load; then
         manifest_unlock
-        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; cannot commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
-        _meson_plan_clear_stage
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; cannot commit the staged meson install plan for $component; journal retained at $journal_path for recovery (stage file and globals retained)"
+        else
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; cannot commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
         return 1
     fi
-    local counts="" staged_total=0 skipped_existing=0
-    counts="$(printf '%s' "$MANIFEST_JSON" | _meson_plan_stage_counts "$_MESON_PLAN_STAGE_FILE" 2> /dev/null || true)"
-    read -r staged_total skipped_existing <<< "$counts" || true
-    case "${staged_total:-}" in
-        '' | *[!0-9]*) staged_total=0 ;;
-    esac
-    case "${skipped_existing:-}" in
-        '' | *[!0-9]*) skipped_existing=0 ;;
-    esac
     if ! sudo mkdir -p "$MANIFEST_DIR"; then
         manifest_unlock
-        log_error "Could not create the manifest directory to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
-        _meson_plan_clear_stage
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Could not create the manifest directory to commit the staged meson install plan for $component; journal retained at $journal_path for recovery (stage file and globals retained)"
+        else
+            log_error "Could not create the manifest directory to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
         return 1
     fi
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
-    local write_rc=0 skipped_backups=""
-    skipped_backups="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# R70_PHASE2_BATCH
-import datetime, fnmatch, json, sys, os
+    local write_rc=0 batch_output=""
+    batch_output="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# R70_PHASE2_BATCH
+import datetime, fnmatch, hashlib, json, stat, sys, os
 mp, stage_path, comp = sys.argv[1:4]
 allowed_prefixes = tuple(sys.argv[4].split()) if len(sys.argv) > 4 else ()
+commit_mode = sys.argv[5] if len(sys.argv) > 5 else "all"
 if os.path.exists(mp):
     with open(mp, "r") as f:
         data = json.load(f)
@@ -2076,23 +2626,116 @@ def prefix_match(cand, patterns):
 def in_scope(cand):
     return prefix_match(cand, allowed_prefixes)
 
+def snapshot(path):
+    # Mirror of the other snapshot() copies (append/journal-write/batch;
+    # keep in sync). Equality is
+    # dict equality INCLUDING ino/mtime_ns: an identical-content rewrite
+    # differs by mtime/ino and classifies as changed -> committed, which
+    # is safe (was_true restores identical bytes; was_false existence
+    # dominates). An external mtime-only touch likewise reads as changed
+    # (conservative coverage).
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
+        # special file) between lstat and open must never block the
+        # snapshot; a type mismatch classifies as "other" (changed).
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+if commit_mode not in ("all", "classify"):
+    fail_stage("unknown commit mode: %r" % (commit_mode,))
+
 # Fail closed on a corrupt stage: never swallow it to an empty list (that
 # would silently commit zero records after a successful install) and never
 # reach atomic_write_json with an unvalidated stage.
 try:
     with open(stage_path, "r") as f:
-        staged = json.load(f)
+        source_data = json.load(f)
 except Exception as e:
     fail_stage("cannot parse JSON: %s" % e)
-if not isinstance(staged, list):
-    fail_stage("top-level stage value is not a list")
+journal_state = None
+if isinstance(source_data, dict):
+    if (source_data.get("version") != 1
+            or source_data.get("state") not in ("staged", "attempted")
+            or not isinstance(source_data.get("entries"), list)):
+        fail_stage("journal shape invalid")
+    staged = source_data["entries"]
+    journal_state = source_data["state"]
+    if not comp and isinstance(source_data.get("component"), str):
+        comp = source_data["component"]
+elif isinstance(source_data, list):
+    staged = source_data
+else:
+    fail_stage("top-level stage value is not a list or journal object")
 existing = set()
+existing_backups = {}
 for rec in data["records"]:
     if isinstance(rec, dict):
         k = scope_key(rec.get("target"))
         if k is not None:
             existing.add(k)
+            rec_backup = rec.get("backup")
+            if isinstance(rec_backup, str) and rec_backup:
+                existing_backups.setdefault(k, set()).add(rec_backup)
 ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+committed = 0
 skipped_backups = []
 for entry in staged:
     if not isinstance(entry, dict):
@@ -2119,9 +2762,23 @@ for entry in staged:
     backup = entry.get("backup")
     has_backup = isinstance(backup, str) and bool(backup) and os.path.isabs(backup) and "\x00" not in backup
     if key in existing:
-        if has_backup:
+        # Tracked skip (ALL modes): a staged backup already bound by an
+        # existing record is NEVER queued for deletion -- a plain-commit
+        # retry after a landed batch (or classify recovery after a
+        # post-batch crash) must keep the bound backup the record now
+        # references. Any other staged backup is a duplicate and deleted.
+        if has_backup and backup not in existing_backups.get(key, set()):
             skipped_backups.append(backup)
         continue
+    if commit_mode == "classify":
+        pre = entry.get("pre")
+        if not isinstance(pre, dict):
+            fail_stage("entry pre snapshot missing for %s" % (target,))
+        if snapshot(target) == pre:
+            # Undeployed: install never wrote this destination.
+            if has_backup:
+                skipped_backups.append(backup)
+            continue
     record = {
         "target": target,
         "component": comp,
@@ -2131,12 +2788,40 @@ for entry in staged:
     if has_backup:
         record["backup"] = backup
     data["records"].append(record)
+    committed += 1
     existing.add(key)
+    if has_backup:
+        existing_backups.setdefault(key, set()).add(backup)
 atomic_write_json(mp, data)
+print("COMMITTED %d" % committed)
 for path in skipped_backups:
     print(path)
-' "$MANIFEST_FILE" "$_MESON_PLAN_STAGE_FILE" "$component" "$allowed_prefixes")" || write_rc=$?
+' "$MANIFEST_FILE" "$entries_source" "$component" "$allowed_prefixes" "$commit_mode")" || write_rc=$?
     manifest_unlock
+    # Batch stdout protocol: first line "COMMITTED <n>" (records appended),
+    # remaining lines are skipped-backup paths to delete. A failed batch
+    # prints nothing (its prints follow the atomic write), so the failure
+    # handling below is unchanged.
+    local committed_count=0 skipped_backups=""
+    if [ -n "$batch_output" ]; then
+        local committed_line=""
+        IFS= read -r committed_line <<< "$batch_output" || true
+        case "$committed_line" in
+            "COMMITTED "*)
+                committed_count="${committed_line#COMMITTED }"
+                case "$committed_count" in
+                    '' | *[!0-9]*) committed_count=0 ;;
+                esac
+                skipped_backups="${batch_output#*$'\n'}"
+                if [ "$skipped_backups" = "$batch_output" ]; then
+                    skipped_backups=""
+                fi
+                ;;
+            *)
+                skipped_backups="$batch_output"
+                ;;
+        esac
+    fi
     local skipped_backup=""
     if [ -n "$skipped_backups" ]; then
         printf '%s\n' "$skipped_backups" | while IFS= read -r skipped_backup || [ -n "$skipped_backup" ]; do
@@ -2144,15 +2829,17 @@ for path in skipped_backups:
             _remove_created_backup_orphan "$skipped_backup" "$component"
         done
     fi
-    _meson_plan_clear_stage
     if [ "$write_rc" -ne 0 ]; then
-        log_error "Meson install plan commit failed for $component (rc=$write_rc): files installed but rollback records not committed; staged backups remain on disk unclaimed"
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Meson install plan commit failed for $component (rc=$write_rc): journal retained at $journal_path for recovery (stage file and globals retained for retry)"
+        else
+            log_error "Meson install plan commit failed for $component (rc=$write_rc): files installed but rollback records not committed; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
         return 1
     fi
-    local committed_count=$((staged_total - skipped_existing))
-    if [ "$committed_count" -lt 0 ]; then
-        committed_count=0
-    fi
+    _meson_plan_clear_journal
+    _meson_plan_clear_stage
     log_info "Committed $committed_count meson install plan record(s) for $component"
     return 0
 }
@@ -2870,14 +3557,21 @@ rollback_component() {
     local target_comp="${1:-all}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
+    # A pending meson journal with no manifest yet (crash before the first
+    # commit ever landed) must still recover: fall through so manifest_load
+    # yields the created skeleton and recovery below runs before the body.
+    # With no journal either, a missing manifest is the usual rc0 no-op.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
     if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
-        return 0
-    fi
-    # A4: present but non-regular (directory, dangling symlink, FIFO, ...)
-    # is NOT "missing": fail closed before any manifest_load/mutation,
-    # leaving the path and every record untouched for manual repair.
-    if [ ! -f "$MANIFEST_FILE" ]; then
+        if [ ! -f "$journal_path" ]; then
+            log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
+            return 0
+        fi
+    elif [ ! -f "$MANIFEST_FILE" ]; then
+        # A4: present but non-regular (directory, dangling symlink, FIFO, ...)
+        # is NOT "missing": fail closed before any manifest_load/mutation,
+        # leaving the path and every record untouched for manual repair.
         log_error "Manifest at $MANIFEST_FILE is not a regular file; refusing to roll back $target_comp"
         return 1
     fi
@@ -2897,8 +3591,24 @@ rollback_component() {
     # effect in a dry run. The fail-closed load above deliberately stays ahead
     # of this return (a missing python3 cannot be mistaken for a valid gate).
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ -f "$(_meson_plan_journal_path)" ]; then
+            log_warn "Pending meson plan journal at $(_meson_plan_journal_path) would be recovered before rollback (dry-run: no changes made)"
+        fi
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
         return 0
+    fi
+
+    # Crash recovery BEFORE the rollback body (and its lock): a leftover
+    # attempted journal is classify-committed first so deployed files gain
+    # records the rollback below can then undo; a staged journal is
+    # dropped. Recovery failure refuses the rollback with no mutation.
+    if [ -f "$(_meson_plan_journal_path)" ]; then
+        local recover_rc=0
+        _meson_plan_journal_recover || recover_rc=$?
+        if [ "$recover_rc" -ne 0 ]; then
+            log_error "Meson plan journal recovery failed; refusing to roll back $target_comp (no rollback mutation performed)"
+            return 1
+        fi
     fi
 
     manifest_lock || return 1
