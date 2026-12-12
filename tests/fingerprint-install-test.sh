@@ -279,8 +279,10 @@ fi
 # TOCTOU parent-swap hook (Phase 4b): after a successful backup cp of
 # the named source basename, rename dirname(source) aside inside the
 # sandbox and symlink STUB_CP_MUTATE_PARENT_TARGET into its place
-# (exactly once), so the removal loop's canonical-parent revalidation
-# must abort instead of removing through the swapped parent.
+# (exactly once), so _backup_conflict_verified's under-lock
+# canonical-parent check (against the parent captured in the backup
+# loop) must abort at the backup stage instead of removing through
+# the swapped parent.
 if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_PARENT_BASENAME:-}" ] \
     && [ -n "${STUB_CP_MUTATE_PARENT_TARGET:-}" ] \
     && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_PARENT_BASENAME" ] \
@@ -2402,6 +2404,35 @@ EOF
     assert_eq "$inode_before" "$(stat -c '%i' -- "$target" 2> /dev/null || echo MISSING)" "torn preserves first-wins: torn target inode unchanged"
     if find "$s/backups" -path "*libfprint-2.so.2.0.0*" -print | grep -q .; then
         fail "torn preserves first-wins: rejected backup copy absent under backups/"
+    else
+        ok
+    fi
+}
+
+test_backup_conflict_verified_relative_target_refuses() {
+    # P5 Nit 4 defense-in-depth (direct): _backup_conflict_verified
+    # mirrors lib's non-absolute-TARGET bind refusal, placed pre-lock
+    # after the DRY_RUN delegate and the tracked guard. A relative
+    # target must rc 1 with no backup created, no manifest record, and
+    # no lock taken (the refusal is pre-lock, so nothing to unlock).
+    setup_case_sandbox "backup-conflict-relative-target"
+    local s="$CASE_SANDBOX"
+    printf 'RELATIVE-LIVE-BYTES\n' > "$s/relative-conflict.txt"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DRY_RUN=0
+rc=0
+_backup_conflict_verified "relative-conflict.txt" "$SANDBOX" || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "relative conflict target: rc 1 (non-absolute refusal)"
+    assert_contains "conflicting artifact path relative-conflict.txt is not absolute; refusing" "$(run_log "$s")" "relative conflict target: non-absolute refusal logged"
+    assert_eq "RELATIVE-LIVE-BYTES" "$(cat "$s/relative-conflict.txt")" "relative conflict target: live file intact"
+    assert_no_manifest_record "$s" "relative-conflict.txt"
+    if [ -d "$s/backups" ] && [ -n "$(find "$s/backups" -mindepth 1 -print -quit)" ]; then
+        fail "relative conflict target: no backup created under backups/"
     else
         ok
     fi
@@ -7091,6 +7122,7 @@ test_source_torn_backup_retry_reverifies
 test_source_torn_backup_rollback_alone_does_not_overwrite
 test_source_hash_failure_backup_aborts_unpublished
 test_source_torn_abort_preserves_preexisting_first_wins
+test_backup_conflict_verified_relative_target_refuses
 test_source_fifo_conflict_refuses
 test_source_nested_fifo_in_headers_refuses
 test_source_mount_boundary_refuses

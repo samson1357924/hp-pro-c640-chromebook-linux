@@ -2679,7 +2679,9 @@ tracked_conflict_has_unusable_bound_backup() {
 #   loop just before this call (identity/mount captures stay in the loop).
 # DRY_RUN delegates to backup_file_manifest_aware for parity (lib dry
 # path: no lock, helpers are no-op loggers). Otherwise the tracked-
-# restorability guard above refuses first; then, under manifest_lock:
+# restorability guard above refuses first, then the non-absolute-target
+# refusal (pre-lock, mirroring lib's bind refusal); then, under
+# manifest_lock:
 # restorable-probe keep-branch returns 0 with BACKUP_FILE_LAST_PATH=""
 # and ZERO writes (pre-existing first-wins original byte-identical);
 # untracked targets are backup_file-copied, the captured copy verified
@@ -2691,7 +2693,8 @@ tracked_conflict_has_unusable_bound_backup() {
 # gate above) while no record exists for it, then refuses. Lock
 # discipline: manifest_lock is taken once, manifest_unlock runs exactly
 # once on every exit path after a successful lock (the guard-refusal,
-# dry-run and lock-failure paths return before/without unlocking);
+# non-absolute-target, dry-run and lock-failure paths return
+# before/without unlocking);
 # nested depth (operation lock held by the caller) is handled by lib's
 # depth counter. Returns 0 only on keep or verified publication.
 _backup_conflict_verified() {
@@ -2706,6 +2709,17 @@ _backup_conflict_verified() {
     if tracked_conflict_has_unusable_bound_backup "$target"; then
         return 1
     fi
+    # Mirror lib's non-absolute-TARGET bind refusal
+    # (_backup_file_manifest_aware_body in lib/backup.sh): standalone
+    # callers fail closed here, before any lock/backup/record. DRY_RUN
+    # is exempt above, for parity with lib's dry path.
+    case "$target" in
+        /*) ;;
+        *)
+            log_error "conflicting artifact path $target is not absolute; refusing to remove any /usr/local artifact or run 'ninja install'"
+            return 1
+            ;;
+    esac
     manifest_lock || return 1
     BACKUP_FILE_LAST_PATH=""
     probe_state="$(manifest_target_state "$target")" || probe_rc=$?
