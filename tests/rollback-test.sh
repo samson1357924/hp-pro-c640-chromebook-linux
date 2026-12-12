@@ -2590,7 +2590,7 @@ run_meson_plan_narrow_snippet() {
             printf "%s\n" "$crc" > "$2/commit-rc.txt"
         fi
         exit 0
-    ' "$allowed"
+    ' "$allowed" > "$sandbox/plan.log" 2>&1
 }
 
 test_meson_plan_parent_symlink_cases() {
@@ -2918,6 +2918,386 @@ test_meson_plan_parent_symlink_cases() {
     if [ ! -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "dry-run corrupt stage: no manifest file written"; fi
     assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
         "dry-run corrupt stage: no backups created"
+
+    # Dangling final-symlink destinations (R70-01): meson do_copyfile
+    # removes the dest only when exists() holds, so a regular entry
+    # whose dest is a dangling link would copy2-follow the link and
+    # create/write its target (possibly outside the allowlist and
+    # untracked). The parser must reject those before any staging,
+    # while symlink entries (bare-basename mintro key, upstream
+    # do_symlink) and non-dangling link dests stay allowed. Key form
+    # is the discriminator: bare basename = InstallSymlinkData,
+    # absolute/slash-containing key = do_copyfile entry.
+    local outside_target sibling victim skip_dest link_dest stub_rc=0 wrong_target dir_target
+
+    # (a) Regular dangling -> outside (parent exists): rc 1, no
+    # records/backups, outside target NOT created, paired dest intact.
+    sandbox="/tmp/rollback-test-plan-dangling-outside"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/outside"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/good.so"
+    outside_target="$sandbox/outside/not-covered"
+    dest="$sandbox/root/usr/lib/dangling.so"
+    ln -s "$outside_target" "$dest"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "dangling-outside(a) setup: dest must be a dangling symlink"; fi
+    printf '{"%s/build/good.c":"%s/root/usr/lib/good.so","%s/build/srcfile.c":"%s"}' "$sandbox" "$sandbox" "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-outside(a): plan rc 1 (regular dangling dest rejected)"
+    assert_contains "dangling symlink destination" \
+        "$(cat "$sandbox/plan.log" 2> /dev/null || echo "")" \
+        "dangling-outside(a): dangling rejection logged"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "dangling-outside(a): no records"
+    assert_eq "0" "$(find "$sandbox/backups" -mindepth 1 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "dangling-outside(a): no backups staged"
+    if [ ! -e "$outside_target" ] && [ ! -L "$outside_target" ]; then ok; else fail "dangling-outside(a): outside target must not be created"; fi
+    if [ -L "$dest" ]; then ok; else fail "dangling-outside(a): dangling dest link intact"; fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/good.so")" \
+        "dangling-outside(a): paired valid dest intact"
+
+    # (b) Regular dangling -> same-dir sibling: rc 1, sibling not created.
+    sandbox="/tmp/rollback-test-plan-dangling-sibling"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    sibling="$sandbox/root/usr/lib/sibling.so"
+    dest="$sandbox/root/usr/lib/dangling.so"
+    ln -s sibling.so "$dest"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "dangling-sibling(b) setup: dest must be a dangling symlink"; fi
+    printf '{"%s/build/srcfile.c":"%s"}' "$sandbox" "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-sibling(b): plan rc 1 (regular dangling dest rejected)"
+    assert_contains "dangling symlink destination" \
+        "$(cat "$sandbox/plan.log" 2> /dev/null || echo "")" \
+        "dangling-sibling(b): dangling rejection logged"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "dangling-sibling(b): no records"
+    assert_eq "0" "$(find "$sandbox/backups" -mindepth 1 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "dangling-sibling(b): no backups staged"
+    if [ ! -e "$sibling" ] && [ ! -L "$sibling" ]; then ok; else fail "dangling-sibling(b): sibling target must not be created"; fi
+    if [ -L "$dest" ]; then ok; else fail "dangling-sibling(b): dangling dest link intact"; fi
+
+    # (c) Regular dest link -> existing regular file: rc 0 (non-dangling
+    # unchanged); faithful do_copyfile removes the LINK entry and
+    # copy2s CUSTOM as a regular file (victim bytes unchanged), and
+    # rollback restores the LINK with the victim intact.
+    sandbox="/tmp/rollback-test-plan-dangling-existing"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/outside" "$sandbox/stub"
+    victim="$sandbox/outside/victim.so"
+    printf 'VICTIM\n' > "$victim"
+    dest="$sandbox/root/usr/lib/regular.so"
+    ln -s "$victim" "$dest"
+    printf '{"%s/build/srcfile.c":"%s"}' "$sandbox" "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "non-dangling-link(c): plan rc 0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "non-dangling-link(c): commit rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "non-dangling-link(c): exactly one record"
+    write_faithful_ninja_stub "$sandbox/stub/ninja"
+    printf 'CUSTOM\n' > "$sandbox/custom-content"
+    stub_rc=0
+    STUB_CALL_LOG="$sandbox/ninja-stub.log" STUB_NINJA_BUILD_DIR="$sandbox/build" STUB_NINJA_DEST_FILE="" STUB_NINJA_DEST_CONTENT="$sandbox/custom-content" STUB_NINJA_INSTALL_RC=0 STUB_NINJA_WRITE_THEN_FAIL=0 STUB_NINJA_CORRUPT_FILE="" "$sandbox/stub/ninja" -C "$sandbox/build" install || stub_rc=$?
+    assert_eq "0" "$stub_rc" \
+        "non-dangling-link(c): faithful install rc 0"
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "non-dangling-link(c): faithful install replaces link with a regular file"; fi
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "non-dangling-link(c): dest is CUSTOM regular file after faithful install"
+    assert_eq "VICTIM" "$(cat "$victim")" \
+        "non-dangling-link(c): victim bytes unchanged by faithful install"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "non-dangling-link(c): rollback rc 0"
+    if [ -L "$dest" ]; then ok; else fail "non-dangling-link(c): rollback restores the LINK"; fi
+    assert_eq "$victim" "$(readlink "$dest" 2> /dev/null || echo MISSING)" \
+        "non-dangling-link(c): restored link targets the victim path"
+    assert_eq "VICTIM" "$(cat "$victim")" \
+        "non-dangling-link(c): victim intact after rollback"
+
+    # (d) Soname pair: regular libfoo.so.2.0.0 (absolute key, real src
+    # file with distinct REAL-SRC bytes) + symlink-entry libfoo.so.2
+    # (bare-basename mintro key, builddir symlink in the fixture). A
+    # pre-existing dangling .so.2 dest link is allowed for the
+    # symlink entry; faithful install yields file + link, and
+    # rollback removes the file (was_false) and restores the
+    # original dangling link.
+    sandbox="/tmp/rollback-test-plan-dangling-soname"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/stub"
+    printf 'REAL-SRC\n' > "$sandbox/build/libfoo.so.2.0.0"
+    ln -s libfoo.so.2.0.0 "$sandbox/build/libfoo.so.2"
+    dest="$sandbox/root/usr/lib/libfoo.so.2.0.0"
+    link_dest="$sandbox/root/usr/lib/libfoo.so.2"
+    ln -s libfoo.so.2.0.0 "$link_dest"
+    if [ -L "$link_dest" ] && [ ! -e "$link_dest" ]; then ok; else fail "dangling-soname(d) setup: dest link must be dangling"; fi
+    printf '{"%s/build/libfoo.so.2.0.0":"%s","libfoo.so.2":"%s"}' "$sandbox" "$dest" "$link_dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-soname(d): plan rc 0 (symlink-entry dangling dest allowed)"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-soname(d): commit rc 0"
+    assert_eq "2" "$(meson_records_count "$sandbox")" \
+        "dangling-soname(d): file + link records committed"
+    write_faithful_ninja_stub "$sandbox/stub/ninja"
+    stub_rc=0
+    STUB_CALL_LOG="$sandbox/ninja-stub.log" STUB_NINJA_BUILD_DIR="$sandbox/build" STUB_NINJA_DEST_FILE="" STUB_NINJA_DEST_CONTENT="" STUB_NINJA_INSTALL_RC=0 STUB_NINJA_WRITE_THEN_FAIL=0 STUB_NINJA_CORRUPT_FILE="" "$sandbox/stub/ninja" -C "$sandbox/build" install || stub_rc=$?
+    assert_eq "0" "$stub_rc" \
+        "dangling-soname(d): faithful install rc 0"
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "dangling-soname(d): faithful install yields the regular .so.2.0.0 file"; fi
+    assert_eq "REAL-SRC" "$(cat "$dest")" \
+        "dangling-soname(d): installed file holds the real src bytes (REAL-SRC, not stub CUSTOM)"
+    if [ -L "$link_dest" ]; then ok; else fail "dangling-soname(d): faithful install yields the .so.2 link"; fi
+    assert_eq "libfoo.so.2.0.0" "$(readlink "$link_dest" 2> /dev/null || echo MISSING)" \
+        "dangling-soname(d): installed link targets .so.2.0.0"
+    assert_eq "REAL-SRC" "$(cat "$link_dest")" \
+        "dangling-soname(d): reading through the installed link yields REAL-SRC"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-soname(d): rollback rc 0"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "dangling-soname(d): rollback removes the was_false file"; fi
+    if [ -L "$link_dest" ]; then ok; else fail "dangling-soname(d): rollback restores the original dangling link"; fi
+    assert_eq "libfoo.so.2.0.0" "$(readlink "$link_dest" 2> /dev/null || echo MISSING)" \
+        "dangling-soname(d): restored link targets .so.2.0.0"
+    if [ ! -e "$link_dest" ]; then ok; else fail "dangling-soname(d): restored link is dangling again (target removed)"; fi
+
+    # (e) Skip-classified dangling REGULAR dest: rc 1 (not skipped) --
+    # ninja would still copy2-follow it even though untracked.
+    sandbox="/tmp/rollback-test-plan-dangling-skip-regular"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests" "$sandbox/outside"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/good.so"
+    outside_target="$sandbox/outside/not-covered-skip"
+    skip_dest="$sandbox/root/usr/libexec/installed-tests/dangling.test"
+    ln -s "$outside_target" "$skip_dest"
+    if [ -L "$skip_dest" ] && [ ! -e "$skip_dest" ]; then ok; else fail "dangling-skip-regular(e) setup: skip dest must be a dangling symlink"; fi
+    printf '{"%s/build/good.c":"%s/root/usr/lib/good.so","%s/build/srcfile.c":"%s"}' "$sandbox" "$sandbox" "$sandbox" "$skip_dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-skip-regular(e): plan rc 1 (dangling check precedes skip classification)"
+    assert_contains "dangling symlink destination" \
+        "$(cat "$sandbox/plan.log" 2> /dev/null || echo "")" \
+        "dangling-skip-regular(e): dangling rejection logged"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "dangling-skip-regular(e): no records"
+    assert_eq "0" "$(find "$sandbox/backups" -mindepth 1 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "dangling-skip-regular(e): no backups staged"
+    if [ ! -e "$outside_target" ] && [ ! -L "$outside_target" ]; then ok; else fail "dangling-skip-regular(e): outside target must not be created"; fi
+    if [ -L "$skip_dest" ]; then ok; else fail "dangling-skip-regular(e): skip dest link intact"; fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/good.so")" \
+        "dangling-skip-regular(e): paired valid dest intact"
+
+    # (f) Skip-classified dangling SYMLINK-entry dest: rc 0 skipped,
+    # with the paired valid dest committing normally.
+    sandbox="/tmp/rollback-test-plan-dangling-skip-symlink"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/good.so"
+    ln -s payload.so "$sandbox/build/dangling.test"
+    skip_dest="$sandbox/root/usr/libexec/installed-tests/dangling.test"
+    ln -s payload.so "$skip_dest"
+    if [ -L "$skip_dest" ] && [ ! -e "$skip_dest" ]; then ok; else fail "dangling-skip-symlink(f) setup: skip dest must be a dangling symlink"; fi
+    printf '{"%s/build/good.c":"%s/root/usr/lib/good.so","dangling.test":"%s"}' "$sandbox" "$sandbox" "$skip_dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-skip-symlink(f): plan rc 0 (symlink-entry dangling skip allowed)"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "dangling-skip-symlink(f): commit rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "dangling-skip-symlink(f): only the paired valid dest committed"
+    assert_contains "$sandbox/root/usr/lib/good.so" "$(meson_record_targets_json "$sandbox")" \
+        "dangling-skip-symlink(f): record for the paired valid dest"
+    assert_not_contains "$skip_dest" "$(meson_record_targets_json "$sandbox")" \
+        "dangling-skip-symlink(f): no record for the skipped dangling dest"
+    assert_contains "1 installed-tests destination(s) skipped" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "dangling-skip-symlink(f): dangling symlink-entry counted as intentional skip"
+    if [ -L "$skip_dest" ]; then ok; else fail "dangling-skip-symlink(f): skip dest link intact"; fi
+
+    # (s4) Absolute src SYMLINK (data-shaped do_copyfile entry): its
+    # referent copy2 would follow through a dangling dest, so the
+    # parser rejects for the dangling reason regardless of src type.
+    sandbox="/tmp/rollback-test-plan-dangling-abs-symlink-src"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/outside"
+    printf 'REALFILE\n' > "$sandbox/build/realfile.so"
+    ln -s "$sandbox/build/realfile.so" "$sandbox/build/linkdata.so"
+    outside_target="$sandbox/outside/not-covered"
+    dest="$sandbox/root/usr/lib/linkdata.so"
+    ln -s "$outside_target" "$dest"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "abs-symlink-src(s4) setup: dest must be a dangling symlink"; fi
+    printf '{"%s/build/linkdata.so":"%s"}' "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "abs-symlink-src(s4): plan rc 1 (absolute symlink src is a do_copyfile entry)"
+    assert_contains "dangling symlink destination" \
+        "$(cat "$sandbox/plan.log" 2> /dev/null || echo "")" \
+        "abs-symlink-src(s4): dangling rejection logged"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "abs-symlink-src(s4): no records"
+    assert_eq "0" "$(find "$sandbox/backups" -mindepth 1 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "abs-symlink-src(s4): no backups staged"
+    if [ ! -e "$outside_target" ] && [ ! -L "$outside_target" ]; then ok; else fail "abs-symlink-src(s4): outside target must not be created"; fi
+    if [ -L "$dest" ]; then ok; else fail "abs-symlink-src(s4): dangling dest link intact"; fi
+    assert_eq "REALFILE" "$(cat "$sandbox/build/realfile.so")" \
+        "abs-symlink-src(s4): src referent intact"
+
+    # (d2) Symlink-entry (bare key) with a pre-existing dangling dest
+    # link to a WRONG relative target: plan rc 0; the stub's
+    # do_symlink (1.10.1 lexists semantics) replaces the link with
+    # the intended build-link target and never creates the wrong
+    # target; rollback restores the original wrong-target link.
+    sandbox="/tmp/rollback-test-plan-dangling-soname-wrong"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/stub"
+    printf 'REAL-SRC\n' > "$sandbox/build/libfoo.so.2.0.0"
+    ln -s libfoo.so.2.0.0 "$sandbox/build/libfoo.so.2"
+    dest="$sandbox/root/usr/lib/libfoo.so.2.0.0"
+    link_dest="$sandbox/root/usr/lib/libfoo.so.2"
+    ln -s wrong.so "$link_dest"
+    wrong_target="$sandbox/root/usr/lib/wrong.so"
+    if [ -L "$link_dest" ] && [ ! -e "$link_dest" ]; then ok; else fail "soname-wrong(d2) setup: dest link must be dangling"; fi
+    printf '{"%s/build/libfoo.so.2.0.0":"%s","libfoo.so.2":"%s"}' "$sandbox" "$dest" "$link_dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_meson_plan_narrow_snippet "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "soname-wrong(d2): plan rc 0 (symlink-entry dangling dest allowed)"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "soname-wrong(d2): commit rc 0"
+    assert_eq "2" "$(meson_records_count "$sandbox")" \
+        "soname-wrong(d2): file + link records committed"
+    write_faithful_ninja_stub "$sandbox/stub/ninja"
+    stub_rc=0
+    STUB_CALL_LOG="$sandbox/ninja-stub.log" STUB_NINJA_BUILD_DIR="$sandbox/build" STUB_NINJA_DEST_FILE="" STUB_NINJA_DEST_CONTENT="" STUB_NINJA_INSTALL_RC=0 STUB_NINJA_WRITE_THEN_FAIL=0 STUB_NINJA_CORRUPT_FILE="" "$sandbox/stub/ninja" -C "$sandbox/build" install || stub_rc=$?
+    assert_eq "0" "$stub_rc" \
+        "soname-wrong(d2): faithful install rc 0"
+    assert_eq "REAL-SRC" "$(cat "$dest")" \
+        "soname-wrong(d2): installed file holds REAL-SRC"
+    assert_eq "libfoo.so.2.0.0" "$(readlink "$link_dest" 2> /dev/null || echo MISSING)" \
+        "soname-wrong(d2): faithful install replaces wrong link with the intended target"
+    if [ ! -e "$wrong_target" ] && [ ! -L "$wrong_target" ]; then ok; else fail "soname-wrong(d2): wrong target must not be created"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "soname-wrong(d2): rollback rc 0"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "soname-wrong(d2): rollback removes the was_false file"; fi
+    assert_eq "wrong.so" "$(readlink "$link_dest" 2> /dev/null || echo MISSING)" \
+        "soname-wrong(d2): rollback restores the original wrong-target link"
+    if [ ! -e "$link_dest" ]; then ok; else fail "soname-wrong(d2): restored link is dangling again"; fi
+    if [ ! -e "$wrong_target" ] && [ ! -L "$wrong_target" ]; then ok; else fail "soname-wrong(d2): wrong target still not created after rollback"; fi
+
+    # (g2) Regular dest link -> existing DIRECTORY: the link is a
+    # supported non-dangling type, so staging rc 0; faithful
+    # do_copyfile then fails rc 1 (exists + not isfile, like the
+    # MesonException) with link and dir intact; the caller still
+    # commits on install failure (rc 0, record present), and
+    # rollback restores the link with the dir intact.
+    sandbox="/tmp/rollback-test-plan-link-to-dir"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib/victimdir" "$sandbox/stub"
+    dir_target="$sandbox/root/usr/lib/victimdir"
+    dest="$sandbox/root/usr/lib/dirlink.so"
+    ln -s "$dir_target" "$dest"
+    printf '{"%s/build/srcfile.c":"%s"}' "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    write_faithful_ninja_stub "$sandbox/stub/ninja"
+    printf 'CUSTOM\n' > "$sandbox/custom-content"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        export STUB_CALL_LOG="$2/ninja-stub.log" STUB_NINJA_BUILD_DIR="$2/build"
+        export STUB_NINJA_DEST_FILE="" STUB_NINJA_DEST_CONTENT="$2/custom-content"
+        export STUB_NINJA_INSTALL_RC=0 STUB_NINJA_WRITE_THEN_FAIL=0 STUB_NINJA_CORRUPT_FILE=""
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        stub_rc=0; "$2/stub/ninja" -C "$2/build" install || stub_rc=$?
+        printf "%s\n" "$stub_rc" > "$2/stub-rc.txt"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    ' > "$sandbox/plan.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "link-to-dir(g2): plan rc 0 (link-to-dir is a supported non-dangling type)"
+    assert_eq "1" "$(cat "$sandbox/stub-rc.txt" 2> /dev/null || echo MISSING)" \
+        "link-to-dir(g2): faithful install rc 1 (exists + not isfile)"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "link-to-dir(g2): commit-on-failure rc 0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "link-to-dir(g2): record committed despite install failure"
+    if [ -L "$dest" ]; then ok; else fail "link-to-dir(g2): dest link intact after faithful install failure"; fi
+    assert_eq "$dir_target" "$(readlink "$dest" 2> /dev/null || echo MISSING)" \
+        "link-to-dir(g2): dest link still targets the directory"
+    if [ -d "$dir_target" ]; then ok; else fail "link-to-dir(g2): directory intact after faithful install failure"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "link-to-dir(g2): rollback rc 0"
+    if [ -L "$dest" ]; then ok; else fail "link-to-dir(g2): rollback restores the link"; fi
+    assert_eq "$dir_target" "$(readlink "$dest" 2> /dev/null || echo MISSING)" \
+        "link-to-dir(g2): restored link targets the directory"
+    if [ -d "$dir_target" ]; then ok; else fail "link-to-dir(g2): directory intact after rollback"; fi
+
+    # (M3) Stub-fidelity direct pin (bypasses the parser
+    # intentionally): on a dangling regular dest the faithful
+    # stub's copy2 MUST create the outside target with CUSTOM --
+    # pins the hazard behaviour so a future stub regression (e.g.
+    # unlink-first) fails loudly here instead of silently masking
+    # the parser cases above.
+    sandbox="/tmp/rollback-test-plan-stub-fidelity-dangling"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/root/usr/lib" "$sandbox/outside" "$sandbox/stub"
+    outside_target="$sandbox/outside/created-by-stub"
+    dest="$sandbox/root/usr/lib/dangling.so"
+    ln -s "$outside_target" "$dest"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "stub-fidelity(M3) setup: dest must be a dangling symlink"; fi
+    printf '{"%s/build/srcfile.c":"%s"}' "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    write_faithful_ninja_stub "$sandbox/stub/ninja"
+    printf 'CUSTOM\n' > "$sandbox/custom-content"
+    stub_rc=0
+    STUB_CALL_LOG="$sandbox/ninja-stub.log" STUB_NINJA_BUILD_DIR="$sandbox/build" STUB_NINJA_DEST_FILE="" STUB_NINJA_DEST_CONTENT="$sandbox/custom-content" STUB_NINJA_INSTALL_RC=0 STUB_NINJA_WRITE_THEN_FAIL=0 STUB_NINJA_CORRUPT_FILE="" "$sandbox/stub/ninja" -C "$sandbox/build" install || stub_rc=$?
+    assert_eq "0" "$stub_rc" \
+        "stub-fidelity(M3): direct stub install rc 0"
+    if [ -f "$outside_target" ] && [ ! -L "$outside_target" ]; then ok; else fail "stub-fidelity(M3): copy2 must follow the dangling link and create the outside target"; fi
+    assert_eq "CUSTOM" "$(cat "$outside_target")" \
+        "stub-fidelity(M3): outside target holds CUSTOM (copy2 follow pinned)"
+    if [ -L "$dest" ]; then ok; else fail "stub-fidelity(M3): dest remains a link after copy2 follow"; fi
+    assert_eq "$outside_target" "$(readlink "$dest" 2> /dev/null || echo MISSING)" \
+        "stub-fidelity(M3): dest link still targets the outside path"
 }
 
 # ---------------------------------------------------------------------------
@@ -2928,6 +3308,223 @@ test_meson_plan_parent_symlink_cases() {
 #     run_caller_uninstall) must not reach any privileged install step when
 #     staging fails, and must commit records only after ninja install.
 # ---------------------------------------------------------------------------
+write_faithful_ninja_stub() {
+    # $1=path to write the executable ninja stub to. Faithful python
+    # simulation of upstream minstall (meson 1.0.1-1.10.1), dispatched
+    # by mintro flat-dict KEY FORM (bare basename = InstallSymlinkData
+    # / do_symlink; absolute or other slash-containing key =
+    # do_copyfile for targets/data/headers/man):
+    #  - do_copyfile: remove dest only when exists(dest) (and isfile,
+    #    else raise rc 1 like the MesonException), else makedirs the
+    #    dest dir; then src-islink+existing -> copy2(src, dest) with
+    #    follow default True, src-islink+dangling -> copy(src,
+    #    dirname(dest), follow_symlinks=False), regular src -> copy2.
+    #    copy2 follows a dangling dest link, creating/writing its
+    #    target -- the hazard the parser guards against.
+    #  - do_symlink (bare key): build_src = builddir/key; when it is a
+    #    link, target = readlink(build_src) and 1.10.1 semantics
+    #    apply -- lexists(dest) -> islink ? remove : raise rc 1;
+    #    makedirs parent; os.symlink(target, dest). Divergence: in
+    #    <=1.8.0 a dangling dest is left unchanged instead (exists()
+    #    is False, FileExistsError caught, return False) -- both
+    #    never follow the dest link. When the build link is absent
+    #    the flat JSON has lost the scripted target, so the narrow
+    #    documented fallback is a temp regular copy (fixtures
+    #    provide the build link).
+    # Plan dests are read from <builddir>/meson-info/intro-installed.json
+    # (builddir from -C argv or STUB_NINJA_BUILD_DIR). Real source
+    # files are copied when present (unless STUB_NINJA_DEST_CONTENT
+    # overrides with a temp file, default CUSTOM). Env controls
+    # preserved from the old shell stub: STUB_NINJA_DEST_FILE (legacy
+    # mode when non-empty: single-dest filter on valid plans plus
+    # malformed-plan fallback; an unreadable/empty/non-dict plan or a
+    # non-string dest fails rc 1 outside legacy mode),
+    # STUB_NINJA_INSTALL_RC, STUB_NINJA_BUILD_RC,
+    # STUB_NINJA_CORRUPT_FILE and STUB_NINJA_WRITE_THEN_FAIL.
+    local stub_path="$1"
+    mkdir -p "$(dirname "$stub_path")"
+    cat > "$stub_path" << 'NINJA_STUB_PY'
+#!/usr/bin/env python3
+import json, os, shutil, sys, tempfile
+
+def log_call():
+    log = os.environ.get("STUB_CALL_LOG", "")
+    if log:
+        try:
+            with open(log, "a") as f:
+                f.write("ninja-stub %s\n" % " ".join(sys.argv[1:]))
+        except OSError:
+            pass
+
+def content_bytes():
+    path = os.environ.get("STUB_NINJA_DEST_CONTENT", "")
+    if path:
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError:
+            pass
+    return b"CUSTOM\n"
+
+def make_temp_src(data):
+    fd, path = tempfile.mkstemp(prefix=".ninja-stub-src.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+def is_bare_key(src):
+    return isinstance(src, str) and src not in ("", ".", "..") and os.path.basename(src) == src
+
+def do_copyfile(from_file, to_file):
+    if not os.path.isfile(from_file) and not os.path.islink(from_file):
+        raise Exception("Tried to install something that is not a file: %r" % from_file)
+    if os.path.exists(to_file):
+        if not os.path.isfile(to_file):
+            raise Exception("Destination %r already exists and is not a file" % to_file)
+        os.remove(to_file)
+    else:
+        parent = os.path.dirname(to_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    if os.path.islink(from_file):
+        if not os.path.exists(from_file):
+            shutil.copy(from_file, os.path.dirname(to_file), follow_symlinks=False)
+        else:
+            shutil.copy2(from_file, to_file)
+    else:
+        shutil.copy2(from_file, to_file)
+
+def do_symlink(target, link):
+    # 1.10.1 lexists semantics (see header divergence note for <=1.8.0).
+    if os.path.lexists(link):
+        if not os.path.islink(link):
+            raise Exception("Destination %r already exists and is not a symlink" % link)
+        os.remove(link)
+    parent = os.path.dirname(link)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        os.symlink(target, link)
+    except OSError:
+        return False
+    return True
+
+def legacy_write(written):
+    dest_file = os.environ.get("STUB_NINJA_DEST_FILE", "")
+    if dest_file and dest_file not in written:
+        parent = os.path.dirname(dest_file)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(dest_file, "wb") as f:
+            f.write(content_bytes())
+        return written + [dest_file]
+    return written
+
+def faithful_install(builddir):
+    legacy_dest = os.environ.get("STUB_NINJA_DEST_FILE", "")
+    plan_path = os.path.join(builddir, "meson-info", "intro-installed.json")
+    try:
+        with open(plan_path, "r") as f:
+            plan = json.load(f)
+    except Exception:
+        if legacy_dest:
+            return legacy_write([])
+        raise Exception("cannot read install plan %r" % plan_path)
+    if not isinstance(plan, dict) or not plan:
+        if legacy_dest:
+            return legacy_write([])
+        raise Exception("invalid install plan %r" % plan_path)
+    override = bool(os.environ.get("STUB_NINJA_DEST_CONTENT", ""))
+    data = content_bytes()
+    matched = []
+    temps = []
+    try:
+        for src, dest in plan.items():
+            if not isinstance(dest, str):
+                if legacy_dest:
+                    continue
+                raise Exception("non-string destination for %r" % (src,))
+            if legacy_dest and dest != legacy_dest:
+                continue
+            matched.append(dest)
+            if is_bare_key(src):
+                build_src = os.path.join(builddir, src)
+                if os.path.islink(build_src):
+                    do_symlink(os.readlink(build_src), dest)
+                else:
+                    tmp = make_temp_src(data)
+                    temps.append(tmp)
+                    do_copyfile(tmp, dest)
+            elif isinstance(src, str) and (os.path.isfile(src) or os.path.islink(src)) and not override:
+                do_copyfile(src, dest)
+            else:
+                tmp = make_temp_src(data)
+                temps.append(tmp)
+                do_copyfile(tmp, dest)
+    finally:
+        for tmp in temps:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return legacy_write(matched)
+
+def env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+def main():
+    log_call()
+    args = sys.argv[1:]
+    if "install" not in args:
+        return env_int("STUB_NINJA_BUILD_RC", 0)
+    builddir = os.environ.get("STUB_NINJA_BUILD_DIR", "")
+    if not builddir:
+        builddir = "."
+        for i, arg in enumerate(args):
+            if arg == "-C" and i + 1 < len(args):
+                builddir = args[i + 1]
+                break
+    install_rc = env_int("STUB_NINJA_INSTALL_RC", 0)
+    if os.environ.get("STUB_NINJA_WRITE_THEN_FAIL", "0") == "1":
+        try:
+            faithful_install(builddir)
+        except Exception as e:
+            print("ninja-stub: %s" % e, file=sys.stderr)
+            return 1
+        print("ninja-stub: install failed after writing (injected rc %s)" % env_int("STUB_NINJA_INSTALL_RC", 1), file=sys.stderr)
+        return env_int("STUB_NINJA_INSTALL_RC", 1)
+    if install_rc != 0:
+        print("ninja-stub: install failed (injected rc %s)" % install_rc, file=sys.stderr)
+        return install_rc
+    try:
+        faithful_install(builddir)
+    except Exception as e:
+        print("ninja-stub: %s" % e, file=sys.stderr)
+        return 1
+    corrupt = os.environ.get("STUB_NINJA_CORRUPT_FILE", "")
+    if corrupt:
+        with open(corrupt, "w") as f:
+            f.write("this is not json {")
+    return 0
+
+sys.exit(main())
+NINJA_STUB_PY
+    chmod +x "$stub_path"
+}
+
 setup_fp_source_guard_sandbox() {
     # $1=sandbox. Mirrors setup_caller_uninstall_sandbox (lock pre-created,
     # sudo stub logs and execs only stubbed commands) plus meson/ninja/rm/cp
@@ -2967,37 +3564,7 @@ EOF
 printf 'meson-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 exit 0
 EOF
-    cat > "$sandbox/stub/ninja" << 'EOF'
-#!/usr/bin/env bash
-printf 'ninja-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
-case "$*" in
-    *install*)
-        if [ "${STUB_NINJA_WRITE_THEN_FAIL:-0}" = "1" ]; then
-            if [ -n "${STUB_NINJA_DEST_FILE:-}" ]; then
-                mkdir -p "$(dirname "$STUB_NINJA_DEST_FILE")"
-                printf 'CUSTOM\n' > "$STUB_NINJA_DEST_FILE"
-            fi
-            printf 'ninja-stub: install failed after writing (injected rc %s)\n' "${STUB_NINJA_INSTALL_RC:-1}" >&2
-            exit "${STUB_NINJA_INSTALL_RC:-1}"
-        fi
-        if [ "${STUB_NINJA_INSTALL_RC:-0}" != "0" ]; then
-            printf 'ninja-stub: install failed (injected rc %s)\n' "$STUB_NINJA_INSTALL_RC" >&2
-            exit "$STUB_NINJA_INSTALL_RC"
-        fi
-        if [ -n "${STUB_NINJA_DEST_FILE:-}" ]; then
-            mkdir -p "$(dirname "$STUB_NINJA_DEST_FILE")"
-            printf 'CUSTOM\n' > "$STUB_NINJA_DEST_FILE"
-        fi
-        if [ -n "${STUB_NINJA_CORRUPT_FILE:-}" ]; then
-            printf 'this is not json {' > "$STUB_NINJA_CORRUPT_FILE"
-        fi
-        ;;
-    *)
-        exit "${STUB_NINJA_BUILD_RC:-0}"
-        ;;
-esac
-exit 0
-EOF
+    write_faithful_ninja_stub "$sandbox/stub/ninja"
     cat > "$sandbox/stub/rm" << 'EOF'
 #!/usr/bin/env bash
 printf 'rm-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
@@ -3080,7 +3647,7 @@ run_fp_source_call() {
         configure_service_and_pam() { : > "$SB/service-marker.txt"; return 0; }
         get_real_user() { echo "testuser"; }
         install_fp
-    ' "$ninja_rc" "$ninja_dest" "$build_rc" "$corrupt_file" "$write_then_fail"; then
+    ' "$ninja_rc" "$ninja_dest" "$build_rc" "$corrupt_file" "$write_then_fail" > "$sandbox/plan.log" 2>&1; then
         rc=0
     else
         rc=$?
@@ -3403,6 +3970,40 @@ PY
     assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
         "fp-guard(j): no backups (staging never reached)"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(j): service marker must be absent"; fi
+
+    # (k) Dangling regular dest: staging rejects the plan before any
+    # privileged install (meson do_copyfile would copy2-follow the
+    # dangling link and create the outside target untracked).
+    sandbox="/tmp/rollback-test-fp-source-guard-dangling"
+    setup_fp_source_guard_sandbox "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    mkdir -p "$sandbox/outside"
+    rm -f -- "$dest"
+    ln -s "$sandbox/outside/not-covered" "$dest"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "fp-guard(k) setup: dest must be a dangling symlink"; fi
+    printf '{"%s":"%s"}' "$sandbox/crfpmoc/build/srcfile.c" "$dest" > "$plan_file"
+    run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "fp-guard(k) dangling regular dest: install rc != 0"
+    assert_contains "dangling symlink destination" \
+        "$(cat "$sandbox/plan.log" 2> /dev/null || echo "")" \
+        "fp-guard(k): dangling rejection logged"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "fp-guard(k): sudo log lacks ninja install"
+    assert_eq "0" "$(grep -cF '/usr/local' "$sandbox/caller.log" || true)" \
+        "fp-guard(k): sudo log lacks /usr/local cleanup"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "fp-guard(k): sudo log lacks ldconfig"
+    if [ ! -e "$sandbox/outside/not-covered" ] && [ ! -L "$sandbox/outside/not-covered" ]; then ok; else fail "fp-guard(k): outside target must not be created"; fi
+    if [ -L "$dest" ]; then ok; else fail "fp-guard(k): dangling dest link intact"; fi
+    assert_eq "$sandbox/outside/not-covered" "$(readlink "$dest" 2> /dev/null || echo MISSING)" \
+        "fp-guard(k): dest link still targets the outside path"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(k): service marker must be absent"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "fp-guard(k): no manifest records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "fp-guard(k): no backups"
 }
 
 # ---------------------------------------------------------------------------

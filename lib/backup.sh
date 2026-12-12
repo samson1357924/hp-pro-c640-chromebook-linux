@@ -1761,6 +1761,39 @@ for src, dest in plan.items():
                 fail("destination for %s is an existing directory: %s" % (src, dest))
             if not (stat.S_ISREG(dest_mode) or stat.S_ISLNK(dest_mode)):
                 fail("destination for %s is a special file destination: %s" % (src, dest))
+    # Dangling final-symlink destinations (R70-01): rollback cand
+    # semantics (parent realpath + basename) are correct for unlinking
+    # or replacing the link ENTRY, but meson *install* does not operate
+    # on the entry for a regular copy. Upstream minstall do_copyfile
+    # (verified in meson 1.0.1, 1.3.2, 1.5.2, 1.8.0 and local 1.10.1)
+    # removes the destination only when os.path.exists(dest) is true;
+    # for a dangling symlink exists() is False, so no removal happens
+    # and shutil.copy2(src, dest) follows the link, creating/writing
+    # the link TARGET -- which may be outside the allowlist and
+    # untracked (rollback would only recreate the link). A regular
+    # entry with a dangling destination is therefore rejected here,
+    # BEFORE skip/allowlist classification: ninja would still
+    # copy2-follow a skip-classified destination.
+    # Entry type comes from the mintro flat-dict KEY FORM (verified
+    # identical in meson 1.0.1-1.10.1): InstallSymlinkData entries are
+    # keyed by the bare basename of the link name, while targets/data/
+    # headers/man are keyed by an absolute (or slash-containing) source
+    # path and installed via do_copyfile -- including an absolute
+    # source that is itself a symlink, whose referent copy2 would
+    # follow through a dangling destination. A bare-basename key is
+    # therefore a symlink entry, installed by do_symlink, which never
+    # follows the destination link: in <=1.8.0 it removes the dest
+    # only when exists() and islink() hold, then a dangling dest makes
+    # os.symlink() raise FileExistsError, caught with the link left
+    # unchanged; 1.10.1 instead removes via lexists() and recreates
+    # the link. Both are safe -- nothing outside is created or
+    # written, and rollback restores the original link entry itself --
+    # so symlink entries are allowed past this check.
+    if os.path.islink(dest) and not os.path.exists(dest):
+        src_is_symlink = (isinstance(src, str) and src not in ("", ".", "..")
+                          and os.path.basename(src) == src)
+        if not src_is_symlink:
+            fail("dangling symlink destination for %s: %s" % (src, dest))
     # scope_cand mirror (rollback): parent realpath + verbatim basename.
     # The root degenerate case (basename already rejected above) would
     # fall back to dest itself.
