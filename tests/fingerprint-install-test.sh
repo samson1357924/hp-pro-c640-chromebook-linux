@@ -132,6 +132,14 @@ write_stubs() {
     #     status, forced rc/stderr/stdout (STUB_DPKG_QUERY_RC/_ERR/_OUT),
     #     and post-manager query-error marker (see below); missing status
     #     file exits 1 with the real "no packages found matching" stderr.
+    #   dpkg -i: effects installed|half|hold|unchanged|removed (removed
+    #     deletes the pkg state files, like the apt-get removed effect).
+    #     The version/arch it records are STUB_DPKG_EFFECT_VERSION /
+    #     STUB_DPKG_EFFECT_ARCH when set (empty counts as unset),
+    #     falling back to STUB_PKG_VERSION / STUB_PKG_ARCH, then to
+    #     1.94.10-2 / amd64 — decoupled from the apt-get stub so a
+    #     post-dpkg observation D can carry a wrong identity while the
+    #     apt repair still records the desired one (R72-05).
     #   rpm -q --queryformat: emits name/epoch/version/release/arch TSV from
     #     rpm.q; a legacy plain "name-ver-rel.arch" seed is parsed into
     #     fields, a TSV seed is passed through. Absent exits 1 with the
@@ -446,10 +454,14 @@ case "${1:-}" in
                     hold) printf 'hold ok installed' > "${STUB_PKG_STATUS_FILE:?}" ;;
                     *) printf 'install ok installed' > "${STUB_PKG_STATUS_FILE:?}" ;;
                 esac
-                printf '%s' "${STUB_PKG_VERSION:-1.94.10-2}" > "${STUB_PKG_VERSION_FILE:?}"
+                printf '%s' "${STUB_DPKG_EFFECT_VERSION:-${STUB_PKG_VERSION:-1.94.10-2}}" > "${STUB_PKG_VERSION_FILE:?}"
                 if [ -n "${STUB_PKG_ARCH_FILE:-}" ]; then
-                    printf '%s' "${STUB_PKG_ARCH:-amd64}" > "$STUB_PKG_ARCH_FILE"
+                    printf '%s' "${STUB_DPKG_EFFECT_ARCH:-${STUB_PKG_ARCH:-amd64}}" > "$STUB_PKG_ARCH_FILE"
                 fi
+                ;;
+            removed)
+                rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_VERSION_FILE:?}"
+                if [ -n "${STUB_PKG_ARCH_FILE:-}" ]; then rm -f "$STUB_PKG_ARCH_FILE"; fi
                 ;;
             unchanged) : ;;
         esac
@@ -6041,6 +6053,282 @@ EOF
     assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb repair fail absent: no manifest package record added"
 }
 
+test_prebuilt_deb_dep_introduced_changed_no_cleanup_rc3() {
+    # R72-15 Layer A: I absent-clean, the dependency transaction
+    # introduces healthy -1 (P), then the candidate transaction
+    # changes it to half-configured -2 (F != P, not absent-clean,
+    # not desired) and apt repair fails unchanged. The partial
+    # state is not demonstrably candidate-introduced, so try returns
+    # rc 3 DIRECTLY (no rc-2 cleanup removal), body rc 1, no
+    # source/PAM, no success banner, no absence-verified claim,
+    # and the half-configured -2 files stay intact.
+    setup_case_sandbox "pkg-deb-dep-introduced-changed"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-1
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=half
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: body rc 1 (try rc3, no cleanup)"
+    assert_contains "runtime dependency transaction introduced" "$(run_log "$s")" "R72-15 dep-introduced changed: dep-introduced refusal logged"
+    assert_contains "no automatic removal" "$(run_log "$s")" "R72-15 dep-introduced changed: no-automatic-removal logged"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 dep-introduced changed: NO cleanup removal attempted"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: half-configured status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: half-configured version intact"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R72-15 dep-introduced changed: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R72-15 dep-introduced changed: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-15 dep-introduced changed: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-15 dep-introduced changed: no final success banner"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R72-15 dep-introduced changed: no verified-absence claim"
+}
+
+test_auto_absent_half_cleanup_requery_unknown_no_remove() {
+    # R72-15 Layer B (entry re-query unknown): I and P absent-clean,
+    # dpkg half-configures the candidate (rc 0, so no post-dpkg
+    # query) => F half -2, try rc 2. dpkg-query call numbering:
+    # 1=I snapshot, 2=P snapshot, 3=verify, 4=F post, 5=cleanup
+    # entry. Failing call 5 makes cleanup's own fresh query unknown:
+    # no removal is attempted (the old warn-and-proceed path is
+    # gone), the half state stays intact, and the reporter logs
+    # unknown-outcome guidance. No source/PAM.
+    setup_case_sandbox "pkg-absent-half-cleanup-requery-unknown"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_REMOVE_RC=0
+export STUB_DPKG_QUERY_FAIL_ON_CALL=5
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: body rc 1 (try rc2, cleanup rc3)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup requery unknown: NO removal attempted on unknown entry query"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: half-configured status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: half-configured version intact"
+    assert_contains "state query is unknown; no removal will be attempted" "$(run_log "$s")" "R72-15 cleanup requery unknown: unknown-entry refusal logged"
+    assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R72-15 cleanup requery unknown: unknown-outcome guidance logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R72-15 cleanup requery unknown: no verified-absence claim"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R72-15 cleanup requery unknown: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R72-15 cleanup requery unknown: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-15 cleanup requery unknown: no prebuilt success log"
+}
+
+test_cleanup_direct_precand_and_identity_gates() {
+    # R72-15 Layer B direct gates (pattern
+    # test_cleanup_direct_preserved_and_absent_skip, whose preserved /
+    # already-absent returns precede these gates and stay rc 2):
+    # subcase A: P absent-clean but the fresh state (healthy -1)
+    # differs from the recorded failed-candidate state F (dirty -2)
+    # => cleanup rc 3, no removal. Subcase B: fresh state equals F
+    # but P was present-healthy, so the partial state was not
+    # candidate-introduced => cleanup rc 3, no removal.
+    setup_case_sandbox "pkg-cleanup-direct-identity-gate"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+snapshot_prebuilt_package_state deb || true
+printf 'install ok installed' > "$STUB_PKG_STATUS_FILE"
+printf '1.94.10-1' > "$STUB_PKG_VERSION_FILE"
+printf 'amd64' > "$STUB_PKG_ARCH_FILE"
+PREBUILT_PRECAND_CLASS="absent-clean"
+PREBUILT_PRECAND_EVRA=""
+PREBUILT_PRECAND_ARCH=""
+PREBUILT_PRECAND_TAKEN=1
+PREBUILT_POST_CLASS="present-dirty"
+PREBUILT_POST_EVRA="1.94.10-2"
+PREBUILT_POST_ARCH="amd64"
+crc=0
+cleanup_failed_prebuilt_package || crc=$?
+printf '%s\n' "$crc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup identity gate: rc 3 (fresh state != recorded F)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup identity gate: NO removal attempted"
+    assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup identity gate: fresh version intact"
+    assert_contains "changed from the recorded failed-candidate state" "$(run_log "$s")" "R72-15 cleanup identity gate: identity refusal logged"
+
+    setup_case_sandbox "pkg-cleanup-direct-precand-gate"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+snapshot_prebuilt_package_state deb || true
+printf 'install ok half-configured' > "$STUB_PKG_STATUS_FILE"
+printf '1.94.10-2' > "$STUB_PKG_VERSION_FILE"
+printf 'amd64' > "$STUB_PKG_ARCH_FILE"
+PREBUILT_PRECAND_CLASS="present-healthy"
+PREBUILT_PRECAND_EVRA="1.94.10-1"
+PREBUILT_PRECAND_ARCH="amd64"
+PREBUILT_PRECAND_TAKEN=1
+PREBUILT_POST_CLASS="present-dirty"
+PREBUILT_POST_EVRA="1.94.10-2"
+PREBUILT_POST_ARCH="amd64"
+crc=0
+cleanup_failed_prebuilt_package || crc=$?
+printf '%s\n' "$crc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: rc 3 (P not absent-clean, fresh == F)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup precand gate: NO removal attempted"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: half-configured status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: half-configured version intact"
+    assert_contains "pre-candidate snapshot was not absent-clean" "$(run_log "$s")" "R72-15 cleanup precand gate: eligibility refusal logged"
+    assert_contains "not demonstrably candidate-introduced" "$(run_log "$s")" "R72-15 cleanup precand gate: not-candidate-introduced logged"
+}
+
+test_prebuilt_deb_repair_postdpkg_absent_not_candidate_rc3() {
+    # R72-05 (deb repair arm): P healthy -1 (dependency transaction),
+    # dpkg fails and removes the package files (D absent-clean, so
+    # dpkg unpacked no candidate bytes), apt -f then records the
+    # desired -2 rc 0. D != P alone is not candidate-applied
+    # evidence: D must be the exact candidate => try rc 3 row 3,
+    # no manifest record, final desired files intact, no success.
+    setup_case_sandbox "pkg-deb-repair-postdpkg-absent"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-1
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=removed
+export STUB_APT_EFFECT=installed
+export STUB_APT_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-05 repair D absent: try rc 3 (identity-not-applied)"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "R72-05 repair D absent: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "R72-05 repair D absent: not-claiming-success logged"
+    assert_contains "post-dpkg state that is not the exact candidate" "$(run_log "$s")" "R72-05 repair D absent: not-exact-candidate logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "R72-05 repair D absent: no manifest package record added"
+    assert_not_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" "$(run_log "$s")" "R72-05 repair D absent: manifest record call NEVER reached"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-05 repair D absent: apt-recorded status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-05 repair D absent: apt-recorded version intact"
+    assert_eq "amd64" "$(cat "$s/pkg.arch" 2> /dev/null || echo MISSING)" "R72-05 repair D absent: apt-recorded arch intact"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-05 repair D absent: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-05 repair D absent: no final success banner"
+}
+
+test_prebuilt_deb_repair_postdpkg_wrong_evra_not_candidate_rc3() {
+    # R72-05 (deb repair arm): P healthy -1, dpkg fails leaving a
+    # half-configured package at the WRONG EVRA (-9 via the decoupled
+    # dpkg effect version; D != P but D is not the exact candidate),
+    # apt -f then records the desired -2 rc 0 => try rc 3 row 3,
+    # no manifest record, final desired files intact, no success.
+    # Positive control (D half at -2) is
+    # test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0.
+    setup_case_sandbox "pkg-deb-repair-postdpkg-wrong-evra"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-1
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=half
+export STUB_DPKG_EFFECT_VERSION=1.94.10-9
+export STUB_APT_EFFECT=installed
+export STUB_APT_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong EVRA: try rc 3 (identity-not-applied)"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "R72-05 repair D wrong EVRA: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "R72-05 repair D wrong EVRA: not-claiming-success logged"
+    assert_contains "post-dpkg state that is not the exact candidate" "$(run_log "$s")" "R72-05 repair D wrong EVRA: not-exact-candidate logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "R72-05 repair D wrong EVRA: no manifest package record added"
+    assert_not_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" "$(run_log "$s")" "R72-05 repair D wrong EVRA: manifest record call NEVER reached"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong EVRA: apt-recorded status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong EVRA: apt-recorded version intact"
+    assert_eq "amd64" "$(cat "$s/pkg.arch" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong EVRA: apt-recorded arch intact"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-05 repair D wrong EVRA: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-05 repair D wrong EVRA: no final success banner"
+}
+
+test_prebuilt_deb_repair_postdpkg_wrong_arch_not_candidate_rc3() {
+    # R72-05 (deb repair arm): P healthy -1, dpkg fails leaving a
+    # half-configured -2 package at the WRONG arch (arm64 via the
+    # decoupled dpkg effect arch; D != P but D is not the exact
+    # candidate), apt -f then records the desired -2/amd64 rc 0 =>
+    # try rc 3 row 3, no manifest record, final files intact.
+    setup_case_sandbox "pkg-deb-repair-postdpkg-wrong-arch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-1
+export STUB_INSTALL_PACKAGES_RC=0
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=half
+export STUB_DPKG_EFFECT_ARCH=arm64
+export STUB_APT_EFFECT=installed
+export STUB_APT_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong arch: try rc 3 (identity-not-applied)"
+    assert_contains "candidate not confirmed installed" "$(run_log "$s")" "R72-05 repair D wrong arch: candidate-not-confirmed logged"
+    assert_contains "not claiming success" "$(run_log "$s")" "R72-05 repair D wrong arch: not-claiming-success logged"
+    assert_contains "post-dpkg state that is not the exact candidate" "$(run_log "$s")" "R72-05 repair D wrong arch: not-exact-candidate logged"
+    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "R72-05 repair D wrong arch: no manifest package record added"
+    assert_not_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" "$(run_log "$s")" "R72-05 repair D wrong arch: manifest record call NEVER reached"
+    assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong arch: apt-recorded status intact"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong arch: apt-recorded version intact"
+    assert_eq "amd64" "$(cat "$s/pkg.arch" 2> /dev/null || echo MISSING)" "R72-05 repair D wrong arch: apt-recorded arch intact"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-05 repair D wrong arch: no prebuilt success log"
+    assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-05 repair D wrong arch: no final success banner"
+}
+
 test_auto_download_unavailable_preserves_existing() {
     # R72-10: pure download failure (curl rc 22 for every candidate) on
     # supported families must run the shared no-candidate disposition,
@@ -6406,6 +6694,12 @@ test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0
 test_prebuilt_dep_failure_after_dep_mutation_rc3
 test_prebuilt_precand_unknown_rc3
 test_prebuilt_deb_repair_fail_absent_stops
+test_prebuilt_deb_dep_introduced_changed_no_cleanup_rc3
+test_auto_absent_half_cleanup_requery_unknown_no_remove
+test_cleanup_direct_precand_and_identity_gates
+test_prebuilt_deb_repair_postdpkg_absent_not_candidate_rc3
+test_prebuilt_deb_repair_postdpkg_wrong_evra_not_candidate_rc3
+test_prebuilt_deb_repair_postdpkg_wrong_arch_not_candidate_rc3
 test_auto_download_unavailable_preserves_existing
 
 if [ "$SKIP" -gt 0 ]; then
