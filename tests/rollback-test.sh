@@ -3355,8 +3355,10 @@ test_r70_journal_recovery() {
         "journal staged-kill: only B's bound backup remains (A's dropped)"
     if [ ! -e "$journal" ]; then ok; else fail "journal staged-kill: journal cleared by B commit"; fi
 
-    # attempted-no-write kill: stage+mark in A, die; B rollback recovers by
-    # classifying the dest undeployed (snapshot == pre) and dropping it.
+    # attempted-no-write kill: stage+mark in A, die; B rollback REFUSES
+    # (attempted journals carry no recorded outcome and auto-recovery never
+    # live-classifies), journal+backup retained; force-attested rollback
+    # then classifies undeployed and drops cleanly.
     sandbox="/tmp/rollback-test-journal-attempted-nowrite"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
@@ -3384,18 +3386,38 @@ test_r70_journal_recovery() {
         printf "%s\n" "$rc" > "$2/rollback-rc.txt"
         exit 0
     '
-    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "journal attempted-nowrite: rollback rc0 (recovery dropped undeployed)"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-nowrite: rollback REFUSES rc1 (attempted, no outcome, no force)"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
-        "journal attempted-nowrite: no records committed for undeployed dest"
-    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
-        "journal attempted-nowrite: staged backup deleted by recovery"
+        "journal attempted-nowrite: no records after refused rollback"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "journal attempted-nowrite: staged backup retained after refusal"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "journal attempted-nowrite: dest ORIGINAL intact"
-    if [ ! -e "$journal" ]; then ok; else fail "journal attempted-nowrite: journal cleared by recovery"; fi
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal attempted-nowrite: journal retained attempted"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-nowrite: force-attested rollback rc0"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal attempted-nowrite: undeployed dest still unrecorded after force"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "journal attempted-nowrite: staged backup deleted by force classify"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "journal attempted-nowrite: dest ORIGINAL after force rollback"
+    if [ ! -e "$journal" ]; then ok; else fail "journal attempted-nowrite: journal cleared by force recovery"; fi
+    assert_contains "FORCE classify" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "journal attempted-nowrite: loud FORCE warn logged"
 
     # attempted-write kill: stage+mark+write CUSTOM in A, die; B rollback
-    # classify-commits the deployed dest, then rolls it back to ORIGINAL.
+    # REFUSES (attempted); force-attested rollback classify-commits the
+    # deployed dest, then rolls it back to ORIGINAL.
     sandbox="/tmp/rollback-test-journal-attempted-write"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
@@ -3426,13 +3448,26 @@ test_r70_journal_recovery() {
         printf "%s\n" "$rc" > "$2/rollback-rc.txt"
         exit 0
     '
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-write: rollback REFUSES rc1 (attempted, no force)"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "journal attempted-write: dest CUSTOM untouched by refused rollback"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal attempted-write: still no records after refusal"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
     assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "journal attempted-write: rollback rc0 (recovery committed, then rolled back)"
+        "journal attempted-write: force rollback rc0 (classify-record + commit, then roll back)"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "journal attempted-write: rollback restores ORIGINAL"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
         "journal attempted-write: records consumed by rollback"
-    if [ ! -e "$journal" ]; then ok; else fail "journal attempted-write: journal cleared by recovery commit"; fi
+    if [ ! -e "$journal" ]; then ok; else fail "journal attempted-write: journal cleared by force recovery"; fi
 
     # Commit-batch failure: journal retained attempted, manifest bytes
     # unchanged; same-process retry commits once the fault clears.
@@ -3531,8 +3566,21 @@ EOF
         printf "%s\n" "$rc" > "$2/rollback-rc.txt"
         exit 0
     '
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal commit-fail-cross: B rollback REFUSES rc1 (attempted journal retained, no outcome)"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "journal commit-fail-cross: dest CUSTOM untouched by refused rollback"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal commit-fail-cross: journal retained attempted after refusal"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
     assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "journal commit-fail-cross: B rollback rc0 (cross-process recovery)"
+        "journal commit-fail-cross: force rollback rc0 (cross-process recovery)"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "journal commit-fail-cross: rollback restores ORIGINAL"
     if [ ! -e "$journal" ]; then ok; else fail "journal commit-fail-cross: journal cleared by recovery"; fi
@@ -3554,10 +3602,14 @@ EOF
         mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
         printf "%s\n" "$mrc" > "$2/mark-rc.txt"
         printf "CUSTOM\n" > "$2/root/usr/lib/new.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
         crc=0; backup_meson_install_plan_commit --classify || crc=$?
         printf "%s\n" "$crc" > "$2/commit-rc.txt"
         exit 0
     '
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal was_false: classify-record rc0"
     assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
         "journal was_false: classify commit rc0"
     assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["was_existing"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
@@ -3711,40 +3763,88 @@ EOF
     assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
         "journal dry: no backups created"
 
-    # Post-batch crash pin: the batch landed (plain commit rc0, journal
-    # cleared) but the process died before journal clear was durable --
-    # simulated by restoring the saved attempted journal. Recovery must
-    # classify tracked-skip, KEEP the already-bound backup, clear the
-    # journal, and let rollback restore ORIGINAL from that kept backup.
+    # Post-batch crash pin (v2 terminal replay): classify-record (A
+    # deployed, B undeployed-absent, C undeployed-existing), commit lands
+    # with meson_txn in the manifest, then the saved classified journal is
+    # restored as if the post-commit clear was lost. Recovery must hit the
+    # terminal replay (txn match): no reprocessing, B's external create is
+    # never recorded, C stays unrecorded, A rolls back from its bound
+    # backup. Restoring the journal AGAIN after rollback consumed the
+    # record replays terminally once more (idempotent, no resurrection).
     sandbox="/tmp/rollback-test-journal-postbatch-crash"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
         "$sandbox/root/usr/lib"
-    dest="$sandbox/root/usr/lib/foo.so"
+    dest="$sandbox/root/usr/lib/a.so"
+    local dest_pb_b="" dest_pb_c=""
+    dest_pb_b="$sandbox/root/usr/lib/b.so"
+    dest_pb_c="$sandbox/root/usr/lib/c.so"
     journal="$sandbox/backups/.meson-plan-journal.json"
-    printf 'ORIGINAL\n' > "$dest"
-    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    printf 'ORIGINAL-A\n' > "$dest"
+    printf 'ORIGINAL-C\n' > "$dest_pb_c"
+    printf '{"a.c":"%s","b.c":"%s","c.c":"%s"}' "$dest" "$dest_pb_b" "$dest_pb_c" \
+        > "$sandbox/build/meson-info/intro-installed.json"
     run_sandboxed "$sandbox" '
         export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
         source "$1/lib/backup.sh"
         rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
         mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "%s\n" "$mrc" > "$2/mark-rc.txt"
+        printf "CUSTOM\n" > "$2/root/usr/lib/a.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
         cp "$BACKUP_BASE_DIR/.meson-plan-journal.json" "$2/journal-save.json"
-        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
         crc=0; backup_meson_install_plan_commit || crc=$?
         printf "%s\n" "$crc" > "$2/commit-rc.txt"
         exit 0
     '
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: classify-record rc0"
     assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
         "journal postbatch: plain commit rc0 (batch landed)"
     assert_eq "1" "$(meson_records_count "$sandbox")" \
-        "journal postbatch: record committed"
-    if [ ! -e "$journal" ]; then ok; else fail "journal postbatch: journal cleared by commit"; fi
+        "journal postbatch: exactly the deployed A record committed"
     bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
-    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
-        "journal postbatch: bound backup holds ORIGINAL"
+    assert_eq "ORIGINAL-A" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: bound backup holds ORIGINAL-A"
+    local pb_txn_manifest="" pb_txn_journal="" pb_c_backup=""
+    pb_txn_manifest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["meson_txn"]["id"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    pb_txn_journal="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["txn"])' "$sandbox/journal-save.json" 2> /dev/null || echo MISSING)"
+    assert_eq "$pb_txn_journal" "$pb_txn_manifest" \
+        "journal postbatch: manifest meson_txn.id matches journal txn (landed atomically)"
+    assert_eq "$dest" "$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["meson_txn"]["committed"]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: meson_txn.committed is exactly [A]"
+    pb_c_backup="$(python3 -c 'import json,sys; js=json.load(open(sys.argv[1])); print([e.get("backup","") for e in js["entries"] if e["target"]==sys.argv[2]][0])' "$sandbox/journal-save.json" "$dest_pb_c" 2> /dev/null || echo MISSING)"
+    assert_eq "$pb_c_backup" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["meson_txn"]["gc_backups"][0])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: meson_txn.gc_backups holds C's deleted backup"
+    if [ ! -e "$pb_c_backup" ]; then ok; else fail "journal postbatch: C undeployed backup GC-deleted by first commit"; fi
+    if [ ! -e "$journal" ]; then ok; else fail "journal postbatch: journal cleared by commit"; fi
     cp "$sandbox/journal-save.json" "$journal"
-    printf 'CUSTOM\n' > "$dest"
+    printf 'EXTERNAL-B\n' > "$dest_pb_b"
+    # Gate/resolver terminal-ignore pin: with the classified journal
+    # restored but its txn already landed in meson_txn, both judge by the
+    # manifest record alone (gate restorable rc0, resolver bound rc0) --
+    # without terminal-ignore they would refuse rc3/rc1 pending.
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        grc=0; state="$(manifest_target_state "$2/root/usr/lib/a.so")" || grc=$?
+        printf "%s\n" "$state" > "$2/gate-token.txt"
+        printf "%s\n" "$grc" > "$2/gate-rc.txt"
+        rrc=0; out="$(manifest_resolve_backup_path "$2/root/usr/lib/a.so" "demo")" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/resolver-rc.txt"
+        printf "%s" "$out" > "$2/resolver-out.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/gate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal postbatch terminal-ignore: gate rc0 restorable despite restored classified journal"
+    assert_eq "restorable" "$(cat "$sandbox/gate-token.txt" 2> /dev/null || echo MISSING)" \
+        "journal postbatch terminal-ignore: gate token restorable"
+    assert_eq "0" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal postbatch terminal-ignore: resolver rc0 despite restored classified journal"
+    assert_eq "$bound" "$(cat "$sandbox/resolver-out.txt" 2> /dev/null || echo MISSING)" \
+        "journal postbatch terminal-ignore: resolver returns bound path"
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         rc=0; rollback_component "demo" || rc=$?
@@ -3752,14 +3852,45 @@ EOF
         exit 0
     '
     assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "journal postbatch: rollback rc0 (recovery kept bound backup, then rolled back)"
-    assert_eq "ORIGINAL" "$(cat "$dest")" \
-        "journal postbatch: rollback restores ORIGINAL"
+        "journal postbatch: rollback rc0 (terminal replay, then normal rollback)"
+    assert_eq "ORIGINAL-A" "$(cat "$dest")" \
+        "journal postbatch: rollback restores ORIGINAL-A"
+    assert_eq "EXTERNAL-B" "$(cat "$dest_pb_b")" \
+        "journal postbatch: external B intact (terminal replay never records it)"
+    assert_eq "ORIGINAL-C" "$(cat "$dest_pb_c")" \
+        "journal postbatch: C intact (undeployed, GC replay idempotent)"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
-        "journal postbatch: record consumed by rollback"
-    if [ ! -e "$journal" ]; then ok; else fail "journal postbatch: restored journal cleared by recovery"; fi
-    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
-        "journal postbatch: bound backup file still exists with ORIGINAL bytes (never deleted)"
+        "journal postbatch: A record consumed by rollback, none resurrected"
+    if [ ! -e "$journal" ]; then ok; else fail "journal postbatch: restored journal cleared by terminal replay"; fi
+    assert_eq "ORIGINAL-A" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: bound backup file still exists with ORIGINAL-A bytes (never deleted)"
+    assert_eq "$pb_txn_journal" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["meson_txn"]["id"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: meson_txn.id persists unchanged after terminal replay (no rewrite)"
+    assert_eq "$dest" "$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["meson_txn"]["committed"]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "journal postbatch: meson_txn.committed still [A] after replay (mutant rewrite to [] would fail)"
+    # Rollback-consumed replay: restore the same journal again after the
+    # rollback consumed A's record. meson_txn still in the manifest makes
+    # recovery terminal again: rollback rc0 noop, nothing resurrects.
+    cp "$sandbox/journal-save.json" "$journal"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal postbatch replay: second rollback rc0 (terminal, noop)"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal postbatch replay: no records resurrected"
+    assert_eq "ORIGINAL-A" "$(cat "$dest")" \
+        "journal postbatch replay: A still ORIGINAL-A"
+    assert_eq "EXTERNAL-B" "$(cat "$dest_pb_b")" \
+        "journal postbatch replay: external B still intact"
+    if [ ! -e "$journal" ]; then ok; else fail "journal postbatch replay: journal cleared again by terminal replay"; fi
+    assert_eq "$pb_txn_journal" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["meson_txn"]["id"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "journal postbatch replay: meson_txn.id still persists after second replay"
+    assert_eq "$dest" "$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["meson_txn"]["committed"]))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "journal postbatch replay: meson_txn.committed still [A] after second replay"
 
     # Identical-content rewrite classify pin: rewriting the same bytes
     # changes mtime_ns, so the snapshot differs and classify COMMITS
@@ -3777,18 +3908,23 @@ EOF
         rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
         mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
         printf "ORIGINAL\n" > "$2/root/usr/lib/foo.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
         crc=0; backup_meson_install_plan_commit --classify || crc=$?
         printf "%s\n" "$crc" > "$2/commit-rc.txt"
         exit 0
     '
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal identical-rewrite: classify-record rc0"
     assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
         "journal identical-rewrite: classify commit rc0"
     assert_eq "1" "$(meson_records_count "$sandbox")" \
         "journal identical-rewrite: record committed (mtime differs despite identical bytes)"
 
-    # Recovery failure at rollback: attempted journal + batch fault armed
-    # -> rollback rc1, journal retained, dest/manifest untouched; disarmed
-    # retry recovers and restores.
+    # Recovery failure at rollback: classified journal (deployed outcome
+    # recorded, dest CUSTOM) + batch fault armed -> recovery classify
+    # commit fails rc1, journal retained classified, dest/manifest
+    # untouched; disarmed retry recovers and restores.
     sandbox="/tmp/rollback-test-journal-recovery-fail"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
@@ -3814,10 +3950,14 @@ EOF
         rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
         mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
         printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
         exit 0
     '
-    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
-        "journal recovery-fail setup: journal attempted"
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal recovery-fail setup: classify-record rc0"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal recovery-fail setup: journal classified (deployed outcome recorded)"
     manifest_hex="$(file_hex "$sandbox/manifest/install-manifest.json")"
     run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_FAIL_BATCH=1
@@ -3827,13 +3967,13 @@ EOF
         exit 0
     '
     assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "journal recovery-fail: rollback rc1 (recovery classify commit failed)"
+        "journal recovery-fail: rollback rc1 (classified recovery classify commit failed on batch fault)"
     assert_eq "CUSTOM" "$(cat "$dest")" \
         "journal recovery-fail: dest CUSTOM untouched"
     assert_eq "$manifest_hex" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
         "journal recovery-fail: manifest unchanged"
-    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
-        "journal recovery-fail: journal retained attempted"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal recovery-fail: journal retained classified"
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         rc=0; rollback_component "demo" || rc=$?
@@ -3841,7 +3981,7 @@ EOF
         exit 0
     '
     assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
-        "journal recovery-fail: disarmed rollback rc0 (recovery succeeds)"
+        "journal recovery-fail: disarmed rollback rc0 (classified recovery succeeds)"
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "journal recovery-fail: rollback restores ORIGINAL"
     if [ ! -e "$journal" ]; then ok; else fail "journal recovery-fail: journal cleared by successful recovery"; fi
@@ -3950,9 +4090,10 @@ EOF
     python3 - "$journal" "$dest" "$bound" << 'PY'
 import json, sys
 journal, target, backup = sys.argv[1:4]
-json.dump({"version": 1, "component": "demo", "state": "attempted",
+json.dump({"version": 2, "txn": None, "component": "demo", "state": "attempted",
            "entries": [{"target": target, "was_existing": True,
-                        "backup": backup, "pre": {"exists": False}}]},
+                        "backup": backup, "pre": {"exists": False},
+                        "outcome": None}]},
           open(journal, "w"), indent=2)
 PY
     run_sandboxed "$sandbox" '
@@ -4047,6 +4188,395 @@ PY
     if [ -L "$journal" ]; then ok; else fail "journal dangling: symlink intact"; fi
     assert_eq "$sandbox/backups/no-such-journal-target" "$(readlink "$journal" 2> /dev/null || echo MISSING)" \
         "journal dangling: link target unchanged"
+
+    # Attempted crash + external create (was_false dest): stage-entry
+    # recovery REFUSES (attempted, no force) leaving the external file
+    # exactly as-is with no record; force-attested rollback then commits
+    # was_false and deletes the external file (attested-risk pin).
+    sandbox="/tmp/rollback-test-journal-attempted-external-create"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/new.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "%s\n" "$mrc" > "$2/mark-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/mark-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-external-create: mark rc0"
+    printf 'EXTERNAL\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/stage-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/stage-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-external-create: stage REFUSES rc1 (attempted recovery, no force)"
+    assert_eq "EXTERNAL" "$(cat "$dest")" \
+        "journal attempted-external-create: external file intact after refusal"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal attempted-external-create: no record auto-created"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal attempted-external-create: journal retained attempted"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-external-create: force rollback rc0"
+    if [ ! -e "$dest" ]; then ok; else fail "journal attempted-external-create: force-committed was_false rollback deletes the file (attested risk)"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal attempted-external-create: was_false record consumed by rollback"
+    if [ ! -e "$journal" ]; then ok; else fail "journal attempted-external-create: journal cleared by force recovery"; fi
+    assert_contains "FORCE classify" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "journal attempted-external-create: loud FORCE warn logged"
+
+    # Attempted crash + external update of an existing dest: rollback
+    # REFUSES, external bytes intact, journal retained, no records.
+    sandbox="/tmp/rollback-test-journal-attempted-external-update"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        exit 0
+    '
+    printf 'UPDATED\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal attempted-external-update: rollback REFUSES rc1"
+    assert_eq "UPDATED" "$(cat "$dest")" \
+        "journal attempted-external-update: external bytes intact after refused rollback"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal attempted-external-update: no records created"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal attempted-external-update: journal retained attempted"
+
+    # Gate classified-pending: classified-but-uncommitted deployed entry
+    # refuses gate rc3 + resolver rc1; after classify commit (journal
+    # cleared) the gate control reads restorable rc0.
+    sandbox="/tmp/rollback-test-journal-gate-classified"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[]}' \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: classify-record rc0"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/backups/.meson-plan-journal.json" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: journal classified"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        grc=0; state="$(manifest_target_state "$2/root/usr/lib/foo.so")" || grc=$?
+        printf "%s\n" "$state" > "$2/gate-token.txt"
+        printf "%s\n" "$grc" > "$2/gate-rc.txt"
+        rrc=0; out="$(manifest_resolve_backup_path "$2/root/usr/lib/foo.so" "demo")" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/resolver-rc.txt"
+        printf "%s" "$out" > "$2/resolver-out.txt"
+        exit 0
+    '
+    assert_eq "3" "$(cat "$sandbox/gate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: gate rc3 (classified pending refuses)"
+    assert_eq "unrestorable" "$(cat "$sandbox/gate-token.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: gate token unrestorable"
+    assert_eq "1" "$(cat "$sandbox/resolver-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: resolver rc1"
+    assert_eq "" "$(cat "$sandbox/resolver-out.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: resolver stdout empty"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        crc=0; backup_meson_install_plan_commit --classify || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        grc=0; state="$(manifest_target_state "$2/root/usr/lib/foo.so")" || grc=$?
+        printf "%s\n" "$state" > "$2/gate-token.txt"
+        printf "%s\n" "$grc" > "$2/gate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: classify commit rc0 (cross-process, journal only)"
+    assert_eq "0" "$(cat "$sandbox/gate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: gate rc0 after commit (control)"
+    assert_eq "restorable" "$(cat "$sandbox/gate-token.txt" 2> /dev/null || echo MISSING)" \
+        "journal gate-classified: gate token restorable after commit"
+
+    # Batch backup validation: a tampered journal backup pointing at a
+    # nonexistent (shape-valid) path fails the commit rc1 pre-write with
+    # journal retained and manifest unchanged; restoring the file lets
+    # the same classified journal commit rc0 bound to that path.
+    sandbox="/tmp/rollback-test-journal-batch-tamper"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[]}' \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal batch-tamper setup: classify-record rc0"
+    local tampered_backup=""
+    tampered_backup="$sandbox/backups/20260101_000000000000000$dest"
+    python3 - "$journal" "$tampered_backup" << 'PY'
+import json, sys
+journal, backup = sys.argv[1:3]
+data = json.load(open(journal))
+data["entries"][0]["backup"] = backup
+json.dump(data, open(journal, "w"), indent=2)
+PY
+    manifest_hex="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        crc=0; backup_meson_install_plan_commit --classify || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal batch-tamper: commit rc1 (bound_backup_ok fails pre-write)"
+    assert_eq "$manifest_hex" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "journal batch-tamper: manifest unchanged"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "journal batch-tamper: journal retained classified"
+    mkdir -p "$(dirname "$tampered_backup")"
+    printf 'ORIGINAL\n' > "$tampered_backup"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        crc=0; backup_meson_install_plan_commit --classify || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal batch-tamper: commit rc0 once backup file restored"
+    assert_eq "$tampered_backup" "$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")" \
+        "journal batch-tamper: record bound to the (restored) tampered-path backup"
+
+    # Clear-journal rm failure: commit rc0 with journal surviving the
+    # failed rm (warn-only); the next rollback terminal-clears it via the
+    # meson_txn replay path and proceeds -- no resurrection.
+    sandbox="/tmp/rollback-test-journal-rmfail-clear"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/stub"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    cat > "$sandbox/stub/rm" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "$_a" in
+        *meson-plan-journal*)
+            printf 'STUB: journal rm refused\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/rm "$@"
+EOF
+    chmod +x "$sandbox/stub/rm"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal rmfail-clear: commit rc0 despite journal rm failure (warn-only)"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "journal rmfail-clear: record committed"
+    if [ -e "$journal" ]; then ok; else fail "journal rmfail-clear: journal survives failed rm"; fi
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal rmfail-clear: rollback rc0 (terminal replay clears journal, then rolls back)"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "journal rmfail-clear: rollback restores ORIGINAL"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal rmfail-clear: no resurrection after terminal clear"
+    if [ ! -e "$journal" ]; then ok; else fail "journal rmfail-clear: journal cleared by terminal replay"; fi
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "journal rmfail-clear: bound backup intact"
+
+    # Staged-terminal pin: a staged journal carrying a txn (persisted by
+    # ensure_txn during the landed plain commit, then restored as-if the
+    # clear was lost) must recover TERMINALLY -- gc deletions only, entry
+    # backups NEVER deleted -- even though its state is merely "staged".
+    # Without the terminal check the staged-drop would delete the bound
+    # ORIGINAL backup the landed record references.
+    sandbox="/tmp/rollback-test-journal-staged-terminal"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        erc=0; _meson_plan_journal_ensure_txn || erc=$?
+        printf "%s\n" "$erc" > "$2/ensure-rc.txt"
+        cp "$BACKUP_BASE_DIR/.meson-plan-journal.json" "$2/journal-save.json"
+        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/ensure-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal setup: ensure_txn rc0 (staged journal gains txn)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/journal-save.json" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal setup: saved journal is staged+txn"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal setup: plain commit rc0 (batch landed)"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    cp "$sandbox/journal-save.json" "$journal"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal: rollback rc0 (terminal gc/clear, then normal rollback)"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "journal staged-terminal: rollback restores ORIGINAL (bound backup survived staged recovery)"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal: bound backup intact (terminal path deletes no entry backups)"
+    if [ ! -e "$journal" ]; then ok; else fail "journal staged-terminal: journal cleared by terminal recovery"; fi
+
+    # Abort-terminal variant: same restored staged+txn journal, abort
+    # clears journal+stage rc0 deleting nothing entry-bound; the landed
+    # record remains for a later real rollback.
+    sandbox="/tmp/rollback-test-journal-staged-terminal-abort"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        erc=0; _meson_plan_journal_ensure_txn || erc=$?
+        cp "$BACKUP_BASE_DIR/.meson-plan-journal.json" "$2/journal-save.json"
+        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        crc=0; backup_meson_install_plan_commit || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal-abort setup: plain commit rc0"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    cp "$sandbox/journal-save.json" "$journal"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        arc=0; backup_meson_install_plan_abort || arc=$?
+        printf "%s\n" "$arc" > "$2/abort-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/abort-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal-abort: abort rc0 (terminal path)"
+    assert_eq "CUSTOM" "$(cat "$dest")" \
+        "journal staged-terminal-abort: dest CUSTOM untouched (abort is not rollback)"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "journal staged-terminal-abort: landed record remains"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "journal staged-terminal-abort: bound backup intact (abort deleted no entry backups)"
+    if [ ! -e "$journal" ]; then ok; else fail "journal staged-terminal-abort: journal cleared by terminal abort"; fi
+
+    # Stage-only classify refusal: with the journal deleted after staging,
+    # commit --classify from the stage file must refuse rc1 (no recorded
+    # outcome anywhere; classify_record requires a journal).
+    sandbox="/tmp/rollback-test-journal-stageonly-classify"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        rm -f -- "$BACKUP_BASE_DIR/.meson-plan-journal.json"
+        printf "CUSTOM\n" > "$2/root/usr/lib/foo.so"
+        crc=0; backup_meson_install_plan_commit --classify || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal stageonly-classify: stage rc0"
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal stageonly-classify: commit --classify REFUSES rc1 (no journal, no outcome)"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "journal stageonly-classify: no records written"
 }
 
 # ---------------------------------------------------------------------------
@@ -4116,9 +4646,10 @@ r70_journal_race_orchestrate() {
             CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/root/usr/lib/" \
             CROS_ENABLEMENT_MANIFEST_LOCK_TIMEOUT=30 \
             LOG_FILE="$sb/log.txt"
+        p2_rc=0
         timeout 60 bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback fingerprint \
-            > "$sb/p2.log" 2>&1
-        printf "%s\n" "$?" > "$sb/p2.rc"
+            > "$sb/p2.log" 2>&1 || p2_rc=$?
+        printf "%s\n" "$p2_rc" > "$sb/p2.rc"
     ) &
     p2=$!
     if op_wait_for_file "$sb/flock-fired" 200; then
@@ -4179,8 +4710,9 @@ test_r70_journal_recovery_lock_race() {
     # STAGED, then P1 marks attempted + writes CUSTOM + commit fails
     # (journal attempted retained). Pre-fix P2 acted on its stale staged
     # snapshot after the lock wait and deleted the bound ORIGINAL backup;
-    # fixed P2 re-reads attempted under the lock, classify-commits, and
-    # rolls back to ORIGINAL.
+    # fixed P2 re-reads attempted UNDER the lock and REFUSES (no outcome
+    # recorded, no force): journal+backup retained, dest stays CUSTOM --
+    # the bound backup must survive either way.
     sandbox="$(make_manifest_lock_sandbox r70race-main)"
     setup_r70_journal_race_sandbox "$sandbox" 1
     dest="$sandbox/root/usr/lib/foo.so"
@@ -4192,15 +4724,16 @@ test_r70_journal_recovery_lock_race() {
         "R70-08 main: P1 mark rc0"
     assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
         "R70-08 main: P1 commit rc1 (batch fault, journal attempted retained)"
-    assert_eq "0" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
-        "R70-08 main: P2 standalone rollback rc0"
-    assert_eq "ORIGINAL" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
-        "R70-08 main: dest restored ORIGINAL (stale staged-drop would delete the bound backup)"
-    if [ ! -e "$journal" ]; then ok; else fail "R70-08 main: journal cleared by recovery"; fi
+    assert_eq "1" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: P2 standalone rollback REFUSES rc1 (attempted re-read under lock, no force)"
+    assert_eq "CUSTOM" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: dest stays CUSTOM (stale staged-drop would delete the bound backup then roll back wrong)"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-08 main: journal retained attempted for force/manual recovery"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
-        "R70-08 main: recovery record consumed by rollback"
+        "R70-08 main: no records committed by refused recovery"
     assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
-        "R70-08 main: bound backup intact after rollback"
+        "R70-08 main: bound backup intact after refusal"
     if grep -rq 'ORIGINAL' "$sandbox/backups"; then
         ok
     else
@@ -4210,9 +4743,9 @@ test_r70_journal_recovery_lock_race() {
     # Absent-observation race: P2 starts BEFORE P1 creates any journal
     # (and with no manifest), blocks on P1's pre-stage lock, and only
     # then P1 stages+marks+writes+commit-fails. Fixed P2 re-checks the
-    # journal inside the lock and recovers the attempted journal;
-    # pre-fix P2 missed the journal entirely and no-opped rc0 with
-    # CUSTOM left in place.
+    # journal inside the lock, sees attempted, and REFUSES rc1 retaining
+    # everything; pre-fix P2 missed the journal entirely and no-opped
+    # rc0 with CUSTOM left in place (same dest outcome, wrong rc/retention).
     sandbox="$(make_manifest_lock_sandbox r70race-absent)"
     setup_r70_journal_race_sandbox "$sandbox" 0
     dest="$sandbox/root/usr/lib/foo.so"
@@ -4222,15 +4755,16 @@ test_r70_journal_recovery_lock_race() {
         "R70-08 absent: P1 stage rc0"
     assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
         "R70-08 absent: P1 commit rc1 (batch fault, journal attempted retained)"
-    assert_eq "0" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
-        "R70-08 absent: P2 standalone rollback rc0"
-    assert_eq "ORIGINAL" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
-        "R70-08 absent: dest restored ORIGINAL (pre-fix missed journal left CUSTOM)"
-    if [ ! -e "$journal" ]; then ok; else fail "R70-08 absent: journal cleared by recovery"; fi
+    assert_eq "1" "$(cat "$sandbox/p2.rc" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: P2 standalone rollback REFUSES rc1 (attempted journal seen under lock)"
+    assert_eq "CUSTOM" "$(cat "$dest" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: dest stays CUSTOM (refusal, not silent noop)"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-08 absent: journal retained attempted"
     assert_eq "0" "$(meson_records_count "$sandbox")" \
-        "R70-08 absent: recovery record consumed by rollback"
+        "R70-08 absent: no records committed by refused recovery"
     assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
-        "R70-08 absent: bound backup intact after rollback"
+        "R70-08 absent: bound backup intact after refusal"
 
     # Successful-commit control: P1 completes its commit while P2 waits
     # on the lock (journal already cleared by the commit). P2 recovery is
@@ -4912,7 +5446,8 @@ PY
     # (h) Commit failure after a successful install: the ninja stub corrupts
     #     the manifest during install, so the commit's manifest_load gate
     #     fails closed; overall rc != 0, dest stays CUSTOM, and the journal
-    #     is RETAINED in attempted state. Repairing the manifest and
+    #     is RETAINED in classified state (classify-record ran first).
+    #     Repairing the manifest and
     #     re-running then recovers the first attempt at stage entry (bound
     #     to the FIRST staged backup) before the second install commits.
     sandbox="/tmp/rollback-test-fp-source-guard-commit-fail"
@@ -4932,8 +5467,8 @@ PY
         "fp-guard(h): corrupt manifest bytes left untouched by the failed commit"
     assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
         "fp-guard(h): staged backup remains on disk unclaimed"
-    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/backups/.meson-plan-journal.json" 2> /dev/null || echo MISSING)" \
-        "fp-guard(h): journal retained in attempted state"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/backups/.meson-plan-journal.json" 2> /dev/null || echo MISSING)" \
+        "fp-guard(h): journal retained in classified state (classify-record ran before the failed plain commit)"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(h): service marker must be absent after first call"; fi
     bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entries"][0].get("backup",""))' "$sandbox/backups/.meson-plan-journal.json")"
     cp "$sandbox/manifest/install-manifest.json.valid" "$sandbox/manifest/install-manifest.json"

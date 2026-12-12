@@ -846,6 +846,24 @@ for i, rec in enumerate(data["records"]):
     check(rec, "installed_at", "str",     where)   # optional: no safety impact
     check(rec, "backup",       "abspath", where)   # optional: bound backup (#58)
 
+# meson_txn (optional): written atomically with the meson commit batch;
+# its id is the journal replay guard (post-batch crash recovery compares
+# it before reprocessing anything).
+if "meson_txn" in data:
+    mtxn = data["meson_txn"]
+    if not isinstance(mtxn, dict):
+        invalid("meson_txn is not an object")
+    check(mtxn, "id", "str", "meson_txn", required=True)
+    if not mtxn.get("id"):
+        invalid("meson_txn.id must be a non-empty string")
+    for _tk in ("committed", "dropped", "gc_backups"):
+        if _tk not in mtxn:
+            invalid("meson_txn.%s is missing required field %s" % (_tk, _tk))
+        if (not isinstance(mtxn[_tk], list)
+                or not all(isinstance(_x, str) for _x in mtxn[_tk])):
+            invalid("meson_txn.%s must be a list of strings (got %s)" %
+                    (_tk, repr(mtxn[_tk])[:80]))
+
 for i, svc in enumerate(data.get("services", [])):
     where = "services[%d]" % i
     check(svc, "name",        "str",  where, required=True)
@@ -997,11 +1015,12 @@ def prefix_match(cand, patterns):
 def in_scope_cand(cand):
     return prefix_match(cand, allowed_prefixes)
 
-# Pending-journal gate: an ATTEMPTED journal entry for this target means a
-# crashed/failed install may already have deployed over the staged
-# original -- not safely trackable. Staged-state entries are ignored (the
-# install was never attempted, destinations untouched). A corrupt journal
-# fails closed as error/rc2.
+# Pending-journal gate: an ATTEMPTED or CLASSIFIED (uncommitted) journal
+# entry for this target means a crashed/failed install may already have
+# deployed over the staged original -- not safely trackable. Staged-state
+# entries are ignored (install never attempted). A journal whose txn
+# already landed in the manifest meson_txn is terminal spent and ignored
+# (judge by the record). A corrupt journal fails closed as error/rc2.
 journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
 if os.path.lexists(journal_path):
     try:
@@ -1012,21 +1031,29 @@ if os.path.lexists(journal_path):
             raise ValueError("journal is not a regular file")
         with open(journal_path, "r") as jf:
             journal = json.load(jf)
-        if (not isinstance(journal, dict) or journal.get("version") != 1
-                or journal.get("state") not in ("staged", "attempted")
-                or not isinstance(journal.get("entries"), list)):
+        if (not isinstance(journal, dict) or journal.get("version") != 2
+                or journal.get("state") not in ("staged", "attempted", "classified")
+                or not isinstance(journal.get("entries"), list)
+                or (journal.get("txn") is not None
+                    and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
             raise ValueError("journal shape invalid")
     except Exception:
         print("error")
         sys.exit(2)
-    if journal["state"] == "attempted":
-        query_key = scope_key(target)
-        if query_key is not None:
-            for jentry in journal["entries"]:
-                if (isinstance(jentry, dict)
-                        and scope_key(jentry.get("target")) == query_key):
-                    print("unrestorable")
-                    sys.exit(3)
+    if journal["state"] in ("attempted", "classified"):
+        # Terminal-pending-clear: manifest meson_txn already carries this
+        # journal txn (batch landed, journal clear was lost) -- the
+        # journal is spent; judge the target by its manifest record alone.
+        _mtxn = data.get("meson_txn")
+        _manifest_txn_id = _mtxn.get("id") if isinstance(_mtxn, dict) else None
+        if not journal.get("txn") or _manifest_txn_id != journal.get("txn"):
+            query_key = scope_key(target)
+            if query_key is not None:
+                for jentry in journal["entries"]:
+                    if (isinstance(jentry, dict)
+                            and scope_key(jentry.get("target")) == query_key):
+                        print("unrestorable")
+                        sys.exit(3)
 
 query_key = scope_key(target)
 matches = []
@@ -1169,10 +1196,12 @@ def prefix_match(cand, patterns):
 def in_scope_cand(cand):
     return prefix_match(cand, allowed_prefixes)
 
-# Pending-journal gate: an ATTEMPTED journal entry for this target means
-# the install outcome is undecided (recovery will classify/commit), so no
-# backup path may be handed out yet. Staged-state entries are ignored. A
-# corrupt journal fails closed rc2.
+# Pending-journal gate: an ATTEMPTED or CLASSIFIED (uncommitted) journal
+# entry for this target means the install outcome is undecided/uncommitted
+# (recovery will classify/commit), so no backup path may be handed out
+# yet. Staged-state entries are ignored, as is a terminal journal whose
+# txn already landed in the manifest meson_txn. A corrupt journal fails
+# closed rc2.
 journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
 if os.path.lexists(journal_path):
     try:
@@ -1183,19 +1212,24 @@ if os.path.lexists(journal_path):
             raise ValueError("journal is not a regular file")
         with open(journal_path, "r") as jf:
             journal = json.load(jf)
-        if (not isinstance(journal, dict) or journal.get("version") != 1
-                or journal.get("state") not in ("staged", "attempted")
-                or not isinstance(journal.get("entries"), list)):
+        if (not isinstance(journal, dict) or journal.get("version") != 2
+                or journal.get("state") not in ("staged", "attempted", "classified")
+                or not isinstance(journal.get("entries"), list)
+                or (journal.get("txn") is not None
+                    and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
             raise ValueError("journal shape invalid")
     except Exception:
         sys.exit(2)
-    if journal["state"] == "attempted":
-        query_key = scope_key(target)
-        if query_key is not None:
-            for jentry in journal["entries"]:
-                if (isinstance(jentry, dict)
-                        and scope_key(jentry.get("target")) == query_key):
-                    sys.exit(1)
+    if journal["state"] in ("attempted", "classified"):
+        _mtxn = data.get("meson_txn")
+        _manifest_txn_id = _mtxn.get("id") if isinstance(_mtxn, dict) else None
+        if not journal.get("txn") or _manifest_txn_id != journal.get("txn"):
+            query_key = scope_key(target)
+            if query_key is not None:
+                for jentry in journal["entries"]:
+                    if (isinstance(jentry, dict)
+                            and scope_key(jentry.get("target")) == query_key):
+                        sys.exit(1)
 
 def group_key(t):
     k = scope_key(t)
@@ -1483,10 +1517,12 @@ try:
 except Exception as e:
     print("meson journal parse error: %s" % e, file=sys.stderr)
     sys.exit(1)
-if (not isinstance(data, dict) or data.get("version") != 1
-        or data.get("state") not in ("staged", "attempted")
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
         or not isinstance(data.get("entries"), list)
-        or not isinstance(data.get("component"), str)):
+        or not isinstance(data.get("component"), str)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
     print("meson journal shape invalid", file=sys.stderr)
     sys.exit(1)
 print("%s\t%s" % (data["state"], data["component"]))
@@ -1507,9 +1543,11 @@ try:
 except Exception as e:
     print("meson journal parse error: %s" % e, file=sys.stderr)
     sys.exit(1)
-if (not isinstance(data, dict) or data.get("version") != 1
-        or data.get("state") not in ("staged", "attempted")
-        or not isinstance(data.get("entries"), list)):
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
     print("meson journal shape invalid", file=sys.stderr)
     sys.exit(1)
 for entry in data["entries"]:
@@ -1659,8 +1697,9 @@ for entry in staged:
         "was_existing": was_existing,
         "backup": entry.get("backup"),
         "pre": pre,
+        "outcome": None,
     })
-data = {"version": 1, "component": comp, "state": "staged", "entries": entries}
+data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries}
 d = os.path.dirname(os.path.abspath(journal_path))
 os.makedirs(d, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
@@ -1699,7 +1738,7 @@ import hashlib, json, os, stat, sys, tempfile
 path, target, was_existing, backup = sys.argv[1:5]
 
 def snapshot(path):
-    # Mirror of the other snapshot() copies (append/journal-write/batch;
+    # Mirror of the other snapshot() copies (append/journal-write/classify-record;
     # keep in sync). Equality is
     # dict equality INCLUDING ino/mtime_ns: an identical-content rewrite
     # differs by mtime/ino and classifies as changed -> committed, which
@@ -1936,7 +1975,7 @@ backup_meson_install_plan() {
     # state under manifest_lock (depth++ when the caller holds the
     # operation lock this contract requires), so this lexists entry
     # check only decides whether to call it at all.
-    if [ "${DRY_RUN:-0}" != "1" ] && { [ -e "$(_meson_plan_journal_path)" ] || [ -L "$(_meson_plan_journal_path)" ]; }; then
+    if [ "${DRY_RUN:-0}" != "1" ]; then
         local stage_recover_rc=0
         _meson_plan_journal_recover || stage_recover_rc=$?
         if [ "$stage_recover_rc" -ne 0 ]; then
@@ -2354,8 +2393,32 @@ _meson_plan_abort_body() {
             return 1
         fi
         journal_state="${journal_info%%$'\t'*}"
-        if [ "$journal_state" = "attempted" ]; then
-            log_error "Meson plan journal at $journal_path is already attempted; refusing to abort (install may be partial; use commit --classify/recovery)"
+        # Terminal check first: a journal whose txn already landed in the
+        # manifest is spent -- execute only the recorded gc deletions and
+        # clear journal+stage (entry backups stay: records bind them).
+        local terminal_gc="" terminal_rc=0
+        terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path")" || terminal_rc=$?
+        case "$terminal_rc" in
+            0)
+                local terminal_gc_path=""
+                if [ -n "$terminal_gc" ]; then
+                    printf '%s\n' "$terminal_gc" | while IFS= read -r terminal_gc_path || [ -n "$terminal_gc_path" ]; do
+                        [ -n "$terminal_gc_path" ] || continue
+                        _remove_created_backup_orphan "$terminal_gc_path" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
+                    done
+                fi
+                _meson_plan_clear_journal
+                _meson_plan_clear_stage
+                return 0
+                ;;
+            1) ;; # not terminal: fall through to state handling below
+            *)
+                log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal); refusing to abort (journal and backups retained)"
+                return 1
+                ;;
+        esac
+        if [ "$journal_state" = "attempted" ] || [ "$journal_state" = "classified" ]; then
+            log_error "Meson plan journal at $journal_path is already $journal_state; refusing to abort (install may be partial; use commit --classify/recovery)"
             return 1
         fi
         if [ "$journal_state" != "staged" ]; then
@@ -2425,12 +2488,14 @@ try:
 except Exception as e:
     print("meson journal mark: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
     sys.exit(1)
-if (not isinstance(data, dict) or data.get("version") != 1
-        or data.get("state") not in ("staged", "attempted")
-        or not isinstance(data.get("entries"), list)):
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
     print("meson journal mark: journal %s shape invalid" % journal_path, file=sys.stderr)
     sys.exit(1)
-if data["state"] == "attempted":
+if data["state"] in ("attempted", "classified"):
     sys.exit(0)
 data["state"] = "attempted"
 d = os.path.dirname(os.path.abspath(journal_path))
@@ -2467,6 +2532,319 @@ except BaseException:
     return 0
 }
 
+backup_meson_install_plan_classify_record() {
+    # Records per-entry deploy outcomes into the journal (state ->
+    # classified, txn generated if absent) by snapshotting each dest NOW.
+    # This is the privileged same-attempt operation: callers must only call
+    # it immediately after their OWN install attempt (fingerprint does,
+    # right after ninja). Recovery must NOT call it on an attempted journal
+    # unless the operator sets CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+    # (see _meson_plan_journal_recover): a later live snapshot cannot
+    # distinguish the crashed attempt's writes from external writes since.
+    # Idempotent: an already-classified journal is rc0 with no re-snapshot
+    # or rewrite. Staged (never attempted) -> rc1. Any failure retains
+    # the journal untouched.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would classify staged meson install plan outcomes"
+        return 0
+    fi
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; refusing to classify-record (stage first)"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to classify-record meson plan journal at $journal_path"
+        return 1
+    fi
+    local classify_rc=0
+    python3 -c '
+# R70_R3_CLASSIFY_RECORD
+import hashlib, json, os, secrets, stat, sys, tempfile
+journal_path = sys.argv[1]
+backup_base_arg = sys.argv[2]
+
+def snapshot(path):
+    # Mirror of the other snapshot() copies (append/journal-write/classify-record;
+    # keep in sync). Equality is dict equality INCLUDING ino/mtime_ns: an
+    # identical-content rewrite differs by mtime/ino and classifies as
+    # changed -> committed, which is safe (was_true restores identical
+    # bytes; was_false existence dominates). Caveats: dir snapshots
+    # capture entry names/types only (mode/owner not captured), and an
+    # in-place rewrite preserving ino+mtime_ns is undetected --
+    # production-unreachable-ish (parser rejects dir dests, do_copyfile
+    # replaces the inode).
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal classify-record: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal classify-record: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(1)
+if data["state"] == "classified":
+    sys.exit(0)
+if data["state"] == "staged":
+    print("meson journal classify-record: install not attempted (journal staged); refusing to classify %s" % journal_path, file=sys.stderr)
+    sys.exit(1)
+for entry in data["entries"]:
+    if not isinstance(entry, dict):
+        print("meson journal classify-record: entry is not an object: %r" % (entry,), file=sys.stderr)
+        sys.exit(1)
+    target = entry.get("target")
+    if not isinstance(target, str) or not target or not os.path.isabs(target):
+        print("meson journal classify-record: entry target invalid: %r" % (target,), file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(entry.get("pre"), dict):
+        print("meson journal classify-record: entry pre snapshot missing for %s" % target, file=sys.stderr)
+        sys.exit(1)
+    post = snapshot(target)
+    entry["outcome"] = {
+        "result": "deployed" if post != entry["pre"] else "undeployed",
+        "post": post,
+    }
+txn = data.get("txn") or secrets.token_hex(16)
+data["txn"] = txn
+data["state"] = "classified"
+d = os.path.dirname(os.path.abspath(journal_path))
+fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, journal_path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$journal_path" "$BACKUP_BASE_DIR" || classify_rc=$?
+    manifest_unlock
+    if [ "$classify_rc" -ne 0 ]; then
+        [ "$classify_rc" -le 1 ] || classify_rc=1
+        log_error "Could not classify-record meson plan journal at $journal_path (rc=$classify_rc); journal retained"
+        return "$classify_rc"
+    fi
+    return 0
+}
+
+_meson_plan_journal_ensure_txn() {
+    # Persists a txn into the journal when absent (state unchanged,
+    # atomic rewrite under the manifest lock); no-op rc0 when present.
+    # The txn is what makes a landed batch terminal-replayable: recovery
+    # after a post-batch crash recognizes meson_txn.id in the manifest.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; cannot ensure txn"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to ensure txn in meson plan journal at $journal_path"
+        return 1
+    fi
+    local ensure_rc=0
+    python3 -c '
+# R70_R3_JOURNAL_TXN
+import json, os, secrets, stat, sys, tempfile
+journal_path = sys.argv[1]
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal ensure-txn: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal ensure-txn: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(1)
+if data.get("txn"):
+    sys.exit(0)
+data["txn"] = secrets.token_hex(16)
+d = os.path.dirname(os.path.abspath(journal_path))
+fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, journal_path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$journal_path" || ensure_rc=$?
+    manifest_unlock
+    if [ "$ensure_rc" -ne 0 ]; then
+        [ "$ensure_rc" -le 1 ] || ensure_rc=1
+        return "$ensure_rc"
+    fi
+    return 0
+}
+
+_meson_plan_journal_terminal_gc() {
+    # $1 = journal path. Terminal check: rc0 + gc_backups printed (one per
+    # line) iff the journal txn matches the manifest meson_txn.id (the
+    # batch already landed; only the journal clear/GC was lost). rc1 =
+    # not terminal (no txn, mismatch, or no manifest yet). rc2 = malformed
+    # manifest/journal shape (retain everything, delete nothing).
+    # Deletes nothing itself; callers delete the printed paths via the
+    # containment-guarded orphan helper, then clear the journal.
+    python3 -c '
+# R70_R3_TXN_CHECK
+import json, os, stat, sys
+journal_path, manifest_path = sys.argv[1:3]
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        journal = json.load(f)
+except Exception as e:
+    print("meson journal txn-check: cannot read journal %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(2)
+if (not isinstance(journal, dict) or journal.get("version") != 2
+        or (journal.get("txn") is not None
+            and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
+    print("meson journal txn-check: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(2)
+txn = journal.get("txn")
+if not txn:
+    sys.exit(1)
+try:
+    if not stat.S_ISREG(os.lstat(manifest_path).st_mode):
+        sys.exit(1)
+    with open(manifest_path, "r") as f:
+        manifest = json.load(f)
+except SystemExit:
+    raise
+except FileNotFoundError:
+    sys.exit(1)
+except Exception as e:
+    print("meson journal txn-check: cannot read manifest %s: %s" % (manifest_path, e), file=sys.stderr)
+    sys.exit(2)
+if not isinstance(manifest, dict):
+    print("meson journal txn-check: manifest shape invalid", file=sys.stderr)
+    sys.exit(2)
+mtxn = manifest.get("meson_txn")
+if mtxn is None:
+    sys.exit(1)
+if (not isinstance(mtxn, dict)
+        or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+        or any(not isinstance(mtxn.get(k), list)
+               or not all(isinstance(x, str) for x in mtxn.get(k, []))
+               for k in ("committed", "dropped", "gc_backups"))):
+    print("meson journal txn-check: manifest meson_txn shape invalid", file=sys.stderr)
+    sys.exit(2)
+if mtxn["id"] != txn:
+    sys.exit(1)
+for gc_path in mtxn["gc_backups"]:
+    print(gc_path)
+' "$1" "$MANIFEST_FILE"
+}
+
 _meson_plan_journal_recover() {
     # Crash recovery for a leftover journal (see staging contract).
     # Locking (R70-08): this function is lock-acquiring and nested-safe.
@@ -2483,10 +2861,14 @@ _meson_plan_journal_recover() {
     # path after a successful acquire unlocks exactly once. Dry-run is
     # the top guard exception: warn-only, no lock, no mutation.
     # No journal (under the lock) -> rc0. Staged -> drop its backups and
-    # clear the journal. Attempted -> delegate to the classify commit
-    # (which takes its own nested-safe lock and works cross-process
-    # from the journal alone) while still holding this function's lock
-    # depth, so the commit's own journal reads are serialized too.
+    # clear the journal. Classified -> delegate to the classify commit
+    # (which consumes recorded outcomes, takes its own nested-safe lock
+    # and works cross-process from the journal alone) while still holding
+    # this function's lock depth. Attempted (no outcome recorded) ->
+    # REFUSE rc1 retaining everything, unless the operator attests with
+    # CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1 (loud warn, then a
+    # live classify-record + classify commit); automatic recovery never
+    # live-classifies an attempted journal.
     # Primary parse failure retains the journal and returns rc1; the
     # staged-drop path's backup listing failure (`|| true`) instead
     # clears the journal rc0, leaking those backups as harmless orphans
@@ -2516,7 +2898,51 @@ _meson_plan_journal_recover() {
         return 1
     fi
     journal_state="${journal_info%%$'\t'*}"
+    # Terminal check FIRST (every state): if this journal's txn already
+    # landed in the manifest meson_txn, the batch is done -- execute only
+    # the recorded gc deletions, clear journal+stage, delete NO entry
+    # backups. Malformed manifest/journal shape retains everything rc1.
+    local terminal_gc="" terminal_rc=0
+    terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path")" || terminal_rc=$?
+    case "$terminal_rc" in
+        0)
+            _meson_plan_clear_journal
+            _meson_plan_clear_stage
+            manifest_unlock
+            local terminal_gc_path=""
+            if [ -n "$terminal_gc" ]; then
+                printf '%s\n' "$terminal_gc" | while IFS= read -r terminal_gc_path || [ -n "$terminal_gc_path" ]; do
+                    [ -n "$terminal_gc_path" ] || continue
+                    _remove_created_backup_orphan "$terminal_gc_path" "meson-journal-recovery"
+                done
+            fi
+            log_info "Terminal meson plan journal at $journal_path (batch already landed in manifest meson_txn); gc only, no entry backups deleted"
+            return 0
+            ;;
+        1) ;; # not terminal: fall through to state handling below
+        *)
+            log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal); refusing recovery (journal and backups retained)"
+            manifest_unlock
+            return 1
+            ;;
+    esac
     if [ "$journal_state" = "attempted" ]; then
+        if [ "${CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY:-0}" != "1" ]; then
+            log_error "Meson plan journal at $journal_path is attempted (crash before outcome recorded); refusing auto-recovery (journal and backups retained; inspect manually, or set CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1 to attest a live classification)"
+            manifest_unlock
+            return 1
+        fi
+        log_warn "FORCE classify: operator-attested live classification of attempted meson plan journal at $journal_path (CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1 set)"
+        local force_classify_rc=0
+        backup_meson_install_plan_classify_record || force_classify_rc=$?
+        if [ "$force_classify_rc" -ne 0 ]; then
+            log_error "Forced classify-record failed for journal at $journal_path; journal retained"
+            manifest_unlock
+            return 1
+        fi
+        # Fall through: journal is now classified, delegate below.
+    fi
+    if [ "$journal_state" = "attempted" ] || [ "$journal_state" = "classified" ]; then
         local recover_commit_rc=0
         backup_meson_install_plan_commit --classify || recover_commit_rc=$?
         manifest_unlock
@@ -2553,14 +2979,19 @@ _meson_plan_journal_recover() {
 
 backup_meson_install_plan_commit() {
     # Commits a staged meson install plan (see backup_meson_install_plan for
-    # the journal lifecycle). Modes: plain (default) commits every staged
-    # entry not already tracked -- the caller asserts the install completed
-    # (fingerprint marks attempted before installing, then plain-commits on
-    # rc0 regardless of journal state). --classify is crash/failed-install
-    # recovery: already-tracked entries skip (their staged backup is
-    # deleted unless an existing record already binds that exact backup),
-    # entries whose current snapshot equals the staged pre-state are
-    # undeployed skips (backup deleted), and differing entries commit.
+    # the journal lifecycle). Outcome consumption by journal state (both
+    # modes): classified consumes the recorded classify-record outcomes
+    # (deployed include, undeployed skip + backup GC; never a live
+    # re-snapshot). Staged + plain commits all (direct-caller compat);
+    # staged + --classify refuses rc1. Attempted + plain is the caller-
+    # asserts-success path (fingerprint rc0): txn is persisted first
+    # (ensure_txn), then all not-tracked entries commit. Attempted +
+    # --classify refuses rc1 retain (no outcome recorded; recovery's force
+    # path classify-records first, landing in the classified row). The
+    # batch writes meson_txn atomically with the records, so a post-batch
+    # crash replays terminally (COMMITTED 0 + gc list) instead of
+    # reprocessing. Tracked-skip in every mode keeps a backup already
+    # bound by an existing record.
     # Source: the journal when one exists (component taken from it when
     # this process has no stage globals, so recovery works cross-process),
     # else the in-memory stage file. Takes manifest_lock (nested-safe when
@@ -2639,6 +3070,17 @@ if not isinstance(stage_data, list):
         _meson_plan_clear_stage
         return 0
     fi
+    # Persist the journal txn before the batch (state unchanged): the
+    # batch writes it into meson_txn atomically with the records, which
+    # is what makes a post-batch crash terminal-replayable.
+    if [ "$journal_existed" = "1" ]; then
+        local ensure_rc=0
+        _meson_plan_journal_ensure_txn || ensure_rc=$?
+        if [ "$ensure_rc" -ne 0 ]; then
+            log_error "Could not persist txn into meson plan journal at $journal_path; refusing to commit (journal retained)"
+            return 1
+        fi
+    fi
     local lock_rc=0
     manifest_lock || lock_rc=$?
     if [ "$lock_rc" -ne 0 ]; then
@@ -2673,11 +3115,12 @@ if not isinstance(stage_data, list):
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local write_rc=0 batch_output=""
-    batch_output="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# R70_PHASE2_BATCH
-import datetime, fnmatch, hashlib, json, stat, sys, os
+    batch_output="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'# R70_PHASE2_BATCH
+import datetime, fnmatch, hashlib, json, secrets, stat, sys, os
 mp, stage_path, comp = sys.argv[1:4]
 allowed_prefixes = tuple(sys.argv[4].split()) if len(sys.argv) > 4 else ()
 commit_mode = sys.argv[5] if len(sys.argv) > 5 else "all"
+backup_base = sys.argv[6] if len(sys.argv) > 6 else ""
 if os.path.exists(mp):
     with open(mp, "r") as f:
         data = json.load(f)
@@ -2719,83 +3162,6 @@ def prefix_match(cand, patterns):
 def in_scope(cand):
     return prefix_match(cand, allowed_prefixes)
 
-def snapshot(path):
-    # Mirror of the other snapshot() copies (append/journal-write/batch;
-    # keep in sync). Equality is
-    # dict equality INCLUDING ino/mtime_ns: an identical-content rewrite
-    # differs by mtime/ino and classifies as changed -> committed, which
-    # is safe (was_true restores identical bytes; was_false existence
-    # dominates). An external mtime-only touch likewise reads as changed
-    # (conservative coverage). Caveats: dir snapshots capture entry
-    # names/types only (mode/owner not captured); file content is covered
-    # by sha256, so only identical-content rewrites and dir-content edits
-    # escape -- production-unreachable-ish
-    # (the parser rejects dir dests and do_copyfile replaces the inode).
-    if not os.path.lexists(path):
-        return {"exists": False}
-    st = os.lstat(path)
-    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
-            "mtime_ns": st.st_mtime_ns}
-    if stat.S_ISLNK(st.st_mode):
-        base["type"] = "link"
-        base["link"] = os.readlink(path)
-        return base
-    if stat.S_ISREG(st.st_mode):
-        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
-        # special file) between lstat and open must never block the
-        # snapshot; a type mismatch classifies as "other" (changed).
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            base["type"] = "other"
-            base["mode"] = oct(st.st_mode)
-            return base
-        try:
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
-                base["type"] = "other"
-                base["mode"] = oct(fst.st_mode)
-                return base
-            h = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-        except OSError:
-            base["type"] = "other"
-            base["mode"] = oct(st.st_mode)
-            return base
-        finally:
-            os.close(fd)
-        base["type"] = "file"
-        base["sha256"] = h.hexdigest()
-        base["size"] = st.st_size
-        return base
-    if stat.S_ISDIR(st.st_mode):
-        names = []
-        for name in sorted(os.listdir(path)):
-            try:
-                st2 = os.lstat(os.path.join(path, name))
-            except OSError:
-                names.append({"name": name, "type": "other"})
-                continue
-            if stat.S_ISLNK(st2.st_mode):
-                kind = "link"
-            elif stat.S_ISREG(st2.st_mode):
-                kind = "file"
-            elif stat.S_ISDIR(st2.st_mode):
-                kind = "dir"
-            else:
-                kind = "other"
-            names.append({"name": name, "type": kind})
-        base["type"] = "dir"
-        base["names"] = names
-        return base
-    base["type"] = "other"
-    base["mode"] = oct(st.st_mode)
-    return base
-
 if commit_mode not in ("all", "classify"):
     fail_stage("unknown commit mode: %r" % (commit_mode,))
 
@@ -2812,19 +3178,25 @@ except SystemExit:
 except Exception as e:
     fail_stage("cannot parse JSON: %s" % e)
 journal_state = None
+journal_txn = None
 if isinstance(source_data, dict):
-    if (source_data.get("version") != 1
-            or source_data.get("state") not in ("staged", "attempted")
-            or not isinstance(source_data.get("entries"), list)):
+    if (source_data.get("version") != 2
+            or source_data.get("state") not in ("staged", "attempted", "classified")
+            or not isinstance(source_data.get("entries"), list)
+            or (source_data.get("txn") is not None
+                and not (isinstance(source_data.get("txn"), str) and source_data.get("txn")))):
         fail_stage("journal shape invalid")
     staged = source_data["entries"]
     journal_state = source_data["state"]
+    journal_txn = source_data.get("txn")
     if not comp and isinstance(source_data.get("component"), str):
         comp = source_data["component"]
 elif isinstance(source_data, list):
     staged = source_data
 else:
     fail_stage("top-level stage value is not a list or journal object")
+if journal_state is None and commit_mode == "classify":
+    fail_stage("stage-file-only source has no recorded outcome; classify_record requires a journal")
 existing = set()
 existing_backups = {}
 for rec in data["records"]:
@@ -2835,8 +3207,32 @@ for rec in data["records"]:
             rec_backup = rec.get("backup")
             if isinstance(rec_backup, str) and rec_backup:
                 existing_backups.setdefault(k, set()).add(rec_backup)
+# Manifest meson_txn shape (validator enforces at load; batch re-checks
+# the raw file fail-closed): present-but-malformed is a hard stop, never
+# silently treated as absent. A matching journal txn is TERMINAL REPLAY:
+# the batch already landed atomically with this txn, so print COMMITTED 0
+# plus the recorded gc_backups and exit without writing -- the shell
+# deletes the gc list (containment-guarded) and clears the journal.
+mtxn = data.get("meson_txn")
+manifest_txn_id = None
+if mtxn is not None:
+    if (not isinstance(mtxn, dict)
+            or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+            or any(not isinstance(mtxn.get(k), list)
+                   or not all(isinstance(x, str) for x in mtxn.get(k, []))
+                   for k in ("committed", "dropped", "gc_backups"))):
+        fail_stage("manifest meson_txn shape invalid")
+    manifest_txn_id = mtxn["id"]
+if journal_txn and manifest_txn_id == journal_txn:
+    print("COMMITTED 0")
+    for gc_path in mtxn.get("gc_backups", []):
+        print(gc_path)
+    sys.exit(0)
+batch_txn = journal_txn or secrets.token_hex(16)
 ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 committed = 0
+committed_targets = []
+dropped_targets = []
 skipped_backups = []
 for entry in staged:
     if not isinstance(entry, dict):
@@ -2870,16 +3266,27 @@ for entry in staged:
         # references. Any other staged backup is a duplicate and deleted.
         if has_backup and backup not in existing_backups.get(key, set()):
             skipped_backups.append(backup)
+        dropped_targets.append(target)
         continue
-    if commit_mode == "classify":
-        pre = entry.get("pre")
-        if not isinstance(pre, dict):
-            fail_stage("entry pre snapshot missing for %s" % (target,))
-        if snapshot(target) == pre:
-            # Undeployed: install never wrote this destination.
+    # Outcome consumption by journal state (both modes): classified uses
+    # recorded outcomes and NEVER live re-snapshots; staged/attempted +
+    # classify refuses (recovery classify-records first, possibly forced);
+    # stage-file-only classify refuses upfront (no journal, no outcome).
+    if journal_state == "classified":
+        outcome = entry.get("outcome")
+        if (not isinstance(outcome, dict)
+                or outcome.get("result") not in ("deployed", "undeployed")
+                or not isinstance(outcome.get("post"), dict)):
+            fail_stage("entry outcome invalid for %s" % (target,))
+        if outcome["result"] == "undeployed":
             if has_backup:
                 skipped_backups.append(backup)
+            dropped_targets.append(target)
             continue
+    elif journal_state in ("staged", "attempted") and commit_mode == "classify":
+        fail_stage("journal state %s has no recorded outcome for %s; classify_record first (recovery force path excepted)" % (journal_state, target))
+    if has_backup and not bound_backup_ok(backup, target):
+        fail_stage("entry backup is not bound-valid for %s: %s" % (target, backup))
     record = {
         "target": target,
         "component": comp,
@@ -2890,14 +3297,21 @@ for entry in staged:
         record["backup"] = backup
     data["records"].append(record)
     committed += 1
+    committed_targets.append(target)
     existing.add(key)
     if has_backup:
         existing_backups.setdefault(key, set()).add(backup)
+data["meson_txn"] = {
+    "id": batch_txn,
+    "committed": committed_targets,
+    "dropped": dropped_targets,
+    "gc_backups": list(skipped_backups),
+}
 atomic_write_json(mp, data)
 print("COMMITTED %d" % committed)
 for path in skipped_backups:
     print(path)
-' "$MANIFEST_FILE" "$entries_source" "$component" "$allowed_prefixes" "$commit_mode")" || write_rc=$?
+' "$MANIFEST_FILE" "$entries_source" "$component" "$allowed_prefixes" "$commit_mode" "$BACKUP_BASE_DIR")" || write_rc=$?
     manifest_unlock
     # Batch stdout protocol: first line "COMMITTED <n>" (records appended),
     # remaining lines are skipped-backup paths to delete. A failed batch

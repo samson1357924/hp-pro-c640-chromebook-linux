@@ -542,12 +542,15 @@ install_fp_from_source() {
         # libfprint-2.so*. backup_meson_install_plan validates the plan,
         # stages backups with ZERO manifest writes and journals the stage;
         # backup_meson_install_plan_mark_attempted then records that an
-        # install is about to happen (a crash from here on is classified
-        # by recovery instead of dropped). Success commits everything
-        # staged (plain commit); a failed install commits only deployed
-        # destinations (--classify) so unwritten dests stay untracked and
-        # their staged backups are deleted. install_fp holds
-        # run_manifest_operation across the whole sequence.
+        # install is about to happen. Immediately after ninja (any rc) this
+        # caller classify-records the live outcomes into the journal --
+        # trusted same-attempt snapshots that recovery later consumes
+        # verbatim and never re-derives (recovery refuses attempted
+        # journals without outcomes unless force-attested). Success then
+        # plain-commits; a failed install classify-commits only deployed
+        # destinations so unwritten dests stay untracked and their staged
+        # backups are deleted. install_fp holds run_manifest_operation
+        # across the whole sequence.
         # The plan/stage check must validate before ANY privileged mutation
         # below; the /usr/local cleanup's removal/refusal is #56/PR2, but it
         # must not run ahead of a failed plan check either.
@@ -574,6 +577,10 @@ install_fp_from_source() {
 
         local ninja_install_rc=0
         sudo ninja -C build install || ninja_install_rc=$?
+        if ! backup_meson_install_plan_classify_record; then
+            log_error "Could not classify-record staged meson install plan outcomes; journal retained at $BACKUP_BASE_DIR/.meson-plan-journal.json (attempted; recovery will refuse pending force)"
+            return 1
+        fi
         if [ "$ninja_install_rc" -ne 0 ]; then
             log_error "Privileged 'ninja install' failed (rc=$ninja_install_rc); classifying staged meson install plan to commit only deployed files"
             if backup_meson_install_plan_commit --classify; then
