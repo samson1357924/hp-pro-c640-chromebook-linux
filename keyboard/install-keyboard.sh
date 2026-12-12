@@ -43,27 +43,42 @@ KEYD_SNAPSHOT_DIR=""
 # Echo 1 when the manifest records $2 (optionally restricted to component $3)
 # as a pre-existing target, otherwise 0. Centralises the JSON probing used by
 # both install-time recovery and uninstall-time rollback preparation.
+# $1 (the manifest path) is retained for caller compatibility; the validated
+# manifest_load() reads $MANIFEST_FILE, which is what every caller passes.
+# Matching stays exact-target + first-match + component filter, and
+# was_existing must be bool true, so semantics are identical to the former
+# direct-json.load probe on every valid manifest. A missing/corrupt manifest,
+# a non-bool was_existing, or an unavailable python3 all yield 0 (the former
+# probe printed nothing on a parse exception, which the sole caller already
+# treated as not-1/0).
 _manifest_was_existing() {
-    local manifest="$1" target="$2" component="${3:-}"
-    [ -f "$manifest" ] || {
+    local target="${2:-}" component="${3:-}"
+    if ! manifest_load; then
         echo 0
         return 0
-    }
-    python3 - "$manifest" "$target" "$component" << 'PY' 2> /dev/null || echo 0
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        echo 0
+        return 0
+    fi
+    # shellcheck disable=SC2154 # MANIFEST_JSON is defined in lib/backup.sh
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
 import json, sys
-
-manifest, target, component = sys.argv[1:4]
-try:
-    for record in json.load(open(manifest)).get("records", []):
-        if record.get("target") != target:
-            continue
-        if component and record.get("component") != component:
-            continue
-        print(1 if record.get("was_existing") else 0)
-        break
-except Exception:
-    pass
-PY
+target = sys.argv[1]
+component = sys.argv[2] if len(sys.argv) > 2 else ""
+data = json.load(sys.stdin)
+for record in data.get("records", []) or []:
+    if not isinstance(record, dict):
+        continue
+    if record.get("target") != target:
+        continue
+    if component and record.get("component") != component:
+        continue
+    print(1 if record.get("was_existing") is True else 0)
+    break
+else:
+    print(0)
+' "$target" "$component" 2> /dev/null || echo 0
 }
 
 # Echo 1 when the manifest explicitly tracks a keyboard-scoped, system-scope
@@ -110,16 +125,23 @@ else:
 ' 2> /dev/null || echo 0
 }
 
-# Mirror lib/backup.sh rollback's lookup: the oldest backup matching
-# "$BACKUP_BASE_DIR/*/<target without leading slash>". Used before creating
-# any placeholder so we never leave behind a file that rollback cannot
-# replace. Prints the backup path, or nothing when no backup exists.
+# Resolve the backup lib/backup.sh rollback would use for $1 via the shared
+# manifest_resolve_backup_path() resolver, scoped to component=keyboard: a
+# bound record's exact backup wins, a legacy record resolves only on exactly
+# one literal-scandir candidate, and records sharing the target's
+# scope_key in ANY component refuse. Used before
+# creating any placeholder so we never leave behind a file that rollback
+# cannot replace. Prints the backup path on rc 0 only, or nothing otherwise;
+# this helper itself always returns 0. lib/backup.sh is sourced at the top
+# of this file, before any call site runs.
 _find_rollback_backup() {
     local target="$1"
     [ -n "$target" ] || return 0
-    # shellcheck disable=SC2154 # BACKUP_BASE_DIR is defined in lib/backup.sh
-    find "$BACKUP_BASE_DIR" -path "$BACKUP_BASE_DIR/*/${target#/}" -print 2> /dev/null \
-        | LC_ALL=C sort | head -n 1 || true
+    local found=""
+    if found="$(manifest_resolve_backup_path "$target" keyboard)"; then
+        printf '%s\n' "$found"
+    fi
+    return 0
 }
 
 # True when $1 (default: $KEYD_LINK) is a symlink pointing at keyd's cros.conf.
@@ -720,13 +742,24 @@ _restore_keyd_after_failed_restart() {
     return 1
 }
 
-# lib/backup.sh only restores a pre-existing target when it still exists at
-# rollback time. The installer removes our legacy default.conf symlink, so
-# recreate a placeholder for that manifest record before rollback: rollback
-# still performs the actual restoration, replacing the placeholder with the
-# original symlink. A placeholder is created ONLY when a matching backup is
-# actually present; otherwise rollback would keep the record ([NOTE] Left
-# intact) and permanently leave a 0-byte regular file where the symlink was.
+# Current lib/backup.sh rollback restores a was_existing=true target from
+# its backup even when the target is absent at rollback time (finding #2:
+# the backup is resolved regardless of target existence and
+# restore_original creates the parent and atomically creates/replaces the
+# entry), so this placeholder is not required for rollback to recreate the
+# removed legacy default.conf symlink. It is retained so the link entry
+# exists before rollback (the pre-finding-#2 / legacy rollback behaviour
+# this helper was written for, and any tooling that expects the entry to be
+# present); rollback then atomically replaces the placeholder with the
+# original symlink from the backup. A placeholder is created ONLY when
+# _find_rollback_backup() (the shared resolver, component=keyboard)
+# resolves a usable backup; otherwise rollback would retain the record and
+# a placeholder would permanently leave a 0-byte regular file where the
+# symlink was, masking the still-unrestored original. Caveat: the
+# placeholder is harmless only on a successful rollback; a failed
+# rollback leaves the placeholder in place (until a retry succeeds), so
+# the link entry temporarily reads as an empty regular file, not the
+# original symlink.
 _prepare_keyd_link_for_rollback() {
     [ "${DRY_RUN:-0}" != "1" ] || return 0
     [ ! -e "$KEYD_LINK" ] && [ ! -L "$KEYD_LINK" ] || return 0
@@ -816,10 +849,20 @@ print(changed)
 _install_keyd_step_body() {
     local had_legacy_link=0 link_target=""
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        backup_file_manifest_aware "$KEYD_DST" "keyboard"
+        local dry_rc=0
+        backup_file_manifest_aware "$KEYD_DST" "keyboard" || dry_rc=$?
+        if [ "$dry_rc" -ne 0 ]; then
+            log_error "Dry-run backup gate failed for $KEYD_DST (rc=$dry_rc); refusing to plan keyd deployment"
+            return "$dry_rc"
+        fi
         if is_our_legacy_keyd_link; then
             _normalize_keyd_link_manifest_component
-            backup_file_manifest_aware "$KEYD_LINK" "keyboard"
+            dry_rc=0
+            backup_file_manifest_aware "$KEYD_LINK" "keyboard" || dry_rc=$?
+            if [ "$dry_rc" -ne 0 ]; then
+                log_error "Dry-run backup gate failed for $KEYD_LINK (rc=$dry_rc); refusing to plan keyd deployment"
+                return "$dry_rc"
+            fi
             log_dryrun "Would remove redundant symlink $KEYD_LINK -> $(readlink "$KEYD_LINK" 2> /dev/null || echo "?")"
         fi
         log_dryrun "Would create pre-deploy keyd snapshot"
@@ -1247,9 +1290,14 @@ _uninstall_keyboard_body() {
         fi
     fi
 
-    # The installer deletes our legacy default.conf symlink; prepare the
-    # manifest target so rollback can restore the original symlink. There is
-    # deliberately no post-rollback deletion of default.conf here.
+    # The installer deletes our legacy default.conf symlink. Rollback
+    # restores an absent was_existing=true target from its backup, so the
+    # placeholder _prepare_keyd_link_for_rollback() may create is
+    # vestigial-but-harmless on a successful rollback (it only ensures
+    # the link entry exists before rollback); rollback performs the
+    # actual restoration either way. If that rollback fails, the
+    # placeholder remains in place until a retry succeeds.
+    # There is deliberately no post-rollback deletion of default.conf here.
     _prepare_keyd_link_for_rollback
     # rollback_component now returns non-zero when a service/file could not be
     # restored (its record is retained for a later retry). With `set -e` an

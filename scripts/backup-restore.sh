@@ -31,9 +31,10 @@ import json, sys
 manifest_path = sys.argv[1]
 with open(manifest_path, "r") as f:
     data = json.load(f)
-print(f"Total installed entries: {len(data.get(\"records\", []))}")
-for i, rec in enumerate(data.get("records", []), 1):
-    print(f"  [{i}] Component: {rec.get(\"component\")} | Target: {rec.get(\"target\")} | Installed: {rec.get(\"installed_at\")}")
+records = data.get("records", [])
+print("Total installed entries: %d" % len(records))
+for i, rec in enumerate(records, 1):
+    print("  [%d] Component: %s | Target: %s | Installed: %s" % (i, rec.get("component"), rec.get("target"), rec.get("installed_at")))
 ' "$MANIFEST_FILE"
         else
             cat "$MANIFEST_FILE"

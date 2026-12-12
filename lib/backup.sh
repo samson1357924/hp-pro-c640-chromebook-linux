@@ -23,6 +23,19 @@ MANIFEST_JSON=""
 # shellcheck disable=SC2034 # read by callers/tests after manifest_load()
 MANIFEST_CREATED=0
 
+# Exact backup path created by the most recent backup_file() call this
+# lifecycle ("" when that call created no file: absent target, dry-run or
+# failure). _backup_file_manifest_aware_body binds it into the manifest
+# record so rollback never has to guess among historical backups (#58).
+BACKUP_FILE_LAST_PATH=""
+
+# Staged meson install plan (Phase 2 two-phase contract): the stage file path
+# and component recorded by backup_meson_install_plan() between staging its
+# backups and backup_meson_install_plan_commit() writing the manifest records
+# after a successful privileged install ("" outside that window).
+_MESON_PLAN_STAGE_FILE=""
+_MESON_PLAN_STAGE_COMPONENT=""
+
 # ---------------------------------------------------------------------------
 # Cross-process transaction lock for the global install manifest.
 #
@@ -504,12 +517,15 @@ run_manifest_operation() {
     return "$rc"
 }
 
-# Shared durability helper injected into every manifest WRITER's `-c` script.
-# Keeping one implementation here avoids six subtly different copies while
-# leaving each writer's argv (and therefore the test-stub contract) unchanged.
-# A UNIQUE same-directory temp replaces the old shared "$MANIFEST_FILE.tmp":
-# concurrent writers can never overwrite each other's temp, and os.replace()
-# stays atomic. The dir fsync is best effort; every failure unlinks the temp.
+# Shared BEST-EFFORT atomic writer injected into the non-transaction manifest
+# WRITERs' `-c` scripts. Keeping one implementation here avoids six subtly
+# different copies while leaving each writer's argv (and therefore the
+# test-stub contract) unchanged. A UNIQUE same-directory temp replaces the old
+# shared "$MANIFEST_FILE.tmp": concurrent writers can never overwrite each
+# other's temp, and os.replace() stays atomic. The dir fsync here is
+# deliberately best effort (historical non-transaction contract); every temp
+# failure unlinks the temp. Transactional writers must use
+# _MESON_TXN_DURABILITY_PY instead, which propagates fsync errors.
 _MANIFEST_ATOMIC_WRITE_PY='
 import tempfile
 
@@ -537,6 +553,270 @@ def atomic_write_json(mp, data):
         except OSError:
             pass
         raise
+'
+
+# Shared STRICT durability fragment for the transactional meson-journal
+# writers, the terminal-replay barriers and the manifest batch. Unlike the
+# best-effort writer above, every OSError propagates: callers must retain the
+# journal/backups and refuse install/GC when file or directory durability is
+# unconfirmed. A visible os.replace() whose post-rename directory-chain fsync
+# then fails is DURABILITY UNKNOWN, not a lost write: strict_write_json never
+# unlinks the destination in that case (only the still-unrenamed temp).
+#   _fsync_dir(path): open O_RDONLY|O_DIRECTORY, fsync, close.
+#   fsync_dir_chain(path): fsync the directory AND every ancestor up to "/"
+#     (abspath loop), so newly created directory entries in their parents are
+#     durable too. Any OSError propagates.
+#   ensure_dir_durable(path): makedirs(exist_ok) + fsync_dir_chain.
+#   fsync_file_and_dir_chain(path): lstat + O_NONBLOCK open + fstat-verify a
+#     regular file, fsync it, then fsync_dir_chain(dirname).
+#   strict_write_json(path, data, mode, prefix, newline): ensure the target
+#     directory is durable, write a same-directory mkstemp temp, chmod it,
+#     write+fsync its contents, os.replace, then fsync_dir_chain(dirname).
+#     The chmod precedes the file fsync so the final mode is covered by it.
+#     On any pre-rename failure the temp is unlinked and the exception
+#     re-raised.
+#   atomic_write_json(mp, data): manifest-batch wrapper (0600-style temp is
+#     chmod 0644 before the file fsync/replace; no trailing newline).
+_MESON_TXN_DURABILITY_PY='
+import json, os, stat, tempfile
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def fsync_dir_chain(path):
+    # realpath first: a symlinked backup/manifest directory must confirm the
+    # REAL parent entries that hold its link target, not the lexical aliases.
+    d = os.path.realpath(os.path.abspath(path))
+    while True:
+        _fsync_dir(d)
+        if d == "/":
+            return
+        parent = os.path.dirname(d)
+        if parent == d:
+            return
+        d = parent
+
+def ensure_dir_durable(path):
+    if path:
+        os.makedirs(path, exist_ok=True)
+    fsync_dir_chain(path or "/")
+
+def fsync_file_and_dir_chain(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("not a regular file: %s" % path)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("changed type during fsync: %s" % path)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_dir_chain(os.path.dirname(os.path.abspath(path)))
+
+def strict_write_json(path, data, mode, prefix, newline=True):
+    d = os.path.dirname(os.path.abspath(path))
+    ensure_dir_durable(d)
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=d)
+    renamed = False
+    try:
+        with os.fdopen(fd, "w") as f:
+            # chmod BEFORE the content flush/fsync: the mode change is then
+            # durable with the bytes (a post-fsync chmod could revert to
+            # 0600 on crash). Inside the with so failures still close fd.
+            os.chmod(tmp, mode)
+            json.dump(data, f, indent=2)
+            if newline:
+                f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        renamed = True
+        # The rename is VISIBLE from here on. A directory-chain fsync
+        # failure means its durability is unknown; never unlink the
+        # destination and never let the caller claim success.
+        fsync_dir_chain(d)
+    except BaseException:
+        if not renamed:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+def atomic_write_json(mp, data):
+    strict_write_json(mp, data, 0o644, ".install-manifest.", newline=False)
+'
+
+# Shared backup resolver injected into the rollback, reuse-gate and
+# manifest_resolve_backup_path python scripts. Each consumer sets the
+# global `backup_base` before calling, so this fragment needs no extra
+# argv (the test-stub argc contract is kept).
+#   scope_key(t): kernel-equal grouping key (normpath lex with parent
+#     realpath + verbatim basename; realpath(lex) for a degenerate
+#     basename; None for non-str/empty).
+#   bound_backup_ok(bound, target): shape + parent containment + lexists
+#     + supported type (regular file, symlink or directory; a special
+#     file such as a FIFO/socket/device is never a usable backup).
+#   find_backups(target): one-level literal lookup under backup_base.
+#     Returns a sorted list of existing supported-type candidates
+#     (regular file, symlink or directory only; a special-file candidate
+#     is excluded and does not count toward ambiguity, and a candidate
+#     whose lstat fails -- e.g. it vanished mid-scan -- is benignly
+#     excluded), [] when there is none (including a missing
+#     backup_base), or None as an ERROR sentinel when
+#     os.scandir(backup_base) fails with any other OSError.
+#   resolve_record_backup(rec): for a was_existing-is-True record returns
+#     (outcome, path, count) with outcome in ok/missing/ambiguous/
+#     bound_invalid/error. Bound records ("backup" in rec) use exactly the
+#     bound path (count 1 when ok, else 0); legacy records use
+#     find_backups: None -> error (count 0), [] -> missing (count 0),
+#     exactly one -> ok (count 1), more than one -> ambiguous
+#     (count = number of candidates). Path is None unless outcome is ok.
+_BACKUP_RESOLVER_PY='
+import os, stat
+
+def scope_key(t):
+    if not isinstance(t, str) or not t:
+        return None
+    lex = os.path.normpath(t)
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
+
+def bound_backup_ok(bound, target):
+    # A bound record names the exact backup its lifecycle created (#58).
+    # Accept it only when BOTH hold:
+    #  (a) Shape: the normalized bound path is exactly
+    #      normpath(backup_base) + "/" + <one timestamp component> + target
+    #      (backup_file() always writes "$BACKUP_BASE_DIR/$timestamp$target",
+    #      so legitimate records pass; a bound path for a DIFFERENT target
+    #      is rejected even when it sits under backup_base).
+    #  (b) Parent containment: realpath(dirname(bound)) is inside-or-equal
+    #      realpath(backup_base), so an intermediate symlink escaping the
+    #      backup base is rejected. The FINAL component may still be a
+    #      symlink: restore_original recreates it as a link at the target
+    #      and never follows it for content, so that case stays allowed.
+    # Anything failing either check is a bound_invalid outcome, never a
+    # fallback hint.
+    if not isinstance(bound, str) or not bound or "\x00" in bound:
+        return False
+    if not isinstance(target, str) or not target or "\x00" in target:
+        return False
+    if not os.path.isabs(bound) or not os.path.isabs(target):
+        return False
+    base_norm = os.path.normpath(os.path.abspath(backup_base))
+    bound_norm = os.path.normpath(os.path.abspath(bound))
+    target_norm = os.path.normpath(os.path.abspath(target))
+    prefix = base_norm + "/" if base_norm != "/" else "/"
+    if not bound_norm.startswith(prefix):
+        return False
+    rel = bound_norm[len(prefix):]
+    ts_component, sep, rest = rel.partition("/")
+    if not sep or not ts_component:
+        return False
+    if rest != target_norm.lstrip("/"):
+        return False
+    base_real = os.path.realpath(backup_base)
+    parent_real = os.path.realpath(os.path.dirname(bound_norm))
+    try:
+        if os.path.commonpath([base_real, parent_real]) != base_real:
+            return False
+    except ValueError:
+        return False
+    if not os.path.lexists(bound_norm):
+        return False
+    # Shared type policy: only a regular file, symlink or directory is a
+    # restorable backup. A special file (FIFO, socket, device, unknown)
+    # at the bound path is bound_invalid, never a restore attempt (a
+    # blocking open/copy2 on a FIFO would hang or raise). An lstat
+    # failure (e.g. the entry vanished in a race) is likewise invalid.
+    try:
+        bound_mode = os.lstat(bound_norm).st_mode
+    except OSError:
+        return False
+    return (stat.S_ISREG(bound_mode) or stat.S_ISLNK(bound_mode)
+            or stat.S_ISDIR(bound_mode))
+
+def find_backups(target):
+    # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file()
+    # with one literal scandir level (no glob pattern characters are ever
+    # interpreted). A candidate counts only when it lexists and its PARENT
+    # realpath is inside-or-equal realpath(backup_base): an intermediate
+    # (e.g. timestamp-component) symlink escaping the base disqualifies it,
+    # while a final-component symlink stays allowed because rollback
+    # recreates it as a link and never follows it for content.
+    # Returns None as an ERROR sentinel on scandir failure (other than a
+    # missing backup_base, which is simply "no backups"), else a sorted list.
+    # Only an absolute target with a non-empty stripped form can name a
+    # backup (backup_file only ever writes absolute targets); anything else
+    # has no candidates. Dot-prefixed entries are skipped: writer
+    # timestamps never start with ".", and the old glob layout never
+    # matched dotfiles either.
+    if (not isinstance(target, str) or not target or "\x00" in target
+            or not os.path.isabs(target) or not target.strip("/")):
+        return []
+    try:
+        entries = list(os.scandir(backup_base))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    base_real = os.path.realpath(backup_base)
+    rel_target = target.lstrip("/")
+    matches = []
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        candidate = os.path.normpath(os.path.abspath(
+            os.path.join(backup_base, entry.name, rel_target)))
+        if not os.path.lexists(candidate):
+            continue
+        # Shared type policy: only a regular file, symlink or directory
+        # counts as a backup candidate. A special file (FIFO, socket,
+        # device, unknown) is excluded and does not count toward
+        # ambiguity. An lstat failure (e.g. the entry vanished mid-scan)
+        # is a benign exclusion of that candidate, not the ERROR
+        # sentinel: the scandir itself succeeded.
+        try:
+            cand_mode = os.lstat(candidate).st_mode
+        except OSError:
+            continue
+        if not (stat.S_ISREG(cand_mode) or stat.S_ISLNK(cand_mode)
+                or stat.S_ISDIR(cand_mode)):
+            continue
+        parent_real = os.path.realpath(os.path.dirname(candidate))
+        try:
+            if os.path.commonpath([base_real, parent_real]) != base_real:
+                continue
+        except ValueError:
+            continue
+        matches.append(candidate)
+    return sorted(matches)
+
+def resolve_record_backup(rec):
+    # Resolve the backup for a was_existing-is-True record (see the fragment
+    # header for the outcome contract). Bound records never fall back to a
+    # legacy glob/scandir match.
+    target = rec.get("target", "") if isinstance(rec, dict) else ""
+    if isinstance(rec, dict) and "backup" in rec:
+        bound = rec.get("backup")
+        if bound_backup_ok(bound, target):
+            return ("ok", os.path.normpath(os.path.abspath(bound)), 1)
+        return ("bound_invalid", None, 0)
+    matches = find_backups(target)
+    if matches is None:
+        return ("error", None, 0)
+    if len(matches) == 0:
+        return ("missing", None, 0)
+    if len(matches) == 1:
+        return ("ok", matches[0], 1)
+    return ("ambiguous", None, len(matches))
 '
 
 # Ownership of a (group,user) membership is decided by the EARLIEST observed
@@ -654,12 +934,35 @@ for key in ("records", "services", "groups"):
 if "version" in data:
     check(data, "version", "str", "manifest")
 
+# Downgrade note (A7): schema-wise, older readers preserve the unknown
+# "backup" field (unknown keys are ignored), but an old rollback ignores
+# the binding and picks the oldest glob match instead. Do not downgrade
+# between install and uninstall of a bound lifecycle.
 for i, rec in enumerate(data["records"]):
     where = "records[%d]" % i
     check(rec, "target",       "abspath", where, required=True)
     check(rec, "component",    "str",     where)   # optional: legacy v1 backfill
     check(rec, "was_existing", "bool",    where, required=True)
     check(rec, "installed_at", "str",     where)   # optional: no safety impact
+    check(rec, "backup",       "abspath", where)   # optional: bound backup (#58)
+
+# meson_txn (optional): written atomically with the meson commit batch;
+# its id is the journal replay guard (post-batch crash recovery compares
+# it before reprocessing anything).
+if "meson_txn" in data:
+    mtxn = data["meson_txn"]
+    if not isinstance(mtxn, dict):
+        invalid("meson_txn is not an object")
+    check(mtxn, "id", "str", "meson_txn", required=True)
+    if not mtxn.get("id"):
+        invalid("meson_txn.id must be a non-empty string")
+    for _tk in ("committed", "dropped", "gc_backups"):
+        if _tk not in mtxn:
+            invalid("meson_txn.%s is missing required field %s" % (_tk, _tk))
+        if (not isinstance(mtxn[_tk], list)
+                or not all(isinstance(_x, str) for _x in mtxn[_tk])):
+            invalid("meson_txn.%s must be a list of strings (got %s)" %
+                    (_tk, repr(mtxn[_tk])[:80]))
 
 for i, svc in enumerate(data.get("services", [])):
     where = "services[%d]" % i
@@ -668,6 +971,14 @@ for i, svc in enumerate(data.get("services", [])):
     check(svc, "was_enabled", "bool", where, required=True)
     check(svc, "was_active",  "bool", where, required=True)
     check(svc, "scope",       "str",  where)       # optional: user scope added later
+    # Scope enum: writers emit only "system"/"user" (_manifest_add_service_body
+    # assigns exactly those two), so any other present value (including "")
+    # is an invalid manifest. Other empty-string fields are tolerated at
+    # load: action sites fail closed per-field, and rejecting them here
+    # would brick rollback of legacy manifests over cosmetic fields.
+    if "scope" in svc and svc["scope"] not in ("system", "user"):
+        invalid("%s.scope must be \"system\" or \"user\" (got %s)" %
+                (where, repr(svc["scope"])[:80]))
 
 for i, grp in enumerate(data.get("groups", [])):
     where = "groups[%d]" % i
@@ -736,6 +1047,355 @@ sys.exit(1)
     return "$rc"
 }
 
+manifest_target_state() {
+    # $1=target; prints exactly one token on stdout and returns:
+    #   untracked      rc 1 (no record; safe to back up)
+    #   restorable     rc 0 (tracked and rollback can restore the original)
+    #   duplicate      rc 3 (tracked, more than one record for the target)
+    #   unrestorable   rc 3 (tracked but rollback cannot act: no usable
+    #                       backup, or the recorded target fails the
+    #                       canonical/protected/scope predicate)
+    #   corrupt        rc 2 (manifest load failed, or was_existing not a bool)
+    #   error          rc 2 (backup lookup failed, or python3 unavailable)
+    # Cross-component first-wins ownership is preserved: records are grouped
+    # by scope_key(target) equality with the queried target (normpath lex
+    # with parent realpath resolved, skipping None keys), across ANY
+    # component -- the same grouping rollback uses -- unlike
+    # manifest_has_target which stays EXACT-match by design for its PAM
+    # presence-semantics callers.
+    # Root/sudo assumption: the supported invocation is the whole installer
+    # process running as root via sudo, so this probe and the sudo rollback
+    # python share one filesystem view of backup_base. A non-sudo probe run
+    # by an unprivileged user may undercount candidates under unreadable
+    # timestamp dirs; in that non-root edge undercounting can even flip
+    # ambiguous -> restorable (a candidate the probe cannot see but sudo
+    # rollback can). Root invocation is unaffected (same view).
+    # The python argv is deliberately low (target + backup_base) like
+    # manifest_has_target, below every writer-stub threshold in the suite.
+    if ! manifest_load; then
+        printf '%s\n' "corrupt"
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ] \
+        && [ ! -e "$BACKUP_BASE_DIR/.meson-plan-journal.json" ] \
+        && [ ! -L "$BACKUP_BASE_DIR/.meson-plan-journal.json" ]; then
+        # No manifest and no pending journal: untracked, and no python3
+        # dependency (mirrors manifest_has_target; covers DRY_RUN with no
+        # manifest). A leftover journal falls through to python below so
+        # an attempted entry still refuses rc3 instead of reading untracked.
+        printf '%s\n' "untracked"
+        return 1
+    fi
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    local rc=0 state=""
+    state="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, stat, sys
+backup_base = sys.argv[2]
+target = sys.argv[1]
+allowed_prefixes = tuple(os.environ.get(
+    "CROS_ENABLEMENT_ALLOWED_PREFIXES",
+    "/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/").split())
+data = json.load(sys.stdin)
+
+# PROTECTED14 + boundary-aware prefix_match mirror the rollback scope
+# predicate and the meson parser (keep the three copies in sync).
+PROTECTED14 = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+def in_scope_cand(cand):
+    return prefix_match(cand, allowed_prefixes)
+
+# Pending-journal gate: an ATTEMPTED or CLASSIFIED (uncommitted) journal
+# entry for this target means a crashed/failed install may already have
+# deployed over the staged original -- not safely trackable. Staged-state
+# entries are ignored (install never attempted). A journal whose txn
+# already landed in the manifest meson_txn is terminal spent and ignored
+# (judge by the record). A corrupt journal fails closed as error/rc2.
+journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
+if os.path.lexists(journal_path):
+    try:
+        # Type gate before open: our writer only ever creates a regular
+        # file (lstat S_ISREG required; a symlink even to a regular file
+        # is corrupt here), so a fifo/device/dir journal can never block.
+        if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+            raise ValueError("journal is not a regular file")
+        with open(journal_path, "r") as jf:
+            journal = json.load(jf)
+        if (not isinstance(journal, dict) or journal.get("version") != 2
+                or journal.get("state") not in ("staged", "attempted", "classified")
+                or not isinstance(journal.get("entries"), list)
+                or (journal.get("txn") is not None
+                    and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
+            raise ValueError("journal shape invalid")
+    except Exception:
+        print("error")
+        sys.exit(2)
+    if journal["state"] in ("attempted", "classified"):
+        # Terminal-pending-clear: manifest meson_txn already carries this
+        # journal txn (batch landed, journal clear was lost) -- the
+        # journal is spent; judge the target by its manifest record alone.
+        _mtxn = data.get("meson_txn")
+        _manifest_txn_id = _mtxn.get("id") if isinstance(_mtxn, dict) else None
+        if not journal.get("txn") or _manifest_txn_id != journal.get("txn"):
+            query_key = scope_key(target)
+            if query_key is not None:
+                for jentry in journal["entries"]:
+                    if (isinstance(jentry, dict)
+                            and scope_key(jentry.get("target")) == query_key):
+                        print("unrestorable")
+                        sys.exit(3)
+
+query_key = scope_key(target)
+matches = []
+for r in data.get("records", []):
+    if not isinstance(r, dict):
+        continue
+    k = scope_key(r.get("target"))
+    if k is None or query_key is None:
+        continue
+    if k == query_key:
+        matches.append(r)
+if not matches:
+    print("untracked")
+    sys.exit(1)
+if len(matches) > 1:
+    print("duplicate")
+    sys.exit(3)
+rec = matches[0]
+was_existing = rec.get("was_existing")
+if not isinstance(was_existing, bool):
+    print("corrupt")
+    sys.exit(2)
+# Rollback predicate on the RECORDED target, evaluated before the
+# was_false shortcut: rollback refuses non-canonical, protected and
+# out-of-scope records fail-closed (retained untouched), so the gate must
+# not claim any of them restorable -- even was_false ones rollback would
+# retain rather than delete through.
+rec_target = rec["target"]
+rec_lex = os.path.normpath(rec_target)
+rec_cand = scope_key(rec_target)
+if (rec_target != rec_lex or rec_target.startswith("//")
+        or rec_lex in PROTECTED14 or rec_cand in PROTECTED14
+        or rec_cand is None or not in_scope_cand(rec_cand)):
+    print("unrestorable")
+    sys.exit(3)
+if was_existing is False:
+    print("restorable")
+    sys.exit(0)
+outcome, _path, _count = resolve_record_backup(rec)
+if outcome == "ok":
+    print("restorable")
+    sys.exit(0)
+if outcome == "error":
+    print("error")
+    sys.exit(2)
+print("unrestorable")
+sys.exit(3)
+' "$1" "$BACKUP_BASE_DIR" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0 | 1 | 2 | 3)
+            if [ -n "$state" ]; then
+                printf '%s\n' "$state"
+                return "$rc"
+            fi
+            ;;
+    esac
+    # python3 missing/crashed, or an unexpected rc with no token: fail
+    # closed as an error, never silently as untracked.
+    printf '%s\n' "error"
+    return 2
+}
+
+manifest_resolve_backup_path() {
+    # $1=target $2=component ("" or "all" = any component); prints the exact
+    # backup path rollback would use for this scoped record, or nothing:
+    #   rc 0 = resolved (stdout is the non-empty backup path)
+    #   rc 1 = no usable backup for this scoped record (untracked, duplicate
+    #          records for the target in ANY component, no scoped record,
+    #          was_existing=false meaning no backup is needed, or a scoped
+    #          record failing the rollback scope predicate: non-canonical,
+    #          protected, or out-of-scope target)
+    #   rc 2 = corrupt manifest, was_existing not a bool, backup-lookup
+    #          error, or python3 unavailable/crashed (fail closed; a
+    #          MISSING manifest is rc 1 via the MANIFEST_CREATED shortcut
+    #          below, reached before python3 is consulted at all)
+    # Duplicate keying is precise, not a full copy of rollback grouping:
+    # every record is grouped by scope_key(target) -- normpath lex with
+    # the parent realpath resolved and the final component appended
+    # verbatim (realpath(lex) when the basename is degenerate), falling
+    # back to normpath(target) when scope_key is None -- and the group
+    # for the queried target's scope_key refuses (rc 1) when it holds
+    # more than one record in ANY component, so kernel-equal alias
+    # spellings (e.g. parent-symlink twins) count as duplicates here
+    # just as they group together under rollback's scope_cand keying.
+    # A scoped record whose target is non-canonical (target !=
+    # normpath(target), or a leading "//") also refuses rc 1: rollback
+    # retains such records untouched, so the resolver must not hand out
+    # a path for them.
+    # Keyboard caller contract (_find_rollback_backup): prints the result
+    # only on rc 0 and nothing otherwise, so any non-zero rc means "no
+    # placeholder / no claim" and the caller still returns 0.
+    # Root/sudo assumption (as manifest_target_state): the supported
+    # invocation is the whole installer process running as root via sudo,
+    # so this probe and the sudo rollback python share one filesystem view
+    # of backup_base. A non-sudo probe may undercount candidates under
+    # unreadable timestamp dirs; in that non-root edge undercounting can
+    # flip an ambiguous legacy record (rc 1) to a resolved rc0 naming the
+    # one visible candidate (mirroring manifest_target_state), so the
+    # keyboard caller treats the result as best-effort placeholder
+    # evidence only.
+    # The python argv is deliberately low (target + backup_base +
+    # component; sys.argv length 4), below every writer-stub threshold in
+    # the suite, and the embedded python is Python <=3.11-safe (no
+    # f-strings).
+    local target="${1:-}" component="${2:-}"
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        # No manifest exists yet: there is no record to resolve.
+        return 1
+    fi
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    local rc=0 out=""
+    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, stat, sys
+backup_base = sys.argv[2]
+target = sys.argv[1]
+component = sys.argv[3] if len(sys.argv) > 3 else ""
+allowed_prefixes = tuple(os.environ.get(
+    "CROS_ENABLEMENT_ALLOWED_PREFIXES",
+    "/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/").split())
+data = json.load(sys.stdin)
+
+# PROTECTED14 + boundary-aware prefix_match mirror the rollback scope
+# predicate and the meson parser (keep the copies in sync).
+PROTECTED14 = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+def in_scope_cand(cand):
+    return prefix_match(cand, allowed_prefixes)
+
+# Pending-journal gate: an ATTEMPTED or CLASSIFIED (uncommitted) journal
+# entry for this target means the install outcome is undecided/uncommitted
+# (classified journals commit their recorded outcomes on recovery;
+# attempted-without-outcome refuses until force-attested), so no backup
+# path may be handed out
+# yet. Staged-state entries are ignored, as is a terminal journal whose
+# txn already landed in the manifest meson_txn. A corrupt journal fails
+# closed rc2.
+journal_path = os.path.join(backup_base, ".meson-plan-journal.json")
+if os.path.lexists(journal_path):
+    try:
+        # Type gate before open: our writer only ever creates a regular
+        # file (lstat S_ISREG required; a symlink even to a regular file
+        # is corrupt here), so a fifo/device/dir journal can never block.
+        if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+            raise ValueError("journal is not a regular file")
+        with open(journal_path, "r") as jf:
+            journal = json.load(jf)
+        if (not isinstance(journal, dict) or journal.get("version") != 2
+                or journal.get("state") not in ("staged", "attempted", "classified")
+                or not isinstance(journal.get("entries"), list)
+                or (journal.get("txn") is not None
+                    and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
+            raise ValueError("journal shape invalid")
+    except Exception:
+        sys.exit(2)
+    if journal["state"] in ("attempted", "classified"):
+        _mtxn = data.get("meson_txn")
+        _manifest_txn_id = _mtxn.get("id") if isinstance(_mtxn, dict) else None
+        if not journal.get("txn") or _manifest_txn_id != journal.get("txn"):
+            query_key = scope_key(target)
+            if query_key is not None:
+                for jentry in journal["entries"]:
+                    if (isinstance(jentry, dict)
+                            and scope_key(jentry.get("target")) == query_key):
+                        sys.exit(1)
+
+def group_key(t):
+    k = scope_key(t)
+    if k is None:
+        return os.path.normpath(t) if isinstance(t, str) else None
+    return k
+
+groups = {}
+for rec in data.get("records", []):
+    if not isinstance(rec, dict) or not isinstance(rec.get("target"), str):
+        continue
+    groups.setdefault(group_key(rec["target"]), []).append(rec)
+all_matches = groups.get(group_key(target), [])
+if len(all_matches) > 1:
+    sys.exit(1)
+scoped = [r for r in all_matches
+          if component in ("", "all") or r.get("component") == component]
+if not scoped:
+    sys.exit(1)
+was_existing = scoped[0].get("was_existing")
+if not isinstance(was_existing, bool):
+    sys.exit(2)
+# Rollback predicate on the scoped record target, before the was_false
+# shortcut (was_false exits 1 either way): rollback retains
+# non-canonical, protected and out-of-scope records untouched, so the
+# resolver must not hand out a backup path for them.
+scoped_target = scoped[0].get("target")
+if not isinstance(scoped_target, str):
+    sys.exit(1)
+scoped_lex = os.path.normpath(scoped_target)
+scoped_cand = scope_key(scoped_target)
+if (scoped_target != scoped_lex or scoped_target.startswith("//")
+        or scoped_lex in PROTECTED14 or scoped_cand in PROTECTED14
+        or scoped_cand is None or not in_scope_cand(scoped_cand)):
+    sys.exit(1)
+if was_existing is False:
+    sys.exit(1)
+outcome, path, _count = resolve_record_backup(scoped[0])
+if outcome == "ok":
+    print(path)
+    sys.exit(0)
+if outcome == "error":
+    sys.exit(2)
+sys.exit(1)
+' "$target" "$BACKUP_BASE_DIR" "$component" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            # A resolved path is only trustworthy with non-empty stdout.
+            if [ -n "$out" ]; then
+                printf '%s\n' "$out"
+                return 0
+            fi
+            return 2
+            ;;
+        1 | 2)
+            return "$rc"
+            ;;
+        *)
+            # python3 missing/crashed or an unexpected rc: fail closed.
+            return 2
+            ;;
+    esac
+}
+
 manifest_has_group() {
     # $1=group $2=user $3=component
     # 0 = a record already exists (first-wins: it must never be rolled back by
@@ -767,34 +1427,152 @@ sys.exit(1)
     return "$rc"
 }
 
+_path_inside_backup_base() {
+    # $1 = candidate path. rc 0 iff realpath(dirname($1) or "/") is
+    # inside-or-equal realpath($BACKUP_BASE_DIR) (commonpath) AND
+    # realpath($1) is not the backup base itself (a trailing-slash
+    # spelling of the base would otherwise pass the parent check and
+    # let a caller rm the whole base). realpath()
+    # resolves ".." and symlinks in existing components and the missing
+    # tail lexically, so a traversal spelling such as
+    # "$BACKUP_BASE_DIR/<ts>/../../../etc/passwd" is judged by where it
+    # would actually land. A python3 error exits 1; a missing python3
+    # makes the shell return 127. Either way the result is nonzero:
+    # fail closed, and callers log the refusal.
+    python3 -c '
+# R70_PHASE4_CONTAINMENT
+import os, sys
+path, base = sys.argv[1:3]
+try:
+    base_real = os.path.realpath(base)
+    parent_real = os.path.realpath(os.path.dirname(path) or "/")
+    inside = (os.path.commonpath([base_real, parent_real]) == base_real
+              and os.path.realpath(path) != base_real)
+except (OSError, ValueError):
+    inside = False
+sys.exit(0 if inside else 1)
+' "$1" "$BACKUP_BASE_DIR" 2> /dev/null
+}
+
+_remove_created_backup_orphan() {
+    # $1 = backup path created by THIS call, $2 = target (for the log).
+    # Only ever removes paths contained in our own backup base (realpath
+    # containment, not a lexical prefix); a no-op otherwise.
+    local created_backup="$1" target="$2"
+    # Defense in depth: never invoke python containment or sudo rm in a
+    # dry run (unreachable today: dry-run callers pass an empty path).
+    [ "${DRY_RUN:-0}" = "1" ] && return 0
+    [ -n "$created_backup" ] || return 0
+    if _path_inside_backup_base "$created_backup"; then
+        if sudo rm -rf -- "$created_backup"; then
+            log_warn "Removed orphaned backup $created_backup for $target"
+        else
+            log_warn "Could not remove orphaned backup $created_backup for $target"
+        fi
+    else
+        log_warn "Not removing backup $created_backup for $target: path is outside the backup base"
+    fi
+    return 0
+}
+
 _backup_file_manifest_aware_body() {
     # Gate -> backup -> record as ONE transaction. Called with the manifest
     # lock already held (or in DRY_RUN, where every helper is a no-op logger).
     local target="$1" component="$2"
-    local probe_rc=0
-    manifest_has_target "$target" || probe_rc=$?
+    # Reuse gate (R70-02): a tracked target is only "keep the original"
+    # when its existing record is still restorable (was_existing=false, or
+    # a usable bound/legacy backup exists). A tracked-but-unrestorable
+    # record (bound backup gone/invalid, legacy backup missing or
+    # ambiguous, duplicate records) or a lookup error refuses BEFORE
+    # backup_file, so a fresh backup of the already-customized target can
+    # never be mislabelled as the original. DRY_RUN still runs this probe:
+    # it is read-only, and the MANIFEST_CREATED shortcut covers the
+    # no-manifest case without python3.
+    local probe_rc=0 probe_state=""
+    probe_state="$(manifest_target_state "$target")" || probe_rc=$?
     case "$probe_rc" in
         0)
             log_info "Reinstall: keeping original backup for $target"
             return 0
             ;;
         1) ;; # untracked target: safe to back up
-        *)
+        2)
             # Fail closed BEFORE backup_file: a corrupt manifest must not be
             # treated as "untracked" and then have a fresh V1 backup written
             # over it (the new backup would be mislabelled as the ORIGINAL).
+            # A backup-lookup error (token "error") is a distinct refusal:
+            # the record may be fine but its restorability cannot be
+            # verified, so the customized target must not be re-labelled.
+            if [ "$probe_state" = "error" ]; then
+                log_error "Backup lookup failed for $target; refusing to back up $target over an unverifiable record; its backup is NOT claimed in the manifest; refusing to continue"
+            else
+                log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to back up $target"
+            fi
+            return 1
+            ;;
+        3)
+            log_error "existing record for $target is not restorable (${probe_state:-unrestorable}); refusing to back up $target over an unrestorable record; its backup is NOT claimed in the manifest; refusing to continue"
+            return 1
+            ;;
+        *)
             log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to back up $target"
             return 1
             ;;
     esac
     local existed=0
-    [ -e "$target" ] || [ -L "$target" ] && existed=1
+    BACKUP_FILE_LAST_PATH=""
     if ! backup_file "$target"; then
         log_error "Backup of $target failed; NOT recording a manifest entry (rollback coverage must never be claimed without a real backup)"
         return 1
     fi
-    if ! manifest_add_entry "$target" "$component" "$existed"; then
-        log_error "Manifest write failed for $target: a backup exists but is NOT claimed in the manifest; refusing to continue"
+    # Bind the exact file backup_file() just created (#58). Empty when the
+    # target did not exist (nothing to restore; rollback only deletes).
+    local created_backup="$BACKUP_FILE_LAST_PATH"
+    # Derive was_existing from the OUTCOME, not a pre-backup snapshot (A3):
+    # a target created concurrently during backup_file() was captured by
+    # that backup, so created non-empty means it existed; a target that
+    # lexists afterwards with no captured backup was NOT captured, so
+    # recording was_existing=false would delete a user's file on rollback.
+    # DRY_RUN derives existed from lexists for log fidelity only (its
+    # manifest_add_entry is a no-op logger) and never raises bind_error.
+    # Fail closed before recording (#58 review): a non-absolute target must
+    # never be treated as success just because manifest_add_entry skips
+    # such records with rc 0, and an existing target whose backup produced
+    # no absolute path must never be recorded unbound (rollback would have
+    # no backup to restore). DRY_RUN is exempt: it creates no file and
+    # every helper is a no-op logger there. (A NUL in either path cannot
+    # be represented in a bash variable; the manifest writer's python
+    # abspath/NUL check remains the authoritative guard for stored paths.)
+    local bind_error=""
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            existed=1
+        fi
+    elif [ -n "$created_backup" ]; then
+        existed=1
+        if [[ "$created_backup" != /* ]]; then
+            bind_error="backup_file succeeded for an existing target but produced no absolute backup path"
+        fi
+    elif [ -e "$target" ] || [ -L "$target" ]; then
+        bind_error="backup_file succeeded for an existing target but produced no absolute backup path"
+    else
+        existed=0
+    fi
+    if [ -z "$target" ] || [[ "$target" != /* ]]; then
+        bind_error="target is not an absolute path"
+    fi
+    if [ "${DRY_RUN:-0}" != "1" ] && [ -n "$bind_error" ]; then
+        _remove_created_backup_orphan "$created_backup" "$target"
+        log_error "Refusing to record $target in the manifest: $bind_error; its backup is NOT claimed in the manifest; refusing to continue"
+        return 1
+    fi
+    if ! manifest_add_entry "$target" "$component" "$existed" "$created_backup"; then
+        # Orphan hygiene: this call created that backup file, so remove it
+        # rather than leave an unclaimed file a later lifecycle could
+        # mistake for the original. The first-wins gate above returns
+        # before backup_file(), so a pre-existing backup is never deleted.
+        _remove_created_backup_orphan "$created_backup" "$target"
+        log_error "Manifest write failed for $target: its backup is NOT claimed in the manifest; refusing to continue"
         return 1
     fi
     return 0
@@ -823,45 +1601,1992 @@ backup_file_manifest_aware() {
     return "$rc"
 }
 
+_meson_plan_journal_path() {
+    printf '%s\n' "$BACKUP_BASE_DIR/.meson-plan-journal.json"
+}
+
+_meson_plan_journal_info() {
+    # $1 = journal path. Prints "<state>\t<component>"; rc1 on any parse
+    # or shape failure (callers fail closed and retain the journal).
+    python3 -c '
+# R70_R2_JOURNAL_INFO
+import json, os, stat, sys
+try:
+    if not stat.S_ISREG(os.lstat(sys.argv[1]).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal parse error: %s" % e, file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or not isinstance(data.get("component"), str)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal shape invalid", file=sys.stderr)
+    sys.exit(1)
+print("%s\t%s" % (data["state"], data["component"]))
+' "$1"
+}
+
+_meson_plan_journal_backups() {
+    # $1 = journal path. Prints each entry backup path, one per line;
+    # rc1 on any parse/shape failure (same validation as journal_info).
+    python3 -c '
+# R70_R2_JOURNAL_BACKUPS
+import json, os, stat, sys
+try:
+    if not stat.S_ISREG(os.lstat(sys.argv[1]).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal parse error: %s" % e, file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal shape invalid", file=sys.stderr)
+    sys.exit(1)
+for entry in data["entries"]:
+    if isinstance(entry, dict) and entry.get("backup"):
+        print(entry["backup"])
+' "$1"
+}
+
+_meson_plan_clear_journal() {
+    # Removes the journal file and fsyncs its directory chain, returning
+    # NONZERO on any rm/fsync failure (never swallowed). Callers must
+    # distinguish:
+    #  - SAFE-RETRYABLE terminal cleanup: the durable manifest batch already
+    #    landed, so a leftover journal is replayed terminally later; only this
+    #    case may still report success with a journal left behind;
+    #  - a not-yet-durable transition: never treat the journal as cleared, and
+    #    never proceed to install/destructive GC.
+    # An rm that succeeded but whose directory fsync failed is reported as
+    # failure too: the unlink may not survive a crash, so a later recovery may
+    # legitimately see the journal again. Never deletes backups.
+    # Dry-run guard: a dry abort/commit preview deletes nothing (the
+    # orphan helper is likewise dry-guarded), so a staged journal from a
+    # real run survives any dry-run invocation untouched.
+    [ "${DRY_RUN:-0}" = "1" ] && return 0
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+        if ! rm -f -- "$journal_path"; then
+            log_warn "Could not remove meson plan journal $journal_path; journal retained for a later retry"
+            return 1
+        fi
+        local journal_dir="" fsync_rc=0
+        journal_dir="$(dirname "$journal_path")"
+        python3 -c "$_MESON_TXN_DURABILITY_PY"'
+import sys
+fsync_dir_chain(sys.argv[1])
+' "$journal_dir" || fsync_rc=$?
+        if [ "$fsync_rc" -ne 0 ]; then
+            log_warn "Removed meson plan journal $journal_path but could not fsync its directory $journal_dir; the unlink is not durable and may reappear after a crash"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_meson_plan_journal_write() {
+    # $1 = stage file, $2 = component. Writes the staged-state journal
+    # through the STRICT transactional writer (same-dir mkstemp 0600 + file
+    # fsync + replace + ancestor-directory fsync). Any file/dir fsync error
+    # propagates rc1; if the rename became visible before the directory fsync
+    # failed, the journal is durability-unknown and is deliberately left in
+    # place (never unlinked), so the caller aborts the install and recovery
+    # re-confirms it later. Entries carry the per-dest pre-install snapshot
+    # computed at append time; a missing pre is snapshotted now (snapshot()
+    # copies are mirrored in append/journal-write/classify-record; keep in
+    # sync).
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+# R70_R2_JOURNAL_WRITE
+import hashlib, json, os, stat, sys, tempfile
+stage_path, journal_path, comp = sys.argv[1:4]
+
+# snapshot() mirror (keep copies in sync): dir snapshots capture entry
+# names/types only (mode/owner not captured); file content is covered
+# by sha256, so only a rewrite preserving ino+mtime_ns AND content,
+# dir-content edits, and mode/owner-only changes escape
+# -- production-unreachable-ish
+# (the parser rejects dir dests and do_copyfile replaces the inode).
+def snapshot(path):
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
+        # special file) between lstat and open must never block the
+        # snapshot; a type mismatch classifies as "other" (changed).
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+try:
+    with open(stage_path, "r") as f:
+        staged = json.load(f)
+except Exception as e:
+    print("meson journal write: cannot parse stage %s: %s" % (stage_path, e), file=sys.stderr)
+    sys.exit(1)
+if not isinstance(staged, list):
+    print("meson journal write: stage %s is not a list" % stage_path, file=sys.stderr)
+    sys.exit(1)
+entries = []
+for entry in staged:
+    if not isinstance(entry, dict):
+        print("meson journal write: stage entry is not an object: %r" % (entry,), file=sys.stderr)
+        sys.exit(1)
+    target = entry.get("target")
+    was_existing = entry.get("was_existing")
+    if not isinstance(target, str) or not target or not isinstance(was_existing, bool):
+        print("meson journal write: stage entry malformed: %r" % (entry,), file=sys.stderr)
+        sys.exit(1)
+    pre = entry.get("pre")
+    if not isinstance(pre, dict):
+        pre = snapshot(target)
+    entries.append({
+        "target": target,
+        "was_existing": was_existing,
+        "backup": entry.get("backup"),
+        "pre": pre,
+        "outcome": None,
+    })
+data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries}
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
+' "$1" "$journal_path" "$2"
+}
+
+_meson_plan_stage_append() {
+    # $1 = stage file, $2 = target, $3 = was_existing (0/1), $4 = backup or ""
+    # Appends one staged record to the JSON stage file (load-or-empty), so
+    # targets containing spaces survive staging intact.
+    python3 -c '
+# R70_PHASE2_STAGE_APPEND
+import hashlib, json, os, stat, sys, tempfile
+path, target, was_existing, backup = sys.argv[1:5]
+
+def snapshot(path):
+    # Mirror of the other snapshot() copies (append/journal-write/classify-record;
+    # keep in sync). Equality is
+    # dict equality INCLUDING ino/mtime_ns: an identical-content rewrite
+    # differs by mtime/ino and classifies as changed -> committed, which
+    # is safe (was_true restores identical bytes; was_false existence
+    # dominates). An external mtime-only touch likewise reads as changed
+    # (conservative coverage). Caveats: dir snapshots capture entry
+    # names/types only (mode/owner not captured); file content is
+    # covered by sha256, so only a rewrite preserving ino+mtime_ns AND
+    # content, dir-content edits, and mode/owner-only changes escape
+    # -- production-unreachable-ish
+    # (the parser rejects dir dests and do_copyfile replaces the inode).
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
+        # special file) between lstat and open must never block the
+        # snapshot; a type mismatch classifies as "other" (changed).
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+data = []
+if os.path.exists(path) and os.path.getsize(path) > 0:
+    with open(path, "r") as f:
+        data = json.load(f)
+if not isinstance(data, list):
+    sys.exit(1)
+data.append({
+    "target": target,
+    "was_existing": was_existing == "1",
+    "backup": backup if backup else None,
+    "pre": snapshot(target),
+})
+# Atomic same-directory replace (mirror of _MANIFEST_ATOMIC_WRITE_PY): a
+# crash mid-append can never leave a torn stage file for the commit/abort
+# readers to misparse.
+d = os.path.dirname(os.path.abspath(path))
+fd, tmp = tempfile.mkstemp(prefix=".meson-stage.", suffix=".tmp", dir=d)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$1" "$2" "$3" "$4"
+}
+
+_meson_plan_print_staged_backups() {
+    # $1 = stage file; prints each staged backup path, one per line. A
+    # corrupt/non-list stage file is a hard parse error here (nonzero rc
+    # from the reader, warned about below): silently treating it as empty
+    # would strand staged backups with no diagnostic. Callers still rc 0.
+    [ -n "${1:-}" ] || return 0
+    [ -f "$1" ] || return 0
+    local list_rc=0
+    local staged_list=""
+    staged_list="$(python3 -c '
+# R70_PHASE2_STAGE_LIST
+import json, sys
+try:
+    with open(sys.argv[1], "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson stage parse error: %s" % e, file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, list):
+    print("meson stage is not a list", file=sys.stderr)
+    sys.exit(1)
+for rec in data:
+    if isinstance(rec, dict) and rec.get("backup"):
+        print(rec["backup"])
+' "$1" 2> /dev/null)" || list_rc=$?
+    if [ "$list_rc" -ne 0 ]; then
+        log_warn "Could not parse staged meson plan file $1; staged backups may remain on disk"
+        return 0
+    fi
+    printf '%s' "$staged_list"
+    [ -z "$staged_list" ] || printf '\n'
+}
+
+_meson_plan_delete_staged_backups() {
+    # Deletes every backup staged so far (orphan-guarded, one exact path each).
+    local stage_backup=""
+    local staged_backups=""
+    [ -n "${_MESON_PLAN_STAGE_FILE:-}" ] || return 0
+    staged_backups="$(_meson_plan_print_staged_backups "$_MESON_PLAN_STAGE_FILE")"
+    [ -n "$staged_backups" ] || return 0
+    printf '%s\n' "$staged_backups" | while IFS= read -r stage_backup || [ -n "$stage_backup" ]; do
+        [ -n "$stage_backup" ] || continue
+        _remove_created_backup_orphan "$stage_backup" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
+    done
+    return 0
+}
+
+_meson_plan_clear_stage() {
+    # Removes the stage file (never the staged backups) and clears globals.
+    # The rm is rc-guarded so a bare abort under set -e always survives.
+    if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ]; then
+        rm -f -- "${_MESON_PLAN_STAGE_FILE}" \
+            || log_warn "Could not remove staged meson plan file ${_MESON_PLAN_STAGE_FILE}"
+    fi
+    _MESON_PLAN_STAGE_FILE=""
+    _MESON_PLAN_STAGE_COMPONENT=""
+    return 0
+}
+
 backup_meson_install_plan() {
     # $1 = build dir, $2 = component
     # meson writes the full install plan (absolute destinations incl. soname
     # symlinks, .pc, .gir, .typelib, headers) into build/meson-info/
-    # intro-installed.json. Back up / record every destination that ninja
-    # install will write, so uninstall can restore or remove all of them.
+    # intro-installed.json. Back up every destination that ninja install will
+    # write, so uninstall can restore or remove all of them.
+    #
+    # Journal lifecycle (Phase 2 contract, Phase 3 recovery): this function
+    # validates the plan, STAGES backups with ZERO manifest writes, and on
+    # success writes the on-disk journal ($BACKUP_BASE_DIR/.meson-plan-
+    # journal.json, state=staged, per-entry pre-install snapshots).
+    # The caller MUST then mark_attempted before installing, run
+    # classify_record immediately after the install attempt (any rc --
+    # it persists per-dest deployed/undeployed outcomes + txn BEFORE
+    # commit), then plain-commit after success or classify-commit after
+    # failure (both consume the recorded outcomes; undeployed entries
+    # skip and their backups are deleted). Abort is only for a
+    # never-attempted stage. On any staging failure this function
+    # aborts itself and returns 1. Crash windows by kill point: during
+    # the staging loop before the journal write -> staged backups
+    # orphaned (incl. a possible partial cp), destinations untouched,
+    # no journal (a safe leak; any later legacy ambiguity fails
+    # closed); during the journal's initial atomic write -> nothing or
+    # the complete staged journal; during the mark write -> a complete
+    # staged or attempted journal (install never ran; staged drops,
+    # attempted refuses until force-attested); during ninja or
+    # classify-record -> attempted retained (refuse/force) or
+    # classified-complete; during ensure_txn -> txn-less or
+    # txn-persisted journal, retry-safe either way (batch never ran);
+    # during the commit batch -> landed (meson_txn terminal replay:
+    # GC only, no reclassification) or retained; during post-batch
+    # gc/journal-clear -> terminal replay finishes idempotently.
+    # Durability contract: the journal writers (publish/mark/classify/
+    # ensure-txn) and the manifest batch are STRICT -- every file fsync and
+    # every ancestor-directory fsync succeeds before the transition counts,
+    # and newly created backup/manifest directory entries are confirmed in
+    # their parents. A rename that becomes visible but whose post-rename
+    # directory fsync fails is durability-unknown: the caller must NOT start
+    # (or continue to) the privileged install, must NOT GC, and must NOT clear
+    # the journal; journal+backups are retained for recovery. Terminal replay
+    # re-confirms the manifest file+dir barrier before clearing/GC. Journal
+    # clear failures are surfaced: only safe-retryable TERMINAL cleanup (a
+    # durable landed batch already in meson_txn) may leave a journal behind
+    # and still report success; every not-yet-durable transition is never
+    # treated as cleared. Only a filesystem lying about fsync defeats these.
+    # Snapshot TOCTOU: each dest's pre snapshot is taken at
+    # append time, immediately after its backup copy in the same staging
+    # loop; an external writer mutating a dest between its backup and its
+    # snapshot would snapshot the mutated state while the backup holds the
+    # earlier bytes -- standalone callers holding the operation lock across
+    # stage -> mark -> install -> commit close this window, callers that
+    # violate the lock contract accept it. Lock contract (N5): the
+    # staging loop itself takes no lock (stage-entry recovery above
+    # does, nested-safe);
+    # a standalone caller MUST hold run_manifest_operation/manifest_lock
+    # across stage -> mark -> install -> commit (unlocked staging is
+    # visible to a concurrent legacy rollback), and the commit takes
+    # manifest_lock (nested-safe) for its own write.
+    #
+    # Fail closed (#57): a missing/empty/malformed/wrong-shaped plan, a
+    # failed introspect, any non-string/non-canonical/non-absolute/
+    # protected/directory/special-file/out-of-allowlist destination, or any backup
+    # failure returns 1 BEFORE the caller runs a privileged install. The
+    # only destinations not backed up are the intentional installed-tests
+    # skips, already-tracked restorable destinations (tracked-skip), and
+    # candidate duplicates -- all counted and logged. Every return code is checked
+    # explicitly (temporary-file cleanup and best-effort logging excepted):
+    # callers may invoke this in an `if !` context, where bash suppresses
+    # errexit inside the function.
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
-    if [ ! -f "$plan" ]; then
-        if command -v meson > /dev/null 2>&1; then
-            meson introspect --installed "$builddir" > "$plan" 2> /dev/null \
-                || log_warn "meson introspect failed; install plan unavailable"
-        else
-            log_warn "No install plan and meson unavailable; rollback coverage for $component will be partial."
-            return 0
+    # Crash recovery first: a leftover journal from a dead process is
+    # dropped (staged), classify-committed from its recorded outcomes
+    # (classified), or refused retained (attempted without outcome)
+    # before this plan stages anything. Recovery failure refuses the
+    # stage. Recover is lock-acquiring/nested-safe (R70-08): it
+    # re-reads the journal state under manifest_lock (depth++ when the
+    # caller holds the operation lock this contract requires); it is
+    # called unconditionally here (absent journal is an rc0 no-op).
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+        local stage_recover_rc=0
+        _meson_plan_journal_recover || stage_recover_rc=$?
+        if [ "$stage_recover_rc" -ne 0 ]; then
+            log_error "Pending meson plan journal recovery failed; refusing to stage $component"
+            return 1
         fi
     fi
-    if [ ! -f "$plan" ]; then
-        log_warn "No install plan for $builddir; rollback coverage for $component will be partial."
-        return 0
+    # Re-stage guard: a prior unfinished stage is abandoned (its staged
+    # backups deleted) before a new plan stages anything.
+    if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ]; then
+        backup_meson_install_plan_abort
     fi
-    local dest
+    # A symlinked plan path is never followed: the introspect write below
+    # (and the parser's read) must not be redirected through a preplanted
+    # link to a victim file.
+    if [ -L "$plan" ]; then
+        log_error "Meson install plan at $plan is a symlink; refusing to install $component without a validated install plan"
+        return 1
+    fi
+    if [ ! -f "$plan" ]; then
+        if ! command -v meson > /dev/null 2>&1; then
+            log_error "No install plan for $builddir and meson is unavailable; refusing to install $component without rollback coverage"
+            return 1
+        fi
+        local introspect_tmp=""
+        introspect_tmp="$(mktemp)" || {
+            log_error "Could not create a temporary file for meson introspect output; refusing to install $component"
+            return 1
+        }
+        local introspect_err=""
+        introspect_err="$(mktemp)" || {
+            rm -f -- "$introspect_tmp"
+            log_error "Could not create a temporary file for meson introspect errors; refusing to install $component"
+            return 1
+        }
+        local intro_rc=0
+        meson introspect --installed "$builddir" > "$introspect_tmp" 2> "$introspect_err" || intro_rc=$?
+        if [ "$intro_rc" -ne 0 ]; then
+            local intro_err_head=""
+            intro_err_head="$(head -c 300 -- "$introspect_err" 2> /dev/null || true)"
+            rm -f -- "$introspect_tmp" "$introspect_err"
+            log_error "meson introspect failed for $builddir (rc=$intro_rc): $intro_err_head; refusing to install $component without a validated install plan"
+            return 1
+        fi
+        if ! mkdir -p "$(dirname "$plan")"; then
+            rm -f -- "$introspect_tmp" "$introspect_err"
+            log_error "Could not store the meson install plan at $plan; refusing to install $component"
+            return 1
+        fi
+        # Same-directory temp + rename: the plan path is published
+        # atomically and never written through (cat > would follow a
+        # swapped-in symlink; the -L check above covers the path as
+        # found, and the rename replaces the entry itself).
+        local plan_tmp=""
+        plan_tmp="$(mktemp "$(dirname "$plan")/.meson-plan.XXXXXX")" || {
+            rm -f -- "$introspect_tmp" "$introspect_err"
+            log_error "Could not store the meson install plan at $plan; refusing to install $component"
+            return 1
+        }
+        if ! cat "$introspect_tmp" > "$plan_tmp" || ! mv -- "$plan_tmp" "$plan"; then
+            rm -f -- "$introspect_tmp" "$introspect_err" "$plan_tmp"
+            log_error "Could not store the meson install plan at $plan; refusing to install $component"
+            return 1
+        fi
+        rm -f -- "$introspect_tmp" "$introspect_err"
+    fi
+    if [ ! -s "$plan" ]; then
+        log_error "Install plan for $builddir is missing or empty; refusing to install $component without rollback coverage"
+        return 1
+    fi
     local skip_prefixes
     skip_prefixes="${CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES:-/usr/libexec/installed-tests/ /usr/share/installed-tests/}"
-    while IFS= read -r dest; do
-        [ -z "$dest" ] && continue
-        backup_file_manifest_aware "$dest" "$component"
-    done < <(python3 -c '
-import json, sys, os
-plan = json.load(open(sys.argv[1]))
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    local dest_tmp=""
+    local summary_tmp=""
+    dest_tmp="$(mktemp)" || {
+        log_error "Could not create a temporary file for the meson install plan; refusing to install $component"
+        return 1
+    }
+    summary_tmp="$(mktemp)" || {
+        rm -f -- "$dest_tmp"
+        log_error "Could not create a temporary file for the meson install plan summary; refusing to install $component"
+        return 1
+    }
+    local parse_rc=0
+    python3 -c '
+# R70_PHASE2_PARSER
+import fnmatch, json, os, stat, sys
+plan_path = sys.argv[1]
 skip = tuple(sys.argv[2].split())
-for dest in plan.values():
-    # Only absolute destinations can be tracked: manifest_add_entry stores
-    # this verbatim as a record target, which the validator requires to be
-    # an absolute path. A relative path from the install plan must not make
-    # our own manifest invalid on the next load.
-    if isinstance(dest, str) and os.path.isabs(dest) and not dest.startswith(skip):
-        print(dest)
-' "$plan" "$skip_prefixes")
+allowed = tuple(sys.argv[3].split())
+summary_path = sys.argv[4]
+
+def fail(reason):
+    print("backup_meson_install_plan: invalid install plan %s: %s" % (plan_path, reason), file=sys.stderr)
+    sys.exit(1)
+
+# Mirror of rollback PROTECTED_DIRS in _rollback_component_body (same 14
+# entries; keep the two sets in sync). A destination that is, or resolves
+# through its parent to, one of these must never be tracked for deletion.
+PROTECTED = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    # Boundary-aware match against one prefix list, judged on cand (the
+    # parent-realpath candidate rollback will scope-check). EVERY pattern
+    # first gets the literal canonical boundary check (realpath(p) + "/"),
+    # so a literal directory whose name contains glob characters (e.g.
+    # "lib[abc]") matches literally; only patterns still unmatched then
+    # fall through to fnmatch when they contain * ? [. So neither
+    # "/usr/lib" matching "/usr/libexec/..." nor a symlink hiding the real
+    # prefix can be misclassified, while the test glob seam
+    # ("/tmp/rollback-test-*") still fnmatch-matches.
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+try:
+    with open(plan_path, "r") as f:
+        plan = json.load(f)
+except Exception as e:
+    fail("cannot parse JSON: %s" % e)
+if not isinstance(plan, dict):
+    fail("top-level JSON value is not an object")
+if not plan:
+    fail("install plan is empty (no destinations)")
+skipped = 0
+emit = 0
+dup = 0
+seen = set()
+for src, dest in plan.items():
+    if not isinstance(dest, str):
+        fail("destination for %s is not a string: %r" % (src, dest))
+    if "\x00" in dest or "\n" in dest or "\r" in dest:
+        fail("destination for %s contains a NUL, newline or carriage-return byte" % src)
+    if not os.path.isabs(dest):
+        fail("destination for %s is not an absolute path: %r" % (src, dest))
+    # Lexically non-canonical spellings ("..", ".", "//", trailing slash)
+    # are rejected outright, never normalized-and-classified: the kernel
+    # resolves ".." against symlink targets while normpath collapses it
+    # lexically, so classifying the normalized form of a raw dest could
+    # judge one path while ninja install writes another (installed-tests
+    # prefixes climbing out, or /usr/../home/... passing a naive allowlist).
+    if dest != os.path.normpath(dest) or dest.startswith("//"):
+        fail("destination for %s is not canonical: %r" % (src, dest))
+    basename = os.path.basename(dest)
+    if not basename:
+        fail("destination for %s has an empty basename: %r" % (src, dest))
+    # Shared type policy, judged BEFORE skip/allowlist classification:
+    # an existing destination must be a regular file or a symlink.
+    # An existing directory is rejected (unchanged), and anything else
+    # (FIFO, socket, device, unknown) is a "special file destination"
+    # rejected fail-closed. This also covers installed-tests skip
+    # destinations: skip only skips TRACKING -- ninja still installs
+    # (copies onto) those destinations, so a FIFO/socket there would
+    # block or corrupt the ninja copy just as it would a tracked dest;
+    # rejecting the whole plan before any install attempt is correct.
+    # A nonexistent destination is fine (ninja will create it). A
+    # vanished-between-lexists-and-lstat race is treated as nonexistent;
+    # any other lstat failure fails closed.
+    if os.path.lexists(dest):
+        try:
+            dest_mode = os.lstat(dest).st_mode
+        except FileNotFoundError:
+            dest_mode = None
+        except OSError as e:
+            fail("destination for %s cannot be stat-ed: %s (%s)" % (src, dest, e))
+        if dest_mode is not None:
+            if stat.S_ISDIR(dest_mode):
+                fail("destination for %s is an existing directory: %s" % (src, dest))
+            if not (stat.S_ISREG(dest_mode) or stat.S_ISLNK(dest_mode)):
+                fail("destination for %s is a special file destination: %s" % (src, dest))
+    # Dangling final-symlink destinations (R70-01): rollback cand
+    # semantics (parent realpath + basename) are correct for unlinking
+    # or replacing the link ENTRY, but meson *install* does not operate
+    # on the entry for a regular copy. Upstream minstall do_copyfile
+    # (verified in meson 1.0.1, 1.3.2, 1.5.2, 1.8.0 and local 1.10.1)
+    # removes the destination only when os.path.exists(dest) is true;
+    # for a dangling symlink exists() is False, so no removal happens
+    # and shutil.copy2(src, dest) follows the link, creating/writing
+    # the link TARGET -- which may be outside the allowlist and
+    # untracked (rollback would only recreate the link). A regular
+    # entry with a dangling destination is therefore rejected here,
+    # BEFORE skip/allowlist classification: ninja would still
+    # copy2-follow a skip-classified destination.
+    # Entry type comes from the mintro flat-dict KEY FORM (verified
+    # identical in meson 1.0.1-1.10.1): InstallSymlinkData entries are
+    # keyed by the bare basename of the link name, while targets/data/
+    # headers/man are keyed by an absolute (or slash-containing) source
+    # path and installed via do_copyfile -- including an absolute
+    # source that is itself a symlink, whose referent copy2 would
+    # follow through a dangling destination. A bare-basename key is
+    # therefore a symlink entry, installed by do_symlink, which never
+    # follows the destination link: in <=1.8.0 it removes the dest
+    # only when exists() and islink() hold, then a dangling dest makes
+    # os.symlink() raise FileExistsError, caught with the link left
+    # unchanged; 1.10.1 instead removes via lexists() and recreates
+    # the link. Both are safe -- nothing outside is created or
+    # written, and rollback restores the original link entry itself --
+    # so symlink entries are allowed past this check.
+    if os.path.islink(dest) and not os.path.exists(dest):
+        src_is_symlink = (isinstance(src, str) and src not in ("", ".", "..")
+                          and os.path.basename(src) == src)
+        if not src_is_symlink:
+            fail("dangling symlink destination for %s: %s" % (src, dest))
+    # scope_cand mirror (rollback): parent realpath + verbatim basename.
+    # The root degenerate case (basename already rejected above) would
+    # fall back to dest itself.
+    cand = os.path.join(os.path.realpath(os.path.dirname(dest) or "/"), basename)
+    if dest in PROTECTED or cand in PROTECTED:
+        fail("destination for %s is a protected directory: %s" % (src, dest))
+    if prefix_match(cand, skip):
+        skipped += 1
+        continue
+    if not prefix_match(cand, allowed):
+        fail("destination outside the rollback allowlist: %s" % cand)
+    if cand in seen:
+        dup += 1
+        continue
+    seen.add(cand)
+    print(cand)
+    emit += 1
+if emit == 0:
+    fail("no trackable destinations (all %d destination(s) were intentional skips)" % skipped)
+with open(summary_path, "w") as f:
+    f.write("%d %d %d %d\n" % (len(plan), skipped, emit, dup))
+' "$plan" "$skip_prefixes" "$allowed_prefixes" "$summary_tmp" > "$dest_tmp" || parse_rc=$?
+    if [ "$parse_rc" -ne 0 ]; then
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Meson install plan for $builddir is invalid; refusing to install $component without rollback coverage"
+        return 1
+    fi
+    local total_count="" skipped_count="" emit_count="" dup_count=""
+    if ! read -r total_count skipped_count emit_count dup_count < "$summary_tmp"; then
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Could not read the meson install plan summary for $builddir; refusing to install $component"
+        return 1
+    fi
+    local count_value=""
+    for count_value in "$total_count" "$skipped_count" "$emit_count" "$dup_count"; do
+        case "$count_value" in
+            '' | *[!0-9]*)
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                log_error "Meson install plan summary for $builddir is malformed; refusing to install $component"
+                return 1
+                ;;
+        esac
+    done
+    if [ $((emit_count + skipped_count + dup_count)) -ne "$total_count" ] || [ "$emit_count" -le 0 ]; then
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Meson install plan summary for $builddir is inconsistent (total=$total_count skipped=$skipped_count emit=$emit_count dup=$dup_count); refusing to install $component"
+        return 1
+    fi
+    # Zero manifest writes from here on: backups are staged into the stage
+    # file and only committed by backup_meson_install_plan_commit() after a
+    # successful privileged install.
+    local stage_file=""
+    stage_file="$(mktemp)" || {
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Could not create a temporary stage file for the meson install plan; refusing to install $component"
+        return 1
+    }
+    printf '[]\n' > "$stage_file" || {
+        rm -f -- "$dest_tmp" "$summary_tmp" "$stage_file"
+        log_error "Could not initialize the stage file for the meson install plan; refusing to install $component"
+        return 1
+    }
+    _MESON_PLAN_STAGE_FILE="$stage_file"
+    _MESON_PLAN_STAGE_COMPONENT="$component"
+    local dest=""
+    local staged_count=0
+    local tracked_skip=0
+    while IFS= read -r dest || [ -n "$dest" ]; do
+        [ -z "$dest" ] && continue
+        local probe_rc=0 probe_state=""
+        probe_state="$(manifest_target_state "$dest")" || probe_rc=$?
+        case "$probe_rc" in
+            0)
+                # Already tracked and restorable: keep the original bound
+                # backup; nothing to stage for this destination.
+                tracked_skip=$((tracked_skip + 1))
+                continue
+                ;;
+            1) ;; # untracked target: safe to back up and stage
+            *)
+                log_error "Meson destination $dest is not safely trackable (manifest_target_state rc=$probe_rc token=${probe_state:-unknown}); aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+                ;;
+        esac
+        local existed=0 created_backup=""
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            if [ -e "$dest" ] || [ -L "$dest" ]; then
+                existed=1
+            fi
+            created_backup=""
+        else
+            BACKUP_FILE_LAST_PATH=""
+            local backup_rc=0
+            backup_file "$dest" || backup_rc=$?
+            if [ "$backup_rc" -ne 0 ]; then
+                log_error "Backup of meson destination $dest failed; aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+            fi
+            created_backup="$BACKUP_FILE_LAST_PATH"
+            if [ -n "$created_backup" ] && [[ "$created_backup" == /* ]]; then
+                existed=1
+            elif [ -n "$created_backup" ]; then
+                # Non-absolute captured path: staging it would poison the
+                # manifest validator (aligns with the aware bind guard).
+                # The orphan helper's containment check refuses relative
+                # paths, so nothing is deleted here; abort anyway.
+                _remove_created_backup_orphan "$created_backup" "$dest"
+                log_error "Meson destination $dest backup path $created_backup is not absolute; aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+            elif [ -e "$dest" ] || [ -L "$dest" ]; then
+                # Existing destination but backup_file captured nothing:
+                # staging it as was_existing=false would delete a user's
+                # file on rollback, so fail closed and abort the stage.
+                log_error "Meson destination $dest exists but no backup was captured for it; aborting staged meson install plan for $component"
+                backup_meson_install_plan_abort
+                rm -f -- "$dest_tmp" "$summary_tmp"
+                return 1
+            else
+                existed=0
+            fi
+        fi
+        local append_rc=0
+        _meson_plan_stage_append "$_MESON_PLAN_STAGE_FILE" "$dest" "$existed" "$created_backup" || append_rc=$?
+        if [ "$append_rc" -ne 0 ]; then
+            _remove_created_backup_orphan "$created_backup" "$dest"
+            log_error "Could not stage meson destination $dest; aborting staged meson install plan for $component"
+            backup_meson_install_plan_abort
+            rm -f -- "$dest_tmp" "$summary_tmp"
+            return 1
+        fi
+        staged_count=$((staged_count + 1))
+    done < "$dest_tmp"
+    rm -f -- "$dest_tmp" "$summary_tmp"
+    if [ $((staged_count + tracked_skip + skipped_count + dup_count)) -ne "$total_count" ] \
+        || [ $((staged_count + tracked_skip)) -ne "$emit_count" ] \
+        || [ "$emit_count" -le 0 ]; then
+        log_error "Meson install plan staged $staged_count of $emit_count destination(s) for $component (tracked=$tracked_skip skipped=$skipped_count dup=$dup_count total=$total_count); aborting staged meson install plan"
+        backup_meson_install_plan_abort
+        return 1
+    fi
+    # Journal the staged plan (skipped in dry-run: dry creates no journal):
+    # from here on a process death is recoverable from disk instead of
+    # losing the stage state.
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+        local journal_write_rc=0
+        _meson_plan_journal_write "$_MESON_PLAN_STAGE_FILE" "$component" || journal_write_rc=$?
+        if [ "$journal_write_rc" -ne 0 ]; then
+            log_error "Could not write meson plan journal for $component; aborting staged meson install plan"
+            backup_meson_install_plan_abort
+            return 1
+        fi
+    fi
+    log_info "Meson install plan for $component: $total_count destination(s), $skipped_count installed-tests destination(s) skipped, $staged_count staged, $tracked_skip already tracked, $dup_count duplicate destination(s)"
+    return 0
+}
+
+backup_meson_install_plan_abort() {
+    # Discards a staged meson install plan (see _meson_plan_abort_body).
+    # Locking (R70-08): the staged/attempted decision is read UNDER
+    # manifest_lock (nested-safe, depth++ when the caller already holds
+    # run_manifest_operation), never from a stale pre-lock snapshot -- a
+    # standalone abort racing mark_attempted must not read "staged",
+    # wait for the lock, and then delete the backups of a journal that
+    # has since flipped to attempted. Lock failure is rc1 and retains
+    # the journal and every staged backup. Dry-run takes no lock (its
+    # deletions are dry-guarded no-ops) and keeps the lock-free preview.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        local dry_rc=0
+        _meson_plan_abort_body || dry_rc=$?
+        return "$dry_rc"
+    fi
+    manifest_lock || {
+        log_error "Could not take the manifest lock to abort the staged meson install plan; journal and staged backups retained"
+        return 1
+    }
+    local rc=0
+    _meson_plan_abort_body || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_meson_plan_abort_body() {
+    # Abort decision + deletions, run under manifest_lock by the wrapper
+    # above (or lock-free in dry-run, where every deletion is a no-op).
+    # Only for installs that were never attempted (see the staging
+    # contract): an ATTEMPTED journal (re-read under the lock) refuses
+    # rc1 and deletes nothing (partial files may exist; recovery
+    # refuses attempted journals without recorded outcomes unless
+    # force-attested). A NON-TERMINAL classified journal also refuses
+    # abort; a classified journal whose txn already landed in the
+    # manifest is terminal and is handled GC-only above, like recovery.
+    # Idempotent (rc 0 with nothing staged) so
+    # callers may invoke it unconditionally on such failure paths. A
+    # corrupt stage/journal file makes the reader warn and may leak its
+    # backups unclaimed rather than deleting blindly.
+    # Durability barrier (real runs only): before the terminal check or any
+    # deletion, the journal bytes + ancestor directory entries are fsynced.
+    # Failure removes nothing and returns rc1. A visible journal whose last
+    # transition was never confirmed durable may revert, so it must never be
+    # aborted/GCed on sight. Dry-run skips the barrier (no mutation) and also
+    # passes confirm=0 to terminal_gc's manifest barrier.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+        local journal_info="" journal_state=""
+        if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
+            log_error "Meson plan journal at $journal_path is corrupt; refusing to abort (backups and journal retained for recovery)"
+            return 1
+        fi
+        journal_state="${journal_info%%$'\t'*}"
+        local abort_barrier_rc=0
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            _meson_plan_journal_barrier "$journal_path" || abort_barrier_rc=$?
+            if [ "$abort_barrier_rc" -ne 0 ]; then
+                log_error "Could not confirm meson plan journal at $journal_path is durable; refusing to abort (journal and backups retained)"
+                return 1
+            fi
+        fi
+        # Terminal check first: a journal whose txn already landed in the
+        # manifest is spent -- terminal_gc re-confirmed the manifest barrier.
+        # Clear FIRST and refuse rc1 on failure (no GC) so an unclearable
+        # journal is never treated as cleared; only then execute the recorded
+        # gc deletions (entry backups stay: records bind them).
+        local terminal_gc="" terminal_rc=0 confirm_durability=1
+        [ "${DRY_RUN:-0}" = "1" ] && confirm_durability=0
+        terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path" "$confirm_durability")" || terminal_rc=$?
+        case "$terminal_rc" in
+            0)
+                if ! _meson_plan_clear_journal; then
+                    log_error "Could not clear terminal meson plan journal at $journal_path; refusing GC (journal retained, entry backups untouched)"
+                    return 1
+                fi
+                _meson_plan_clear_stage
+                local terminal_gc_path=""
+                if [ -n "$terminal_gc" ]; then
+                    printf '%s\n' "$terminal_gc" | while IFS= read -r terminal_gc_path || [ -n "$terminal_gc_path" ]; do
+                        [ -n "$terminal_gc_path" ] || continue
+                        _remove_created_backup_orphan "$terminal_gc_path" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
+                    done
+                fi
+                return 0
+                ;;
+            1) ;; # not terminal: fall through to state handling below
+            *)
+                log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal shape or unconfirmed manifest durability); refusing to abort (journal and backups retained)"
+                return 1
+                ;;
+        esac
+        if [ "$journal_state" = "attempted" ] || [ "$journal_state" = "classified" ]; then
+            log_error "Meson plan journal at $journal_path is already $journal_state; refusing to abort (install may be partial; use commit --classify/recovery)"
+            return 1
+        fi
+        if [ "$journal_state" != "staged" ]; then
+            log_error "Meson plan journal at $journal_path has unknown state '$journal_state'; refusing to abort"
+            return 1
+        fi
+        # Staged journal: drop its backups (from the journal when this
+        # process holds no stage globals, e.g. cross-process abort), then
+        # clear. A clear failure returns rc1 (backups are already dropped;
+        # the journal is retained so a later retry can finish).
+        if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ] && [ -f "$_MESON_PLAN_STAGE_FILE" ]; then
+            _meson_plan_delete_staged_backups
+        else
+            local journal_backup=""
+            local journal_backups=""
+            journal_backups="$(_meson_plan_journal_backups "$journal_path" 2> /dev/null || true)"
+            if [ -n "$journal_backups" ]; then
+                printf '%s\n' "$journal_backups" | while IFS= read -r journal_backup || [ -n "$journal_backup" ]; do
+                    [ -n "$journal_backup" ] || continue
+                    _remove_created_backup_orphan "$journal_backup" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
+                done
+            fi
+        fi
+        if ! _meson_plan_clear_journal; then
+            log_error "Could not clear staged meson plan journal at $journal_path; abort failed (journal retained for a later retry)"
+            return 1
+        fi
+        _meson_plan_clear_stage
+        return 0
+    fi
+    _meson_plan_delete_staged_backups
+    _meson_plan_clear_stage
+    return 0
+}
+
+backup_meson_install_plan_mark_attempted() {
+    # Marks the staged journal attempted, immediately before the caller
+    # runs the privileged install. From here on, recovery classifies
+    # deployed vs untouched destinations instead of dropping the stage.
+    # No journal -> rc1 (caller must not install). Dry-run -> preview rc0.
+    # The attempted-state rewrite is STRICT: a file/dir fsync error returns
+    # rc1 (journal retained) so the caller NEVER installs on a state whose
+    # durability is unknown. A visible rename with a failed post-rename dir
+    # fsync is therefore durability-unknown, not an attempted-install claim.
+    # Idempotent: an already-attempted/classified journal returns rc0 only
+    # AFTER re-confirming the current journal bytes+entry are durable; a
+    # still-faulting confirmation returns rc1 so no retry installs on an
+    # unconfirmed state. Audit (R70-08):
+    # the pre-lock lexists check above the lock is fail-closed only (no
+    # journal at pre-check -> rc1 immediately, never reaches the lock;
+    # a journal present at pre-check is re-read authoritatively);
+    # the authoritative read + state flip is the python below, which
+    # runs after manifest_lock is held and re-reads the journal inside.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would mark staged meson install plan as attempted"
+        return 0
+    fi
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; refusing to mark attempted (stage first)"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to mark the meson plan journal attempted at $journal_path"
+        return 1
+    fi
+    local mark_rc=0
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+# R70_R2_JOURNAL_MARK
+import json, os, stat, sys, tempfile
+journal_path = sys.argv[1]
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal mark: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal mark: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(1)
+if data["state"] in ("attempted", "classified"):
+    # rc0 asserts DURABILITY, not mere visibility: a prior mark/classify
+    # rename whose post-rename dir fsync failed leaves this state visible but
+    # possibly not durable. Confirm the current bytes + directory entry before
+    # letting a retry proceed to the privileged install; still-faulting -> rc1.
+    try:
+        fsync_file_and_dir_chain(journal_path)
+    except OSError as e:
+        print("meson journal mark: existing journal durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+data["state"] = "attempted"
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
+' "$journal_path" || mark_rc=$?
+    manifest_unlock
+    if [ "$mark_rc" -ne 0 ]; then
+        [ "$mark_rc" -le 1 ] || mark_rc=1
+        log_error "Could not mark meson plan journal at $journal_path as attempted (rc=$mark_rc); journal retained"
+        return "$mark_rc"
+    fi
+    return 0
+}
+
+backup_meson_install_plan_classify_record() {
+    # Records per-entry deploy outcomes into the journal (state ->
+    # classified, txn generated if absent) by snapshotting each dest NOW.
+    # This is the privileged same-attempt operation: callers must only call
+    # it immediately after their OWN install attempt (fingerprint does,
+    # right after ninja). Recovery must NOT call it on an attempted journal
+    # unless the operator sets CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+    # (see _meson_plan_journal_recover): a later live snapshot cannot
+    # distinguish the crashed attempt's writes from external writes since.
+    # Idempotent: an already-classified journal returns rc0 with no
+    # re-snapshot or rewrite ONLY after re-confirming the current classified
+    # bytes+dir entry are durable (a still-faulting retry is rc1). Staged
+    # (never attempted) -> rc1. Any failure retains
+    # the journal untouched. The classified-state rewrite is STRICT: a
+    # file/dir fsync error returns rc1 (journal retained), so the caller must
+    # not commit/clear on unconfirmed outcomes. A visible classified journal
+    # whose dir fsync failed is durability-unknown and remains in place.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would classify staged meson install plan outcomes"
+        return 0
+    fi
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; refusing to classify-record (stage first)"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to classify-record meson plan journal at $journal_path"
+        return 1
+    fi
+    local classify_rc=0
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+# R70_R3_CLASSIFY_RECORD
+import hashlib, json, os, secrets, stat, sys, tempfile
+journal_path = sys.argv[1]
+backup_base_arg = sys.argv[2]
+
+def snapshot(path):
+    # Mirror of the other snapshot() copies (append/journal-write/classify-record;
+    # keep in sync). Equality is dict equality INCLUDING ino/mtime_ns: an
+    # identical-content rewrite differs by mtime/ino and classifies as
+    # changed -> committed, which is safe (was_true restores identical
+    # bytes; was_false existence dominates). Caveats: dir snapshots
+    # capture entry names/types only (mode/owner not captured); only a
+    # rewrite preserving ino+mtime_ns AND content, dir-content edits,
+    # and mode/owner-only changes escape -- production-unreachable-ish
+    # (parser rejects dir dests, do_copyfile replaces the inode).
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal classify-record: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal classify-record: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(1)
+if data["state"] == "classified":
+    # rc0 asserts DURABILITY, not mere visibility: confirm the current
+    # classified bytes + directory entry before consuming the outcomes; a
+    # still-faulting retry returns rc1 and never commits/clears.
+    try:
+        fsync_file_and_dir_chain(journal_path)
+    except OSError as e:
+        print("meson journal classify-record: existing journal durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+if data["state"] == "staged":
+    print("meson journal classify-record: install not attempted (journal staged); refusing to classify %s" % journal_path, file=sys.stderr)
+    sys.exit(1)
+for entry in data["entries"]:
+    if not isinstance(entry, dict):
+        print("meson journal classify-record: entry is not an object: %r" % (entry,), file=sys.stderr)
+        sys.exit(1)
+    target = entry.get("target")
+    if not isinstance(target, str) or not target or not os.path.isabs(target):
+        print("meson journal classify-record: entry target invalid: %r" % (target,), file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(entry.get("pre"), dict):
+        print("meson journal classify-record: entry pre snapshot missing for %s" % target, file=sys.stderr)
+        sys.exit(1)
+    post = snapshot(target)
+    entry["outcome"] = {
+        "result": "deployed" if post != entry["pre"] else "undeployed",
+        "post": post,
+    }
+txn = data.get("txn") or secrets.token_hex(16)
+data["txn"] = txn
+data["state"] = "classified"
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
+' "$journal_path" "$BACKUP_BASE_DIR" || classify_rc=$?
+    manifest_unlock
+    if [ "$classify_rc" -ne 0 ]; then
+        [ "$classify_rc" -le 1 ] || classify_rc=1
+        log_error "Could not classify-record meson plan journal at $journal_path (rc=$classify_rc); journal retained"
+        return "$classify_rc"
+    fi
+    return 0
+}
+
+_meson_plan_journal_ensure_txn() {
+    # Persists a txn into the journal when absent (state unchanged, STRICT
+    # atomic rewrite under the manifest lock); when present, re-confirms the
+    # current journal bytes+dir entry are durable before returning rc0 (a
+    # still-faulting confirmation is rc1 with the journal retained).
+    # The txn is what makes a landed batch terminal-replayable: recovery
+    # after a post-batch crash recognizes meson_txn.id in the manifest.
+    # A file/dir fsync error returns rc1 with the journal retained: the commit
+    # must not start its batch when the txn persistence is durability-unknown.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; cannot ensure txn"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to ensure txn in meson plan journal at $journal_path"
+        return 1
+    fi
+    local ensure_rc=0
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+# R70_R3_JOURNAL_TXN
+import json, os, secrets, stat, sys, tempfile
+journal_path = sys.argv[1]
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal ensure-txn: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(1)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") not in ("staged", "attempted", "classified")
+        or not isinstance(data.get("entries"), list)
+        or (data.get("txn") is not None
+            and not (isinstance(data.get("txn"), str) and data.get("txn")))):
+    print("meson journal ensure-txn: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(1)
+if data.get("txn"):
+    # rc0 asserts DURABILITY, not mere visibility: a txn visible from a prior
+    # ensure-txn post-rename fsync failure must be re-confirmed before the
+    # batch uses it; still-faulting -> rc1 (journal retained, no batch).
+    try:
+        fsync_file_and_dir_chain(journal_path)
+    except OSError as e:
+        print("meson journal ensure-txn: existing journal durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+data["txn"] = secrets.token_hex(16)
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
+' "$journal_path" || ensure_rc=$?
+    manifest_unlock
+    if [ "$ensure_rc" -ne 0 ]; then
+        [ "$ensure_rc" -le 1 ] || ensure_rc=1
+        return "$ensure_rc"
+    fi
+    return 0
+}
+
+_meson_plan_journal_barrier() {
+    # $1 = journal path (default: the canonical journal path). Confirms the
+    # CURRENT journal bytes AND every directory entry on their path are
+    # durable before recovery/abort acts on them. A journal that is visible
+    # but whose last rename/fsync was never confirmed may revert, so acting
+    # destructively on it would be unsound; failure is rc1 and the caller
+    # must retain journal+backups and do nothing irreversible.
+    local journal_path="${1:-}"
+    if [ -z "$journal_path" ]; then
+        journal_path="$(_meson_plan_journal_path)"
+    fi
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+import sys
+fsync_file_and_dir_chain(sys.argv[1])
+' "$journal_path"
+}
+
+_meson_plan_journal_terminal_gc() {
+    # $1 = journal path, $2 = confirm durability (default 1).
+    # Terminal check: rc0 + gc_backups printed (one per line) iff the journal
+    # txn matches the manifest meson_txn.id (the batch already landed; only
+    # the journal clear/GC was lost). Before printing any gc path it
+    # re-confirms the manifest file AND its directory chain are durable NOW:
+    # a visible matching marker whose rename/fsync was never confirmed is not
+    # terminal. Confirmation failure -> stderr + rc2 (retain everything).
+    # $2=0 skips only that confirmation (dry-run abort preview; no GC ever
+    # runs there).
+    # rc1 = not terminal (no txn, mismatch, or no manifest yet). rc2 =
+    # malformed manifest/journal shape or unconfirmed manifest durability
+    # (retain everything, delete nothing).
+    # Deletes nothing itself; callers delete the printed paths via the
+    # containment-guarded orphan helper, then clear the journal.
+    local confirm_durability="${2:-1}"
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+# R70_R3_TXN_CHECK
+import json, os, stat, sys
+journal_path, manifest_path, confirm_durability = sys.argv[1:4]
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        journal = json.load(f)
+except Exception as e:
+    print("meson journal txn-check: cannot read journal %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(2)
+if (not isinstance(journal, dict) or journal.get("version") != 2
+        or (journal.get("txn") is not None
+            and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
+    print("meson journal txn-check: journal %s shape invalid" % journal_path, file=sys.stderr)
+    sys.exit(2)
+txn = journal.get("txn")
+if not txn:
+    sys.exit(1)
+try:
+    if not stat.S_ISREG(os.lstat(manifest_path).st_mode):
+        sys.exit(1)
+    with open(manifest_path, "r") as f:
+        manifest = json.load(f)
+except SystemExit:
+    raise
+except FileNotFoundError:
+    sys.exit(1)
+except Exception as e:
+    print("meson journal txn-check: cannot read manifest %s: %s" % (manifest_path, e), file=sys.stderr)
+    sys.exit(2)
+if not isinstance(manifest, dict):
+    print("meson journal txn-check: manifest shape invalid", file=sys.stderr)
+    sys.exit(2)
+mtxn = manifest.get("meson_txn")
+if mtxn is None:
+    sys.exit(1)
+if (not isinstance(mtxn, dict)
+        or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+        or any(not isinstance(mtxn.get(k), list)
+               or not all(isinstance(x, str) for x in mtxn.get(k, []))
+               for k in ("committed", "dropped", "gc_backups"))):
+    print("meson journal txn-check: manifest meson_txn shape invalid", file=sys.stderr)
+    sys.exit(2)
+if mtxn["id"] != txn:
+    sys.exit(1)
+if confirm_durability != "0":
+    # Re-confirm the manifest bytes and its directory entry are durable
+    # before this journal can be treated as terminal: a matching marker that
+    # is merely VISIBLE (its post-rename dir fsync failed) must not license
+    # destructive GC or a journal clear.
+    try:
+        fsync_file_and_dir_chain(manifest_path)
+    except OSError as e:
+        print("meson journal txn-check: manifest durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(2)
+for gc_path in mtxn["gc_backups"]:
+    print(gc_path)
+' "$1" "$MANIFEST_FILE" "$confirm_durability"
+}
+
+_meson_plan_journal_recover() {
+    # Crash recovery for a leftover journal (see staging contract).
+    # Locking (R70-08): this function is lock-acquiring and nested-safe.
+    # It takes manifest_lock FIRST (depth++ when the caller already
+    # holds run_manifest_operation/manifest_lock -- see manifest_lock's
+    # depth counter, so no second holder is ever spawned) and (re)reads
+    # ALL journal state under that lock; the under-lock read is the only
+    # authoritative one. A pre-lock staged snapshot acted on after a
+    # lock wait would drop the backups + journal of a journal that has
+    # since flipped to attempted (the holder marks, installs, then the
+    # stale staged-drop deletes the bound ORIGINAL backup), and a
+    # pre-lock "absent" snapshot misses a journal created during the
+    # wait entirely. Lock failure is rc1 and retains everything; every
+    # path after a successful acquire unlocks exactly once. Dry-run is
+    # the top guard exception: warn-only, no lock, no mutation.
+    # No journal (under the lock) -> rc0. Staged -> drop its backups and
+    # clear the journal. Classified -> delegate to the classify commit
+    # (which consumes recorded outcomes, takes its own nested-safe lock
+    # and works cross-process from the journal alone) while still holding
+    # this function's lock depth. Attempted (no outcome recorded) ->
+    # REFUSE rc1 retaining everything, unless the operator attests with
+    # CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1 (loud warn, then a
+    # live classify-record + classify commit); automatic recovery never
+    # live-classifies an attempted journal.
+    # Primary parse failure retains the journal and returns rc1; the
+    # staged-drop path's backup listing failure (`|| true`) instead
+    # clears the journal rc0, leaking those backups as harmless orphans
+    # (destinations untouched in staged state).
+    # Durability barrier: after the under-lock parse and BEFORE the terminal
+    # check or any state action, the current journal bytes + every ancestor
+    # directory entry are fsynced. Failure retains journal+backups and returns
+    # rc1: a journal that is visible but whose last transition was never
+    # confirmed durable may revert, so it must never license install-drop/GC.
+    # Terminal replay re-confirms the manifest barrier itself (terminal_gc);
+    # a clear failure is NEVER treated as cleared, and GC only runs after a
+    # successful clear. Only terminal cleanup whose landed batch is proven
+    # durable may leave a journal behind and still report success (commit).
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+            log_warn "Pending meson plan journal at $journal_path would be recovered (dry-run: no changes made)"
+        fi
+        return 0
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to recover meson plan journal at $journal_path; journal and staged backups retained"
+        return 1
+    fi
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        manifest_unlock
+        return 0
+    fi
+    local journal_info="" journal_state=""
+    if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
+        log_error "Meson plan journal at $journal_path is corrupt; refusing recovery (journal retained)"
+        manifest_unlock
+        return 1
+    fi
+    journal_state="${journal_info%%$'\t'*}"
+    # Durability barrier BEFORE any terminal/state action (see comment above).
+    local journal_barrier_rc=0
+    _meson_plan_journal_barrier "$journal_path" || journal_barrier_rc=$?
+    if [ "$journal_barrier_rc" -ne 0 ]; then
+        log_error "Could not confirm meson plan journal at $journal_path is durable; refusing recovery (journal and backups retained)"
+        manifest_unlock
+        return 1
+    fi
+    # Terminal check FIRST (every state): if this journal's txn already
+    # landed in the manifest meson_txn, the batch is done -- execute only
+    # the recorded gc deletions, clear journal+stage, delete NO entry
+    # backups. Malformed manifest/journal shape retains everything rc1.
+    # terminal_gc re-confirms the manifest file+directory barrier; GC runs
+    # only AFTER the journal clear succeeded, so a not-yet-durable transition
+    # is never treated as cleared.
+    local terminal_gc="" terminal_rc=0
+    terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path")" || terminal_rc=$?
+    case "$terminal_rc" in
+        0)
+            if ! _meson_plan_clear_journal; then
+                log_error "Could not clear terminal meson plan journal at $journal_path; refusing GC (journal retained, entry backups untouched)"
+                manifest_unlock
+                return 1
+            fi
+            _meson_plan_clear_stage
+            manifest_unlock
+            local terminal_gc_path=""
+            if [ -n "$terminal_gc" ]; then
+                printf '%s\n' "$terminal_gc" | while IFS= read -r terminal_gc_path || [ -n "$terminal_gc_path" ]; do
+                    [ -n "$terminal_gc_path" ] || continue
+                    _remove_created_backup_orphan "$terminal_gc_path" "meson-journal-recovery"
+                done
+            fi
+            log_info "Terminal meson plan journal at $journal_path (batch already landed in manifest meson_txn); gc only, no entry backups deleted"
+            return 0
+            ;;
+        1) ;; # not terminal: fall through to state handling below
+        *)
+            log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal shape or unconfirmed manifest durability); refusing recovery (journal and backups retained)"
+            manifest_unlock
+            return 1
+            ;;
+    esac
+    if [ "$journal_state" = "attempted" ]; then
+        if [ "${CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY:-0}" != "1" ]; then
+            log_error "Meson plan journal at $journal_path is attempted (crash before outcome recorded); refusing auto-recovery (journal and backups retained; inspect manually, or set CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1 to attest a live classification)"
+            manifest_unlock
+            return 1
+        fi
+        log_warn "FORCE classify: operator-attested live classification of attempted meson plan journal at $journal_path (CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1 set)"
+        local force_classify_rc=0
+        backup_meson_install_plan_classify_record || force_classify_rc=$?
+        if [ "$force_classify_rc" -ne 0 ]; then
+            log_error "Forced classify-record failed for journal at $journal_path; journal retained"
+            manifest_unlock
+            return 1
+        fi
+        # Fall through: journal is now classified, delegate below.
+    fi
+    if [ "$journal_state" = "attempted" ] || [ "$journal_state" = "classified" ]; then
+        # Recovery success means the pending journal was FULLY processed, not
+        # merely that the batch landed: --require-clear makes a failed
+        # unlink/dir-fsync a hard rc1, matching the terminal-match branch.
+        # The leftover terminal journal is still safe to replay later; direct
+        # install callers keep their warn+success terminal-cleanup contract.
+        local recover_commit_rc=0
+        backup_meson_install_plan_commit --classify --require-clear || recover_commit_rc=$?
+        if [ "$recover_commit_rc" -eq 0 ] \
+            && { [ -e "$journal_path" ] || [ -L "$journal_path" ]; }; then
+            log_error "Meson plan journal recovery committed the batch but journal $journal_path is still present (clear not confirmed); refusing recovery"
+            recover_commit_rc=1
+        fi
+        manifest_unlock
+        if [ "$recover_commit_rc" -ne 0 ]; then
+            log_error "Meson plan journal recovery (classify commit + confirmed clear) failed for journal at $journal_path; journal retained"
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$journal_state" != "staged" ]; then
+        log_error "Meson plan journal at $journal_path has unknown state '$journal_state'; refusing recovery"
+        manifest_unlock
+        return 1
+    fi
+    # Staged (re-read under the lock above): collect backups, clear the
+    # journal + stage under the lock, then delete the backups after
+    # unlocking (a caller-held operation lock, when present, still
+    # covers the deletions via the remaining depth). A clear failure
+    # retains the journal AND its backups and refuses rc1: never treat an
+    # unconfirmed clear as dropped.
+    local journal_backups=""
+    journal_backups="$(_meson_plan_journal_backups "$journal_path" 2> /dev/null || true)"
+    if ! _meson_plan_clear_journal; then
+        log_error "Could not clear staged meson plan journal at $journal_path; refusing to delete its backups (journal and backups retained)"
+        manifest_unlock
+        return 1
+    fi
+    _meson_plan_clear_stage
+    manifest_unlock
+    local journal_backup=""
+    if [ -n "$journal_backups" ]; then
+        printf '%s\n' "$journal_backups" | while IFS= read -r journal_backup || [ -n "$journal_backup" ]; do
+            [ -n "$journal_backup" ] || continue
+            _remove_created_backup_orphan "$journal_backup" "meson-journal-recovery"
+        done
+    fi
+    log_info "Dropped staged meson plan journal at $journal_path (install was never attempted)"
+    return 0
+}
+
+backup_meson_install_plan_commit() {
+    # Commits a staged meson install plan (see backup_meson_install_plan for
+    # the journal lifecycle). Outcome consumption by journal state (both
+    # modes): classified consumes the recorded classify-record outcomes
+    # (deployed include, undeployed skip + backup GC; never a live
+    # re-snapshot). Staged + plain commits all (direct-caller compat);
+    # staged + --classify refuses rc1. Attempted + plain is the caller-
+    # asserts-success path (fingerprint rc0): txn is persisted first
+    # (ensure_txn), then all not-tracked entries commit. Attempted +
+    # --classify refuses rc1 retain (no outcome recorded; recovery's force
+    # path classify-records first, landing in the classified row). The
+    # batch writes meson_txn atomically with the records, so a post-batch
+    # crash replays terminally (COMMITTED 0 + gc list) instead of
+    # reprocessing. Tracked-skip in every mode keeps a backup already
+    # bound by an existing record.
+    # Source: the journal when one exists (component taken from it when
+    # this process has no stage globals, so recovery works cross-process),
+    # else the in-memory stage file. Takes manifest_lock (nested-safe when
+    # the caller already holds run_manifest_operation) and re-reads the
+    # manifest inside it. Every transaction write here is STRICT: journal
+    # txn persistence, the atomic manifest batch and the terminal replay
+    # barrier propagate file/dir fsync errors; a visible rename whose
+    # post-rename dir-chain fsync failed is durability-unknown, so the batch
+    # is NOT reported committed, its GC list is NOT executed, and journal +
+    # backups are retained for a later recovery that re-confirms durability.
+    # On success the journal (strict rm + ancestor fsync), stage file and
+    # globals are cleared. A clear failure after the DURABLE batch landed is
+    # safe-retryable terminal cleanup for a DIRECT successful install: it
+    # warns, keeps the journal for terminal replay, and still reports success.
+    # Recovery callers pass --require-clear because a recovery that claims
+    # success must have fully cleared the journal (unlink + dir fsync); with
+    # that flag a clear failure is rc1 (journal retained, terminal replay
+    # still safe on the next attempt). On a PRE-BATCH failure a journal-bearing
+    # commit retains journal, stage file and globals for a same-process or
+    # cross-process retry; a post-batch clear failure keeps the journal (the
+    # retry source) and clears the in-memory stage. The dry-run early return validates
+    # the stage JSON shape (must parse to a list), touches no journal, and
+    # writes nothing. Skipped-target backup deletions run AFTER
+    # manifest_unlock, so the production caller MUST hold
+    # run_manifest_operation across the commit to exclude concurrent
+    # rollback/install races on those paths.
+    local commit_mode="all" component="" require_clear=0
+    local commit_arg=""
+    for commit_arg in "$@"; do
+        case "$commit_arg" in
+            --classify | classify) commit_mode="classify" ;;
+            --all | all) commit_mode="all" ;;
+            --require-clear | require-clear) require_clear=1 ;;
+            *) component="$commit_arg" ;;
+        esac
+    done
+    component="${component:-${_MESON_PLAN_STAGE_COMPONENT:-}}"
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    local journal_existed=0
+    if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+        journal_existed=1
+    fi
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$journal_existed" = "0" ] \
+        && { [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; }; then
+        log_error "No staged meson install plan to commit for ${component:-<unknown>}; refusing to commit"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ] \
+        && { [ -z "${_MESON_PLAN_STAGE_FILE:-}" ] || [ ! -f "$_MESON_PLAN_STAGE_FILE" ]; }; then
+        log_error "No staged meson install plan to commit for ${component:-<unknown>}; refusing to commit"
+        return 1
+    fi
+    local entries_source=""
+    if [ "$journal_existed" = "1" ]; then
+        entries_source="$journal_path"
+        if [ -z "$component" ]; then
+            local journal_info=""
+            if ! journal_info="$(_meson_plan_journal_info "$journal_path" 2> /dev/null)"; then
+                log_error "Meson plan journal at $journal_path is corrupt; refusing to commit (journal retained)"
+                return 1
+            fi
+            component="${journal_info##*$'\t'}"
+        fi
+    else
+        entries_source="${_MESON_PLAN_STAGE_FILE:-}"
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Dry-run still validates the stage shape (JSON list) so a corrupt
+        # stage is reported rc1 instead of a false preview success.
+        local dry_stage_rc=0
+        python3 -c '
+# R70_FINAL_DRY_STAGE
+import json, sys
+try:
+    with open(sys.argv[1], "r") as f:
+        stage_data = json.load(f)
+except Exception as e:
+    print("meson stage commit (dry-run): invalid stage %s: %s" % (sys.argv[1], e), file=sys.stderr)
+    sys.exit(1)
+if not isinstance(stage_data, list):
+    print("meson stage commit (dry-run): stage %s is not a list" % sys.argv[1], file=sys.stderr)
+    sys.exit(1)
+' "$_MESON_PLAN_STAGE_FILE" || dry_stage_rc=$?
+        if [ "$dry_stage_rc" -ne 0 ]; then
+            log_error "Staged meson install plan for $component is corrupt; refusing dry-run commit"
+            _meson_plan_clear_stage
+            return 1
+        fi
+        log_dryrun "Would commit staged meson install plan records for $component (no manifest writes in dry-run)"
+        _meson_plan_clear_stage
+        return 0
+    fi
+    # Persist the journal txn before the batch (state unchanged): the
+    # batch writes it into meson_txn atomically with the records, which
+    # is what makes a post-batch crash terminal-replayable.
+    if [ "$journal_existed" = "1" ]; then
+        local ensure_rc=0
+        _meson_plan_journal_ensure_txn || ensure_rc=$?
+        if [ "$ensure_rc" -ne 0 ]; then
+            log_error "Could not persist txn into meson plan journal at $journal_path; refusing to commit (journal retained)"
+            return 1
+        fi
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Could not take the manifest lock to commit the staged meson install plan for $component; journal retained at $journal_path for recovery (stage file and globals retained)"
+        else
+            log_error "Could not take the manifest lock to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
+        return 1
+    fi
+    if ! manifest_load; then
+        manifest_unlock
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; cannot commit the staged meson install plan for $component; journal retained at $journal_path for recovery (stage file and globals retained)"
+        else
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; cannot commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
+        return 1
+    fi
+    if ! sudo mkdir -p "$MANIFEST_DIR"; then
+        manifest_unlock
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Could not create the manifest directory to commit the staged meson install plan for $component; journal retained at $journal_path for recovery (stage file and globals retained)"
+        else
+            log_error "Could not create the manifest directory to commit the staged meson install plan for $component; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
+        return 1
+    fi
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    local write_rc=0 batch_output=""
+    batch_output="$(sudo python3 -c "$_MESON_TXN_DURABILITY_PY""$_BACKUP_RESOLVER_PY"'# R70_PHASE2_BATCH
+import datetime, fnmatch, hashlib, json, secrets, stat, sys, os
+mp, stage_path, comp = sys.argv[1:4]
+allowed_prefixes = tuple(sys.argv[4].split()) if len(sys.argv) > 4 else ()
+commit_mode = sys.argv[5] if len(sys.argv) > 5 else "all"
+backup_base = sys.argv[6] if len(sys.argv) > 6 else ""
+if os.path.exists(mp):
+    with open(mp, "r") as f:
+        data = json.load(f)
+else:
+    data = {"version": "2.0", "records": [], "services": [], "groups": []}
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+def scope_key(t):
+    if not isinstance(t, str) or not t:
+        return None
+    lex = os.path.normpath(t)
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
+
+def fail_stage(reason):
+    print("meson stage commit: invalid stage %s: %s" % (stage_path, reason), file=sys.stderr)
+    sys.exit(1)
+
+# PROTECTED14 + boundary-aware prefix_match mirror the parser/rollback
+# scope predicate (keep the copies in sync); the batch re-validates every
+# staged entry against them before any write.
+PROTECTED14 = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
+
+def prefix_match(cand, patterns):
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
+def in_scope(cand):
+    return prefix_match(cand, allowed_prefixes)
+
+if commit_mode not in ("all", "classify"):
+    fail_stage("unknown commit mode: %r" % (commit_mode,))
+
+# Fail closed on a corrupt stage: never swallow it to an empty list (that
+# would silently commit zero records after a successful install) and never
+# reach atomic_write_json with an unvalidated stage.
+try:
+    if not stat.S_ISREG(os.lstat(stage_path).st_mode):
+        fail_stage("source is not a regular file")
+    with open(stage_path, "r") as f:
+        source_data = json.load(f)
+except SystemExit:
+    raise
+except Exception as e:
+    fail_stage("cannot parse JSON: %s" % e)
+journal_state = None
+journal_txn = None
+if isinstance(source_data, dict):
+    if (source_data.get("version") != 2
+            or source_data.get("state") not in ("staged", "attempted", "classified")
+            or not isinstance(source_data.get("entries"), list)
+            or (source_data.get("txn") is not None
+                and not (isinstance(source_data.get("txn"), str) and source_data.get("txn")))):
+        fail_stage("journal shape invalid")
+    staged = source_data["entries"]
+    journal_state = source_data["state"]
+    journal_txn = source_data.get("txn")
+    if not comp and isinstance(source_data.get("component"), str):
+        comp = source_data["component"]
+elif isinstance(source_data, list):
+    staged = source_data
+else:
+    fail_stage("top-level stage value is not a list or journal object")
+if journal_state is None and commit_mode == "classify":
+    fail_stage("stage-file-only source has no recorded outcome; classify_record requires a journal")
+existing = set()
+existing_backups = {}
+for rec in data["records"]:
+    if isinstance(rec, dict):
+        k = scope_key(rec.get("target"))
+        if k is not None:
+            existing.add(k)
+            rec_backup = rec.get("backup")
+            if isinstance(rec_backup, str) and rec_backup:
+                existing_backups.setdefault(k, set()).add(rec_backup)
+# Manifest meson_txn shape (validator enforces at load; batch re-checks
+# the raw file fail-closed): present-but-malformed is a hard stop, never
+# silently treated as absent. A matching journal txn is TERMINAL REPLAY only
+# after a strict manifest file+dir-chain durability re-confirmation: the
+# batch already landed atomically with this txn, so print COMMITTED 0 plus
+# the recorded gc_backups and exit without writing -- the shell deletes the
+# gc list (containment-guarded) and clears the journal. A confirmation
+# failure exits 1 so no GC/clear happens on a merely visible marker.
+mtxn = data.get("meson_txn")
+manifest_txn_id = None
+if mtxn is not None:
+    if (not isinstance(mtxn, dict)
+            or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+            or any(not isinstance(mtxn.get(k), list)
+                   or not all(isinstance(x, str) for x in mtxn.get(k, []))
+                   for k in ("committed", "dropped", "gc_backups"))):
+        fail_stage("manifest meson_txn shape invalid")
+    manifest_txn_id = mtxn["id"]
+if journal_txn and manifest_txn_id == journal_txn:
+    # Terminal replay: the matching marker alone is NOT enough. The manifest
+    # file bytes and its directory entry must be durable NOW; a visible but
+    # unconfirmed rename (post-rename dir fsync previously failed) must not
+    # license the caller GC + journal clear. Strict fsync error -> nothing
+    # is printed on stdout, the batch exits 1, and journal/backups stay.
+    try:
+        fsync_file_and_dir_chain(mp)
+    except OSError as e:
+        print("meson stage commit: terminal manifest durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    print("COMMITTED 0")
+    for gc_path in mtxn.get("gc_backups", []):
+        print(gc_path)
+    sys.exit(0)
+batch_txn = journal_txn or secrets.token_hex(16)
+ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+committed = 0
+committed_targets = []
+dropped_targets = []
+skipped_backups = []
+for entry in staged:
+    if not isinstance(entry, dict):
+        fail_stage("entry is not an object: %r" % (entry,))
+    target = entry.get("target")
+    if (not isinstance(target, str) or not target or "\x00" in target
+            or not os.path.isabs(target)
+            or target != os.path.normpath(target) or target.startswith("//")):
+        fail_stage("entry target is not a canonical absolute path: %r" % (target,))
+    was_existing = entry.get("was_existing")
+    if not isinstance(was_existing, bool):
+        fail_stage("entry was_existing is not a boolean for %s: %r" % (target, was_existing))
+    if "backup" in entry:
+        entry_backup = entry.get("backup")
+        if entry_backup is not None and not (isinstance(entry_backup, str)
+                and os.path.isabs(entry_backup) and "\x00" not in entry_backup):
+            fail_stage("entry backup is not an absolute path or null for %s: %r" % (target, entry_backup))
+    lex = os.path.normpath(target)
+    key = scope_key(target)
+    if lex in PROTECTED14 or key in PROTECTED14:
+        fail_stage("entry target is protected: %s" % (target,))
+    if key is None or not in_scope(key):
+        fail_stage("entry target is outside the rollback allowlist: %s" % (target,))
+    backup = entry.get("backup")
+    has_backup = isinstance(backup, str) and bool(backup) and os.path.isabs(backup) and "\x00" not in backup
+    if key in existing:
+        # Tracked skip (ALL modes): a staged backup already bound by an
+        # existing record is NEVER queued for deletion -- a plain-commit
+        # retry after a landed batch (or classify recovery after a
+        # post-batch crash) must keep the bound backup the record now
+        # references. Any other staged backup is a duplicate and deleted.
+        if has_backup and backup not in existing_backups.get(key, set()):
+            skipped_backups.append(backup)
+        dropped_targets.append(target)
+        continue
+    # Outcome consumption by journal state (both modes): classified uses
+    # recorded outcomes and NEVER live re-snapshots; staged/attempted +
+    # classify refuses (recovery classify-records first, possibly forced);
+    # stage-file-only classify refuses upfront (no journal, no outcome).
+    if journal_state == "classified":
+        outcome = entry.get("outcome")
+        if (not isinstance(outcome, dict)
+                or outcome.get("result") not in ("deployed", "undeployed")
+                or not isinstance(outcome.get("post"), dict)):
+            fail_stage("entry outcome invalid for %s" % (target,))
+        if outcome["result"] == "undeployed":
+            if has_backup:
+                skipped_backups.append(backup)
+            dropped_targets.append(target)
+            continue
+    elif journal_state in ("staged", "attempted") and commit_mode == "classify":
+        fail_stage("journal state %s has no recorded outcome for %s; classify_record first (recovery force path excepted)" % (journal_state, target))
+    if has_backup and not bound_backup_ok(backup, target):
+        fail_stage("entry backup is not bound-valid for %s: %s" % (target, backup))
+    record = {
+        "target": target,
+        "component": comp,
+        "was_existing": was_existing,
+        "installed_at": ts,
+    }
+    if has_backup:
+        record["backup"] = backup
+    data["records"].append(record)
+    committed += 1
+    committed_targets.append(target)
+    existing.add(key)
+    if has_backup:
+        existing_backups.setdefault(key, set()).add(backup)
+data["meson_txn"] = {
+    "id": batch_txn,
+    "committed": committed_targets,
+    "dropped": dropped_targets,
+    "gc_backups": list(skipped_backups),
+}
+atomic_write_json(mp, data)
+print("COMMITTED %d" % committed)
+for path in skipped_backups:
+    print(path)
+' "$MANIFEST_FILE" "$entries_source" "$component" "$allowed_prefixes" "$commit_mode" "$BACKUP_BASE_DIR")" || write_rc=$?
+    manifest_unlock
+    # Batch stdout protocol: first line "COMMITTED <n>" (records appended),
+    # remaining lines are skipped-backup paths to delete. A failed batch
+    # prints nothing (its prints follow the atomic write), so the failure
+    # handling below is unchanged.
+    local committed_count=0 skipped_backups=""
+    if [ -n "$batch_output" ]; then
+        local committed_line=""
+        IFS= read -r committed_line <<< "$batch_output" || true
+        case "$committed_line" in
+            "COMMITTED "*)
+                committed_count="${committed_line#COMMITTED }"
+                case "$committed_count" in
+                    '' | *[!0-9]*) committed_count=0 ;;
+                esac
+                skipped_backups="${batch_output#*$'\n'}"
+                if [ "$skipped_backups" = "$batch_output" ]; then
+                    skipped_backups=""
+                fi
+                ;;
+            *)
+                skipped_backups="$batch_output"
+                ;;
+        esac
+    fi
+    local skipped_backup=""
+    if [ -n "$skipped_backups" ]; then
+        printf '%s\n' "$skipped_backups" | while IFS= read -r skipped_backup || [ -n "$skipped_backup" ]; do
+            [ -n "$skipped_backup" ] || continue
+            _remove_created_backup_orphan "$skipped_backup" "$component"
+        done
+    fi
+    if [ "$write_rc" -ne 0 ]; then
+        if [ "$journal_existed" = "1" ]; then
+            log_error "Meson install plan commit failed for $component (rc=$write_rc): journal retained at $journal_path for recovery (stage file and globals retained for retry)"
+        else
+            log_error "Meson install plan commit failed for $component (rc=$write_rc): files installed but rollback records not committed; staged backups remain on disk unclaimed"
+            _meson_plan_clear_stage
+        fi
+        return 1
+    fi
+    # SAFE-RETRYABLE terminal cleanup: the batch reported success only after
+    # its strict manifest file+dir-chain fsync landed, so the transaction is
+    # durably terminal in the manifest. A journal-clear failure here cannot
+    # resurrect an untracked install: the leftover journal replays terminally
+    # (GC only) on the next operation. A DIRECT successful install keeps the
+    # historical warn+success contract; a RECOVERY caller passes
+    # --require-clear and gets rc1 instead, because its contract is "the
+    # pending journal was fully processed", not merely "the batch landed".
+    local clear_rc=0
+    _meson_plan_clear_journal || clear_rc=$?
+    _meson_plan_clear_stage
+    if [ "$clear_rc" -ne 0 ]; then
+        if [ "$require_clear" = "1" ]; then
+            log_error "Committed meson install plan for $component but could not durably clear journal $journal_path; recovery requires a confirmed clear (journal retained for terminal replay)"
+            return 1
+        fi
+        log_warn "Committed meson install plan for $component but could not durably clear journal $journal_path; journal retained for terminal replay"
+    fi
+    log_info "Committed $committed_count meson install plan record(s) for $component"
+    return 0
 }
 
 _get_real_user_backup() {
@@ -1335,8 +4060,14 @@ remove_group_membership() {
     return "$rc"
 }
 
+# backup_file contract: python3 is required (containment + fsync helpers
+# run through it, fail-closed). The destination backup path is
+# containment-checked BEFORE any mkdir/cp, and the finished copy is
+# fsync-verified BEFORE BACKUP_FILE_LAST_PATH is published, so callers
+# binding LAST_PATH can trust it names a complete captured copy.
 backup_file() {
     local target="$1"
+    BACKUP_FILE_LAST_PATH=""
     [ -z "$target" ] && return 0
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -1344,10 +4075,48 @@ backup_file() {
         return 0
     fi
 
+    # Shared type policy, judged early (after dry-run, before any
+    # mkdir/cp): only a regular file, a symlink, or a directory is a
+    # supported backup target. Anything else that lexists (FIFO,
+    # socket, device, unknown) is rejected fail-closed here, before a
+    # blocking/failed copy or a blocking fsync open can happen;
+    # BACKUP_FILE_LAST_PATH stays "" (cleared above) and no backup
+    # directory or copy is created. The -L test is checked first so a
+    # symlink (even a dangling one, or one pointing at a special file)
+    # is judged as a link -- cp -a copies the link itself and the fsync
+    # skips it -- never as its referent. Directories remain supported.
+    # Directory TREES are judged by their top entry only: a tree may
+    # contain special files (e.g. a FIFO inside a backed-up directory);
+    # cp -a copies them as such and the backup succeeds, but restore
+    # then fails closed (copytree/copy2 raises SpecialFileError, an
+    # OSError subclass) with the record retained as
+    # RECORD_RESTORE_FAILED -- pinned by the R70-07 dir-with-FIFO test.
+    # The top-level special refusal in this check is unchanged.
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        if [ ! -L "$target" ] && [ ! -d "$target" ] && [ ! -f "$target" ]; then
+            log_error "Refusing to back up special file $target: only regular files, symlinks and directories are supported backup targets; refusing to continue"
+            return 1
+        fi
+    fi
+
     if [ -e "$target" ] || [ -L "$target" ]; then
         local timestamp
-        timestamp="$(date '+%Y%m%d_%H%M%S%N')"
+        timestamp="$(date '+%Y%m%d_%H%M%S%N')" || {
+            log_error "Could not generate a timestamp to back up $target; refusing to continue"
+            return 1
+        }
+        if [ -z "$timestamp" ]; then
+            log_error "Generated an empty timestamp to back up $target; refusing to continue"
+            return 1
+        fi
         local backup_path="$BACKUP_BASE_DIR/$timestamp$target"
+        # Containment BEFORE any mkdir/cp (N1): a target spelling with
+        # ".." components (or a symlinked backup parent) must never let
+        # the backup land outside our own backup base.
+        if ! _path_inside_backup_base "$backup_path"; then
+            log_error "Backup path $backup_path for $target escapes the backup base $BACKUP_BASE_DIR; refusing to continue"
+            return 1
+        fi
         if ! sudo mkdir -p "$(dirname "$backup_path")"; then
             log_error "Could not create backup directory for $target; refusing to continue"
             return 1
@@ -1355,13 +4124,93 @@ backup_file() {
         if ! sudo cp -a "$target" "$backup_path"; then
             log_error "Could not back up $target -> $backup_path; refusing to continue"
             # Remove a possible partial copy so a failed backup is never
-            # mistaken for a complete one by rollback. Keep the guard: only
-            # ever delete paths under our own backup base.
-            case "$backup_path" in
-                "$BACKUP_BASE_DIR"/*) sudo rm -rf -- "$backup_path" ;;
-            esac
+            # mistaken for a complete one by rollback. Keep the guard:
+            # only ever delete paths contained in our own backup base
+            # (realpath containment, not a lexical prefix).
+            if _path_inside_backup_base "$backup_path"; then
+                sudo rm -rf -- "$backup_path"
+            fi
             return 1
         fi
+        # Durability (N6): fsync the copied file (symlink backups skip the
+        # file fsync) and every directory from its parent up to and
+        # INCLUDING "/" (the backup base is no longer the stop point, so a
+        # first-use newly created base/intermediate entry is durable in its
+        # parent), BEFORE the path is published in
+        # BACKUP_FILE_LAST_PATH. On failure the partial backup is removed
+        # under the same containment guard and LAST_PATH stays empty.
+        # Caveat: for a directory-tree backup only the top copied entry
+        # and its directory chain are fsynced; the tree's contents are
+        # not individually fsynced.
+        if ! sudo python3 -c '
+# R70_PHASE4_FSYNC
+import os, stat, sys
+p, base = sys.argv[1:3]
+try:
+    # Type-aware and never blocking: the lstat gate decides the type
+    # BEFORE any open (special files are never opened at all), every
+    # open carries O_NONBLOCK (so a type-swap race can never block),
+    # and every fd is fstat-verified for the expected type before fsync
+    # (a swap race fails closed with exit 1 instead of fsyncing the
+    # wrong type). A symlink skips the file fsync (existing behavior).
+    # A regular file is fstat-verified S_ISREG. A directory is
+    # fstat-verified S_ISDIR and only the directory itself is fsynced
+    # (contents caveat documented at the call site); the ancestor loop
+    # below opens O_NONBLOCK and fstat-verifies S_ISDIR the same way
+    # for each parent directory, continuing past the backup base all the
+    # way to "/" so a newly created BACKUP_BASE_DIR entry (and any newly
+    # created intermediate directory) is durable in its parent too.
+    # Anything else (FIFO, socket, device,
+    # unknown) exits 1 WITHOUT opening the path at all: a blocking
+    # O_RDONLY open on a FIFO would hang here while the caller holds
+    # its lock.
+    mode = os.lstat(p).st_mode
+    if stat.S_ISLNK(mode):
+        pass
+    elif stat.S_ISDIR(mode):
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("backup path changed type during fsync")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    elif stat.S_ISREG(mode):
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("backup path changed type during fsync")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    else:
+        sys.exit(1)
+    d = os.path.realpath(os.path.dirname(p) or "/")
+    while True:
+        fd = os.open(d, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("backup ancestor changed type during fsync")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if d == "/":
+            break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+except (OSError, ValueError):
+    sys.exit(1)
+# R70_PHASE4_FSYNC_END
+' "$backup_path" "$BACKUP_BASE_DIR"; then
+            log_error "Could not fsync backup $backup_path for $target; refusing to continue"
+            if _path_inside_backup_base "$backup_path"; then
+                sudo rm -rf -- "$backup_path"
+            fi
+            return 1
+        fi
+        BACKUP_FILE_LAST_PATH="$backup_path"
         log_info "Backed up existing file: $target -> $backup_path"
     fi
     return 0
@@ -1370,7 +4219,8 @@ backup_file() {
 _manifest_add_entry_body() {
     local target="$1"
     local component="$2"
-    local was_existing="$3" # 1 = yes, 0 = created new
+    local was_existing="$3"    # 1 = yes, 0 = created new
+    local backup_path="${4:-}" # optional: exact backup created by this call (#58)
 
     # Re-read (and validate) INSIDE the lock, immediately before the write: a
     # corrupt manifest must never be replaced with an empty skeleton, and a
@@ -1396,7 +4246,7 @@ _manifest_add_entry_body() {
     fi
     local write_rc=0
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
-manifest_path, target, comp, existing, ts = sys.argv[1:6]
+manifest_path, target, comp, existing, ts, backup = sys.argv[1:7]
 data = json.load(sys.stdin)
 
 data.setdefault("version", "2.0")
@@ -1404,15 +4254,21 @@ data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
 data["records"] = [r for r in data["records"] if r.get("target") != target]
-data["records"].append({
+record = {
     "target": target,
     "component": comp,
     "was_existing": existing == "1",
     "installed_at": ts
-})
+}
+# Bind the exact backup this lifecycle created (#58). Only an absolute
+# path may be stored: the validator requires it, and a relative backup
+# base must never poison our own manifest on the next load.
+if backup and os.path.isabs(backup) and "\x00" not in backup:
+    record["backup"] = backup
+data["records"].append(record)
 
 atomic_write_json(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" || write_rc=$?
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "$backup_path" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
 }
@@ -1420,7 +4276,8 @@ atomic_write_json(manifest_path, data)
 manifest_add_entry() {
     local target="$1"
     local component="$2"
-    local was_existing="$3" # 1 = yes, 0 = created new
+    local was_existing="$3"    # 1 = yes, 0 = created new
+    local backup_path="${4:-}" # optional: exact backup created by this call (#58)
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
@@ -1440,7 +4297,7 @@ manifest_add_entry() {
 
     manifest_lock || return 1
     local rc=0
-    _manifest_add_entry_body "$target" "$component" "$was_existing" || rc=$?
+    _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -1449,9 +4306,25 @@ rollback_component() {
     local target_comp="${1:-all}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
-    if [ ! -f "$MANIFEST_FILE" ]; then
-        log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
-        return 0
+    # Pre-lock stage (R70-08): only the A4 regular-file check, the
+    # fail-closed manifest_load below, and the dry-run return run before
+    # the lock. A missing manifest is NOT an early return here any more:
+    # "manifest absent + journal absent" observed pre-lock is exactly
+    # the stale snapshot that missed a journal created by a concurrent
+    # installer while this process waited. The authoritative absent /
+    # present check is re-done under the lock further below.
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if { [ -e "$MANIFEST_FILE" ] || [ -L "$MANIFEST_FILE" ]; } && [ ! -f "$MANIFEST_FILE" ]; then
+        # A4: present but non-regular (directory, dangling symlink, FIFO, ...)
+        # is NOT "missing": fail closed before any manifest_load/mutation,
+        # leaving the path and every record untouched for manual repair.
+        # Keeping this check pre-lock is safe: cooperating lock holders
+        # never change the manifest's type (writers atomically replace a
+        # regular file with a regular file), and the body's under-lock
+        # load remains the authoritative fail-closed gate regardless.
+        log_error "Manifest at $MANIFEST_FILE is not a regular file; refusing to roll back $target_comp"
+        return 1
     fi
 
     # FAIL CLOSED before any mutation. This function used to read the manifest
@@ -1459,7 +4332,8 @@ rollback_component() {
     # schema-invalid record (e.g. target=12) would mutate services and then
     # throw TypeError at os.path.realpath() — a partial rollback. Validating
     # here, before DRY_RUN and before any service/file side effect, prevents
-    # that. The python below consumes this exact validated MANIFEST_JSON.
+    # that. The body re-loads and validates again under the lock, and its
+    # python consumes that exact under-lock MANIFEST_JSON.
     if ! manifest_load; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to roll back $target_comp"
         return 1
@@ -1468,12 +4342,44 @@ rollback_component() {
     # DRY_RUN MUST return before taking the lock: no lock file / sudo side
     # effect in a dry run. The fail-closed load above deliberately stays ahead
     # of this return (a missing python3 cannot be mistaken for a valid gate).
+    # The pending-journal note is warn-only in dry-run (no recovery lock).
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
+            log_warn "Pending meson plan journal at $journal_path would be recovered before rollback (dry-run: no changes made)"
+        fi
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
         return 0
     fi
 
+    # Lock-correct recovery + body (R70-08): take manifest_lock FIRST,
+    # then recover inside it. _meson_plan_journal_recover re-reads all
+    # journal state under its own nested lock acquisition (depth++ when
+    # this wrapper -- or a caller's run_manifest_operation -- already
+    # holds the lock), so a journal that appeared, or flipped
+    # staged->attempted, while this process blocked on the lock is
+    # classified from its current under-lock state: classified journals
+    # commit their recorded outcomes first so deployed files gain
+    # records the body below can then undo, staged is dropped, and
+    # attempted-without-outcome refuses (force-attested only). Recovery
+    # failure unlocks
+    # and refuses the rollback with no body mutation.
     manifest_lock || return 1
+    local recover_rc=0
+    _meson_plan_journal_recover || recover_rc=$?
+    if [ "$recover_rc" -ne 0 ]; then
+        log_error "Meson plan journal recovery failed; refusing to roll back $target_comp (no rollback mutation performed)"
+        manifest_unlock
+        return 1
+    fi
+    # Still absent under the lock -> the usual rc0 no-op. (Attempted
+    # recovery may have created the manifest via the batch skeleton;
+    # a staged drop creates none, and no cooperating holder can create
+    # one while this process holds the lock.)
+    if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
+        log_warn "No install manifest found at $MANIFEST_FILE. Nothing to rollback automatically."
+        manifest_unlock
+        return 0
+    fi
     local rc=0
     _rollback_component_body "$target_comp" || rc=$?
     manifest_unlock # even when python returns non-zero
@@ -1505,7 +4411,7 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, os, sys, shutil, glob, fnmatch, subprocess
+        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -1517,9 +4423,23 @@ allowed_prefixes = tuple(sys.argv[4].split())
 UNKNOWN = object()
 problems = []   # single source of truth for the final rc
 
+def prefix_match(cand, patterns):
+    # Boundary-aware mirror of the meson parser prefix_match: literal
+    # canonical boundary check for EVERY pattern first (realpath(p)+"/"),
+    # then fnmatch only for glob-char patterns (test seam). A slashless
+    # literal "/usr/lib" therefore cannot smuggle in "/usr/libexec/...".
+    for p in patterns:
+        cp = os.path.realpath(p).rstrip("/") + "/"
+        if cand == cp.rstrip("/") or cand.startswith(cp):
+            return True
+    for p in patterns:
+        if "*" in p or "?" in p or "[" in p:
+            if fnmatch.fnmatch(cand, p):
+                return True
+    return False
+
 def in_scope(path):
-    # Literal prefix (system defaults like /etc/) or glob pattern (tests)
-    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+    return prefix_match(path, allowed_prefixes)
 
 def problem(kind, detail):
     problems.append("%s %s" % (kind, detail))
@@ -1578,7 +4498,9 @@ for svc in services:
         remaining_services.append(svc)
         continue
     name = svc.get("name")
-    if not name:
+    if not isinstance(name, str) or name == "":
+        problem("SERVICE_NAME_INVALID",
+                "name=%r component=%s; record kept" % (name, svc.get("component")))
         remaining_services.append(svc)
         continue
 
@@ -1637,16 +4559,25 @@ data["services"] = [s for s in services if id(s) not in consumed_service_ids]
 
 records = data.get("records", [])
 remaining_records = []
-PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
+PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib64"}
 
-def find_first_backup(target):
-    # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file()
-    # and the _find_rollback_backup() lookup in install-keyboard.sh. Timestamp prefixes are
-    # YYYYMMDD_HHMMSS%N, so sorted()[0] is the FIRST (original) backup.
-    # glob.escape keeps []*? in a path literal instead of a pattern.
-    pattern = os.path.join(backup_base, "*", glob.escape(target.lstrip("/")))
-    matches = sorted(glob.glob(pattern))
-    return matches[0] if matches else None
+def scope_cand(t):
+    # Canonical scope candidate for a target spelling: normpath lex with
+    # the PARENT realpath resolved and the final component appended
+    # verbatim. Used by BOTH the scope check and duplicate keying so
+    # kernel-equal spellings (e.g. via a parent symlink or a "." component
+    # that normpath collapses before realpath) group together. The
+    # degenerate fallback returns realpath(lex) (empty stays "") rather
+    # than lex verbatim: normpath preserves a leading "//" that realpath
+    # collapses to "/", so cand for "//" is the protected root too --
+    # belt and braces alongside the explicit leading-"//" rejection.
+    lex = os.path.normpath(t) if isinstance(t, str) and t else ""
+    if not lex:
+        return ""
+    if os.path.basename(lex) in ("", "/"):
+        return os.path.realpath(lex)
+    return os.path.join(os.path.realpath(os.path.dirname(lex) or "/"),
+                        os.path.basename(lex))
 
 def remove_path(path):
     """Return None on success, an error string on failure; never raise."""
@@ -1667,12 +4598,37 @@ def restore_original(target, backup):
     path aside (and move it back on failure), because os.replace() cannot
     replace a non-empty dir nor cross the file <-> directory type boundary.
     """
-    stage = target + ".cros-rollback-tmp-%d" % os.getpid()
+    # Belt-and-braces type defense, BEFORE any staging write: the resolver
+    # already excludes special-file backups, but if one reaches here
+    # anyway (e.g. swapped in after resolution), fail deterministically
+    # with an error string (-> RECORD_RESTORE_FAILED, record retained)
+    # instead of relying on copy2 raising shutil.SpecialFileError -- an
+    # OSError subclass, so the handler below would catch it, but the
+    # explicit check keeps the outcome obvious and pre-staging.
+    try:
+        backup_mode = os.lstat(backup).st_mode
+    except OSError as exc:
+        return str(exc)
+    if not (stat.S_ISREG(backup_mode) or stat.S_ISLNK(backup_mode)
+            or stat.S_ISDIR(backup_mode)):
+        return "unsupported special backup file: %s" % backup
+    # Random suffixes (A9): predictable pid-based stage/old names can be
+    # preplanted (e.g. as symlinks to a victim) by anyone who can write
+    # the target directory; secrets tokens make collision/preplanting
+    # practically impossible, and the lexists checks below fail closed
+    # on the residual collision instead of following/writing through it.
+    # Caveat: on that residual collision the exception handler below
+    # removes the stage path, which may remove a preplanted stage entry
+    # rather than a file this rollback itself staged.
+    stage = target + ".cros-rollback-tmp-" + secrets.token_hex(8)
     old = None
     try:
         parent = os.path.dirname(target)
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
+
+        if os.path.lexists(stage):
+            raise OSError("rollback stage already exists")
 
         # islink FIRST: os.path.isdir() is also true for a symlink to a dir.
         if os.path.islink(backup):
@@ -1699,7 +4655,9 @@ def restore_original(target, backup):
         stage_is_dir = os.path.isdir(stage) and not os.path.islink(stage)
         target_is_dir = os.path.isdir(target) and not os.path.islink(target)
         if (stage_is_dir or target_is_dir) and os.path.lexists(target):
-            old = target + ".cros-rollback-old-%d" % os.getpid()
+            old = target + ".cros-rollback-old-" + secrets.token_hex(8)
+            if os.path.lexists(old):
+                raise OSError("rollback old already exists")
             os.rename(target, old)
         try:
             os.replace(stage, target)
@@ -1721,11 +4679,39 @@ def restore_original(target, backup):
             pass
         return str(exc)
 
+# A2: duplicate targets are ambiguous ownership. Group ALL records by
+# their scope_cand key (kernel-equal spellings group together); a group
+# with more than one record is a duplicate group only when at least one
+# record in it is scoped to THIS rollback (target_comp == "all" or the
+# component matches). Each duplicate group is reported once and its
+# scoped records are retained, never processed (a first-wins guess could
+# delete/restore the wrong lifecycle state). Groups containing ONLY
+# other-component records produce no problem and stay untouched.
+dup_groups = {}
+for dup_rec in records:
+    dup_target = dup_rec.get("target", "")
+    dup_key = scope_cand(dup_target)
+    dup_group = dup_groups.setdefault(dup_key, [0, 0, dup_target])
+    dup_group[0] += 1
+    if target_comp == "all" or dup_rec.get("component", "") == target_comp:
+        dup_group[1] += 1
+duplicate_cands = set()
+for dup_key, dup_group in dup_groups.items():
+    if dup_group[0] > 1 and dup_group[1] >= 1:
+        duplicate_cands.add(dup_key)
+        problem("RECORD_DUPLICATE_TARGET",
+                "target=%s component=%s count=%d; duplicate scoped records retained, not processed" %
+                (dup_group[2], target_comp, dup_group[0]))
+
 for rec in records:
     comp = rec.get("component", "")
     target = rec.get("target", "")
 
     if target_comp != "all" and comp != target_comp:
+        remaining_records.append(rec)
+        continue
+
+    if scope_cand(target) in duplicate_cands:
         remaining_records.append(rec)
         continue
 
@@ -1737,23 +4723,99 @@ for rec in records:
         remaining_records.append(rec)
         continue
 
-    real = os.path.realpath(target) if target else ""
-    if not target or real in PROTECTED_DIRS or not in_scope(real):
+    # R70-05/A6 scope predicate: judged on lex (normalized literal target)
+    # and cand (parent-realpath + final component), NOT on full realpath.
+    # remove_path/restore_original never follow a final-component symlink
+    # (they unlink/replace the link itself), so a final link pointing
+    # outside stays actionable; a PARENT symlink escape is blocked via
+    # cand, and merged-/usr style parent links (lib -> usr/lib) land in
+    # PROTECTED_DIRS via cand even though lex looks harmless. The
+    # protected test is EXACT set membership on cand, not a prefix: it
+    # fires when cand itself equals a protected entry (e.g. target
+    # ".../lib" with lib -> usr/lib gives cand == "/usr/lib"), while a
+    # child (".../lib/foo") has cand "/usr/lib/foo" and is judged purely
+    # by scope.
+    # Non-canonical spellings (target != normpath(target): "..", ".",
+    # "//", trailing slash) are rejected fail-closed BEFORE acting: the
+    # kernel resolves ".." against the symlink target while normpath
+    # collapses it lexically, so acting on the raw spelling while judging
+    # the normalized one could delete/restore a path outside the judged
+    # scope (e.g. etc/link/../victim) or rmtree through a trailing-slash
+    # link. Canonical writers emit canonical targets by construction, but
+    # manifest_add_entry accepts any absolute, NUL-free target (the meson
+    # commit now re-validates the full predicate), so action sites
+    # re-judge canonicality and scope here rather than trusting stored
+    # spellings; canonical targets reach
+    # the actions with lex == target by construction.
+    lex = os.path.normpath(target) if isinstance(target, str) and target else ""
+    cand = scope_cand(target)
+    # normpath preserves a leading "//" (POSIX allows an implementation
+    # defined meaning), so target == lex alone would let "//..." slip the
+    # canonical check; reject a leading "//" explicitly as non-canonical.
+    noncanonical = (not isinstance(target, str) or target != lex
+                    or target.startswith("//"))
+    if (not target or noncanonical or lex in PROTECTED_DIRS
+            or cand in PROTECTED_DIRS or not in_scope(cand)):
+        # #63: retaining the record is right (target untouched), but the
+        # rollback is incomplete, so it must fail non-zero via problem().
+        if not target:
+            reason = "empty target"
+        elif noncanonical:
+            reason = "non-canonical target lex=%s cand=%s" % (lex, cand)
+        elif lex in PROTECTED_DIRS:
+            reason = "protected target (lex) lex=%s cand=%s" % (lex, cand)
+        elif cand in PROTECTED_DIRS:
+            reason = "protected target (cand) lex=%s cand=%s" % (lex, cand)
+        else:
+            reason = "out-of-scope target lex=%s cand=%s" % (lex, cand)
         print("  [SKIPPED OUT-OF-SCOPE TARGET] %s" % target, file=sys.stderr)
+        problem("RECORD_OUT_OF_SCOPE",
+                "target=%s component=%s reason=%s; not touched, record kept" %
+                (target, comp, reason))
         remaining_records.append(rec)
         continue
 
     print("Processing rollback for: %s (component: %s)" % (target, comp))
     if was_existing:
-        # Find the first backup REGARDLESS of whether the target still exists.
+        # Resolve the backup REGARDLESS of whether the target still exists.
         # A user or another tool may have removed our installed file; the
-        # original must still be restored from the first backup (finding #2).
-        backup = find_first_backup(target)
-        if backup is None:
-            # Keep the record for a later retry, but do NOT invent a file.
-            # This is a real failure: report it via problem() so the single
-            # write-back still happens and the final rc is non-zero, while
-            # other services/files keep rolling back normally.
+        # original must still be restored (finding #2).
+        # Bound records (#58) name the exact backup this lifecycle created:
+        # use exactly it, and never fall back to a historical match.
+        # Legacy unbound records are conservative: exactly one match is
+        # unambiguous, zero is missing, and more than one is ambiguous.
+        # Keep the record for a later retry on every failure, but do NOT
+        # invent a file. Each failure reports via problem() so the single
+        # write-back still happens and the final rc is non-zero, while
+        # other services/files keep rolling back normally.
+        outcome, backup, backup_count = resolve_record_backup(rec)
+        if outcome == "bound_invalid":
+            bound = rec.get("backup")
+            print("  [WARN NO BACKUP] %s: bound backup unavailable; record kept" %
+                  target, file=sys.stderr)
+            problem("RECORD_BACKUP_MISSING",
+                    "target=%s component=%s backup=%s backup_base=%s; bound backup missing or outside backup base; original unavailable; record kept" %
+                    (target, comp, bound, backup_base))
+            remaining_records.append(rec)
+            continue
+        if outcome == "ambiguous":
+            print("  [WARN AMBIGUOUS BACKUP] %s: %d legacy backups; record kept" %
+                  (target, backup_count), file=sys.stderr)
+            problem("RECORD_BACKUP_AMBIGUOUS",
+                    "target=%s component=%s matches=%d backup_base=%s; legacy record has multiple candidate backups; record kept" %
+                    (target, comp, backup_count, backup_base))
+            remaining_records.append(rec)
+            continue
+        if outcome == "error":
+            print("  [WARN BACKUP ERROR] %s: backup lookup failed; record kept" %
+                  target, file=sys.stderr)
+            problem("RECORD_BACKUP_ERROR",
+                    "target=%s component=%s backup_base=%s; backup lookup error; original unavailable; record kept" %
+                    (target, comp, backup_base))
+            remaining_records.append(rec)
+            continue
+        if outcome != "ok" or backup is None:
+            # missing (legacy, no candidate): same retained rc1 contract.
             print("  [WARN NO BACKUP] %s: original unavailable; record kept" %
                   target, file=sys.stderr)
             problem("RECORD_BACKUP_MISSING",
@@ -1800,7 +4862,8 @@ if problems:
             rc=1
         fi
     else
-        log_warn "python3 not found; automatic rollback unavailable. Files may need manual restoration."
+        log_error "python3 not found; automatic rollback unavailable. Files may need manual restoration."
+        rc=1
     fi
     return "$rc"
 }
