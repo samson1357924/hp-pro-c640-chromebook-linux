@@ -559,10 +559,16 @@ def atomic_write_json(mp, data):
 #   scope_key(t): kernel-equal grouping key (normpath lex with parent
 #     realpath + verbatim basename; realpath(lex) for a degenerate
 #     basename; None for non-str/empty).
-#   bound_backup_ok(bound, target): shape + parent containment + lexists.
+#   bound_backup_ok(bound, target): shape + parent containment + lexists
+#     + supported type (regular file, symlink or directory; a special
+#     file such as a FIFO/socket/device is never a usable backup).
 #   find_backups(target): one-level literal lookup under backup_base.
-#     Returns a sorted list of existing candidates, [] when there is none
-#     (including a missing backup_base), or None as an ERROR sentinel when
+#     Returns a sorted list of existing supported-type candidates
+#     (regular file, symlink or directory only; a special-file candidate
+#     is excluded and does not count toward ambiguity, and a candidate
+#     whose lstat fails -- e.g. it vanished mid-scan -- is benignly
+#     excluded), [] when there is none (including a missing
+#     backup_base), or None as an ERROR sentinel when
 #     os.scandir(backup_base) fails with any other OSError.
 #   resolve_record_backup(rec): for a was_existing-is-True record returns
 #     (outcome, path, count) with outcome in ok/missing/ambiguous/
@@ -572,7 +578,7 @@ def atomic_write_json(mp, data):
 #     exactly one -> ok (count 1), more than one -> ambiguous
 #     (count = number of candidates). Path is None unless outcome is ok.
 _BACKUP_RESOLVER_PY='
-import os
+import os, stat
 
 def scope_key(t):
     if not isinstance(t, str) or not t:
@@ -623,7 +629,19 @@ def bound_backup_ok(bound, target):
             return False
     except ValueError:
         return False
-    return os.path.lexists(bound_norm)
+    if not os.path.lexists(bound_norm):
+        return False
+    # Shared type policy: only a regular file, symlink or directory is a
+    # restorable backup. A special file (FIFO, socket, device, unknown)
+    # at the bound path is bound_invalid, never a restore attempt (a
+    # blocking open/copy2 on a FIFO would hang or raise). An lstat
+    # failure (e.g. the entry vanished in a race) is likewise invalid.
+    try:
+        bound_mode = os.lstat(bound_norm).st_mode
+    except OSError:
+        return False
+    return (stat.S_ISREG(bound_mode) or stat.S_ISLNK(bound_mode)
+            or stat.S_ISDIR(bound_mode))
 
 def find_backups(target):
     # Mirror the "$BACKUP_BASE_DIR/$timestamp$target" layout of backup_file()
@@ -658,6 +676,19 @@ def find_backups(target):
         candidate = os.path.normpath(os.path.abspath(
             os.path.join(backup_base, entry.name, rel_target)))
         if not os.path.lexists(candidate):
+            continue
+        # Shared type policy: only a regular file, symlink or directory
+        # counts as a backup candidate. A special file (FIFO, socket,
+        # device, unknown) is excluded and does not count toward
+        # ambiguity. An lstat failure (e.g. the entry vanished mid-scan)
+        # is a benign exclusion of that candidate, not the ERROR
+        # sentinel: the scandir itself succeeded.
+        try:
+            cand_mode = os.lstat(candidate).st_mode
+        except OSError:
+            continue
+        if not (stat.S_ISREG(cand_mode) or stat.S_ISLNK(cand_mode)
+                or stat.S_ISDIR(cand_mode)):
             continue
         parent_real = os.path.realpath(os.path.dirname(candidate))
         try:
@@ -1549,7 +1580,7 @@ backup_meson_install_plan() {
     #
     # Fail closed (#57): a missing/empty/malformed/wrong-shaped plan, a
     # failed introspect, any non-string/non-canonical/non-absolute/
-    # protected/directory/out-of-allowlist destination, or any backup
+    # protected/directory/special-file/out-of-allowlist destination, or any backup
     # failure returns 1 BEFORE the caller runs a privileged install. The
     # only destinations not backed up are the intentional installed-tests
     # skips, already-tracked restorable destinations (tracked-skip), and
@@ -1640,7 +1671,7 @@ backup_meson_install_plan() {
     local parse_rc=0
     python3 -c '
 # R70_PHASE2_PARSER
-import fnmatch, json, os, sys
+import fnmatch, json, os, stat, sys
 plan_path = sys.argv[1]
 skip = tuple(sys.argv[2].split())
 allowed = tuple(sys.argv[3].split())
@@ -1706,8 +1737,30 @@ for src, dest in plan.items():
     basename = os.path.basename(dest)
     if not basename:
         fail("destination for %s has an empty basename: %r" % (src, dest))
-    if os.path.isdir(dest) and not os.path.islink(dest):
-        fail("destination for %s is an existing directory: %s" % (src, dest))
+    # Shared type policy, judged BEFORE skip/allowlist classification:
+    # an existing destination must be a regular file or a symlink.
+    # An existing directory is rejected (unchanged), and anything else
+    # (FIFO, socket, device, unknown) is a "special file destination"
+    # rejected fail-closed. This also covers installed-tests skip
+    # destinations: skip only skips TRACKING -- ninja still installs
+    # (copies onto) those destinations, so a FIFO/socket there would
+    # block or corrupt the ninja copy just as it would a tracked dest;
+    # rejecting the whole plan before any install attempt is correct.
+    # A nonexistent destination is fine (ninja will create it). A
+    # vanished-between-lexists-and-lstat race is treated as nonexistent;
+    # any other lstat failure fails closed.
+    if os.path.lexists(dest):
+        try:
+            dest_mode = os.lstat(dest).st_mode
+        except FileNotFoundError:
+            dest_mode = None
+        except OSError as e:
+            fail("destination for %s cannot be stat-ed: %s (%s)" % (src, dest, e))
+        if dest_mode is not None:
+            if stat.S_ISDIR(dest_mode):
+                fail("destination for %s is an existing directory: %s" % (src, dest))
+            if not (stat.S_ISREG(dest_mode) or stat.S_ISLNK(dest_mode)):
+                fail("destination for %s is a special file destination: %s" % (src, dest))
     # scope_cand mirror (rollback): parent realpath + verbatim basename.
     # The root degenerate case (basename already rejected above) would
     # fall back to dest itself.
@@ -2557,6 +2610,30 @@ backup_file() {
         return 0
     fi
 
+    # Shared type policy, judged early (after dry-run, before any
+    # mkdir/cp): only a regular file, a symlink, or a directory is a
+    # supported backup target. Anything else that lexists (FIFO,
+    # socket, device, unknown) is rejected fail-closed here, before a
+    # blocking/failed copy or a blocking fsync open can happen;
+    # BACKUP_FILE_LAST_PATH stays "" (cleared above) and no backup
+    # directory or copy is created. The -L test is checked first so a
+    # symlink (even a dangling one, or one pointing at a special file)
+    # is judged as a link -- cp -a copies the link itself and the fsync
+    # skips it -- never as its referent. Directories remain supported.
+    # Directory TREES are judged by their top entry only: a tree may
+    # contain special files (e.g. a FIFO inside a backed-up directory);
+    # cp -a copies them as such and the backup succeeds, but restore
+    # then fails closed (copytree/copy2 raises SpecialFileError, an
+    # OSError subclass) with the record retained as
+    # RECORD_RESTORE_FAILED -- pinned by the R70-07 dir-with-FIFO test.
+    # The top-level special refusal in this check is unchanged.
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        if [ ! -L "$target" ] && [ ! -d "$target" ] && [ ! -f "$target" ]; then
+            log_error "Refusing to back up special file $target: only regular files, symlinks and directories are supported backup targets; refusing to continue"
+            return 1
+        fi
+    fi
+
     if [ -e "$target" ] || [ -L "$target" ]; then
         local timestamp
         timestamp="$(date '+%Y%m%d_%H%M%S%N')" || {
@@ -2600,20 +2677,51 @@ backup_file() {
         # not individually fsynced.
         if ! sudo python3 -c '
 # R70_PHASE4_FSYNC
-import os, sys
+import os, stat, sys
 p, base = sys.argv[1:3]
 try:
-    if not os.path.islink(p):
-        fd = os.open(p, os.O_RDONLY)
+    # Type-aware and never blocking: the lstat gate decides the type
+    # BEFORE any open (special files are never opened at all), every
+    # open carries O_NONBLOCK (so a type-swap race can never block),
+    # and every fd is fstat-verified for the expected type before fsync
+    # (a swap race fails closed with exit 1 instead of fsyncing the
+    # wrong type). A symlink skips the file fsync (existing behavior).
+    # A regular file is fstat-verified S_ISREG. A directory is
+    # fstat-verified S_ISDIR and only the directory itself is fsynced
+    # (contents caveat documented at the call site); the ancestor loop
+    # below opens O_NONBLOCK and fstat-verifies S_ISDIR the same way
+    # for each parent directory. Anything else (FIFO, socket, device,
+    # unknown) exits 1 WITHOUT opening the path at all: a blocking
+    # O_RDONLY open on a FIFO would hang here while the caller holds
+    # its lock.
+    mode = os.lstat(p).st_mode
+    if stat.S_ISLNK(mode):
+        pass
+    elif stat.S_ISDIR(mode):
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
         try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("backup path changed type during fsync")
             os.fsync(fd)
         finally:
             os.close(fd)
+    elif stat.S_ISREG(mode):
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("backup path changed type during fsync")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    else:
+        sys.exit(1)
     base_real = os.path.realpath(base)
     d = os.path.realpath(os.path.dirname(p) or "/")
     while True:
-        fd = os.open(d, os.O_RDONLY)
+        fd = os.open(d, os.O_RDONLY | os.O_NONBLOCK)
         try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("backup ancestor changed type during fsync")
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -2625,6 +2733,7 @@ try:
         d = parent
 except (OSError, ValueError):
     sys.exit(1)
+# R70_PHASE4_FSYNC_END
 ' "$backup_path" "$BACKUP_BASE_DIR"; then
             log_error "Could not fsync backup $backup_path for $target; refusing to continue"
             if _path_inside_backup_base "$backup_path"; then
@@ -2791,7 +2900,7 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, sys, shutil, glob, fnmatch, subprocess, secrets
+        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -2978,6 +3087,20 @@ def restore_original(target, backup):
     path aside (and move it back on failure), because os.replace() cannot
     replace a non-empty dir nor cross the file <-> directory type boundary.
     """
+    # Belt-and-braces type defense, BEFORE any staging write: the resolver
+    # already excludes special-file backups, but if one reaches here
+    # anyway (e.g. swapped in after resolution), fail deterministically
+    # with an error string (-> RECORD_RESTORE_FAILED, record retained)
+    # instead of relying on copy2 raising shutil.SpecialFileError -- an
+    # OSError subclass, so the handler below would catch it, but the
+    # explicit check keeps the outcome obvious and pre-staging.
+    try:
+        backup_mode = os.lstat(backup).st_mode
+    except OSError as exc:
+        return str(exc)
+    if not (stat.S_ISREG(backup_mode) or stat.S_ISLNK(backup_mode)
+            or stat.S_ISDIR(backup_mode)):
+        return "unsupported special backup file: %s" % backup
     # Random suffixes (A9): predictable pid-based stage/old names can be
     # preplanted (e.g. as symlinks to a victim) by anyone who can write
     # the target directory; secrets tokens make collision/preplanting

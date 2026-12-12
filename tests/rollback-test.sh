@@ -23897,6 +23897,466 @@ test_p4_empty_service_name_invalid() {
     rm -rf "$sandbox"
 }
 
+# ---------------------------------------------------------------------------
+# R70-07 (round 2): shared type policy -- supported backup/target types are
+# regular files, symlinks and directories only. FIFO/socket/device targets,
+# meson destinations and resolver candidates fail closed (and never block
+# on a FIFO open/copy). Controls: test_meson_plan covers regular+symlink
+# destinations, test_meson_plan_parent_symlink_cases covers the existing
+# directory-destination rejection, and test_rollback_replace_success_
+# directory (R4) covers directory-backup restore; the directory-target
+# backup_file control below exercises that branch through backup_file.
+# Every snippet is RB_TEST_TIMEOUT-bounded so a blocking-open regression
+# fails instead of hanging the suite.
+# ---------------------------------------------------------------------------
+test_r70_special_file_policy() {
+    local sandbox="" manifest="" target="" bound="" dest=""
+    local manifest_before="" last_path="" device_made=0
+    local fsync_script="" fsync_rc=0 extract_rc=0
+
+    # (A) Meson plan with a FIFO destination: rc 1 before staging (no
+    #     record for the FIFO dest, no backups), FIFO intact, and a
+    #     subsequent manifest_add_entry succeeds (lock released / no hang
+    #     while holding any lock).
+    sandbox="/tmp/rollback-test-r70-special-meson-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/fifo.so"
+    mkfifo "$dest"
+    printf '{"src.c":"%s/root/usr/lib/fifo.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        mrc=0; manifest_add_entry "$2/root/usr/lib/other.so" "demo" 0 || mrc=$?
+        printf "%s\n" "$mrc" > "$2/manifest-rc.txt"
+        exit 0
+    ' > "$sandbox/plan.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 meson FIFO dest: plan rc 1"
+    assert_contains "special file destination" "$(cat "$sandbox/plan.log" 2> /dev/null || echo '')" \
+        "R70-07 meson FIFO dest: special-file rejection logged"
+    assert_eq "0" "$(cat "$sandbox/manifest-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 meson FIFO dest: subsequent manifest_add_entry rc 0 (no lock held/hang)"
+    assert_not_contains "$dest" "$(meson_record_targets_json "$sandbox")" \
+        "R70-07 meson FIFO dest: no manifest record for the FIFO dest"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "R70-07 meson FIFO dest: no backups created"
+    if [ -p "$dest" ]; then ok; else fail "R70-07 meson FIFO dest: FIFO left in place"; fi
+
+    # (A2) FIFO under an installed-tests skip prefix (plus one valid dest):
+    #     still rc 1. Skip only skips tracking -- ninja still installs onto
+    #     that destination -- so the type check precedes classification.
+    sandbox="/tmp/rollback-test-r70-special-meson-skip-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests"
+    dest="$sandbox/root/usr/libexec/installed-tests/fifo.test"
+    mkfifo "$dest"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/good.so"
+    printf '{"skip.c":"%s/root/usr/libexec/installed-tests/fifo.test","good.c":"%s/root/usr/lib/good.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    ' > "$sandbox/plan.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 meson skip-prefix FIFO dest: plan rc 1"
+    assert_contains "special file destination" "$(cat "$sandbox/plan.log" 2> /dev/null || echo '')" \
+        "R70-07 meson skip-prefix FIFO dest: special-file rejection logged"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-07 meson skip-prefix FIFO dest: no manifest records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "R70-07 meson skip-prefix FIFO dest: no backups created"
+    if [ -p "$dest" ]; then ok; else fail "R70-07 meson skip-prefix FIFO dest: FIFO left in place"; fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/good.so")" \
+        "R70-07 meson skip-prefix FIFO dest: paired valid dest intact"
+
+    # (B) backup_file direct on a FIFO target: rc 1 quickly, no backup
+    #     created, BACKUP_FILE_LAST_PATH empty. Then the cheap directory
+    #     control: backup_file on a directory still succeeds (rc 0, last
+    #     path is a directory backup holding the original content).
+    sandbox="/tmp/rollback-test-r70-special-backup-file"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    target="$sandbox/etc/fifo.conf"
+    mkfifo "$target"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file "$2/etc/fifo.conf" || rc=$?
+        printf "%s\n" "$rc" > "$2/backup-rc.txt"
+        printf "%s" "$BACKUP_FILE_LAST_PATH" > "$2/backup-lastpath.txt"
+        exit 0
+    ' > "$sandbox/backup.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/backup-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 backup_file FIFO: rc 1"
+    assert_eq "" "$(cat "$sandbox/backup-lastpath.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 backup_file FIFO: BACKUP_FILE_LAST_PATH empty"
+    if [ -z "$(find "$sandbox/backups" -mindepth 1 -print -quit 2> /dev/null)" ]; then
+        ok
+    else
+        fail "R70-07 backup_file FIFO: no backup created under the backup base"
+    fi
+    assert_contains "special file" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+        "R70-07 backup_file FIFO: special-file refusal logged"
+    if [ -p "$target" ]; then ok; else fail "R70-07 backup_file FIFO: FIFO target left in place"; fi
+
+    mkdir -p "$sandbox/etc/conf.d"
+    printf 'ORIGINAL\n' > "$sandbox/etc/conf.d/orig.txt"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file "$2/etc/conf.d" || rc=$?
+        printf "%s\n" "$rc" > "$2/dir-rc.txt"
+        printf "%s" "$BACKUP_FILE_LAST_PATH" > "$2/dir-lastpath.txt"
+        exit 0
+    ' > "$sandbox/dir.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "0" "$(cat "$sandbox/dir-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 backup_file directory control: rc 0"
+    last_path="$(cat "$sandbox/dir-lastpath.txt" 2> /dev/null || echo '')"
+    if [ -n "$last_path" ] && [ -d "$last_path" ]; then
+        ok
+    else
+        fail "R70-07 backup_file directory control: LAST_PATH is a directory backup (got '$last_path')"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$last_path/orig.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 backup_file directory control: backup holds original content"
+
+    # (C) Bound backup replaced by a FIFO: the reuse gate reports
+    #     unrestorable (probe rc 3) and backup_file_manifest_aware refuses
+    #     rc 1 with the manifest unchanged; rollback reports
+    #     RECORD_BACKUP_MISSING, retains the record and leaves the target
+    #     untouched.
+    sandbox="/tmp/rollback-test-r70-special-bound-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$manifest")"
+    if [ -n "$bound" ] && [ -e "$bound" ]; then
+        ok
+    else
+        fail "R70-07 bound FIFO setup: record must bind an existing backup (got '$bound')"
+    fi
+    sudo rm -f -- "$bound"
+    sudo mkfifo "$bound"
+    echo "CUSTOM" > "$target"
+    manifest_before="$(file_hex "$manifest")"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        probe_rc=0; probe_state="$(manifest_target_state "$2/etc/demo.conf")" || probe_rc=$?
+        printf "%s\n" "$probe_rc" > "$2/probe-rc.txt"
+        printf "%s\n" "$probe_state" > "$2/probe-state.txt"
+        rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' > "$sandbox/aware.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "3" "$(cat "$sandbox/probe-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 bound FIFO: gate probe rc 3"
+    assert_eq "unrestorable" "$(cat "$sandbox/probe-state.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 bound FIFO: gate probe token unrestorable"
+    assert_eq "1" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 bound FIFO: backup_file_manifest_aware rc 1"
+    assert_eq "$manifest_before" "$(file_hex "$manifest")" \
+        "R70-07 bound FIFO: manifest unchanged by the refused aware backup"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    ' > "$sandbox/rollback.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 bound FIFO: rollback rc 1"
+    assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
+        "R70-07 bound FIFO: RECORD_BACKUP_MISSING reported"
+    assert_eq "CUSTOM" "$(cat "$target")" \
+        "R70-07 bound FIFO: target untouched"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "R70-07 bound FIFO: record retained"
+    if [ -p "$bound" ]; then ok; else fail "R70-07 bound FIFO: FIFO backup left in place"; fi
+
+    # (D) Legacy record whose sole candidate is a FIFO: missing (not
+    #     ambiguous), rollback rc 1, record retained, target untouched.
+    sandbox="/tmp/rollback-test-r70-special-legacy-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    dest="$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    mkfifo "$dest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/demo.conf\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    ' > "$sandbox/rollback.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 legacy sole FIFO: rollback rc 1"
+    assert_contains "RECORD_BACKUP_MISSING" "$(cat "$sandbox/rollback.log")" \
+        "R70-07 legacy sole FIFO: RECORD_BACKUP_MISSING reported"
+    assert_not_contains "RECORD_BACKUP_AMBIGUOUS" "$(cat "$sandbox/rollback.log")" \
+        "R70-07 legacy sole FIFO: FIFO does not count toward ambiguity"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" \
+        "R70-07 legacy sole FIFO: target untouched"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "R70-07 legacy sole FIFO: record retained"
+    if [ -p "$dest" ]; then ok; else fail "R70-07 legacy sole FIFO: FIFO candidate left in place"; fi
+
+    # (E) Legacy FIFO + regular candidate: the FIFO is excluded, so the
+    #     regular candidate is the sole restorable match (rc 0).
+    sandbox="/tmp/rollback-test-r70-special-legacy-mixed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/backups/20200101_000000000000000$sandbox/etc" \
+        "$sandbox/backups/20260101_000000000000000$sandbox/etc"
+    dest="$sandbox/backups/20200101_000000000000000$sandbox/etc/demo.conf"
+    mkfifo "$dest"
+    echo "ORIGINAL" > "$sandbox/backups/20260101_000000000000000$sandbox/etc/demo.conf"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    printf '%s' "{\"version\":\"2.0\",\"records\":[{\"target\":\"$sandbox/etc/demo.conf\",\"component\":\"demo\",\"was_existing\":true}],\"services\":[],\"groups\":[]}" \
+        > "$sandbox/manifest/install-manifest.json"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    ' > "$sandbox/rollback.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 legacy FIFO+regular: rollback rc 0"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" \
+        "R70-07 legacy FIFO+regular: regular candidate restored"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "R70-07 legacy FIFO+regular: record consumed"
+    if [ -p "$dest" ]; then ok; else fail "R70-07 legacy FIFO+regular: FIFO candidate left in place"; fi
+
+    # (F) Meson plan with a socket destination (bound AF_UNIX socket file;
+    #     it persists after the creating python exits): rc 1, no records,
+    #     no backups, socket intact.
+    sandbox="/tmp/rollback-test-r70-special-meson-sock"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/sock.so"
+    python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$dest"
+    if [ -S "$dest" ]; then
+        ok
+    else
+        fail "R70-07 meson socket dest setup: socket file must exist at $dest"
+    fi
+    printf '{"src.c":"%s/root/usr/lib/sock.so"}' "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    ' > "$sandbox/plan.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 meson socket dest: plan rc 1"
+    assert_contains "special file destination" "$(cat "$sandbox/plan.log" 2> /dev/null || echo '')" \
+        "R70-07 meson socket dest: special-file rejection logged"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-07 meson socket dest: no manifest records"
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "R70-07 meson socket dest: no backups created"
+    if [ -S "$dest" ]; then ok; else fail "R70-07 meson socket dest: socket left in place"; fi
+
+    # (G) Meson plan with a character-device destination, when mknod is
+    #     permitted (root/CAP_MKNOD or passwordless sudo); otherwise skip
+    #     without failing -- the FIFO and socket cases above already cover
+    #     the parser special-file branch.
+    sandbox="/tmp/rollback-test-r70-special-meson-dev"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/dev.so"
+    device_made=0
+    if mknod "$dest" c 1 5 2> /dev/null; then
+        device_made=1
+    elif sudo mknod "$dest" c 1 5 2> /dev/null; then
+        device_made=1
+    fi
+    if [ "$device_made" -eq 1 ]; then
+        printf '{"src.c":"%s/root/usr/lib/dev.so"}' "$sandbox" \
+            > "$sandbox/build/meson-info/intro-installed.json"
+        RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+            printf "%s\n" "$rc" > "$2/plan-rc.txt"
+            exit 0
+        ' > "$sandbox/plan.log" 2>&1
+        unset RB_TEST_TIMEOUT
+        assert_eq "1" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R70-07 meson device dest: plan rc 1"
+        assert_contains "special file destination" "$(cat "$sandbox/plan.log" 2> /dev/null || echo '')" \
+            "R70-07 meson device dest: special-file rejection logged"
+        assert_eq "0" "$(meson_records_count "$sandbox")" \
+            "R70-07 meson device dest: no manifest records"
+        assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+            "R70-07 meson device dest: no backups created"
+        if [ -c "$dest" ]; then ok; else fail "R70-07 meson device dest: device left in place"; fi
+    else
+        ok "R70-07 meson device dest: skipped, mknod not permitted in this environment"
+    fi
+
+    # (H) Symlink-to-FIFO chain: the LINK is the supported type, so the
+    #     aware backup succeeds (the backup is a link to the FIFO path)
+    #     and rollback -- after the target path was replaced by a regular
+    #     CUSTOM file -- recreates the LINK (rc 0), leaving the FIFO
+    #     referent intact and never opened for content.
+    sandbox="/tmp/rollback-test-r70-special-link-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/link.conf"
+    dest="$sandbox/etc/victim.fifo"
+    mkfifo "$dest"
+    ln -s "$dest" "$target"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/link.conf" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' > "$sandbox/aware.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 symlink-to-FIFO: aware backup rc 0 (link is the supported type)"
+    bound="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("backup",""))' "$manifest" 2> /dev/null || echo '')"
+    if [ -n "$bound" ] && [ -L "$bound" ]; then
+        ok
+    else
+        fail "R70-07 symlink-to-FIFO setup: bound backup must be a symlink (got '$bound')"
+    fi
+    assert_eq "$dest" "$(readlink "$bound" 2> /dev/null || echo MISSING)" \
+        "R70-07 symlink-to-FIFO: bound backup link points at the FIFO path"
+    rm -f -- "$target"
+    echo "CUSTOM" > "$target"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    ' > "$sandbox/rollback.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 symlink-to-FIFO: rollback rc 0"
+    if [ -L "$target" ]; then ok; else fail "R70-07 symlink-to-FIFO: target recreated as a symlink"; fi
+    assert_eq "$dest" "$(readlink "$target" 2> /dev/null || echo MISSING)" \
+        "R70-07 symlink-to-FIFO: recreated link readlink == FIFO path"
+    if [ -p "$dest" ]; then ok; else fail "R70-07 symlink-to-FIFO: FIFO referent intact"; fi
+    assert_eq "0" "$(manifest_count "$manifest" records)" \
+        "R70-07 symlink-to-FIFO: record consumed"
+
+    # (I) Directory tree containing a FIFO: the top-level directory is
+    #     supported, so the aware backup rc 0 (cp -a copies the FIFO as
+    #     such); restore then fails closed -- copytree/copy2 raises
+    #     SpecialFileError (an OSError) inside restore_original -- with
+    #     RECORD_RESTORE_FAILED, the record retained, the mutated target
+    #     directory untouched and no stage leftovers.
+    sandbox="/tmp/rollback-test-r70-special-dir-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc/conf.d" "$sandbox/backups" "$sandbox/manifest"
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/conf.d"
+    printf 'ORIGINAL\n' > "$target/orig.txt"
+    mkfifo "$target/inner.fifo"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/etc/conf.d" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/aware-rc.txt"
+        exit 0
+    ' > "$sandbox/aware.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "0" "$(cat "$sandbox/aware-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 dir-with-FIFO: aware backup rc 0 (directory top entry supported)"
+    printf 'MUTATED\n' > "$target/orig.txt"
+    printf 'NEW\n' > "$target/new.txt"
+    RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    ' > "$sandbox/rollback.log" 2>&1
+    unset RB_TEST_TIMEOUT
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 dir-with-FIFO: rollback rc 1"
+    assert_contains "RECORD_RESTORE_FAILED" "$(cat "$sandbox/rollback.log")" \
+        "R70-07 dir-with-FIFO: RECORD_RESTORE_FAILED reported"
+    assert_eq "MUTATED" "$(cat "$target/orig.txt")" \
+        "R70-07 dir-with-FIFO: target contents untouched (mutated bytes kept)"
+    assert_eq "NEW" "$(cat "$target/new.txt" 2> /dev/null || echo MISSING)" \
+        "R70-07 dir-with-FIFO: added target file kept"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "R70-07 dir-with-FIFO: record retained"
+    if [ -p "$target/inner.fifo" ]; then ok; else fail "R70-07 dir-with-FIFO: inner FIFO intact"; fi
+    if [ -z "$(find "$sandbox/etc" -name '*.cros-rollback-tmp-*' -print -quit 2> /dev/null)" ]; then
+        ok
+    else
+        fail "R70-07 dir-with-FIFO: no rollback stage leftovers"
+    fi
+
+    # (J) Fsync FIFO direct branch: extract the R70_PHASE4_FSYNC script
+    #     from lib/backup.sh between its BEGIN/END marker comments (the
+    #     same marker-delimited extraction idiom as the #65 AST guard)
+    #     and run it under timeout 10 on a FIFO path: rc 1 quickly
+    #     (124 would be the blocking-open hang), FIFO intact. A regular
+    #     file control still fsyncs rc 0.
+    sandbox="/tmp/rollback-test-r70-special-fsync-fifo"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    dest="$sandbox/etc/victim.fifo"
+    mkfifo "$dest"
+    cat > "$sandbox/extract-fsync.py" << 'PY'
+import sys
+text = open(sys.argv[1], "r").read()
+start_marker = "# R70_PHASE4_FSYNC\n"
+end_marker = "# R70_PHASE4_FSYNC_END"
+start = text.find(start_marker)
+if start < 0:
+    print("EXTRACT-FAIL: start marker not found", file=sys.stderr)
+    sys.exit(3)
+start += len(start_marker)
+end = text.find(end_marker, start)
+if end < 0:
+    print("EXTRACT-FAIL: end marker not found", file=sys.stderr)
+    sys.exit(3)
+sys.stdout.write(text[start:end])
+PY
+    extract_rc=0
+    fsync_script="$(python3 "$sandbox/extract-fsync.py" "$REPO_ROOT/lib/backup.sh")" || extract_rc=$?
+    assert_eq "0" "$extract_rc" \
+        "R70-07 fsync extraction: BEGIN/END markers found in lib/backup.sh"
+    fsync_rc=0
+    timeout 10 python3 -c "$fsync_script" "$dest" "$sandbox/backups" || fsync_rc=$?
+    assert_eq "1" "$fsync_rc" \
+        "R70-07 fsync FIFO direct: rc 1 quickly (124 would be a blocking-open hang)"
+    if [ -p "$dest" ]; then ok; else fail "R70-07 fsync FIFO direct: FIFO intact"; fi
+    printf 'DATA\n' > "$sandbox/etc/reg.conf"
+    fsync_rc=0
+    timeout 10 python3 -c "$fsync_script" "$sandbox/etc/reg.conf" "$sandbox/backups" || fsync_rc=$?
+    assert_eq "0" "$fsync_rc" \
+        "R70-07 fsync regular control: rc 0"
+}
+
 test_pam_114_parent_jump_into_modified_child
 test_pam_115_include_only_nonauth_group
 test_pam_116_custom_nested_fp_fails_closed
@@ -23970,6 +24430,7 @@ test_p4_aware_existed_from_outcome
 test_p4_rollback_random_stage_names
 test_p4_meson_plan_symlink_refused
 test_p4_empty_service_name_invalid
+test_r70_special_file_policy
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
