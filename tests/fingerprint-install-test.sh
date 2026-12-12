@@ -26,6 +26,7 @@ fi
 
 PASS=0
 FAIL=0
+SKIP=0
 
 fail() {
     echo "FAIL: $1"
@@ -34,6 +35,12 @@ fail() {
 
 ok() {
     PASS=$((PASS + 1))
+}
+
+skip() {
+    # $1 = reason text after "SKIP: ". Probe-gated cases only; not a pass.
+    echo "SKIP: $1"
+    SKIP=$((SKIP + 1))
 }
 
 assert_eq() {
@@ -92,14 +99,29 @@ CASE_SANDBOX=""
 prepare_fp_sandbox_script() {
     # $1 = sandbox. Real installer functions with CLI dispatcher stripped,
     # SCRIPT_DIR redirected to the sandbox, /usr/local prefix rewritten to
-    # $SANDBOX/usrlocal (same technique as tests/rollback-test.sh).
+    # $SANDBOX/usrlocal (same technique as tests/rollback-test.sh), and
+    # the literal /proc/self/mountinfo rewritten to the sandbox fixture
+    # (snapshot taken in setup_case_sandbox; mount cases overwrite it).
+    # Real-mount cases set FP_NO_MOUNTINFO_REWRITE=1 before
+    # setup_case_sandbox so the copy reads the live mountinfo of its
+    # mount namespace instead; the production file is never rewritten.
     local sandbox="$1"
-    sed \
-        -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
-        -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
-        -e "s|/usr/local|$sandbox/usrlocal|g" \
-        -e '/^ACTION=/,$d' \
-        "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
+    if [ "${FP_NO_MOUNTINFO_REWRITE:-0}" = "1" ]; then
+        sed \
+            -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
+            -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
+            -e "s|/usr/local|$sandbox/usrlocal|g" \
+            -e '/^ACTION=/,$d' \
+            "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
+    else
+        sed \
+            -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
+            -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
+            -e "s|/usr/local|$sandbox/usrlocal|g" \
+            -e "s|/proc/self/mountinfo|$sandbox/mountinfo.fixture|g" \
+            -e '/^ACTION=/,$d' \
+            "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
+    fi
 }
 
 write_stubs() {
@@ -170,7 +192,9 @@ write_stubs() {
     #   (STUB_CP_MUTATE_SAMESIZE_BASENAME), nested same-size rewrite
     #   (STUB_CP_MUTATE_NESTED_BASENAME + _INNER), dir-add
     #   (STUB_CP_MUTATE_DIR_ADD_BASENAME + _NAME), and symlink retarget
-    #   (STUB_CP_MUTATE_SYMLINK_BASENAME + _TARGET); dpkg-query fails
+    #   (STUB_CP_MUTATE_SYMLINK_BASENAME + _TARGET); R72-13 mountinfo
+    #   hook (STUB_CP_MUTATE_MOUNTINFO_BASENAME + _LINE appends a line
+    #   to the sandbox mountinfo fixture after backup); dpkg-query fails
     #   call N (STUB_DPKG_QUERY_
     #   FAIL_ON_CALL, counting only TSV queries in
     #   $STUB_SANDBOX/dpkg-query.counter) with a transient non-absent
@@ -298,6 +322,17 @@ if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_SYMLINK_
     : > "$STUB_SANDBOX/cp-mutate-symlink.done"
     rm -f -- "$2"
     ln -s -- "$STUB_CP_MUTATE_SYMLINK_TARGET" "$2"
+fi
+# TOCTOU mountinfo hook (R72-13 P1): after a successful backup cp of
+# the named source basename, append STUB_CP_MUTATE_MOUNTINFO_LINE to
+# the sandbox mountinfo fixture (exactly once), so the removal-time
+# mount-boundary recheck must abort before any rm.
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_MUTATE_MOUNTINFO_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_MUTATE_MOUNTINFO_LINE:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_MUTATE_MOUNTINFO_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-mutate-mountinfo.done" ]; then
+    : > "$STUB_SANDBOX/cp-mutate-mountinfo.done"
+    printf '%s\n' "$STUB_CP_MUTATE_MOUNTINFO_LINE" >> "$STUB_SANDBOX/mountinfo.fixture"
 fi
 exit "$_cp_rc"
 EOF
@@ -929,6 +964,10 @@ setup_case_sandbox() {
     : > "$CASE_SANDBOX/calls.log"
     : > "$CASE_SANDBOX/log.txt"
     : > "$CASE_SANDBOX/body.log"
+    # Snapshot the real mount topology so non-mount cases (whose copied
+    # installer reads mountinfo.fixture) see true mounts; mount cases
+    # overwrite this file with their fixture directly.
+    cp /proc/self/mountinfo "$CASE_SANDBOX/mountinfo.fixture"
     write_stubs "$CASE_SANDBOX"
     prepare_fp_sandbox_script "$CASE_SANDBOX"
 }
@@ -2101,15 +2140,18 @@ EOF
 }
 
 test_source_mount_boundary_refuses() {
-    # R72-13 mountinfo boundary (dirs only): a mountpoint strictly
-    # inside the headers candidate, or the candidate itself mounted
-    # with a non-/ root, refuses; the candidate mounted with root /
-    # (plus unrelated mountpoints) proceeds; an unreadable mountinfo
-    # refuses a directory conflict but not a file-only conflict set;
+    # R72-13 mountinfo boundary (files and directories): a mountpoint
+    # strictly inside the headers candidate, or the candidate itself
+    # mounted (any root/device/bind, root / included), refuses; an
+    # unreadable mountinfo refuses file and directory conflicts alike;
     # a malformed mountinfo line refuses a directory conflict, as
-    # does an empty (zero-line) mountinfo.
+    # does an empty (zero-line) mountinfo. Ancestor/prefix-sibling
+    # mountpoints do not refuse. The copied installer reads the
+    # sandbox mountinfo.fixture via the prepare rewrite (production
+    # reads the literal /proc/self/mountinfo, no env override).
     # Fixture mountpoints use the realpath-resolved sandbox candidate
     # path, matching canonical mountinfo paths.
+    assert_not_contains "_CROS_CONFLICT_MOUNTINFO_FILE" "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "mount boundary static: production installer has no mountinfo env override"
     setup_case_sandbox "src-mount-nested"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
@@ -2123,7 +2165,6 @@ test_source_mount_boundary_refuses() {
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
@@ -2148,7 +2189,6 @@ EOF
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
@@ -2160,8 +2200,10 @@ EOF
     assert_contains "itself a mountpoint" "$(run_log "$s")" "mount candidate non-/ root: candidate mountpoint reason logged"
 
     # Candidate itself a mountpoint with root / (plus unrelated
-    # mountpoints): allowed -- headers-only opt-in proceeds. The
-    # candidate root is octal-encoded (\057) to exercise decode.
+    # mountpoints): refused -- root/device/bind are irrelevant (rm -rf
+    # on a mountpoint root deletes its contents before EBUSY). The
+    # candidate root is octal-encoded (\057) to exercise decode; the
+    # \057 line is kept to pin that root / no longer allows removal.
     setup_case_sandbox "src-mount-candidate-root"
     s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
@@ -2175,25 +2217,28 @@ EOF
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
     run_snippet "$s"
-    assert_eq "0" "$(cat "$s/run.rc")" "mount candidate root /: rc 0 (allowed, unrelated mountpoints ignored)"
-    assert_present "$s/ninja-install.called" "mount candidate root /: ninja install invoked"
-    assert_absent "$s/usrlocal/include/libfprint-2" "mount candidate root /: headers conflict removed"
+    assert_eq "1" "$(cat "$s/run.rc")" "mount candidate root /: rc 1 (mountpoint refusal regardless of root)"
+    assert_absent "$s/ninja-install.called" "mount candidate root /: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mount candidate root /: headers intact"
+    assert_eq "MANUAL-HDR-SUB" "$(cat "$s/usrlocal/include/libfprint-2/sub/extra.h")" "mount candidate root /: nested headers intact"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "mount candidate root /: refused in preflight before build deps"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/include/libfprint-2" "$(calls_log "$s")" "mount candidate root /: candidate never rm-targeted"
+    assert_contains "itself a mountpoint" "$(run_log "$s")" "mount candidate root /: candidate mountpoint reason logged"
 
-    # Unreadable mountinfo (nonexistent override path): a directory
+    # Unreadable mountinfo (fixture removed): a directory
     # conflict refuses fail-closed.
     setup_case_sandbox "src-mountinfo-unreadable-dir"
     s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
     seed_headers_only_conflict "$s"
+    rm -f "$s/mountinfo.fixture"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/no-such-mountinfo"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
@@ -2203,24 +2248,25 @@ EOF
     assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mountinfo unreadable dir: headers intact"
     assert_contains "cannot read mountinfo" "$(run_log "$s")" "mountinfo unreadable dir: mountinfo reason logged"
 
-    # Unreadable mountinfo with a file-only conflict set: the mount
-    # check is dirs-only, so the install proceeds.
+    # Unreadable mountinfo with a file-only conflict set: files are
+    # checked too now, so the install refuses fail-closed.
     setup_case_sandbox "src-mountinfo-unreadable-file"
     s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
     mkdir -p "$s/usrlocal/lib"
     printf 'MANUAL-SO-DIRECT\n' > "$s/usrlocal/lib/libfprint-2.so"
+    rm -f "$s/mountinfo.fixture"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/no-such-mountinfo"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
     run_snippet "$s"
-    assert_eq "0" "$(cat "$s/run.rc")" "mountinfo unreadable file-only: rc 0 (dirs-only check)"
-    assert_present "$s/ninja-install.called" "mountinfo unreadable file-only: ninja install invoked"
-    assert_absent "$s/usrlocal/lib/libfprint-2.so" "mountinfo unreadable file-only: file conflict removed"
+    assert_eq "1" "$(cat "$s/run.rc")" "mountinfo unreadable file-only: rc 1 (fail-closed refusal)"
+    assert_absent "$s/ninja-install.called" "mountinfo unreadable file-only: ninja install never invoked"
+    assert_eq "MANUAL-SO-DIRECT" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "mountinfo unreadable file-only: .so intact"
+    assert_contains "cannot read mountinfo" "$(run_log "$s")" "mountinfo unreadable file-only: mountinfo reason logged"
 
     # Malformed mountinfo line: a directory conflict refuses.
     setup_case_sandbox "src-mountinfo-malformed"
@@ -2234,7 +2280,6 @@ EOF
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
@@ -2254,7 +2299,6 @@ EOF
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
-export _CROS_CONFLICT_MOUNTINFO_FILE="$SANDBOX/mountinfo.fixture"
 CLEAN_LOCAL_LIBFPRINT=1
 install_fp_from_source
 EOF
@@ -2264,6 +2308,180 @@ EOF
     assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mountinfo empty: headers intact"
     assert_eq "MANUAL-HDR-SUB" "$(cat "$s/usrlocal/include/libfprint-2/sub/extra.h")" "mountinfo empty: nested headers intact"
     assert_contains "malformed mountinfo" "$(run_log "$s")" "mountinfo empty: malformed mountinfo reason logged"
+
+    # Mounted regular-file candidate: a mountpoint exactly at the .so
+    # path refuses (files are checked too), .so intact.
+    setup_case_sandbox "src-mount-file-candidate"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    printf 'MANUAL-SO-DIRECT\n' > "$s/usrlocal/lib/libfprint-2.so"
+    local file_real=""
+    file_real="$(realpath "$s/usrlocal/lib/libfprint-2.so")"
+    printf '%s\n' \
+        "36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw" \
+        "38 36 8:2 / $file_real rw,relatime - tmpfs tmpfs rw" \
+        > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mount file candidate: rc 1 (mounted-file refusal)"
+    assert_absent "$s/ninja-install.called" "mount file candidate: ninja install never invoked"
+    assert_eq "MANUAL-SO-DIRECT" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "mount file candidate: .so intact"
+    assert_not_contains "install_packages" "$(calls_log "$s")" "mount file candidate: refused in preflight before build deps"
+    assert_contains "itself a mountpoint" "$(run_log "$s")" "mount file candidate: candidate mountpoint reason logged"
+
+    # Ancestor/prefix-sibling positives: mountpoints at /, the parent
+    # directory, the sandbox and usrlocal ancestors, and at the
+    # prefix-sibling libfprint-2-old path must NOT refuse (trailing-
+    # slash inside check). Fixture paths are the realpath-resolved
+    # sandbox paths the copied installer canonicalizes against.
+    setup_case_sandbox "src-mount-ancestor-positive"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    headers_real="$(realpath "$s/usrlocal/include/libfprint-2")"
+    local sandbox_real="" usrlocal_real="" parent_real=""
+    sandbox_real="$(realpath "$s")"
+    usrlocal_real="$(realpath "$s/usrlocal")"
+    parent_real="$(dirname -- "$headers_real")"
+    printf '%s\n' \
+        "36 25 8:1 / / rw,relatime - ext4 /dev/sda1 rw" \
+        "37 36 8:1 / $parent_real rw,relatime - ext4 /dev/sda1 rw" \
+        "38 36 8:1 / $sandbox_real rw,relatime - ext4 /dev/sda1 rw" \
+        "39 36 8:1 / $usrlocal_real rw,relatime - ext4 /dev/sda1 rw" \
+        "40 36 8:1 / ${headers_real}-old rw,relatime - ext4 /dev/sda1 rw" \
+        > "$s/mountinfo.fixture"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "mount ancestor positive: rc 0 (ancestor/sibling mountpoints ignored)"
+    assert_present "$s/ninja-install.called" "mount ancestor positive: ninja install invoked"
+    assert_absent "$s/usrlocal/include/libfprint-2" "mount ancestor positive: headers conflict removed"
+
+    # Removal-time recheck: the cp hook appends a candidate-mountpoint
+    # line to mountinfo.fixture after the (single) headers backup cp
+    # succeeds, so the pre-backup recheck passed but the removal-loop
+    # recheck must abort before any sudo rm, ninja never invoked.
+    setup_case_sandbox "src-mount-removal-recheck"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    headers_real="$(realpath "$s/usrlocal/include/libfprint-2")"
+    local mount_line=""
+    mount_line="39 36 8:1 /some/subdir $headers_real rw,relatime - ext4 /dev/sda1 rw"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_MUTATE_MOUNTINFO_BASENAME=libfprint-2
+EOF
+    printf 'export STUB_CP_MUTATE_MOUNTINFO_LINE=%q\n' "$mount_line" >> "$s/run.sh"
+    cat >> "$s/run.sh" << 'EOF'
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "mount removal recheck: rc 1 (removal-time mountpoint refusal)"
+    assert_absent "$s/ninja-install.called" "mount removal recheck: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "mount removal recheck: headers intact"
+    assert_eq "MANUAL-HDR-SUB" "$(cat "$s/usrlocal/include/libfprint-2/sub/extra.h")" "mount removal recheck: nested headers intact"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal/include/libfprint-2" "$(calls_log "$s")" "mount removal recheck: candidate never rm-targeted"
+    assert_contains "itself a mountpoint" "$(run_log "$s")" "mount removal recheck: candidate mountpoint reason logged"
+    assert_contains "$headers_real" "$(cat "$s/mountinfo.fixture")" "mount removal recheck: cp hook appended candidate mountpoint line"
+}
+
+test_source_mount_real_boundary_refuses() {
+    # R72-13 P1 real-mount cases: probe-gated on `unshare -m` plus
+    # tmpfs and bind mounts working in the harness context (the
+    # harness runs via sudo). Probe failure is an explicit SKIP, not
+    # a pass/fail; the simulated fixture cases above are mandatory
+    # regardless. Real cases run with FP_NO_MOUNTINFO_REWRITE=1 so the
+    # copied installer reads the live /proc/self/mountinfo of its
+    # mount namespace.
+    local probe_dir="$SANDBOX_ROOT/real-mount-probe" probe_rc=0 s="" ns_rc=0
+    mkdir -p "$probe_dir/mnt"
+    printf 'probe-backing\n' > "$probe_dir/backing"
+    printf 'probe-target\n' > "$probe_dir/target"
+    unshare -m bash -c '
+        mount -t tmpfs tmpfs "$1" || exit 91
+        umount "$1" || exit 92
+        mount --bind "$2" "$3" || exit 93
+        umount "$3" || exit 94
+    ' _ "$probe_dir/mnt" "$probe_dir/backing" "$probe_dir/target" \
+        > "$probe_dir/probe.out" 2>&1 || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        skip "real-mount dir+file: unshare -m tmpfs/bind mounts unavailable in this context (probe rc $probe_rc: $(head -c 200 "$probe_dir/probe.out" 2> /dev/null))"
+        return 0
+    fi
+
+    # Directory: tmpfs (root /) mounted over the headers candidate.
+    export FP_NO_MOUNTINFO_REWRITE=1
+    setup_case_sandbox "src-mount-real-dir"
+    unset FP_NO_MOUNTINFO_REWRITE
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    seed_headers_only_conflict "$s"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    cat > "$s/ns-run.sh" << 'EOF'
+#!/usr/bin/env bash
+# $1=target $2=sandbox $3=repo $4=tmpfs|bind $5=backing (bind only)
+if [ "$4" = "bind" ]; then
+    mount --bind "$5" "$1" || exit 99
+else
+    mount -t tmpfs tmpfs "$1" || exit 99
+fi
+bash "$2/run.sh" "$3" "$2" > "$2/run.stdout" 2>&1
+printf '%s\n' "$?" > "$2/run.rc"
+EOF
+    ns_rc=0
+    unshare -m bash "$s/ns-run.sh" "$s/usrlocal/include/libfprint-2" "$s" "$REPO_ROOT" tmpfs \
+        > "$s/ns.out" 2>&1 || ns_rc=$?
+    assert_eq "0" "$ns_rc" "real-mount dir: namespace wrapper rc 0 (tmpfs mount succeeded)"
+    assert_eq "1" "$(cat "$s/run.rc" 2> /dev/null || echo MISSING)" "real-mount dir: rc 1 (preflight mountpoint refusal)"
+    assert_absent "$s/ninja-install.called" "real-mount dir: ninja install never invoked"
+    assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "real-mount dir: headers intact after namespace exit"
+    assert_eq "MANUAL-HDR-SUB" "$(cat "$s/usrlocal/include/libfprint-2/sub/extra.h")" "real-mount dir: nested headers intact after namespace exit"
+    assert_contains "itself a mountpoint" "$(run_log "$s")" "real-mount dir: candidate mountpoint reason logged"
+
+    # Regular file: bind mount of a backing file over the .so.
+    export FP_NO_MOUNTINFO_REWRITE=1
+    setup_case_sandbox "src-mount-real-file"
+    unset FP_NO_MOUNTINFO_REWRITE
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib"
+    printf 'MANUAL-SO-DIRECT\n' > "$s/usrlocal/lib/libfprint-2.so"
+    printf 'BIND-BACKING\n' > "$s/bind-backing.so"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    cat > "$s/ns-run.sh" << 'EOF'
+#!/usr/bin/env bash
+# $1=target $2=sandbox $3=repo $4=tmpfs|bind $5=backing (bind only)
+if [ "$4" = "bind" ]; then
+    mount --bind "$5" "$1" || exit 99
+else
+    mount -t tmpfs tmpfs "$1" || exit 99
+fi
+bash "$2/run.sh" "$3" "$2" > "$2/run.stdout" 2>&1
+printf '%s\n' "$?" > "$2/run.rc"
+EOF
+    ns_rc=0
+    unshare -m bash "$s/ns-run.sh" "$s/usrlocal/lib/libfprint-2.so" "$s" "$REPO_ROOT" bind "$s/bind-backing.so" \
+        > "$s/ns.out" 2>&1 || ns_rc=$?
+    assert_eq "0" "$ns_rc" "real-mount file: namespace wrapper rc 0 (bind mount succeeded)"
+    assert_eq "1" "$(cat "$s/run.rc" 2> /dev/null || echo MISSING)" "real-mount file: rc 1 (preflight mountpoint refusal)"
+    assert_absent "$s/ninja-install.called" "real-mount file: ninja install never invoked"
+    assert_eq "MANUAL-SO-DIRECT" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "real-mount file: .so intact after namespace exit"
+    assert_contains "itself a mountpoint" "$(run_log "$s")" "real-mount file: candidate mountpoint reason logged"
 }
 
 test_source_nested_ordinary_tree_proceeds_rollback_restores() {
@@ -6088,6 +6306,7 @@ test_source_toctou_mutation_aborts
 test_source_fifo_conflict_refuses
 test_source_nested_fifo_in_headers_refuses
 test_source_mount_boundary_refuses
+test_source_mount_real_boundary_refuses
 test_source_nested_ordinary_tree_proceeds_rollback_restores
 test_source_second_backup_failure_blocks_removal
 test_source_second_removal_failure_blocks_ninja
@@ -6189,5 +6408,9 @@ test_prebuilt_precand_unknown_rc3
 test_prebuilt_deb_repair_fail_absent_stops
 test_auto_download_unavailable_preserves_existing
 
-printf 'fingerprint-install-test: %s passed, %s failed\n' "$PASS" "$FAIL"
+if [ "$SKIP" -gt 0 ]; then
+    printf 'fingerprint-install-test: %s passed, %s failed, %s skipped\n' "$PASS" "$FAIL" "$SKIP"
+else
+    printf 'fingerprint-install-test: %s passed, %s failed\n' "$PASS" "$FAIL"
+fi
 [ "$FAIL" -eq 0 ]

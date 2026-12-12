@@ -2217,20 +2217,113 @@ capture_conflict_identity_content() {
     _capture_conflict_identity_mode "$1" content
 }
 
+# R72-13 mount-boundary check for one candidate ($1). Refuses (rc 1,
+# CONFLICT_VALIDATION_REASON set) if any mountinfo mountpoint is the
+# candidate itself (exit 4: any root/device/bind -- `rm -rf` on a
+# mountpoint root deletes its contents before EBUSY) or lies strictly
+# inside it (exit 3: nested mountpoint). Ancestor and unrelated
+# mountpoints are allowed. Symlink candidates return 0 at once: rm
+# unlinks the link itself and never traverses its target. Fails
+# closed (rc 1) when python3/realpath is unavailable, realpath fails,
+# mountinfo is unreadable (exit 2) or malformed/empty (exit 5). The
+# mountinfo path is the literal /proc/self/mountinfo; there is no
+# environment override. Applies to file and directory candidates.
+conflict_mount_boundary_check() {
+    # $1 = candidate path
+    local candidate="$1" candidate_real="" mountinfo_file="" mount_rc=0 kind="candidate"
+    CONFLICT_VALIDATION_REASON=""
+    if [ -L "$candidate" ]; then
+        return 0
+    fi
+    if [ -d "$candidate" ]; then
+        kind="directory"
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_error "Cannot verify mount boundaries for $kind $candidate (python3 unavailable); refusing to remove it"
+        CONFLICT_VALIDATION_REASON="python3 unavailable to verify mount boundaries for $kind $candidate; refusing to remove it"
+        return 1
+    fi
+    if ! command -v realpath > /dev/null 2>&1; then
+        CONFLICT_VALIDATION_REASON="realpath is unavailable to verify mount boundaries for $kind $candidate; refusing to remove it"
+        return 1
+    fi
+    if ! candidate_real="$(realpath -- "$candidate" 2> /dev/null)" || [ -z "$candidate_real" ]; then
+        CONFLICT_VALIDATION_REASON="cannot resolve $kind $candidate (realpath failed) to verify mount boundaries; refusing to remove it"
+        return 1
+    fi
+    mountinfo_file="/proc/self/mountinfo"
+    python3 - "$mountinfo_file" "$candidate_real" << 'PY' || mount_rc=$?
+import os, re, sys
+mountinfo, candidate = sys.argv[1:3]
+def decode(value):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+try:
+    fh = open(mountinfo)
+except Exception:
+    sys.exit(2)
+candidate_norm = os.path.normpath(candidate)
+inside_prefix = candidate_norm.rstrip("/") + "/"
+line_count = 0
+with fh:
+    for raw in fh:
+        line_count += 1
+        line = raw.strip()
+        fields = line.split()
+        if "-" not in fields:
+            sys.exit(5)
+        sep = fields.index("-")
+        if sep < 5:
+            sys.exit(5)
+        mountpoint = os.path.normpath(decode(fields[4]))
+        if mountpoint == candidate_norm:
+            sys.exit(4)
+        if mountpoint.startswith(inside_prefix):
+            sys.exit(3)
+# An empty mountinfo is malformed: refuse rather than allow.
+if line_count == 0:
+    sys.exit(5)
+sys.exit(0)
+PY
+    case "$mount_rc" in
+        0) ;;
+        3)
+            CONFLICT_VALIDATION_REASON="$kind $candidate contains a nested mountpoint (mountinfo mount boundary); refusing to remove it"
+            return 1
+            ;;
+        4)
+            CONFLICT_VALIDATION_REASON="$kind $candidate is itself a mountpoint (mountinfo mount boundary); refusing to remove it"
+            return 1
+            ;;
+        5)
+            CONFLICT_VALIDATION_REASON="malformed mountinfo while verifying mount boundaries for $kind $candidate; refusing to remove it"
+            return 1
+            ;;
+        2)
+            CONFLICT_VALIDATION_REASON="cannot read mountinfo ($mountinfo_file) to verify mount boundaries for $kind $candidate; refusing to remove it"
+            return 1
+            ;;
+        *)
+            CONFLICT_VALIDATION_REASON="mount boundary check for $kind $candidate failed (mountinfo helper exited $mount_rc); refusing to remove it"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 # Read-only validation of one enumerated candidate. On failure sets
 # CONFLICT_VALIDATION_REASON and returns 1. Checks, in order: absolute
 # under literal /usr/local, lexists, no newline/CR/control bytes,
 # special-file allowlist (regular|symlink|directory only), directory
 # descendant checks (any descendant st_dev != top dir st_dev, any
-# descendant that is not a regular file/directory/symlink, and any
-# mountinfo mount boundary strictly inside the directory or on the
-# directory itself with a non-/ root — R72-13, dirs only),
-# canonical parent containment, and the leaf-symlink allowed-prefix
-# policy. Performs no writes.
+# descendant that is not a regular file/directory/symlink), the
+# mount-boundary check (any mountpoint at-or-inside a file or
+# directory candidate refused regardless of root/device/bind;
+# symlinks exempt — R72-13), canonical parent containment, and the
+# leaf-symlink allowed-prefix policy. Performs no writes.
 validate_local_libfprint_conflict() {
     # $1 = candidate path
     local candidate="$1" top_dev="" desc_dev="" desc_devs="" resolved_link=""
-    local unsupported_desc="" unsupported_first="" candidate_real="" mountinfo_file="" mount_rc=0
+    local unsupported_desc="" unsupported_first=""
     CONFLICT_VALIDATION_REASON=""
     case "$candidate" in
         /usr/local/*) ;;
@@ -2253,7 +2346,9 @@ validate_local_libfprint_conflict() {
     if [ -L "$candidate" ]; then
         :
     elif [ -f "$candidate" ]; then
-        :
+        if ! conflict_mount_boundary_check "$candidate"; then
+            return 1
+        fi
     elif [ -d "$candidate" ]; then
         if ! top_dev="$(stat -c '%d' -- "$candidate" 2> /dev/null)" || [ -z "$top_dev" ]; then
             CONFLICT_VALIDATION_REASON="cannot stat directory device for $candidate; refusing to remove it"
@@ -2288,93 +2383,10 @@ validate_local_libfprint_conflict() {
             CONFLICT_VALIDATION_REASON="directory $candidate contains an unsupported descendant special file: $unsupported_first; refusing to remove it"
             return 1
         fi
-        # R72-13 mount-boundary check (dirs only). Same-device bind
-        # mounts share the top st_dev, so the walk above cannot see
-        # them; parse mountinfo instead and refuse if any mountpoint
-        # lies strictly inside the candidate, or the candidate itself
-        # is a mountpoint whose root is not "/" (removing it would
-        # cross/remove a bind-mounted tree). A mountpoint at the
-        # candidate with root "/" is allowed, as are unrelated
-        # mountpoints. Fail closed (dirs only) when python3 or
-        # realpath is unavailable, the mountinfo file is unreadable,
-        # or a line is malformed. The mountinfo path comes from
-        # _CROS_CONFLICT_MOUNTINFO_FILE (test override) evaluated at
-        # validation time, defaulting to /proc/self/mountinfo.
-        # Python exit codes: 0 = allowed, 3 = nested mountpoint,
-        # 4 = candidate mountpoint with non-/ root, 5 = malformed
-        # mountinfo, 2 = unreadable mountinfo; anything else refuses.
-        if ! command -v python3 > /dev/null 2>&1; then
-            log_error "Cannot verify mount boundaries for directory $candidate (python3 unavailable); refusing to remove it"
-            CONFLICT_VALIDATION_REASON="python3 unavailable to verify mount boundaries for directory $candidate; refusing to remove it"
+        # R72-13 mount-boundary check (see conflict_mount_boundary_check).
+        if ! conflict_mount_boundary_check "$candidate"; then
             return 1
         fi
-        if ! command -v realpath > /dev/null 2>&1; then
-            CONFLICT_VALIDATION_REASON="realpath is unavailable to verify mount boundaries for directory $candidate; refusing to remove it"
-            return 1
-        fi
-        if ! candidate_real="$(realpath -- "$candidate" 2> /dev/null)" || [ -z "$candidate_real" ]; then
-            CONFLICT_VALIDATION_REASON="cannot resolve directory $candidate (realpath failed) to verify mount boundaries; refusing to remove it"
-            return 1
-        fi
-        mountinfo_file="${_CROS_CONFLICT_MOUNTINFO_FILE:-/proc/self/mountinfo}"
-        python3 - "$mountinfo_file" "$candidate_real" << 'PY' || mount_rc=$?
-import os, re, sys
-mountinfo, candidate = sys.argv[1:3]
-def decode(value):
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
-try:
-    fh = open(mountinfo)
-except Exception:
-    sys.exit(2)
-candidate_norm = os.path.normpath(candidate)
-inside_prefix = candidate_norm.rstrip("/") + "/"
-line_count = 0
-with fh:
-    for raw in fh:
-        line_count += 1
-        line = raw.strip()
-        fields = line.split()
-        if "-" not in fields:
-            sys.exit(5)
-        sep = fields.index("-")
-        if sep < 5:
-            sys.exit(5)
-        root = os.path.normpath(decode(fields[3]))
-        mountpoint = os.path.normpath(decode(fields[4]))
-        if mountpoint == candidate_norm:
-            if root != "/":
-                sys.exit(4)
-            continue
-        if mountpoint.startswith(inside_prefix):
-            sys.exit(3)
-# An empty mountinfo is malformed: refuse rather than allow.
-if line_count == 0:
-    sys.exit(5)
-sys.exit(0)
-PY
-        case "$mount_rc" in
-            0) ;;
-            3)
-                CONFLICT_VALIDATION_REASON="directory $candidate contains a nested mountpoint (mountinfo mount boundary); refusing to remove it"
-                return 1
-                ;;
-            4)
-                CONFLICT_VALIDATION_REASON="directory $candidate is itself a mountpoint with a non-/ root (mountinfo mount boundary); refusing to remove it"
-                return 1
-                ;;
-            5)
-                CONFLICT_VALIDATION_REASON="malformed mountinfo while verifying mount boundaries for directory $candidate; refusing to remove it"
-                return 1
-                ;;
-            2)
-                CONFLICT_VALIDATION_REASON="cannot read mountinfo ($mountinfo_file) to verify mount boundaries for directory $candidate; refusing to remove it"
-                return 1
-                ;;
-            *)
-                CONFLICT_VALIDATION_REASON="mount boundary check for directory $candidate failed (mountinfo helper exited $mount_rc); refusing to remove it"
-                return 1
-                ;;
-        esac
     else
         CONFLICT_VALIDATION_REASON="candidate is a special file (only regular file, symlink or directory may be removed): $candidate"
         return 1
@@ -2850,6 +2862,10 @@ install_fp_from_source() {
                     return 1
                 fi
                 captured_parent="$CONFLICT_PARENT_REAL"
+                if ! conflict_mount_boundary_check "$conflict_path"; then
+                    log_error "Mount boundary refusal for conflicting artifact $conflict_path before backup ($CONFLICT_VALIDATION_REASON); refusing to remove any /usr/local artifact or run 'ninja install'"
+                    return 1
+                fi
                 conflict_identities+=("$captured_identity")
                 conflict_parents+=("$captured_parent")
                 # LOAD-BEARING reset: lib/backup.sh's manifest-aware
@@ -2927,6 +2943,10 @@ install_fp_from_source() {
                 fi
                 if [ "$CONFLICT_IDENTITY" != "${conflict_identities[$conflict_index]}" ]; then
                     log_error "TOCTOU abort: conflicting artifact $conflict_path changed since backup (identity mismatch: ${conflict_identities[$conflict_index]} -> $CONFLICT_IDENTITY); refusing to remove it or run 'ninja install'"
+                    return 1
+                fi
+                if ! conflict_mount_boundary_check "$conflict_path"; then
+                    log_error "Mount boundary refusal for conflicting artifact $conflict_path before removal ($CONFLICT_VALIDATION_REASON); refusing to remove it or run 'ninja install'"
                     return 1
                 fi
                 if ! sudo rm -rf -- "$conflict_path"; then
