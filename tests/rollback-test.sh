@@ -6486,6 +6486,11 @@ EOF
     done
     # Log every invocation. On -i, record whether the pending journal still
     # existed at package time (proves the gate committed/cleared it FIRST).
+    # PR72 metadata validation (dpkg-deb -f) and the package-state
+    # postcondition (dpkg-query) need stateful dpkg tooling, so stub all
+    # three tools (mirrors the fingerprint suite precedent) instead of
+    # letting host binaries reject the placeholder .deb above.
+    mkdir -p "$sandbox/pkg-state"
     cat > "$sandbox/stub/dpkg" << 'EOF'
 #!/usr/bin/env bash
 printf 'pkg:dpkg %s\n' "$*" >> "${STUB_CALL_LOG:?}"
@@ -6496,6 +6501,54 @@ if [ "${1:-}" = "-i" ] && [ -n "${STUB_GATE_JOURNAL:-}" ]; then
         printf 'absent\n' > "${STUB_GATE_JOURNAL}.at-pkg"
     fi
 fi
+if [ "${1:-}" = "-i" ] && [ -n "${STUB_PKG_STATE_DIR:-}" ]; then
+    mkdir -p "$STUB_PKG_STATE_DIR"
+    printf 'install ok installed\n' > "$STUB_PKG_STATE_DIR/status"
+    _base="${2##*/}"
+    _ver="${_base#libfprint-crfpmoc_}"
+    _ver="${_ver%_amd64.deb}"
+    printf '%s' "$_ver" > "$STUB_PKG_STATE_DIR/version"
+fi
+exit 0
+EOF
+    cat > "$sandbox/stub/dpkg-query" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg-query %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+if [ -z "${STUB_PKG_STATE_DIR:-}" ] || [ ! -f "$STUB_PKG_STATE_DIR/status" ]; then
+    printf 'dpkg-query: no packages found matching libfprint-crfpmoc\n' >&2
+    exit 1
+fi
+case "$*" in
+    *'${Status}'*)
+        printf 'install ok installed\t%s\tamd64\n' \
+            "$(cat "$STUB_PKG_STATE_DIR/version" 2> /dev/null)"
+        ;;
+    *Status*) cat "$STUB_PKG_STATE_DIR/status" ;;
+    *)
+        printf 'libfprint-crfpmoc\t%s\n' \
+            "$(cat "$STUB_PKG_STATE_DIR/version" 2> /dev/null)"
+        ;;
+esac
+exit 0
+EOF
+    cat > "$sandbox/stub/dpkg-deb" << 'EOF'
+#!/usr/bin/env bash
+printf 'pkg:dpkg-deb %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+_file="" _prev=""
+for _a in "$@"; do
+    case "$_a" in
+        *.deb) _file="$_a"; break ;;
+    esac
+    if [ "$_prev" = "-f" ]; then _file="$_a"; break; fi
+    _prev="$_a"
+done
+_base="${_file##*/}"
+_ver="$(printf '%s\n' "$_base" | sed -n 's/^libfprint-crfpmoc_\([^_][^_]*\)_amd64\.deb$/\1/p')"
+if [ -z "$_ver" ]; then
+    _ver="${_base#libfprint-crfpmoc_}"
+    _ver="${_ver%_amd64.deb}"
+fi
+printf 'Package: libfprint-crfpmoc\nVersion: %s\nArchitecture: amd64\n' "$_ver"
 exit 0
 EOF
     local pkg_stub
@@ -6507,6 +6560,7 @@ exit 0
 EOF
     done
     chmod +x "$sandbox/stub/uname" "$sandbox/stub/dpkg" \
+        "$sandbox/stub/dpkg-query" "$sandbox/stub/dpkg-deb" \
         "$sandbox/stub/apt-get" "$sandbox/stub/dnf" \
         "$sandbox/stub/pacman" "$sandbox/stub/zypper" "$sandbox/stub/rpm" \
         "$sandbox/stub/curl" "$sandbox/stub/wget"
@@ -6519,7 +6573,8 @@ run_r70_r4_fp_gate_install() {
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
-            STUB_GATE_JOURNAL="$2/backups/.meson-plan-journal.json"
+            STUB_GATE_JOURNAL="$2/backups/.meson-plan-journal.json" \
+            STUB_PKG_STATE_DIR="$2/pkg-state"
         export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
         export CRFPMOC_DIR="$2/crfpmoc"
         SB="$2"
