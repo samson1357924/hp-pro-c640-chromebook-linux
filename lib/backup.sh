@@ -1198,7 +1198,9 @@ def in_scope_cand(cand):
 
 # Pending-journal gate: an ATTEMPTED or CLASSIFIED (uncommitted) journal
 # entry for this target means the install outcome is undecided/uncommitted
-# (recovery will classify/commit), so no backup path may be handed out
+# (classified journals commit their recorded outcomes on recovery;
+# attempted-without-outcome refuses until force-attested), so no backup
+# path may be handed out
 # yet. Staged-state entries are ignored, as is a terminal journal whose
 # txn already landed in the manifest meson_txn. A corrupt journal fails
 # closed rc2.
@@ -1559,9 +1561,9 @@ for entry in data["entries"]:
 _meson_plan_clear_journal() {
     # Removes the journal file (rm + best-effort directory fsync) so a
     # committed/dropped plan is not replayed. Caveat: the rm is warn-only
-    # on failure, so a journal may survive a clear -- replay is
-    # idempotent-safe regardless (classify tracked-skip keeps bound
-    # backups in every mode). Never deletes backups.
+    # on failure, so a journal may survive a clear -- replay is still
+    # safe because the manifest meson_txn terminal check runs first
+    # (GC only, no reclassification). Never deletes backups.
     # Dry-run guard: a dry abort/commit preview deletes nothing (the
     # orphan helper is likewise dry-guarded), so a staged journal from a
     # real run survives any dry-run invocation untouched.
@@ -1591,7 +1593,7 @@ _meson_plan_journal_write() {
     # atomically (same-dir mkstemp 0600 + fsync + replace + dir fsync).
     # Entries carry the per-dest pre-install snapshot computed at append
     # time; a missing pre is snapshotted now (snapshot() copies are
-    # mirrored in append/journal-write/batch; keep them in sync).
+    # mirrored in append/journal-write/classify-record; keep in sync).
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     python3 -c '
@@ -1600,8 +1602,9 @@ import hashlib, json, os, stat, sys, tempfile
 stage_path, journal_path, comp = sys.argv[1:4]
 
 # snapshot() mirror (keep copies in sync): dir snapshots capture entry
-# names/types only (mode/owner not captured); file content is covered by
-# sha256, so only identical-content rewrites and dir-content edits escape
+# names/types only (mode/owner not captured); file content is covered
+# by sha256, so only a rewrite preserving ino+mtime_ns AND content,
+# dir-content edits, and mode/owner-only changes escape
 # -- production-unreachable-ish
 # (the parser rejects dir dests and do_copyfile replaces the inode).
 def snapshot(path):
@@ -1745,9 +1748,10 @@ def snapshot(path):
     # is safe (was_true restores identical bytes; was_false existence
     # dominates). An external mtime-only touch likewise reads as changed
     # (conservative coverage). Caveats: dir snapshots capture entry
-    # names/types only (mode/owner not captured); file content is covered
-    # by sha256, so only identical-content rewrites and dir-content edits
-    # escape -- production-unreachable-ish
+    # names/types only (mode/owner not captured); file content is
+    # covered by sha256, so only a rewrite preserving ino+mtime_ns AND
+    # content, dir-content edits, and mode/owner-only changes escape
+    # -- production-unreachable-ish
     # (the parser rejects dir dests and do_copyfile replaces the inode).
     if not os.path.lexists(path):
         return {"exists": False}
@@ -1925,32 +1929,37 @@ backup_meson_install_plan() {
     # validates the plan, STAGES backups with ZERO manifest writes, and on
     # success writes the on-disk journal ($BACKUP_BASE_DIR/.meson-plan-
     # journal.json, state=staged, per-entry pre-install snapshots).
-    # The caller MUST then mark_attempted before installing, plain-commit
-    # after a successful install, or classify-commit after a failed one
-    # (--classify commits only destinations whose current snapshot differs
-    # from pre; undeployed entries skip and their backups are deleted).
-    # Abort is only for a never-attempted stage. On any staging failure
-    # this function aborts itself and returns 1. Crash windows are now
-    # recoverable: kill before mark -> journal staged, recovery drops it;
-    # kill after mark -> recovery classifies deployed dests; kill during
-    # the commit batch -> the atomic manifest either landed (recovery sees
-    # the targets tracked and keeps already-bound backups) or not (journal
-    # retained, retry classifies). Loss windows by kill point: during the
-    # staging loop before the journal write -> staged backups orphaned
-    # (including a possible partial cp), destinations untouched, no
-    # journal (a safe leak; any later legacy ambiguity fails closed);
-    # during the journal's initial atomic write -> nothing or the complete
-    # staged journal; during the mark write -> the complete staged journal
-    # (install never ran); during the commit batch -> landed-or-retained
-    # as above. Only a filesystem lying about fsync defeats all of these.
+    # The caller MUST then mark_attempted before installing, run
+    # classify_record immediately after the install attempt (any rc --
+    # it persists per-dest deployed/undeployed outcomes + txn BEFORE
+    # commit), then plain-commit after success or classify-commit after
+    # failure (both consume the recorded outcomes; undeployed entries
+    # skip and their backups are deleted). Abort is only for a
+    # never-attempted stage. On any staging failure this function
+    # aborts itself and returns 1. Crash windows by kill point: during
+    # the staging loop before the journal write -> staged backups
+    # orphaned (incl. a possible partial cp), destinations untouched,
+    # no journal (a safe leak; any later legacy ambiguity fails
+    # closed); during the journal's initial atomic write -> nothing or
+    # the complete staged journal; during the mark write -> a complete
+    # staged or attempted journal (install never ran; staged drops,
+    # attempted refuses until force-attested); during ninja or
+    # classify-record -> attempted retained (refuse/force) or
+    # classified-complete; during ensure_txn -> txn-less or
+    # txn-persisted journal, retry-safe either way (batch never ran);
+    # during the commit batch -> landed (meson_txn terminal replay:
+    # GC only, no reclassification) or retained; during post-batch
+    # gc/journal-clear -> terminal replay finishes idempotently. Only
+    # a filesystem lying about fsync defeats all of these.
     # Snapshot TOCTOU: each dest's pre snapshot is taken at
     # append time, immediately after its backup copy in the same staging
     # loop; an external writer mutating a dest between its backup and its
     # snapshot would snapshot the mutated state while the backup holds the
     # earlier bytes -- standalone callers holding the operation lock across
     # stage -> mark -> install -> commit close this window, callers that
-    # violate the lock contract accept it. Lock contract (N5): this
-    # function takes no lock itself;
+    # violate the lock contract accept it. Lock contract (N5): the
+    # staging loop itself takes no lock (stage-entry recovery above
+    # does, nested-safe);
     # a standalone caller MUST hold run_manifest_operation/manifest_lock
     # across stage -> mark -> install -> commit (unlocked staging is
     # visible to a concurrent legacy rollback), and the commit takes
@@ -1969,12 +1978,13 @@ backup_meson_install_plan() {
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
     # Crash recovery first: a leftover journal from a dead process is
-    # dropped (staged) or classified-committed (attempted) before this
-    # plan stages anything. Recovery failure refuses the stage. Recover
-    # is lock-acquiring/nested-safe (R70-08): it re-reads the journal
-    # state under manifest_lock (depth++ when the caller holds the
-    # operation lock this contract requires), so this lexists entry
-    # check only decides whether to call it at all.
+    # dropped (staged), classify-committed from its recorded outcomes
+    # (classified), or refused retained (attempted without outcome)
+    # before this plan stages anything. Recovery failure refuses the
+    # stage. Recover is lock-acquiring/nested-safe (R70-08): it
+    # re-reads the journal state under manifest_lock (depth++ when the
+    # caller holds the operation lock this contract requires); it is
+    # called unconditionally here (absent journal is an rc0 no-op).
     if [ "${DRY_RUN:-0}" != "1" ]; then
         local stage_recover_rc=0
         _meson_plan_journal_recover || stage_recover_rc=$?
@@ -2380,7 +2390,9 @@ _meson_plan_abort_body() {
     # Only for installs that were never attempted (see the staging
     # contract): an ATTEMPTED journal (re-read under the lock) refuses
     # rc1 and deletes nothing (partial files may exist; recovery
-    # classifies them instead). Idempotent (rc 0 with nothing staged) so
+    # refuses attempted journals without recorded outcomes unless
+    # force-attested, and classified journals refuse abort too).
+    # Idempotent (rc 0 with nothing staged) so
     # callers may invoke it unconditionally on such failure paths. A
     # corrupt stage/journal file makes the reader warn and may leak its
     # backups unclaimed rather than deleting blindly.
@@ -2455,8 +2467,9 @@ backup_meson_install_plan_mark_attempted() {
     # deployed vs untouched destinations instead of dropping the stage.
     # No journal -> rc1 (caller must not install). Dry-run -> preview rc0.
     # Idempotent: an already-attempted journal is rc0. Audit (R70-08):
-    # the pre-lock lexists check above the lock is fail-closed only (a
-    # journal appearing after it still refuses rc1, so no install runs);
+    # the pre-lock lexists check above the lock is fail-closed only (no
+    # journal at pre-check -> rc1 immediately, never reaches the lock;
+    # a journal present at pre-check is re-read authoritatively);
     # the authoritative read + state flip is the python below, which
     # runs after manifest_lock is held and re-reads the journal inside.
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -2573,10 +2586,10 @@ def snapshot(path):
     # identical-content rewrite differs by mtime/ino and classifies as
     # changed -> committed, which is safe (was_true restores identical
     # bytes; was_false existence dominates). Caveats: dir snapshots
-    # capture entry names/types only (mode/owner not captured), and an
-    # in-place rewrite preserving ino+mtime_ns is undetected --
-    # production-unreachable-ish (parser rejects dir dests, do_copyfile
-    # replaces the inode).
+    # capture entry names/types only (mode/owner not captured); only a
+    # rewrite preserving ino+mtime_ns AND content, dir-content edits,
+    # and mode/owner-only changes escape -- production-unreachable-ish
+    # (parser rejects dir dests, do_copyfile replaces the inode).
     if not os.path.lexists(path):
         return {"exists": False}
     st = os.lstat(path)
@@ -4123,9 +4136,11 @@ rollback_component() {
     # this wrapper -- or a caller's run_manifest_operation -- already
     # holds the lock), so a journal that appeared, or flipped
     # staged->attempted, while this process blocked on the lock is
-    # classified from its current under-lock state: attempted is
-    # classify-committed first so deployed files gain records the body
-    # below can then undo, staged is dropped. Recovery failure unlocks
+    # classified from its current under-lock state: classified journals
+    # commit their recorded outcomes first so deployed files gain
+    # records the body below can then undo, staged is dropped, and
+    # attempted-without-outcome refuses (force-attested only). Recovery
+    # failure unlocks
     # and refuses the rollback with no body mutation.
     manifest_lock || return 1
     local recover_rc=0

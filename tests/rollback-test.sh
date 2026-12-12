@@ -4037,6 +4037,38 @@ EOF
     assert_eq "0" "$(meson_records_count "$sandbox")" \
         "journal corrupt: no records written"
 
+    # Malformed meson_txn: validator rejects at load (gate rc2/corrupt,
+    # rollback rc1), manifest bytes untouched.
+    sandbox="/tmp/rollback-test-journal-badtxn"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"meson_txn":{"id":123,"committed":[],"dropped":[],"gc_backups":[]}}' \
+        > "$sandbox/manifest/install-manifest.json"
+    local badtxn_hex=""
+    badtxn_hex="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        grc=0; state="$(manifest_target_state "$2/root/usr/lib/foo.so")" || grc=$?
+        printf "%s\n" "$state" > "$2/gate-token.txt"
+        printf "%s\n" "$grc" > "$2/gate-rc.txt"
+        rrc=0; rollback_component "demo" || rrc=$?
+        printf "%s\n" "$rrc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox/gate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal badtxn: gate rc2 (validator rejects malformed meson_txn)"
+    assert_eq "corrupt" "$(cat "$sandbox/gate-token.txt" 2> /dev/null || echo MISSING)" \
+        "journal badtxn: gate token corrupt"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "journal badtxn: rollback rc1"
+    assert_eq "$badtxn_hex" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "journal badtxn: manifest bytes unchanged"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "journal badtxn: dest untouched"
+
     # Gate no-manifest attempted fall-through: no manifest file exists,
     # but an attempted journal does -- the gate must still refuse rc3
     # instead of the missing-manifest untracked shortcut.
