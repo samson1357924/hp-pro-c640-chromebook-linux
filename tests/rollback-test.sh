@@ -290,6 +290,78 @@ EOF
     chmod +x "$sandbox/stub/sudo" "$sandbox/stub/python3"
 }
 
+# R70 round-4 (R70-06) directory-fsync fault injection: regular-file fsync
+# always succeeds; DIRECTORY fsync raises EIO for an armed selector. Mirrors
+# setup_rollback_replace_fault_stub so `sudo` does not strip PYTHONPATH, and
+# composes with harnesses that already installed a logging/refusing sudo or
+# python3 stub (those files are left untouched).
+#   STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=staged|attempted|classified:
+#     fail when <dir>/.meson-plan-journal.json has that state (plus a set txn
+#     when STUB_FAIL_DIR_FSYNC_REQUIRE_TXN=1).
+#   STUB_FAIL_DIR_FSYNC_MANIFEST=1:
+#     fail when <dir>/install-manifest.json exists.
+#   STUB_FAIL_DIR_FSYNC_PATH=<abs dir>:
+#     fail when realpath(dir) == realpath(env).
+setup_dir_fsync_fault_stub() {
+    local sandbox="$1"
+    mkdir -p "$sandbox/stub" "$sandbox/pyfault"
+    if [ ! -e "$sandbox/stub/sudo" ]; then
+        printf '#!/usr/bin/env bash\nexec "$@"\n' > "$sandbox/stub/sudo"
+    fi
+    if [ ! -e "$sandbox/stub/python3" ]; then
+        cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+exec /usr/bin/python3 "$@"
+EOF
+    fi
+    cat > "$sandbox/pyfault/sitecustomize.py" << 'EOF'
+import json
+import os
+import stat
+
+_real_fsync = os.fsync
+
+def _dir_fault(path):
+    state = os.environ.get("STUB_FAIL_DIR_FSYNC_JOURNAL_STATE", "")
+    if state:
+        jp = os.path.join(path, ".meson-plan-journal.json")
+        try:
+            with open(jp, "r") as f:
+                data = json.load(f)
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get("state") == state:
+            if (os.environ.get("STUB_FAIL_DIR_FSYNC_REQUIRE_TXN") == "1"
+                    and not data.get("txn")):
+                return False
+            return True
+    if os.environ.get("STUB_FAIL_DIR_FSYNC_MANIFEST") == "1":
+        if os.path.exists(os.path.join(path, "install-manifest.json")):
+            return True
+    target = os.environ.get("STUB_FAIL_DIR_FSYNC_PATH", "")
+    if target and os.path.realpath(path) == os.path.realpath(target):
+        return True
+    return False
+
+def _faulty_fsync(fd):
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        mode = 0
+    if stat.S_ISDIR(mode):
+        try:
+            path = os.readlink("/proc/self/fd/%d" % fd)
+        except OSError:
+            path = ""
+        if path and _dir_fault(path):
+            raise OSError(5, "injected EIO on directory fsync", path)
+    return _real_fsync(fd)
+
+os.fsync = _faulty_fsync
+EOF
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/python3"
+}
+
 # Sandbox helper: run a backup.sh snippet with sandboxed dirs and an
 # extended ALLOWED_PREFIXES so targets under the sandbox stay in scope.
 run_sandboxed() {
@@ -4823,6 +4895,704 @@ test_r70_journal_recovery_lock_race() {
     else
         fail "R70-08 control: bound backup still holds ORIGINAL bytes"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# 6e00. R70 round-4 R70-06: directory-fsync EIO must fail closed for every
+#       durable transaction transition. Regular-file fsync succeeds; only
+#       DIRECTORY fsync raises EIO (setup_dir_fsync_fault_stub above).
+#       (a) initial staged journal publish, (b) real fingerprint caller mark
+#       attempted, (c) classify-record, (d) ensure-txn, (e) terminal manifest
+#       batch, (f) terminal replay manifest barrier, (g) first-use missing
+#       backup/manifest directory ancestor ordering. Existing rm-failure and
+#       post-batch replay controls live in test_r70_journal_recovery.
+# ---------------------------------------------------------------------------
+test_r70_r4_durability() {
+    local sandbox="" dest="" dest_b="" journal="" plan_file="" bound=""
+    local gc_backup="" entry_backup="" txn=""
+
+    # (a) Initial journal publish: the staged-state rename becomes visible,
+    #     but its directory-chain fsync fails -> rc1. The visible journal is
+    #     durability-unknown and must be left in place (never unlinked by
+    #     the writer). Fault off: recovery drops the staged journal rc0 and
+    #     touches no destination.
+    sandbox="/tmp/rollback-test-r4-journal-publish"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/manifest" "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '[{"target":"%s","was_existing":false,"pre":{"exists":false}}]\n' "$dest" \
+        > "$sandbox/stage.json"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=staged
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_write "$2/stage.json" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/publish-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/publish-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(a) journal publish: dir fsync EIO -> rc1"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(a): visible staged journal retained (durability unknown)"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "R70-06(a): no install happened"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(a): fault-off recovery of staged journal rc0"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-06(a): journal cleared by recovery"; fi
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "R70-06(a): recovery installed nothing"; fi
+
+    # (b) Mark attempted through the REAL fingerprint source caller. The
+    #     attempted-state rename is visible but its dir-chain fsync fails, so
+    #     install_fp must refuse BEFORE ninja install (no /usr/local cleanup,
+    #     no ldconfig, no service marker), retaining the attempted journal
+    #     and the staged backup. Fault off: automatic recovery stays
+    #     fail-closed (attempted without recorded outcome refuses).
+    sandbox="/tmp/rollback-test-r4-mark-attempted"
+    setup_fp_source_guard_sandbox "$sandbox"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/libfprint-2.so.2.0.0"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    plan_file="$sandbox/crfpmoc/build/meson-info/intro-installed.json"
+    printf '{"src.c":"%s"}' "$dest" > "$plan_file"
+    PYTHONPATH="$sandbox/pyfault" STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=attempted \
+        run_fp_source_call "$sandbox" 0 "$dest"
+    assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(b) mark attempted: install_fp rc != 0"
+    assert_eq "0" "$(grep -cF 'ninja -C build install' "$sandbox/caller.log" || true)" \
+        "R70-06(b): sudo log lacks ninja install"
+    assert_eq "0" "$(grep -cF '/usr/local' "$sandbox/caller.log" || true)" \
+        "R70-06(b): sudo log lacks /usr/local cleanup"
+    assert_eq "0" "$(grep -cxF 'ldconfig' "$sandbox/caller.log" || true)" \
+        "R70-06(b): sudo log lacks ldconfig"
+    if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "R70-06(b): service marker must be absent"; fi
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(b): dest still ORIGINAL"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(b): journal retained attempted"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-06(b): staged backup retained"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-06(b): no records after failed mark"
+    # Idempotent early-exit durability: the visible attempted journal is NOT
+    # yet confirmed durable. A second mark with the fault still armed MUST
+    # fail closed (pre-fix it returned rc0 and let the caller install).
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=attempted
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_mark_attempted || rc=$?
+        printf "%s\n" "$rc" > "$2/mark2-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/mark2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(b): second mark with dir fsync still faulting -> rc1"
+    # Fault off: the retry re-confirms durability and only then returns rc0.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_mark_attempted || rc=$?
+        printf "%s\n" "$rc" > "$2/mark3-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/mark3-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(b): fault-off mark retry re-confirms durability rc0"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(b): fault-off auto recovery REFUSES attempted journal rc1"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(b): journal still attempted after refused recovery"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-06(b): staged backup still retained"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(b): dest ORIGINAL after refused recovery"
+
+    # (c) Classify-record: classify the modified dest, but the classified
+    #     journal rewrite's dir fsync fails -> rc1, journal retained
+    #     classified, no manifest record. Fault off recovery commits exactly
+    #     one record bound to the ORIGINAL backup; rollback restores it.
+    sandbox="/tmp/rollback-test-r4-classify"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "%s\n" "$mrc" > "$2/mark-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(c) classify: setup stage rc0"
+    assert_eq "0" "$(cat "$sandbox/mark-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): setup mark rc0"
+    printf 'CUSTOM\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=classified
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_classify_record || rc=$?
+        printf "%s\n" "$rc" > "$2/classify-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): classify dir fsync EIO -> rc1"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): journal retained classified"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-06(c): no manifest records after failed classify"
+    # Idempotent early-exit durability: with the classified journal still
+    # unconfirmed and the fault armed, a second classify MUST fail closed
+    # (pre-fix it returned rc0 on visibility alone).
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=classified
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_classify_record || rc=$?
+        printf "%s\n" "$rc" > "$2/classify2-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/classify2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): second classify with dir fsync still faulting -> rc1"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): fault-off recovery rc0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-06(c): exactly one record committed by recovery"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): record bound to a backup holding ORIGINAL"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(c): rollback_component rc0"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(c): rollback restores ORIGINAL"
+
+    # (d) Ensure-txn: a successful install (dest CUSTOM) reaches commit, but
+    #     the txn-persisting rewrite's post-rename dir fsync fails
+    #     (REQUIRE_TXN pins that the failure came after the txn became
+    #     visible) -> commit rc1, journal attempted with txn, no records.
+    #     Automatic recovery stays fail-closed (attempted, no recorded
+    #     outcome); the explicit operator-attested FORCE path classifies the
+    #     live deployed dest, commits one record, and rollback restores it.
+    sandbox="/tmp/rollback-test-r4-ensure-txn"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "%s\n" "$mrc" > "$2/mark-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d) ensure-txn: setup stage rc0"
+    assert_eq "0" "$(cat "$sandbox/mark-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): setup mark rc0"
+    printf 'CUSTOM\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=attempted
+        export STUB_FAIL_DIR_FSYNC_REQUIRE_TXN=1
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_commit || rc=$?
+        printf "%s\n" "$rc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): ensure-txn dir fsync EIO -> commit rc1"
+    assert_eq "attempted" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): journal retained attempted"
+    txn="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("txn") or "")' "$journal" 2> /dev/null || echo MISSING)"
+    if [ -n "$txn" ] && [ "$txn" != "MISSING" ]; then ok; else fail "R70-06(d): visible journal carries the persisted txn"; fi
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-06(d): no records after failed ensure-txn"
+    # ensure_txn's idempotent early exit must re-confirm the visible txn's
+    # durability; with the fault still armed a second commit MUST stay rc1.
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=attempted
+        export STUB_FAIL_DIR_FSYNC_REQUIRE_TXN=1
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_commit || rc=$?
+        printf "%s\n" "$rc" > "$2/commit2-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/commit2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): second commit with ensure-txn dir fsync still faulting -> rc1"
+    assert_eq "0" "$(meson_records_count "$sandbox")" \
+        "R70-06(d): second failed commit wrote no records"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/autorecover-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/autorecover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): automatic recovery refuses attempted-without-outcome rc1"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): force-attested recovery rc0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-06(d): force recovery commits exactly one record"
+    bound="$(python3 -c 'import json,sys; rec=[r for r in json.load(open(sys.argv[1]))["records"] if r["target"]==sys.argv[2]][0]; print(rec.get("backup",""))' "$sandbox/manifest/install-manifest.json" "$dest")"
+    assert_eq "ORIGINAL" "$(cat "$bound" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): record bound to a backup holding ORIGINAL"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(d): rollback_component rc0"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(d): rollback restores ORIGINAL"
+
+    # (e) Terminal manifest batch: A deployed, B undeployed (its backup is
+    #     the GC list). The batch writes the manifest (visible), but the
+    #     post-rename manifest-dir fsync fails -> commit rc1; the journal is
+    #     retained and B's GC backup MUST NOT be deleted. Fault off recovery:
+    #     terminal replay re-confirms the manifest barrier, clears the
+    #     journal, deletes only the GC backup, keeps A's entry backup and
+    #     does not duplicate the record.
+    sandbox="/tmp/rollback-test-r4-terminal-commit"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    dest_b="$sandbox/root/usr/lib/b.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL-A\n' > "$dest"
+    printf 'ORIGINAL-B\n' > "$dest_b"
+    printf '{"a.c":"%s","b.c":"%s"}' "$dest" "$dest_b" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "%s\n" "$mrc" > "$2/mark-rc.txt"
+        printf "CUSTOM-A\n" > "$2/root/usr/lib/a.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(e) terminal commit: setup stage rc0"
+    assert_eq "0" "$(cat "$sandbox/mark-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): setup mark rc0"
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): setup classify rc0"
+    gc_backup="$(python3 -c 'import json,sys; js=json.load(open(sys.argv[1])); print([e.get("backup","") for e in js["entries"] if e["target"]==sys.argv[2]][0])' "$journal" "$dest_b")"
+    entry_backup="$(python3 -c 'import json,sys; js=json.load(open(sys.argv[1])); print([e.get("backup","") for e in js["entries"] if e["target"]==sys.argv[2]][0])' "$journal" "$dest")"
+    if [ -f "$gc_backup" ]; then ok; else fail "R70-06(e) setup: B GC backup exists"; fi
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_MANIFEST=1
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_commit --classify || rc=$?
+        printf "%s\n" "$rc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): manifest-dir fsync EIO -> commit rc1"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): journal retained classified"
+    if [ -f "$gc_backup" ]; then ok; else fail "R70-06(e): GC backup NOT deleted by failed commit"; fi
+    if [ -f "$entry_backup" ]; then ok; else fail "R70-06(e): entry backup retained by failed commit"; fi
+    # The failure is POST-rename: the manifest must be visible with exactly
+    # one record and the retained journal's txn as its terminal marker. This
+    # pins that the fault hit the post-replace dir fsync, not a pre-write
+    # refusal (which old code could pass vacuously).
+    txn="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("txn") or "")' "$journal" 2> /dev/null || echo MISSING)"
+    if [ -n "$txn" ] && [ "$txn" != "MISSING" ]; then ok; else fail "R70-06(e): journal carries a txn"; fi
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "R70-06(e): manifest is visible after post-rename fsync failure"; fi
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R70-06(e): visible manifest has exactly one record"
+    assert_eq "$txn" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["meson_txn"]["id"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): visible manifest meson_txn.id equals the journal txn"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): fault-off recovery rc0"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-06(e): exactly one record (no duplicate after terminal replay)"
+    if [ ! -e "$gc_backup" ]; then ok; else fail "R70-06(e): GC backup deleted by successful replay"; fi
+    if [ -f "$entry_backup" ]; then ok; else fail "R70-06(e): entry backup retained after replay"; fi
+    assert_eq "ORIGINAL-A" "$(cat "$entry_backup" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): entry backup still holds ORIGINAL-A"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-06(e): journal cleared by successful replay"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(e): rollback_component rc0"
+    assert_eq "ORIGINAL-A" "$(cat "$dest")" \
+        "R70-06(e): rollback restores ORIGINAL-A"
+    assert_eq "ORIGINAL-B" "$(cat "$dest_b")" \
+        "R70-06(e): undeployed B untouched"
+
+    # (f) Terminal replay barriers: after a real successful commit, restore
+    #     the saved classified journal (matching txn) and recreate B's GC
+    #     path. With the manifest-dir fsync faulted, BOTH the batch terminal
+    #     shortcut (commit --classify) and recovery must refuse: rc1, journal
+    #     retained, GC path NOT deleted, entry backup untouched. Fault off:
+    #     batch replay clears+GCs; recovery is then a no-op rc0.
+    sandbox="/tmp/rollback-test-r4-terminal-replay"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    dest_b="$sandbox/root/usr/lib/b.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL-A\n' > "$dest"
+    printf 'ORIGINAL-B\n' > "$dest_b"
+    printf '{"a.c":"%s","b.c":"%s"}' "$dest" "$dest_b" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "CUSTOM-A\n" > "$2/root/usr/lib/a.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        cp "$BACKUP_BASE_DIR/.meson-plan-journal.json" "$2/journal-save.json"
+        crc=0; backup_meson_install_plan_commit --classify || crc=$?
+        printf "%s\n" "$rc" "$mrc" "$krc" "$crc" > "$2/setup-rcs.txt"
+        exit 0
+    '
+    assert_eq "0 0 0 0" "$(tr '\n' ' ' < "$sandbox/setup-rcs.txt" | sed 's/ $//')" \
+        "R70-06(f) terminal replay setup: stage/mark/classify/commit rc0"
+    gc_backup="$(python3 -c 'import json,sys; js=json.load(open(sys.argv[1])); print([e.get("backup","") for e in js["entries"] if e["target"]==sys.argv[2]][0])' "$sandbox/journal-save.json" "$dest_b")"
+    entry_backup="$(python3 -c 'import json,sys; js=json.load(open(sys.argv[1])); print([e.get("backup","") for e in js["entries"] if e["target"]==sys.argv[2]][0])' "$sandbox/journal-save.json" "$dest")"
+    # Recreate the GC path so its deletion is observable during replay.
+    mkdir -p "$(dirname "$gc_backup")"
+    printf 'GC-DUMMY\n' > "$gc_backup"
+    cp "$sandbox/journal-save.json" "$journal"
+    chmod 0600 "$journal"
+    # Batch terminal shortcut: the matching marker alone must not license the
+    # caller's GC+clear. With the manifest dir fsync faulted, commit --classify
+    # MUST fail rc1 and leave journal+GC intact (pre-fix it returned rc0 and
+    # deleted the GC + journal on visibility alone).
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_MANIFEST=1
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_commit --classify || rc=$?
+        printf "%s\n" "$rc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): batch terminal shortcut manifest barrier EIO -> rc1"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): journal retained after refused batch shortcut"
+    if [ -f "$gc_backup" ]; then ok; else fail "R70-06(f): GC backup NOT deleted by refused batch shortcut"; fi
+    assert_eq "ORIGINAL-A" "$(cat "$entry_backup" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): entry backup untouched by refused batch shortcut"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_MANIFEST=1
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): terminal replay manifest barrier EIO -> rc1"
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): journal retained after refused terminal replay"
+    if [ -f "$gc_backup" ]; then ok; else fail "R70-06(f): GC backup NOT deleted by refused replay"; fi
+    assert_eq "ORIGINAL-A" "$(cat "$entry_backup" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): entry backup untouched by refused replay"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_commit --classify || rc=$?
+        printf "%s\n" "$rc" > "$2/commit2-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/commit2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): fault-off batch terminal replay rc0"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-06(f): journal cleared by successful batch replay"; fi
+    if [ ! -e "$gc_backup" ]; then ok; else fail "R70-06(f): GC backup deleted by successful batch replay"; fi
+    assert_eq "ORIGINAL-A" "$(cat "$entry_backup" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): entry backup retained after batch replay"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-06(f): no record duplication after batch replay"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover2-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/recover2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): fault-off recovery after batch replay rc0"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-06(f): journal still cleared after recovery"; fi
+    if [ ! -e "$gc_backup" ]; then ok; else fail "R70-06(f): GC backup still deleted after recovery"; fi
+    assert_eq "ORIGINAL-A" "$(cat "$entry_backup" 2> /dev/null || echo MISSING)" \
+        "R70-06(f): entry backup still retained after recovery"
+    assert_eq "1" "$(meson_records_count "$sandbox")" \
+        "R70-06(f): no record duplication after recovery"
+
+    # (g1) First-use backup base: the writer must fsync the new directory
+    #      entries in their PARENT. A dir fsync fault on the sandbox parent
+    #      fails the publish rc1 (old best-effort code would succeed);
+    #      fault off retry writes the journal rc0.
+    sandbox="/tmp/rollback-test-r4-firstuse-journal"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/manifest" "$sandbox/parent" "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    printf '[{"target":"%s","was_existing":false,"pre":{"exists":false}}]\n' "$dest" \
+        > "$sandbox/stage.json"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_PATH="$2/parent"
+        export CROS_ENABLEMENT_BACKUP_DIR="$2/parent/created/backups"
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_write "$2/stage.json" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/publish-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/publish-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g1) first-use base: parent dir fsync EIO -> rc1"
+    if [ ! -e "$sandbox/parent/created/backups/.meson-plan-journal.json" ]; then ok; else fail "R70-06(g1): no journal published on ancestor failure"; fi
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_BACKUP_DIR="$2/parent/created/backups"
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_write "$2/stage.json" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/publish2-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/publish2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g1): fault-off retry rc0"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$sandbox/parent/created/backups/.meson-plan-journal.json" 2> /dev/null || echo MISSING)" \
+        "R70-06(g1): journal staged after retry"
+
+    # (g1b) First-use backup base through backup_file: the R70_PHASE4_FSYNC
+    # ancestor loop must continue PAST the base so the new base's entry is
+    # confirmed in its parent. Fault on parent2 -> rc1 and the partial copy is
+    # removed; fault off retry rc0 creates exactly one backup.
+    sandbox="/tmp/rollback-test-r4-firstuse-backupfile"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/manifest" "$sandbox/parent2" "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/b.so"
+    printf 'ORIGINAL\n' > "$dest"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_PATH="$2/parent2"
+        export CROS_ENABLEMENT_BACKUP_DIR="$2/parent2/created/backups"
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/root/usr/lib/b.so" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/backup-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/backup-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g1b) first-use backup base: ancestor dir fsync EIO -> backup rc1"
+    assert_eq "0" "$(find "$sandbox/parent2/created/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "R70-06(g1b): partial backup file removed after ancestor failure"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(g1b): dest untouched by failed backup"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_BACKUP_DIR="$2/parent2/created/backups"
+        source "$1/lib/backup.sh"
+        rc=0; backup_file_manifest_aware "$2/root/usr/lib/b.so" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/backup2-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/backup2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g1b): fault-off retry rc0"
+    assert_eq "1" "$(find "$sandbox/parent2/created/backups" -type f 2> /dev/null | wc -l | tr -d '[:space:]')" \
+        "R70-06(g1b): retry creates exactly one backup"
+
+    # (g2) First-use manifest directory: stage/mark/classify normally, then
+    #      commit into a never-used parent with its parent dir fsync faulted
+    #      -> rc1, journal retained. The old best-effort batch fsynced only
+    #      the manifest dir, so it would have reported success without
+    #      confirming the new entry in the parent. Fault off recovery
+    #      commits the record (one) and rollback restores ORIGINAL.
+    sandbox="/tmp/rollback-test-r4-firstuse-manifest"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/freshparent" "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "CUSTOM\n" > "$2/root/usr/lib/a.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$rc" "$mrc" "$krc" > "$2/setup-rcs.txt"
+        exit 0
+    '
+    assert_eq "0 0 0" "$(tr '\n' ' ' < "$sandbox/setup-rcs.txt" | sed 's/ $//')" \
+        "R70-06(g2) first-use manifest: setup stage/mark/classify rc0"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_PATH="$2/freshparent"
+        export CROS_ENABLEMENT_MANIFEST_DIR="$2/freshparent/manifest"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_commit --classify || rc=$?
+        printf "%s\n" "$rc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g2): first-use manifest parent dir fsync EIO -> commit rc1"
+    # ensure_dir_durable runs BEFORE mkstemp, so the failed commit must not
+    # have created any manifest file (only the lock/dir may exist).
+    if [ ! -e "$sandbox/freshparent/manifest/install-manifest.json" ]; then
+        ok
+    else
+        fail "R70-06(g2): failed first-use commit must not leave a manifest file"
+    fi
+    assert_eq "classified" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(g2): journal retained classified"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MANIFEST_DIR="$2/freshparent/manifest"
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_recover || rc=$?
+        printf "%s\n" "$rc" > "$2/recover-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/recover-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g2): fault-off recovery rc0"
+    assert_eq "1" "$(manifest_count "$sandbox/freshparent/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R70-06(g2): one record committed into the fresh manifest"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_MANIFEST_DIR="$2/freshparent/manifest"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(g2): rollback_component rc0"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(g2): rollback restores ORIGINAL"
+
+    # (h) Abort durability barrier: a staged journal whose dir fsync is
+    #     faulted must make abort refuse rc1 (journal+backup retained), never
+    #     delete the backup on a visible-but-unconfirmed journal. Fault off
+    #     retry aborts rc0, clears the journal and drops the staged backup.
+    sandbox="/tmp/rollback-test-r4-abort-barrier"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    setup_dir_fsync_fault_stub "$sandbox"
+    dest="$sandbox/root/usr/lib/a.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(h) abort barrier: setup stage rc0"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-06(h): setup staged backup exists"
+    run_sandboxed "$sandbox" '
+        export PYTHONPATH="$2/pyfault"
+        export PATH="$2/stub:$PATH"
+        export STUB_FAIL_DIR_FSYNC_JOURNAL_STATE=staged
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_abort || rc=$?
+        printf "%s\n" "$rc" > "$2/abort-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/abort-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(h): abort with dir fsync EIO -> rc1"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "R70-06(h): staged journal retained after refused abort"
+    assert_eq "1" "$(meson_backup_files_count "$sandbox")" \
+        "R70-06(h): staged backup retained after refused abort"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan_abort || rc=$?
+        printf "%s\n" "$rc" > "$2/abort2-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/abort2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R70-06(h): fault-off abort retry rc0"
+    if [ ! -e "$journal" ]; then ok; else fail "R70-06(h): journal cleared by successful abort"; fi
+    assert_eq "0" "$(meson_backup_files_count "$sandbox")" \
+        "R70-06(h): staged backup deleted by successful abort"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "R70-06(h): dest untouched by abort"
 }
 
 # ---------------------------------------------------------------------------
@@ -14804,6 +15574,7 @@ test_meson_plan_batch_backup_failure
 test_meson_plan_parent_symlink_cases
 test_r70_journal_recovery
 test_r70_journal_recovery_lock_race
+test_r70_r4_durability
 test_fp_source_plan_guard
 test_service_manifest
 test_group_manifest

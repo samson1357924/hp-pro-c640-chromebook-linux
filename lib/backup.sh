@@ -517,12 +517,15 @@ run_manifest_operation() {
     return "$rc"
 }
 
-# Shared durability helper injected into every manifest WRITER's `-c` script.
-# Keeping one implementation here avoids six subtly different copies while
-# leaving each writer's argv (and therefore the test-stub contract) unchanged.
-# A UNIQUE same-directory temp replaces the old shared "$MANIFEST_FILE.tmp":
-# concurrent writers can never overwrite each other's temp, and os.replace()
-# stays atomic. The dir fsync is best effort; every failure unlinks the temp.
+# Shared BEST-EFFORT atomic writer injected into the non-transaction manifest
+# WRITERs' `-c` scripts. Keeping one implementation here avoids six subtly
+# different copies while leaving each writer's argv (and therefore the
+# test-stub contract) unchanged. A UNIQUE same-directory temp replaces the old
+# shared "$MANIFEST_FILE.tmp": concurrent writers can never overwrite each
+# other's temp, and os.replace() stays atomic. The dir fsync here is
+# deliberately best effort (historical non-transaction contract); every temp
+# failure unlinks the temp. Transactional writers must use
+# _MESON_TXN_DURABILITY_PY instead, which propagates fsync errors.
 _MANIFEST_ATOMIC_WRITE_PY='
 import tempfile
 
@@ -550,6 +553,103 @@ def atomic_write_json(mp, data):
         except OSError:
             pass
         raise
+'
+
+# Shared STRICT durability fragment for the transactional meson-journal
+# writers, the terminal-replay barriers and the manifest batch. Unlike the
+# best-effort writer above, every OSError propagates: callers must retain the
+# journal/backups and refuse install/GC when file or directory durability is
+# unconfirmed. A visible os.replace() whose post-rename directory-chain fsync
+# then fails is DURABILITY UNKNOWN, not a lost write: strict_write_json never
+# unlinks the destination in that case (only the still-unrenamed temp).
+#   _fsync_dir(path): open O_RDONLY|O_DIRECTORY, fsync, close.
+#   fsync_dir_chain(path): fsync the directory AND every ancestor up to "/"
+#     (abspath loop), so newly created directory entries in their parents are
+#     durable too. Any OSError propagates.
+#   ensure_dir_durable(path): makedirs(exist_ok) + fsync_dir_chain.
+#   fsync_file_and_dir_chain(path): lstat + O_NONBLOCK open + fstat-verify a
+#     regular file, fsync it, then fsync_dir_chain(dirname).
+#   strict_write_json(path, data, mode, prefix, newline): ensure the target
+#     directory is durable, write a same-directory mkstemp temp, chmod it,
+#     write+fsync its contents, os.replace, then fsync_dir_chain(dirname).
+#     The chmod precedes the file fsync so the final mode is covered by it.
+#     On any pre-rename failure the temp is unlinked and the exception
+#     re-raised.
+#   atomic_write_json(mp, data): manifest-batch wrapper (0600-style temp is
+#     chmod 0644 before the file fsync/replace; no trailing newline).
+_MESON_TXN_DURABILITY_PY='
+import json, os, stat, tempfile
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def fsync_dir_chain(path):
+    # realpath first: a symlinked backup/manifest directory must confirm the
+    # REAL parent entries that hold its link target, not the lexical aliases.
+    d = os.path.realpath(os.path.abspath(path))
+    while True:
+        _fsync_dir(d)
+        if d == "/":
+            return
+        parent = os.path.dirname(d)
+        if parent == d:
+            return
+        d = parent
+
+def ensure_dir_durable(path):
+    if path:
+        os.makedirs(path, exist_ok=True)
+    fsync_dir_chain(path or "/")
+
+def fsync_file_and_dir_chain(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("not a regular file: %s" % path)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("changed type during fsync: %s" % path)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_dir_chain(os.path.dirname(os.path.abspath(path)))
+
+def strict_write_json(path, data, mode, prefix, newline=True):
+    d = os.path.dirname(os.path.abspath(path))
+    ensure_dir_durable(d)
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=d)
+    renamed = False
+    try:
+        with os.fdopen(fd, "w") as f:
+            # chmod BEFORE the content flush/fsync: the mode change is then
+            # durable with the bytes (a post-fsync chmod could revert to
+            # 0600 on crash). Inside the with so failures still close fd.
+            os.chmod(tmp, mode)
+            json.dump(data, f, indent=2)
+            if newline:
+                f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        renamed = True
+        # The rename is VISIBLE from here on. A directory-chain fsync
+        # failure means its durability is unknown; never unlink the
+        # destination and never let the caller claim success.
+        fsync_dir_chain(d)
+    except BaseException:
+        if not renamed:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+def atomic_write_json(mp, data):
+    strict_write_json(mp, data, 0o644, ".install-manifest.", newline=False)
 '
 
 # Shared backup resolver injected into the rollback, reuse-gate and
@@ -1559,11 +1659,17 @@ for entry in data["entries"]:
 }
 
 _meson_plan_clear_journal() {
-    # Removes the journal file (rm + best-effort directory fsync) so a
-    # committed/dropped plan is not replayed. Caveat: the rm is warn-only
-    # on failure, so a journal may survive a clear -- replay is still
-    # safe because the manifest meson_txn terminal check runs first
-    # (GC only, no reclassification). Never deletes backups.
+    # Removes the journal file and fsyncs its directory chain, returning
+    # NONZERO on any rm/fsync failure (never swallowed). Callers must
+    # distinguish:
+    #  - SAFE-RETRYABLE terminal cleanup: the durable manifest batch already
+    #    landed, so a leftover journal is replayed terminally later; only this
+    #    case may still report success with a journal left behind;
+    #  - a not-yet-durable transition: never treat the journal as cleared, and
+    #    never proceed to install/destructive GC.
+    # An rm that succeeded but whose directory fsync failed is reported as
+    # failure too: the unlink may not survive a crash, so a later recovery may
+    # legitimately see the journal again. Never deletes backups.
     # Dry-run guard: a dry abort/commit preview deletes nothing (the
     # orphan helper is likewise dry-guarded), so a staged journal from a
     # real run survives any dry-run invocation untouched.
@@ -1571,32 +1677,38 @@ _meson_plan_clear_journal() {
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
-        rm -f -- "$journal_path" \
-            || log_warn "Could not remove meson plan journal $journal_path"
-        python3 -c '
-import os, sys
-try:
-    dfd = os.open(sys.argv[1], os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
-except OSError:
-    pass
-' "$(dirname "$journal_path")" 2> /dev/null || true
+        if ! rm -f -- "$journal_path"; then
+            log_warn "Could not remove meson plan journal $journal_path; journal retained for a later retry"
+            return 1
+        fi
+        local journal_dir="" fsync_rc=0
+        journal_dir="$(dirname "$journal_path")"
+        python3 -c "$_MESON_TXN_DURABILITY_PY"'
+import sys
+fsync_dir_chain(sys.argv[1])
+' "$journal_dir" || fsync_rc=$?
+        if [ "$fsync_rc" -ne 0 ]; then
+            log_warn "Removed meson plan journal $journal_path but could not fsync its directory $journal_dir; the unlink is not durable and may reappear after a crash"
+            return 1
+        fi
     fi
     return 0
 }
 
 _meson_plan_journal_write() {
     # $1 = stage file, $2 = component. Writes the staged-state journal
-    # atomically (same-dir mkstemp 0600 + fsync + replace + dir fsync).
-    # Entries carry the per-dest pre-install snapshot computed at append
-    # time; a missing pre is snapshotted now (snapshot() copies are
-    # mirrored in append/journal-write/classify-record; keep in sync).
+    # through the STRICT transactional writer (same-dir mkstemp 0600 + file
+    # fsync + replace + ancestor-directory fsync). Any file/dir fsync error
+    # propagates rc1; if the rename became visible before the directory fsync
+    # failed, the journal is durability-unknown and is deliberately left in
+    # place (never unlinked), so the caller aborts the install and recovery
+    # re-confirms it later. Entries carry the per-dest pre-install snapshot
+    # computed at append time; a missing pre is snapshotted now (snapshot()
+    # copies are mirrored in append/journal-write/classify-record; keep in
+    # sync).
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
-    python3 -c '
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
 # R70_R2_JOURNAL_WRITE
 import hashlib, json, os, stat, sys, tempfile
 stage_path, journal_path, comp = sys.argv[1:4]
@@ -1703,31 +1815,7 @@ for entry in staged:
         "outcome": None,
     })
 data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries}
-d = os.path.dirname(os.path.abspath(journal_path))
-os.makedirs(d, exist_ok=True)
-fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, journal_path)
-    try:
-        dfd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
 ' "$1" "$journal_path" "$2"
 }
 
@@ -1949,8 +2037,20 @@ backup_meson_install_plan() {
     # txn-persisted journal, retry-safe either way (batch never ran);
     # during the commit batch -> landed (meson_txn terminal replay:
     # GC only, no reclassification) or retained; during post-batch
-    # gc/journal-clear -> terminal replay finishes idempotently. Only
-    # a filesystem lying about fsync defeats all of these.
+    # gc/journal-clear -> terminal replay finishes idempotently.
+    # Durability contract: the journal writers (publish/mark/classify/
+    # ensure-txn) and the manifest batch are STRICT -- every file fsync and
+    # every ancestor-directory fsync succeeds before the transition counts,
+    # and newly created backup/manifest directory entries are confirmed in
+    # their parents. A rename that becomes visible but whose post-rename
+    # directory fsync fails is durability-unknown: the caller must NOT start
+    # (or continue to) the privileged install, must NOT GC, and must NOT clear
+    # the journal; journal+backups are retained for recovery. Terminal replay
+    # re-confirms the manifest file+dir barrier before clearing/GC. Journal
+    # clear failures are surfaced: only safe-retryable TERMINAL cleanup (a
+    # durable landed batch already in meson_txn) may leave a journal behind
+    # and still report success; every not-yet-durable transition is never
+    # treated as cleared. Only a filesystem lying about fsync defeats these.
     # Snapshot TOCTOU: each dest's pre snapshot is taken at
     # append time, immediately after its backup copy in the same staging
     # loop; an external writer mutating a dest between its backup and its
@@ -2396,6 +2496,12 @@ _meson_plan_abort_body() {
     # callers may invoke it unconditionally on such failure paths. A
     # corrupt stage/journal file makes the reader warn and may leak its
     # backups unclaimed rather than deleting blindly.
+    # Durability barrier (real runs only): before the terminal check or any
+    # deletion, the journal bytes + ancestor directory entries are fsynced.
+    # Failure removes nothing and returns rc1. A visible journal whose last
+    # transition was never confirmed durable may revert, so it must never be
+    # aborted/GCed on sight. Dry-run skips the barrier (no mutation) and also
+    # passes confirm=0 to terminal_gc's manifest barrier.
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     if [ -e "$journal_path" ] || [ -L "$journal_path" ]; then
@@ -2405,13 +2511,29 @@ _meson_plan_abort_body() {
             return 1
         fi
         journal_state="${journal_info%%$'\t'*}"
+        local abort_barrier_rc=0
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            _meson_plan_journal_barrier "$journal_path" || abort_barrier_rc=$?
+            if [ "$abort_barrier_rc" -ne 0 ]; then
+                log_error "Could not confirm meson plan journal at $journal_path is durable; refusing to abort (journal and backups retained)"
+                return 1
+            fi
+        fi
         # Terminal check first: a journal whose txn already landed in the
-        # manifest is spent -- execute only the recorded gc deletions and
-        # clear journal+stage (entry backups stay: records bind them).
-        local terminal_gc="" terminal_rc=0
-        terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path")" || terminal_rc=$?
+        # manifest is spent -- terminal_gc re-confirmed the manifest barrier.
+        # Clear FIRST and refuse rc1 on failure (no GC) so an unclearable
+        # journal is never treated as cleared; only then execute the recorded
+        # gc deletions (entry backups stay: records bind them).
+        local terminal_gc="" terminal_rc=0 confirm_durability=1
+        [ "${DRY_RUN:-0}" = "1" ] && confirm_durability=0
+        terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path" "$confirm_durability")" || terminal_rc=$?
         case "$terminal_rc" in
             0)
+                if ! _meson_plan_clear_journal; then
+                    log_error "Could not clear terminal meson plan journal at $journal_path; refusing GC (journal retained, entry backups untouched)"
+                    return 1
+                fi
+                _meson_plan_clear_stage
                 local terminal_gc_path=""
                 if [ -n "$terminal_gc" ]; then
                     printf '%s\n' "$terminal_gc" | while IFS= read -r terminal_gc_path || [ -n "$terminal_gc_path" ]; do
@@ -2419,13 +2541,11 @@ _meson_plan_abort_body() {
                         _remove_created_backup_orphan "$terminal_gc_path" "${_MESON_PLAN_STAGE_COMPONENT:-meson}"
                     done
                 fi
-                _meson_plan_clear_journal
-                _meson_plan_clear_stage
                 return 0
                 ;;
             1) ;; # not terminal: fall through to state handling below
             *)
-                log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal); refusing to abort (journal and backups retained)"
+                log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal shape or unconfirmed manifest durability); refusing to abort (journal and backups retained)"
                 return 1
                 ;;
         esac
@@ -2438,7 +2558,9 @@ _meson_plan_abort_body() {
             return 1
         fi
         # Staged journal: drop its backups (from the journal when this
-        # process holds no stage globals, e.g. cross-process abort).
+        # process holds no stage globals, e.g. cross-process abort), then
+        # clear. A clear failure returns rc1 (backups are already dropped;
+        # the journal is retained so a later retry can finish).
         if [ -n "${_MESON_PLAN_STAGE_FILE:-}" ] && [ -f "$_MESON_PLAN_STAGE_FILE" ]; then
             _meson_plan_delete_staged_backups
         else
@@ -2452,7 +2574,10 @@ _meson_plan_abort_body() {
                 done
             fi
         fi
-        _meson_plan_clear_journal
+        if ! _meson_plan_clear_journal; then
+            log_error "Could not clear staged meson plan journal at $journal_path; abort failed (journal retained for a later retry)"
+            return 1
+        fi
         _meson_plan_clear_stage
         return 0
     fi
@@ -2466,7 +2591,14 @@ backup_meson_install_plan_mark_attempted() {
     # runs the privileged install. From here on, recovery classifies
     # deployed vs untouched destinations instead of dropping the stage.
     # No journal -> rc1 (caller must not install). Dry-run -> preview rc0.
-    # Idempotent: an already-attempted journal is rc0. Audit (R70-08):
+    # The attempted-state rewrite is STRICT: a file/dir fsync error returns
+    # rc1 (journal retained) so the caller NEVER installs on a state whose
+    # durability is unknown. A visible rename with a failed post-rename dir
+    # fsync is therefore durability-unknown, not an attempted-install claim.
+    # Idempotent: an already-attempted/classified journal returns rc0 only
+    # AFTER re-confirming the current journal bytes+entry are durable; a
+    # still-faulting confirmation returns rc1 so no retry installs on an
+    # unconfirmed state. Audit (R70-08):
     # the pre-lock lexists check above the lock is fail-closed only (no
     # journal at pre-check -> rc1 immediately, never reaches the lock;
     # a journal present at pre-check is re-read authoritatively);
@@ -2489,7 +2621,7 @@ backup_meson_install_plan_mark_attempted() {
         return 1
     fi
     local mark_rc=0
-    python3 -c '
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
 # R70_R2_JOURNAL_MARK
 import json, os, stat, sys, tempfile
 journal_path = sys.argv[1]
@@ -2509,32 +2641,18 @@ if (not isinstance(data, dict) or data.get("version") != 2
     print("meson journal mark: journal %s shape invalid" % journal_path, file=sys.stderr)
     sys.exit(1)
 if data["state"] in ("attempted", "classified"):
+    # rc0 asserts DURABILITY, not mere visibility: a prior mark/classify
+    # rename whose post-rename dir fsync failed leaves this state visible but
+    # possibly not durable. Confirm the current bytes + directory entry before
+    # letting a retry proceed to the privileged install; still-faulting -> rc1.
+    try:
+        fsync_file_and_dir_chain(journal_path)
+    except OSError as e:
+        print("meson journal mark: existing journal durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 data["state"] = "attempted"
-d = os.path.dirname(os.path.abspath(journal_path))
-fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, journal_path)
-    try:
-        dfd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
 ' "$journal_path" || mark_rc=$?
     manifest_unlock
     if [ "$mark_rc" -ne 0 ]; then
@@ -2554,9 +2672,14 @@ backup_meson_install_plan_classify_record() {
     # unless the operator sets CROS_ENABLEMENT_MESON_JOURNAL_FORCE_CLASSIFY=1
     # (see _meson_plan_journal_recover): a later live snapshot cannot
     # distinguish the crashed attempt's writes from external writes since.
-    # Idempotent: an already-classified journal is rc0 with no re-snapshot
-    # or rewrite. Staged (never attempted) -> rc1. Any failure retains
-    # the journal untouched.
+    # Idempotent: an already-classified journal returns rc0 with no
+    # re-snapshot or rewrite ONLY after re-confirming the current classified
+    # bytes+dir entry are durable (a still-faulting retry is rc1). Staged
+    # (never attempted) -> rc1. Any failure retains
+    # the journal untouched. The classified-state rewrite is STRICT: a
+    # file/dir fsync error returns rc1 (journal retained), so the caller must
+    # not commit/clear on unconfirmed outcomes. A visible classified journal
+    # whose dir fsync failed is durability-unknown and remains in place.
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would classify staged meson install plan outcomes"
         return 0
@@ -2574,7 +2697,7 @@ backup_meson_install_plan_classify_record() {
         return 1
     fi
     local classify_rc=0
-    python3 -c '
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
 # R70_R3_CLASSIFY_RECORD
 import hashlib, json, os, secrets, stat, sys, tempfile
 journal_path = sys.argv[1]
@@ -2668,6 +2791,14 @@ if (not isinstance(data, dict) or data.get("version") != 2
     print("meson journal classify-record: journal %s shape invalid" % journal_path, file=sys.stderr)
     sys.exit(1)
 if data["state"] == "classified":
+    # rc0 asserts DURABILITY, not mere visibility: confirm the current
+    # classified bytes + directory entry before consuming the outcomes; a
+    # still-faulting retry returns rc1 and never commits/clears.
+    try:
+        fsync_file_and_dir_chain(journal_path)
+    except OSError as e:
+        print("meson journal classify-record: existing journal durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 if data["state"] == "staged":
     print("meson journal classify-record: install not attempted (journal staged); refusing to classify %s" % journal_path, file=sys.stderr)
@@ -2691,30 +2822,7 @@ for entry in data["entries"]:
 txn = data.get("txn") or secrets.token_hex(16)
 data["txn"] = txn
 data["state"] = "classified"
-d = os.path.dirname(os.path.abspath(journal_path))
-fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, journal_path)
-    try:
-        dfd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
 ' "$journal_path" "$BACKUP_BASE_DIR" || classify_rc=$?
     manifest_unlock
     if [ "$classify_rc" -ne 0 ]; then
@@ -2726,10 +2834,14 @@ except BaseException:
 }
 
 _meson_plan_journal_ensure_txn() {
-    # Persists a txn into the journal when absent (state unchanged,
-    # atomic rewrite under the manifest lock); no-op rc0 when present.
+    # Persists a txn into the journal when absent (state unchanged, STRICT
+    # atomic rewrite under the manifest lock); when present, re-confirms the
+    # current journal bytes+dir entry are durable before returning rc0 (a
+    # still-faulting confirmation is rc1 with the journal retained).
     # The txn is what makes a landed batch terminal-replayable: recovery
     # after a post-batch crash recognizes meson_txn.id in the manifest.
+    # A file/dir fsync error returns rc1 with the journal retained: the commit
+    # must not start its batch when the txn persistence is durability-unknown.
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
@@ -2743,7 +2855,7 @@ _meson_plan_journal_ensure_txn() {
         return 1
     fi
     local ensure_rc=0
-    python3 -c '
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
 # R70_R3_JOURNAL_TXN
 import json, os, secrets, stat, sys, tempfile
 journal_path = sys.argv[1]
@@ -2763,32 +2875,17 @@ if (not isinstance(data, dict) or data.get("version") != 2
     print("meson journal ensure-txn: journal %s shape invalid" % journal_path, file=sys.stderr)
     sys.exit(1)
 if data.get("txn"):
+    # rc0 asserts DURABILITY, not mere visibility: a txn visible from a prior
+    # ensure-txn post-rename fsync failure must be re-confirmed before the
+    # batch uses it; still-faulting -> rc1 (journal retained, no batch).
+    try:
+        fsync_file_and_dir_chain(journal_path)
+    except OSError as e:
+        print("meson journal ensure-txn: existing journal durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 data["txn"] = secrets.token_hex(16)
-d = os.path.dirname(os.path.abspath(journal_path))
-fd, tmp = tempfile.mkstemp(prefix=".meson-plan-journal.", suffix=".tmp", dir=d)
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, journal_path)
-    try:
-        dfd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
 ' "$journal_path" || ensure_rc=$?
     manifest_unlock
     if [ "$ensure_rc" -ne 0 ]; then
@@ -2798,18 +2895,43 @@ except BaseException:
     return 0
 }
 
+_meson_plan_journal_barrier() {
+    # $1 = journal path (default: the canonical journal path). Confirms the
+    # CURRENT journal bytes AND every directory entry on their path are
+    # durable before recovery/abort acts on them. A journal that is visible
+    # but whose last rename/fsync was never confirmed may revert, so acting
+    # destructively on it would be unsound; failure is rc1 and the caller
+    # must retain journal+backups and do nothing irreversible.
+    local journal_path="${1:-}"
+    if [ -z "$journal_path" ]; then
+        journal_path="$(_meson_plan_journal_path)"
+    fi
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+import sys
+fsync_file_and_dir_chain(sys.argv[1])
+' "$journal_path"
+}
+
 _meson_plan_journal_terminal_gc() {
-    # $1 = journal path. Terminal check: rc0 + gc_backups printed (one per
-    # line) iff the journal txn matches the manifest meson_txn.id (the
-    # batch already landed; only the journal clear/GC was lost). rc1 =
-    # not terminal (no txn, mismatch, or no manifest yet). rc2 = malformed
-    # manifest/journal shape (retain everything, delete nothing).
+    # $1 = journal path, $2 = confirm durability (default 1).
+    # Terminal check: rc0 + gc_backups printed (one per line) iff the journal
+    # txn matches the manifest meson_txn.id (the batch already landed; only
+    # the journal clear/GC was lost). Before printing any gc path it
+    # re-confirms the manifest file AND its directory chain are durable NOW:
+    # a visible matching marker whose rename/fsync was never confirmed is not
+    # terminal. Confirmation failure -> stderr + rc2 (retain everything).
+    # $2=0 skips only that confirmation (dry-run abort preview; no GC ever
+    # runs there).
+    # rc1 = not terminal (no txn, mismatch, or no manifest yet). rc2 =
+    # malformed manifest/journal shape or unconfirmed manifest durability
+    # (retain everything, delete nothing).
     # Deletes nothing itself; callers delete the printed paths via the
     # containment-guarded orphan helper, then clear the journal.
-    python3 -c '
+    local confirm_durability="${2:-1}"
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
 # R70_R3_TXN_CHECK
 import json, os, stat, sys
-journal_path, manifest_path = sys.argv[1:3]
+journal_path, manifest_path, confirm_durability = sys.argv[1:4]
 try:
     if not stat.S_ISREG(os.lstat(journal_path).st_mode):
         raise ValueError("journal is not a regular file")
@@ -2853,9 +2975,19 @@ if (not isinstance(mtxn, dict)
     sys.exit(2)
 if mtxn["id"] != txn:
     sys.exit(1)
+if confirm_durability != "0":
+    # Re-confirm the manifest bytes and its directory entry are durable
+    # before this journal can be treated as terminal: a matching marker that
+    # is merely VISIBLE (its post-rename dir fsync failed) must not license
+    # destructive GC or a journal clear.
+    try:
+        fsync_file_and_dir_chain(manifest_path)
+    except OSError as e:
+        print("meson journal txn-check: manifest durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(2)
 for gc_path in mtxn["gc_backups"]:
     print(gc_path)
-' "$1" "$MANIFEST_FILE"
+' "$1" "$MANIFEST_FILE" "$confirm_durability"
 }
 
 _meson_plan_journal_recover() {
@@ -2886,6 +3018,15 @@ _meson_plan_journal_recover() {
     # staged-drop path's backup listing failure (`|| true`) instead
     # clears the journal rc0, leaking those backups as harmless orphans
     # (destinations untouched in staged state).
+    # Durability barrier: after the under-lock parse and BEFORE the terminal
+    # check or any state action, the current journal bytes + every ancestor
+    # directory entry are fsynced. Failure retains journal+backups and returns
+    # rc1: a journal that is visible but whose last transition was never
+    # confirmed durable may revert, so it must never license install-drop/GC.
+    # Terminal replay re-confirms the manifest barrier itself (terminal_gc);
+    # a clear failure is NEVER treated as cleared, and GC only runs after a
+    # successful clear. Only terminal cleanup whose landed batch is proven
+    # durable may leave a journal behind and still report success (commit).
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -2911,15 +3052,30 @@ _meson_plan_journal_recover() {
         return 1
     fi
     journal_state="${journal_info%%$'\t'*}"
+    # Durability barrier BEFORE any terminal/state action (see comment above).
+    local journal_barrier_rc=0
+    _meson_plan_journal_barrier "$journal_path" || journal_barrier_rc=$?
+    if [ "$journal_barrier_rc" -ne 0 ]; then
+        log_error "Could not confirm meson plan journal at $journal_path is durable; refusing recovery (journal and backups retained)"
+        manifest_unlock
+        return 1
+    fi
     # Terminal check FIRST (every state): if this journal's txn already
     # landed in the manifest meson_txn, the batch is done -- execute only
     # the recorded gc deletions, clear journal+stage, delete NO entry
     # backups. Malformed manifest/journal shape retains everything rc1.
+    # terminal_gc re-confirms the manifest file+directory barrier; GC runs
+    # only AFTER the journal clear succeeded, so a not-yet-durable transition
+    # is never treated as cleared.
     local terminal_gc="" terminal_rc=0
     terminal_gc="$(_meson_plan_journal_terminal_gc "$journal_path")" || terminal_rc=$?
     case "$terminal_rc" in
         0)
-            _meson_plan_clear_journal
+            if ! _meson_plan_clear_journal; then
+                log_error "Could not clear terminal meson plan journal at $journal_path; refusing GC (journal retained, entry backups untouched)"
+                manifest_unlock
+                return 1
+            fi
             _meson_plan_clear_stage
             manifest_unlock
             local terminal_gc_path=""
@@ -2934,7 +3090,7 @@ _meson_plan_journal_recover() {
             ;;
         1) ;; # not terminal: fall through to state handling below
         *)
-            log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal); refusing recovery (journal and backups retained)"
+            log_error "Meson plan journal at $journal_path terminal check failed (malformed manifest/journal shape or unconfirmed manifest durability); refusing recovery (journal and backups retained)"
             manifest_unlock
             return 1
             ;;
@@ -2973,10 +3129,16 @@ _meson_plan_journal_recover() {
     # Staged (re-read under the lock above): collect backups, clear the
     # journal + stage under the lock, then delete the backups after
     # unlocking (a caller-held operation lock, when present, still
-    # covers the deletions via the remaining depth).
+    # covers the deletions via the remaining depth). A clear failure
+    # retains the journal AND its backups and refuses rc1: never treat an
+    # unconfirmed clear as dropped.
     local journal_backups=""
     journal_backups="$(_meson_plan_journal_backups "$journal_path" 2> /dev/null || true)"
-    _meson_plan_clear_journal
+    if ! _meson_plan_clear_journal; then
+        log_error "Could not clear staged meson plan journal at $journal_path; refusing to delete its backups (journal and backups retained)"
+        manifest_unlock
+        return 1
+    fi
     _meson_plan_clear_stage
     manifest_unlock
     local journal_backup=""
@@ -3009,14 +3171,23 @@ backup_meson_install_plan_commit() {
     # this process has no stage globals, so recovery works cross-process),
     # else the in-memory stage file. Takes manifest_lock (nested-safe when
     # the caller already holds run_manifest_operation) and re-reads the
-    # manifest inside it. On success the journal (rm + dir fsync), stage
-    # file and globals are cleared; on failure a journal-bearing commit
-    # retains journal, stage file and globals for a same-process or
-    # cross-process retry. The dry-run early return validates the stage
-    # JSON shape (must parse to a list), touches no journal, and writes
-    # nothing. Skipped-target backup deletions run AFTER manifest_unlock,
-    # so the production caller MUST hold run_manifest_operation across the
-    # commit to exclude concurrent rollback/install races on those paths.
+    # manifest inside it. Every transaction write here is STRICT: journal
+    # txn persistence, the atomic manifest batch and the terminal replay
+    # barrier propagate file/dir fsync errors; a visible rename whose
+    # post-rename dir-chain fsync failed is durability-unknown, so the batch
+    # is NOT reported committed, its GC list is NOT executed, and journal +
+    # backups are retained for a later recovery that re-confirms durability.
+    # On success the journal (strict rm + ancestor fsync), stage file and
+    # globals are cleared; a clear failure after the DURABLE batch landed is
+    # safe-retryable terminal cleanup: it warns, keeps the journal for
+    # terminal replay, and still reports success. On any other failure a
+    # journal-bearing commit retains journal, stage file and globals for a
+    # same-process or cross-process retry. The dry-run early return validates
+    # the stage JSON shape (must parse to a list), touches no journal, and
+    # writes nothing. Skipped-target backup deletions run AFTER
+    # manifest_unlock, so the production caller MUST hold
+    # run_manifest_operation across the commit to exclude concurrent
+    # rollback/install races on those paths.
     local commit_mode="all" component=""
     local commit_arg=""
     for commit_arg in "$@"; do
@@ -3128,7 +3299,7 @@ if not isinstance(stage_data, list):
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local write_rc=0 batch_output=""
-    batch_output="$(sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'# R70_PHASE2_BATCH
+    batch_output="$(sudo python3 -c "$_MESON_TXN_DURABILITY_PY""$_BACKUP_RESOLVER_PY"'# R70_PHASE2_BATCH
 import datetime, fnmatch, hashlib, json, secrets, stat, sys, os
 mp, stage_path, comp = sys.argv[1:4]
 allowed_prefixes = tuple(sys.argv[4].split()) if len(sys.argv) > 4 else ()
@@ -3222,10 +3393,12 @@ for rec in data["records"]:
                 existing_backups.setdefault(k, set()).add(rec_backup)
 # Manifest meson_txn shape (validator enforces at load; batch re-checks
 # the raw file fail-closed): present-but-malformed is a hard stop, never
-# silently treated as absent. A matching journal txn is TERMINAL REPLAY:
-# the batch already landed atomically with this txn, so print COMMITTED 0
-# plus the recorded gc_backups and exit without writing -- the shell
-# deletes the gc list (containment-guarded) and clears the journal.
+# silently treated as absent. A matching journal txn is TERMINAL REPLAY only
+# after a strict manifest file+dir-chain durability re-confirmation: the
+# batch already landed atomically with this txn, so print COMMITTED 0 plus
+# the recorded gc_backups and exit without writing -- the shell deletes the
+# gc list (containment-guarded) and clears the journal. A confirmation
+# failure exits 1 so no GC/clear happens on a merely visible marker.
 mtxn = data.get("meson_txn")
 manifest_txn_id = None
 if mtxn is not None:
@@ -3237,6 +3410,16 @@ if mtxn is not None:
         fail_stage("manifest meson_txn shape invalid")
     manifest_txn_id = mtxn["id"]
 if journal_txn and manifest_txn_id == journal_txn:
+    # Terminal replay: the matching marker alone is NOT enough. The manifest
+    # file bytes and its directory entry must be durable NOW; a visible but
+    # unconfirmed rename (post-rename dir fsync previously failed) must not
+    # license the caller GC + journal clear. Strict fsync error -> nothing
+    # is printed on stdout, the batch exits 1, and journal/backups stay.
+    try:
+        fsync_file_and_dir_chain(mp)
+    except OSError as e:
+        print("meson stage commit: terminal manifest durability unconfirmed: %s" % e, file=sys.stderr)
+        sys.exit(1)
     print("COMMITTED 0")
     for gc_path in mtxn.get("gc_backups", []):
         print(gc_path)
@@ -3366,7 +3549,15 @@ for path in skipped_backups:
         fi
         return 1
     fi
-    _meson_plan_clear_journal
+    # SAFE-RETRYABLE terminal cleanup: the batch reported success only after
+    # its strict manifest file+dir-chain fsync landed, so the transaction is
+    # durably terminal in the manifest. A journal-clear failure here cannot
+    # resurrect an untracked install: the leftover journal replays terminally
+    # (GC only) on the next operation. Warn, keep the journal, still report
+    # the landed commit as success. No other path may do this.
+    if ! _meson_plan_clear_journal; then
+        log_warn "Committed meson install plan for $component but could not durably clear journal $journal_path; journal retained for terminal replay"
+    fi
     _meson_plan_clear_stage
     log_info "Committed $committed_count meson install plan record(s) for $component"
     return 0
@@ -3917,7 +4108,9 @@ backup_file() {
         fi
         # Durability (N6): fsync the copied file (symlink backups skip the
         # file fsync) and every directory from its parent up to and
-        # including the backup base, BEFORE the path is published in
+        # INCLUDING "/" (the backup base is no longer the stop point, so a
+        # first-use newly created base/intermediate entry is durable in its
+        # parent), BEFORE the path is published in
         # BACKUP_FILE_LAST_PATH. On failure the partial backup is removed
         # under the same containment guard and LAST_PATH stays empty.
         # Caveat: for a directory-tree backup only the top copied entry
@@ -3938,7 +4131,10 @@ try:
     # fstat-verified S_ISDIR and only the directory itself is fsynced
     # (contents caveat documented at the call site); the ancestor loop
     # below opens O_NONBLOCK and fstat-verifies S_ISDIR the same way
-    # for each parent directory. Anything else (FIFO, socket, device,
+    # for each parent directory, continuing past the backup base all the
+    # way to "/" so a newly created BACKUP_BASE_DIR entry (and any newly
+    # created intermediate directory) is durable in its parent too.
+    # Anything else (FIFO, socket, device,
     # unknown) exits 1 WITHOUT opening the path at all: a blocking
     # O_RDONLY open on a FIFO would hang here while the caller holds
     # its lock.
@@ -3963,7 +4159,6 @@ try:
             os.close(fd)
     else:
         sys.exit(1)
-    base_real = os.path.realpath(base)
     d = os.path.realpath(os.path.dirname(p) or "/")
     while True:
         fd = os.open(d, os.O_RDONLY | os.O_NONBLOCK)
@@ -3973,7 +4168,7 @@ try:
             os.fsync(fd)
         finally:
             os.close(fd)
-        if d == base_real or d == "/":
+        if d == "/":
             break
         parent = os.path.dirname(d)
         if parent == d:
