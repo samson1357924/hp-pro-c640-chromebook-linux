@@ -1362,6 +1362,7 @@ test_source_optin_happy() {
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
 CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
 install_fp_from_source
 EOF
     run_snippet "$s"
@@ -1370,8 +1371,17 @@ EOF
     assert_present "$s/ninja-install.called" "#56 opt-in happy: ninja install invoked"
     assert_conflict_tree_removed "$s"
     assert_conflicts_backed_up "$s"
-    # Commit-on-success: the plain commit records both fixture
-    # install-plan destinations with was_existing:false.
+    # Commit-on-success under PR70 round-3 semantics: the installer
+    # classify-records outcomes immediately after ninja (any rc), so
+    # the journal is "classified" before the plain commit and the
+    # commit consumes those outcomes in both modes -- only deployed
+    # dests (post snapshot != pre) are recorded, undeployed dests are
+    # dropped into meson_txn.dropped. The stub must therefore deploy
+    # the fixture dests like a real rc0 ninja install would
+    # (STUB_NINJA_INSTALL_WRITE_DESTS, same hook as the ninja-fail
+    # case); a stub that writes nothing classifies both dests
+    # undeployed and the plain commit records neither. Deployed dests
+    # commit with was_existing:false, as before.
     if manifest_has_record "$s" "$s/usr/lib/libfprint-2.so.2"; then
         ok
     else
