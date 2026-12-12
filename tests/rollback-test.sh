@@ -16925,9 +16925,10 @@ EOF
 }
 
 run_ownership_uninstall_dryrun() {
-    # $1=sandbox. DRY_RUN fingerprint uninstall for the owned-aware
-    # package preview (C-MINOR2): no lock, no tool calls, no writes.
-    local sandbox="$1" rc=0
+    # $1=sandbox $2=DISTRO_FAMILY (optional, default debian). DRY_RUN
+    # fingerprint uninstall for the owned-aware package preview
+    # (C-MINOR2): no lock, no tool calls, no writes.
+    local sandbox="$1" family="${2:-debian}" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
@@ -16936,9 +16937,9 @@ run_ownership_uninstall_dryrun() {
             STUB_RPM_ERROR_FILE="$2/rpm-error" DRY_RUN=1
         source "$2/install-caller-sandbox.sh"
         get_real_user() { echo "testuser"; }
-        DISTRO_FAMILY=debian
+        DISTRO_FAMILY="$3"
         uninstall_fp
-    '; then
+    ' "$family"; then
         rc=0
     else
         rc=$?
@@ -17730,6 +17731,163 @@ test_uninstall_ownership_fingerprint_dryrun_preview_package_ownership() {
         done
         if [ -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP dry preview ($variant): seed untouched in dry-run"; fi
     done
+}
+
+test_uninstall_ownership_fingerprint_dryrun_preview_unknown_family() {
+    # Final Review A MINOR: on an unknown distro family the DRY preview
+    # must be honest about the real path — an owned package would NOT be
+    # removed (_fp_remove_owned_package fails closed rc1, record
+    # retained) and a pending PAM restore snapshot would fail closed
+    # rc1 in lib/pam.sh's unknown branch. All cases stay rc 0 in dry-run
+    # (preview only, no writes/calls); known-family previews above are
+    # byte-identical. The package-known and PAM-known sets differ:
+    # nixos is package-unknown (real removal rc1) but PAM-known
+    # (lib/pam.sh explicit nixos branch rc0), covered last below.
+    local sandbox mp before tool
+
+    # unsupported + owned: no plain "Remove ..." preview; instead the
+    # leave-in-place / fail-closed-rc1 wording.
+    sandbox="/tmp/rollback-test-own-fp-dry-unk-owned"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    mp="$sandbox/manifest/install-manifest.json"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" unsupported
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP dry preview (unsupported+owned): rc 0"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "#55 FP dry preview (unsupported+owned): manifest bytes unchanged"
+    assert_contains "Leave package libfprint-crfpmoc in place (owned, but distro family 'unsupported' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+owned): unknown-family fail-closed preview line"
+    assert_not_contains 'Remove package libfprint-crfpmoc (owned: packages[] ownership record present)' \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+owned): plain owned-remove preview gone"
+    assert_not_contains "PAM restore would fail closed rc1 on unknown distro family" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+owned): no PAM-pending note without a pending snapshot"
+    for tool in apt-get ldconfig udevadm; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 FP dry preview (unsupported+owned): no $tool call"
+    done
+    if [ -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP dry preview (unsupported+owned): seed untouched in dry-run"; fi
+
+    # unsupported + tracked-unowned: the existing Leave preview is
+    # unchanged (no unknown-family package wording).
+    sandbox="/tmp/rollback-test-own-fp-dry-unk-tracked"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint tracked
+    mp="$sandbox/manifest/install-manifest.json"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" unsupported
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP dry preview (unsupported+unowned): rc 0"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "#55 FP dry preview (unsupported+unowned): manifest bytes unchanged"
+    assert_contains 'Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)' \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+unowned): existing Leave preview unchanged"
+    assert_not_contains "distro family 'unsupported' is unknown" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+unowned): no unknown-family owned wording"
+    assert_not_contains "PAM restore would fail closed rc1 on unknown distro family" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+unowned): no PAM-pending note without a pending snapshot"
+
+    # unsupported + tracked + a pam-fedora-baseline seeded next to the
+    # manifest (same fixture as the real-path unknown+PAM-pending test):
+    # dry preview notes PAM restore would fail closed rc1.
+    sandbox="/tmp/rollback-test-own-fp-dry-unk-pampend"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint tracked
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir' \
+        > "$sandbox/manifest/pam-fedora-baseline"
+    chmod 0600 "$sandbox/manifest/pam-fedora-baseline"
+    mp="$sandbox/manifest/install-manifest.json"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" unsupported
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP dry preview (unsupported+PAM pending): rc 0"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "#55 FP dry preview (unsupported+PAM pending): manifest bytes unchanged"
+    assert_contains 'Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)' \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+PAM pending): existing Leave preview unchanged"
+    assert_contains "PAM restore would fail closed rc1 on unknown distro family 'unsupported' with a PAM restore snapshot pending" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+PAM pending): PAM unknown-family pending note"
+    assert_contains "disable_pam_fingerprint" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (unsupported+PAM pending): disable_pam_fingerprint dry line retained"
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then
+        ok
+    else
+        fail "#55 FP dry preview (unsupported+PAM pending): baseline retained in dry-run"
+    fi
+    for tool in apt-get ldconfig udevadm; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 FP dry preview (unsupported+PAM pending): no $tool call"
+    done
+
+    # nixos + owned + PAM pending seeded: package-UNKNOWN in the real
+    # path (_fp_remove_owned_package has no nixos branch -> owned rc1),
+    # so the preview must Leave-in-place with the unknown wording for
+    # family 'nixos' and NO plain Remove line. But nixos is PAM-KNOWN
+    # (lib/pam.sh explicit nixos branch, rc0), so even with a snapshot
+    # pending there must be NO PAM-unknown fail-closed note.
+    sandbox="/tmp/rollback-test-own-fp-dry-nixos-owned"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir' \
+        > "$sandbox/manifest/pam-fedora-baseline"
+    chmod 0600 "$sandbox/manifest/pam-fedora-baseline"
+    mp="$sandbox/manifest/install-manifest.json"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" nixos
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 FP dry preview (nixos+owned+PAM pending): rc 0"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "#55 FP dry preview (nixos+owned+PAM pending): manifest bytes unchanged"
+    assert_contains "Leave package libfprint-crfpmoc in place (owned, but distro family 'nixos' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (nixos+owned+PAM pending): package-unknown fail-closed preview line for nixos"
+    assert_not_contains 'Remove package libfprint-crfpmoc (owned: packages[] ownership record present)' \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (nixos+owned+PAM pending): plain owned-remove preview gone"
+    assert_not_contains "PAM restore would fail closed rc1 on unknown distro family" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (nixos+owned+PAM pending): no PAM-unknown note (nixos is PAM-known, pam.sh nixos branch rc0) despite pending snapshot"
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then
+        ok
+    else
+        fail "#55 FP dry preview (nixos+owned+PAM pending): baseline retained in dry-run"
+    fi
+    for tool in apt-get ldconfig udevadm; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 FP dry preview (nixos+owned+PAM pending): no $tool call"
+    done
+    if [ -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP dry preview (nixos+owned+PAM pending): seed untouched in dry-run"; fi
 }
 
 test_uninstall_ownership_fingerprint_pam_strand_retry() {
@@ -19797,6 +19955,7 @@ test_uninstall_ownership_fingerprint_suse_owned_zypper_removed
 test_uninstall_ownership_fingerprint_suse_zypper_remove_failure_retained
 test_uninstall_ownership_fingerprint_dpkg_empty_status_retained
 test_uninstall_ownership_fingerprint_dryrun_preview_package_ownership
+test_uninstall_ownership_fingerprint_dryrun_preview_unknown_family
 test_uninstall_ownership_fingerprint_pam_strand_retry
 test_uninstall_ownership_fingerprint_unknown_family_owned
 test_uninstall_ownership_fingerprint_unknown_family_unowned

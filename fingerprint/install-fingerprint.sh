@@ -451,15 +451,40 @@ _uninstall_fp_body() {
         # lock-free, so it is safe to probe in DRY_RUN; a corrupt manifest
         # was already refused closed by the probe gate above, but stay
         # fail-closed in wording if that state is somehow reached here.
-        local pkg_probe_rc=0
+        # Two distinct known sets, mirroring the real paths by
+        # construction: package removal (_fp_remove_owned_package /
+        # _fp_pkg_query_state) knows debian|fedora|arch|suse only —
+        # nixos falls into its `*)' unknown branch and fails closed
+        # rc1 for an owned package — while lib/pam.sh's
+        # disable_pam_fingerprint also has an explicit rc0 nixos
+        # branch, so its PAM-unknown set excludes nixos.
+        local pkg_probe_rc=0 fp_pkg_family_known=0 fp_pam_family_known=0
+        case "${DISTRO_FAMILY:-}" in
+            debian | fedora | arch | suse)
+                fp_pkg_family_known=1
+                fp_pam_family_known=1
+                ;;
+            nixos)
+                fp_pam_family_known=1
+                ;;
+        esac
         manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_probe_rc=$?
         case "$pkg_probe_rc" in
-            0) log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present)" ;;
+            0)
+                if [ "$fp_pkg_family_known" = "1" ]; then
+                    log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present)"
+                else
+                    log_dryrun "Leave package libfprint-crfpmoc in place (owned, but distro family '${DISTRO_FAMILY:-}' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
+                fi
+                ;;
             1) log_dryrun "Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)" ;;
             *) log_dryrun "Cannot preview package ownership for libfprint-crfpmoc (manifest corrupt); a real uninstall would fail closed before any package removal" ;;
         esac
         log_dryrun "udevadm control --reload-rules"
         log_dryrun "disable_pam_fingerprint"
+        if [ "$fp_pam_family_known" != "1" ] && _fp_pam_restore_pending; then
+            log_dryrun "PAM restore would fail closed rc1 on unknown distro family '${DISTRO_FAMILY:-}' with a PAM restore snapshot pending (snapshot retained for retry/manual recovery)"
+        fi
         log_dryrun "ldconfig"
         log_dryrun "Reinstall stock libfprint package via your distribution's package manager"
     fi
