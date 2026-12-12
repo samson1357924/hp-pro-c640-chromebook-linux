@@ -27306,6 +27306,738 @@ test_pam_suse_baseline_roundtrip() {
     if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse restore-fail: baseline retained for retry"; fi
 }
 
+# --- #55 baseline hardening (Review A stage 2) --------------------------------
+# Race-winner validation on publish, regular-file-only baseline reads,
+# unpredictable publish temps, strict authselect/pam-config parsers, and
+# verify-before-consume restores. Each case below FAILS on the pre-fix code.
+
+# Wrap the authselect stub so its FIRST `current` call plants $2 at the
+# Fedora baseline destination before delegating — a non-cooperative
+# concurrent writer winning the publish race after the capture existence
+# check. $2 = garbage | empty | valid | symlink | fifo | symlinkdir |
+# directory (valid = a parseable first-wins baseline; symlink points at a
+# valid-looking baseline file; symlinkdir points the dest at a sandbox
+# directory; directory plants a real directory at the dest).
+_pam_baseline_race_wrapper() { # $1=sandbox $2=mode
+    local s="$1" mode="$2" plant_line=""
+    cp -a "$s/stub/authselect" "$s/stub/authselect.orig"
+    case "$mode" in
+        garbage)
+            plant_line="printf '%s\\n' 'garbage not a baseline' > '$s/manifest/pam-fedora-baseline'"
+            ;;
+        empty)
+            plant_line=": > '$s/manifest/pam-fedora-baseline'"
+            ;;
+        valid)
+            plant_line="printf '%s\\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' 'profile=sssd' 'features=with-mkhomedir' > '$s/manifest/pam-fedora-baseline'"
+            ;;
+        symlink)
+            plant_line="printf '%s\\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' 'profile=sssd' 'features=with-mkhomedir' > '$s/race-target-baseline' && ln -s -- '$s/race-target-baseline' '$s/manifest/pam-fedora-baseline'"
+            ;;
+        fifo)
+            plant_line="mkfifo '$s/manifest/pam-fedora-baseline'"
+            ;;
+        symlinkdir)
+            plant_line="mkdir -p '$s/race-target-dir' && ln -s -- '$s/race-target-dir' '$s/manifest/pam-fedora-baseline'"
+            ;;
+        directory)
+            plant_line="mkdir -p '$s/manifest/pam-fedora-baseline'"
+            ;;
+    esac
+    cat > "$s/stub/authselect" << EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "current" ] && [ ! -e "$s/race-planted" ]; then
+    : > "$s/race-planted"
+    $plant_line
+fi
+exec "$s/stub/authselect.orig" "\$@"
+EOF
+    chmod +x "$s/stub/authselect"
+}
+
+# Wrap authselect so `select` rc0s WITHOUT switching profile (lying tool).
+_pam_baseline_lying_select_wrapper() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/authselect" "$s/stub/authselect.orig"
+    cat > "$s/stub/authselect" << EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "select" ]; then
+    printf 'authselect %s\n' "\$*" >> "\${STUB_TOOL_LOG:?}"
+    exit 0
+fi
+exec "$s/stub/authselect.orig" "\$@"
+EOF
+    chmod +x "$s/stub/authselect"
+}
+
+# Wrap pam-config so -a/-d rc0 WITHOUT applying the change (lying tool);
+# -q still delegates to the original stateful stub.
+_pam_baseline_lying_pamconfig_wrapper() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/pam-config" "$s/stub/pam-config.orig"
+    cat > "$s/stub/pam-config" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+    *"-a --fprintd"* | *"-d --fprintd"*)
+        printf 'pam-config %s\n' "\$*" >> "\${STUB_TOOL_LOG:?}"
+        exit 0
+        ;;
+esac
+exec "$s/stub/pam-config.orig" "\$@"
+EOF
+    chmod +x "$s/stub/pam-config"
+}
+
+# Wrap pam-config so its FIRST `-q --fprintd` plants $2 at the SUSE baseline
+# destination before delegating (the SUSE mirror of the Fedora race above).
+# $2 = garbage | valid (a parseable first-wins `fprintd=enabled` baseline).
+_pam_suse_baseline_race_wrapper() { # $1=sandbox $2=mode
+    local s="$1" mode="$2" plant_line=""
+    cp -a "$s/stub/pam-config" "$s/stub/pam-config.orig"
+    case "$mode" in
+        garbage)
+            plant_line="printf '%s\\n' 'garbage not a baseline' > '$s/manifest/pam-suse-baseline'"
+            ;;
+        valid)
+            plant_line="printf '%s\\n' '# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)' 'fprintd=enabled' > '$s/manifest/pam-suse-baseline'"
+            ;;
+    esac
+    cat > "$s/stub/pam-config" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+    *"-q"*"--fprintd"*)
+        if [ ! -e "$s/race-planted" ]; then
+            : > "$s/race-planted"
+            $plant_line
+        fi
+        ;;
+esac
+exec "$s/stub/pam-config.orig" "\$@"
+EOF
+    chmod +x "$s/stub/pam-config"
+}
+
+# Wrap pam-config so `-a`/`-d` still delegate (rc0, state applied) but the
+# verifying `-q --fprintd` is inconclusive: $2=fail exits 1, $2=garbage
+# prints garbage rc0. Swap in only for the uninstall phase, where the first
+# (and only) `-q` is the post-restore verification query.
+_pam_suse_inconclusive_verify_wrapper() { # $1=sandbox $2=fail|garbage
+    local s="$1" mode="$2" q_line=""
+    cp -a "$s/stub/pam-config" "$s/stub/pam-config.orig"
+    case "$mode" in
+        garbage) q_line="printf '%s\\n' 'garbage verdict'; exit 0" ;;
+        *) q_line="exit 1" ;;
+    esac
+    cat > "$s/stub/pam-config" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+    *"-q"*"--fprintd"*)
+        printf 'pam-config %s\n' "\$*" >> "\${STUB_TOOL_LOG:?}"
+        $q_line
+        ;;
+esac
+exec "$s/stub/pam-config.orig" "\$@"
+EOF
+    chmod +x "$s/stub/pam-config"
+}
+
+# Replace the python3 stub with one that refuses ONLY the baseline-fsync
+# invocation (stable marker comment in its `-c` script) when
+# STUB_FAIL_FSYNC_PY=1, logging the attempt to $STUB_FSYNC_LOG. The original
+# rollback fault behaviour is preserved; every other python3 call (manifest
+# writers included — their scripts lack the marker) execs the real python3.
+_pam_baseline_fsync_fail_stub() { # $1=sandbox
+    cat > "$1/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-c" ] && printf '%s' "${2:-}" | grep -qF 'cros-pam-baseline-fsync'; then
+    if [ "${STUB_FAIL_FSYNC_PY:-0}" = "1" ]; then
+        if [ -n "${STUB_FSYNC_LOG:-}" ]; then
+            printf '%s\n' "$*" >> "$STUB_FSYNC_LOG"
+        fi
+        printf 'stub: refusing baseline fsync python\n' >&2
+        exit 1
+    fi
+fi
+if [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ] && [ "$1" = "-c" ] && [ "$#" -eq 6 ] \
+        && printf '%s' "$2" | grep -q 'target_comp = sys.argv\[2\]'; then
+    printf 'STUB: rollback python refused\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$1/stub/python3"
+}
+
+# M1: a garbage/empty file, a symlink to a valid-looking baseline, a
+# symlink to a DIRECTORY, a real DIRECTORY at the dest, or a FIFO that
+# wins the publish race must fail capture closed BEFORE any authselect
+# mutation, and must be left unchanged (the symlinkdir/directory cases
+# pin `ln -T`: plain ln rc0s WITHOUT publishing there, depositing the
+# temp inside the target dir and reporting a bogus win); a VALID race
+# winner still wins first-wins and configure proceeds.
+test_pam_baseline_race_winner_malformed_fails_closed() {
+    local s variant before log
+    for variant in garbage empty symlink fifo symlinkdir directory; do
+        s="$(setup_pam_sandbox "baseline-race-$variant")"
+        _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+        before="$(file_hex "$s/pam/sudo")"
+        _pam_baseline_race_wrapper "$s" "$variant"
+        # The FIFO variant is time-bounded (RB_TEST_TIMEOUT=15, mirroring
+        # the restore-FIFO case) so a reader-gate regression FAILS this
+        # test instead of hanging the suite; unset right after so the
+        # timeout cannot leak into the remaining variants.
+        if [ "$variant" = "fifo" ]; then
+            RB_TEST_TIMEOUT=15 CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+                run_pam_install "$s" fedora || true
+            unset RB_TEST_TIMEOUT
+        else
+            CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+                run_pam_install "$s" fedora
+        fi
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 race/$variant: install fails closed on a malformed race winner"
+        assert_not_contains "authselect disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 race/$variant: NO authselect mutation after the malformed race winner"
+        assert_not_contains "authselect apply-changes" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 race/$variant: NO apply-changes after the malformed race winner"
+        assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+            "#55 race/$variant: sudo PAM untouched"
+        case "$variant" in
+            garbage)
+                assert_eq "garbage not a baseline" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo MISSING)" \
+                    "#55 race/garbage: the winner's bytes are unchanged"
+                ;;
+            empty)
+                assert_eq "0" "$(stat -c '%s' "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo MISSING)" \
+                    "#55 race/empty: the empty winner is unchanged"
+                ;;
+            symlink)
+                if [ -L "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 race/symlink: the symlink winner is retained"; fi
+                assert_eq "$s/race-target-baseline" "$(readlink -- "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo MISSING)" \
+                    "#55 race/symlink: the winner still points at its target"
+                assert_contains "features=with-mkhomedir" "$(cat "$s/race-target-baseline" 2> /dev/null || echo "")" \
+                    "#55 race/symlink: the symlink target's bytes are unchanged"
+                ;;
+            fifo)
+                if [ -p "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 race/fifo: the FIFO winner is retained"; fi
+                ;;
+            symlinkdir)
+                if [ -L "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 race/symlinkdir: the symlink-to-dir winner is retained"; fi
+                assert_eq "$s/race-target-dir" "$(readlink -- "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo MISSING)" \
+                    "#55 race/symlinkdir: the winner still points at its target dir"
+                assert_eq "0" "$(find "$s/race-target-dir" -maxdepth 1 -name 'pam-fedora-baseline.tmp.*' | wc -l)" \
+                    "#55 race/symlinkdir: NO stray tmp hardlink inside the target dir"
+                assert_eq "0" "$(find "$s/race-target-dir" -mindepth 1 | wc -l)" \
+                    "#55 race/symlinkdir: the target dir is empty (nothing deposited)"
+                ;;
+            directory)
+                if [ -d "$s/manifest/pam-fedora-baseline" ] && [ ! -L "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 race/directory: the directory winner is retained"; fi
+                assert_eq "0" "$(find "$s/manifest/pam-fedora-baseline" -mindepth 1 | wc -l)" \
+                    "#55 race/directory: the dest dir is empty (nothing deposited)"
+                ;;
+        esac
+        assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name 'pam-fedora-baseline.tmp.*' -type f | wc -l)" \
+            "#55 race/$variant: no leftover temp regular files"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "not a valid PAM baseline" "$log" \
+            "#55 race/$variant: the invalid race winner is named"
+    done
+
+    # Valid winner: first-wins preserved, configure proceeds, and the
+    # winner's bytes (not ours) remain the baseline.
+    s="$(setup_pam_sandbox baseline-race-valid)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    _pam_baseline_race_wrapper "$s" valid
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 race/valid: install succeeds with a valid race winner"
+    assert_contains "features=with-mkhomedir" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+        "#55 race/valid: the winner's baseline is kept first-wins"
+    assert_not_contains "with-fingerprint" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+        "#55 race/valid: our losing content did not overwrite the winner"
+    assert_contains "authselect disable-feature with-fingerprint" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 race/valid: configure proceeded after validating the winner"
+}
+
+# MAJOR-1 follow-up: the Debian selection-sidecar publisher
+# (_pam_snapshot_selection) is the same hard-link publish pattern. A
+# symlink-to-dir / real directory raced onto the sidecar dest between the
+# absence check and the publish (planted by the tee stub, which sees the
+# sidecar temp write — the established plant point) must fail EEXIST into
+# winner validation BEFORE any mutation, leaving the plant unchanged and
+# depositing nothing. Pre-fix plain `ln` rc0'd, left a stray hardlink
+# inside the target dir, and the read-back rollback's `rm -f` removed the
+# planted symlink itself (symlinkdir case).
+test_pam_debian_sidecar_dir_race_fails_closed() {
+    local s variant before log plant_line=""
+    for variant in symlinkdir directory; do
+        s="$(setup_pam_sandbox "debian-sidecar-race-$variant")"
+        pam_write_initial_files "$s" none none
+        before="$(file_hex "$s/pam/sudo")"
+        case "$variant" in
+            symlinkdir)
+                plant_line="mkdir -p '$s/race-sidecar-target' && ln -s -- '$s/race-sidecar-target' '$s/manifest/pam-selection'"
+                ;;
+            directory)
+                plant_line="mkdir -p '$s/manifest/pam-selection'"
+                ;;
+        esac
+        cat > "$s/stub/tee" << EOF
+#!/usr/bin/env bash
+for _a in "\$@"; do
+    case "\$_a" in
+        "$s/manifest/pam-selection.tmp."*)
+            if [ ! -e "$s/manifest/pam-selection" ] && [ ! -L "$s/manifest/pam-selection" ]; then
+                $plant_line
+            fi
+            ;;
+    esac
+done
+exec /usr/bin/tee "\$@"
+EOF
+        chmod +x "$s/stub/tee"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" debian
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 debian-sidecar-race/$variant: install fails closed on a dir/symlink-to-dir race winner"
+        assert_eq "0" "$(wc -l < "$s/publish.log")" \
+            "#55 debian-sidecar-race/$variant: NO sudo publication after the malformed race winner"
+        assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+            "#55 debian-sidecar-race/$variant: sudo PAM untouched"
+        case "$variant" in
+            symlinkdir)
+                if [ -L "$s/manifest/pam-selection" ]; then ok; else fail "#55 debian-sidecar-race/symlinkdir: the symlink-to-dir winner is retained"; fi
+                assert_eq "$s/race-sidecar-target" "$(readlink -- "$s/manifest/pam-selection" 2> /dev/null || echo MISSING)" \
+                    "#55 debian-sidecar-race/symlinkdir: the winner still points at its target dir"
+                assert_eq "0" "$(find "$s/race-sidecar-target" -maxdepth 1 -name 'pam-selection.tmp.*' | wc -l)" \
+                    "#55 debian-sidecar-race/symlinkdir: NO stray tmp hardlink inside the target dir"
+                assert_eq "0" "$(find "$s/race-sidecar-target" -mindepth 1 | wc -l)" \
+                    "#55 debian-sidecar-race/symlinkdir: the target dir is empty (nothing deposited)"
+                ;;
+            directory)
+                if [ -d "$s/manifest/pam-selection" ] && [ ! -L "$s/manifest/pam-selection" ]; then ok; else fail "#55 debian-sidecar-race/directory: the directory winner is retained"; fi
+                assert_eq "0" "$(find "$s/manifest/pam-selection" -mindepth 1 | wc -l)" \
+                    "#55 debian-sidecar-race/directory: the dest dir is empty (nothing deposited)"
+                ;;
+        esac
+        assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name 'pam-selection.tmp.*' | wc -l)" \
+            "#55 debian-sidecar-race/$variant: no leftover temp artifacts in the manifest dir"
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "validating its snapshot" "$log" \
+            "#55 debian-sidecar-race/$variant: the race winner went to validation (EEXIST, not a bogus win)"
+    done
+}
+
+# M1 (SUSE mirror): garbage planted at the SUSE baseline destination during
+# the capture `-q` wins the publish race and must fail capture closed with
+# NO pam-config mutation and the garbage byte-identical; a VALID winner
+# (`fprintd=enabled`, differing from the captured `disabled`) is kept
+# first-wins and configure proceeds.
+test_pam_suse_baseline_race_winner_malformed_fails_closed() {
+    local s before log
+    s="$(setup_pam_sandbox suse-baseline-race-garbage)"
+    printf 'enabled\n' > "$s/pamconfig-fprintd"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    before="$(file_hex "$s/pam/sudo")"
+    _pam_suse_baseline_race_wrapper "$s" garbage
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse-race/garbage: install fails closed on a malformed race winner"
+    assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse-race/garbage: NO pam-config -d mutation after the malformed race winner"
+    assert_not_contains "-a --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse-race/garbage: NO pam-config -a mutation"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse-race/garbage: pam-config state untouched"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "#55 suse-race/garbage: sudo PAM untouched"
+    assert_eq "garbage not a baseline" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo MISSING)" \
+        "#55 suse-race/garbage: the winner's bytes are unchanged"
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name 'pam-suse-baseline.tmp.*' | wc -l)" \
+        "#55 suse-race/garbage: no leftover temp artifacts"
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "not a valid PAM baseline" "$log" \
+        "#55 suse-race/garbage: the invalid race winner is named"
+
+    # Valid winner: kept first-wins byte-identical; capture (disabled)
+    # loses the race but configure proceeds and mutates via -d.
+    s="$(setup_pam_sandbox suse-baseline-race-valid)"
+    printf 'disabled\n' > "$s/pamconfig-fprintd"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    _pam_suse_baseline_race_wrapper "$s" valid
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse-race/valid: install succeeds with a valid race winner"
+    assert_contains "fprintd=enabled" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo "")" \
+        "#55 suse-race/valid: the winner's baseline is kept first-wins"
+    assert_not_contains "fprintd=disabled" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo "")" \
+        "#55 suse-race/valid: our losing content did not overwrite the winner"
+    assert_contains "pam-config -d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse-race/valid: configure proceeded after validating the winner"
+    assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse-race/valid: configure disabled fprintd as usual"
+}
+
+# m2: a symlink baseline (even to a crafted VALID file) and a FIFO baseline
+# are refused by the reader: restore/capture fail closed, retain the link,
+# and never call the distro tool. The FIFO case is time-bounded so a
+# regression to a blocking open fails instead of hanging the suite.
+test_pam_baseline_symlink_and_fifo_refused() {
+    local s crafted
+    # Symlink at RESTORE time.
+    s="$(setup_pam_sandbox baseline-symlink-restore)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 symlink-restore: setup install rc 0"
+    crafted="$s/crafted-baseline"
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir with-fingerprint' > "$crafted"
+    rm -f -- "$s/manifest/pam-fedora-baseline"
+    ln -s -- "$crafted" "$s/manifest/pam-fedora-baseline"
+    : > "$s/tool.log"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" fedora
+    assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 symlink-restore: uninstall rc 1 (symlink baseline refused)"
+    assert_not_contains "authselect" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 symlink-restore: authselect NOT called"
+    if [ -L "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 symlink-restore: symlink retained"; fi
+    assert_contains "features=with-mkhomedir with-fingerprint" "$(cat "$crafted" 2> /dev/null || echo "")" \
+        "#55 symlink-restore: the symlink target was not consumed/modified"
+
+    # Symlink at CAPTURE time (pre-existing check): even a valid-looking
+    # target must not be accepted first-wins.
+    s="$(setup_pam_sandbox baseline-symlink-capture)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    crafted="$s/crafted-baseline"
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir' > "$crafted"
+    ln -s -- "$crafted" "$s/manifest/pam-fedora-baseline"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 symlink-capture: install fails closed (symlink baseline refused)"
+    assert_not_contains "authselect disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 symlink-capture: NO authselect mutation"
+    if [ -L "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 symlink-capture: symlink retained"; fi
+
+    # FIFO at restore time: must not block, must fail closed, retained.
+    s="$(setup_pam_sandbox baseline-fifo-restore)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fifo-restore: setup install rc 0"
+    rm -f -- "$s/manifest/pam-fedora-baseline"
+    mkfifo "$s/manifest/pam-fedora-baseline"
+    : > "$s/tool.log"
+    RB_TEST_TIMEOUT=15 CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" fedora || true
+    assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fifo-restore: uninstall rc 1 without hanging (FIFO refused)"
+    assert_not_contains "authselect" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 fifo-restore: authselect NOT called"
+    if [ -p "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 fifo-restore: FIFO retained"; fi
+}
+
+# m1: a symlink pre-planted at the OLD predictable temp path must not
+# redirect the publish write into a victim file. The tee stub plants the
+# symlink at the temp path `tee` is asked to open (the PID in the old
+# `${dest}.tmp.$$` name is not knowable from the test shell): under the old
+# code the path does not exist yet and the symlink is followed into the
+# victim; under mktemp the regular temp file already exists (O_EXCL), so
+# no plant is possible and the victim is untouched.
+test_pam_baseline_tmp_symlink_not_followed() {
+    local s victim
+    s="$(setup_pam_sandbox baseline-tmp-symlink)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    victim="$s/victim.txt"
+    printf '%s\n' 'VICTIM-DO-NOT-TOUCH' > "$victim"
+    # Best-effort literal pre-plant at the old-style pattern.
+    ln -s -- "$victim" "$s/manifest/pam-fedora-baseline.tmp.424242"
+    cat > "$s/stub/tee" << EOF
+#!/usr/bin/env bash
+for _a in "\$@"; do
+    case "\$_a" in
+        "$s/manifest/pam-fedora-baseline.tmp."*)
+            if [ ! -e "\$_a" ] && [ ! -L "\$_a" ]; then
+                ln -s -- "$victim" "\$_a"
+            fi
+            ;;
+    esac
+done
+exec /usr/bin/tee "\$@"
+EOF
+    chmod +x "$s/stub/tee"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 tmp-symlink: publish succeeded without following a temp symlink"
+    assert_eq "VICTIM-DO-NOT-TOUCH" "$(cat "$victim" 2> /dev/null || echo MISSING)" \
+        "#55 tmp-symlink: victim file unchanged"
+    assert_contains "profile=sssd" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+        "#55 tmp-symlink: baseline published"
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name 'pam-fedora-baseline.tmp.*' -type f | wc -l)" \
+        "#55 tmp-symlink: no leftover temp regular files"
+    # Stronger: the ONLY *.tmp.* entry left anywhere is the deliberately
+    # planted symlink itself — publish created and cleaned its own temps.
+    assert_eq "1" "$(find "$s/manifest" -maxdepth 1 -name 'pam-fedora-baseline.tmp.*' | wc -l)" \
+        "#55 tmp-symlink: exactly one tmp artifact remains (the plant)"
+    if [ -L "$s/manifest/pam-fedora-baseline.tmp.424242" ]; then ok; else fail "#55 tmp-symlink: the sole leftover tmp entry is the planted symlink"; fi
+}
+
+# n6: a failing baseline-fsync python3 is warn-only — capture/publish still
+# succeed (rc 0, baseline present, mutation proceeded) and the warn is
+# logged. Covered for BOTH publish branches: a fresh `ln` win and a valid
+# race winner kept first-wins (MINOR-2). The stub fails only invocations
+# whose script carries the `cros-pam-baseline-fsync` marker.
+test_pam_baseline_publish_fsync_warn_only() {
+    local s log
+    # Fresh publish win.
+    s="$(setup_pam_sandbox baseline-fsync-warn)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    _pam_baseline_fsync_fail_stub "$s"
+    : > "$s/fsync.log"
+    export STUB_FAIL_FSYNC_PY=1 STUB_FSYNC_LOG="$s/fsync.log"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    unset STUB_FAIL_FSYNC_PY STUB_FSYNC_LOG
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fsync-warn: install rc 0 despite the fsync failure"
+    assert_contains "profile=sssd" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+        "#55 fsync-warn: baseline published despite the fsync failure"
+    assert_contains "authselect disable-feature with-fingerprint" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 fsync-warn: configure proceeded past the fsync warn"
+    if [ -s "$s/fsync.log" ]; then ok; else fail "#55 fsync-warn: the fsync python was actually attempted"; fi
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Could not fsync PAM baseline" "$log" \
+        "#55 fsync-warn: the fsync failure is logged as a warn"
+
+    # Valid race winner: fsync runs on the winner too, still warn-only.
+    s="$(setup_pam_sandbox baseline-fsync-warn-race)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    _pam_baseline_race_wrapper "$s" valid
+    _pam_baseline_fsync_fail_stub "$s"
+    : > "$s/fsync.log"
+    export STUB_FAIL_FSYNC_PY=1 STUB_FSYNC_LOG="$s/fsync.log"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    unset STUB_FAIL_FSYNC_PY STUB_FSYNC_LOG
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 fsync-warn-race: install rc 0 despite the fsync failure"
+    assert_contains "features=with-mkhomedir" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo "")" \
+        "#55 fsync-warn-race: the valid winner is kept first-wins"
+    if [ -s "$s/fsync.log" ]; then ok; else fail "#55 fsync-warn-race: fsync was attempted on the race winner"; fi
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "Could not fsync PAM baseline" "$log" \
+        "#55 fsync-warn-race: the race-winner fsync failure is warn-only"
+}
+
+# m3: SUSE restore verifies via `-q` BEFORE consuming the baseline; a lying
+# -a (rc0, no state change) retains the baseline with rc 1.
+test_pam_suse_restore_verify_mismatch_retains() {
+    local s log
+    s="$(setup_pam_sandbox suse-verify-mismatch)"
+    printf 'enabled\n' > "$s/pamconfig-fprintd"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse-verify: setup install rc 0"
+    assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse-verify: configure disabled fprintd"
+    _pam_baseline_lying_pamconfig_wrapper "$s"
+    : > "$s/tool.log"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" suse
+    assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 suse-verify: uninstall rc 1 on verify mismatch"
+    assert_contains "pam-config -a --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse-verify: restore mutation was attempted"
+    assert_contains "pam-config -q --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 suse-verify: state was re-queried before consuming"
+    assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+        "#55 suse-verify: lying -a left the state disabled"
+    if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse-verify: baseline retained on mismatch"; fi
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "restore verification failed" "$log" \
+        "#55 suse-verify: the mismatch is named in the log"
+}
+
+# m3 (inconclusive verify): the restore mutation rc0s and applies, but the
+# verifying `-q` is inconclusive (rc!=0, or garbage rc0) — the baseline must
+# be RETAINED, rc 1, and the inconclusive query named. Both variants take
+# the same fail-closed branch in _pam_read_suse_fprintd_state.
+test_pam_suse_restore_inconclusive_verify_retains() {
+    local s mode log
+    for mode in fail garbage; do
+        s="$(setup_pam_sandbox "suse-verify-inconclusive-$mode")"
+        printf 'enabled\n' > "$s/pamconfig-fprintd"
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 suse-verify-inconclusive/$mode: setup install rc 0"
+        assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+            "#55 suse-verify-inconclusive/$mode: configure disabled fprintd"
+        _pam_suse_inconclusive_verify_wrapper "$s" "$mode"
+        : > "$s/tool.log"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_uninstall "$s" suse
+        assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+            "#55 suse-verify-inconclusive/$mode: uninstall rc 1 on an inconclusive verify query"
+        assert_contains "pam-config -a --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 suse-verify-inconclusive/$mode: restore mutation ran rc0"
+        assert_contains "pam-config -q --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 suse-verify-inconclusive/$mode: the verifying query ran"
+        assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+            "#55 suse-verify-inconclusive/$mode: -a really applied (only the verify was inconclusive)"
+        if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse-verify-inconclusive/$mode: baseline retained, not consumed"; fi
+        log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+        assert_contains "Cannot verify the restored SUSE pam-config state" "$log" \
+            "#55 suse-verify-inconclusive/$mode: the inconclusive verify is named"
+    done
+}
+
+# m8: a select that rc0s without switching to the baseline profile aborts
+# BEFORE any enable/disable-feature toggle.
+test_pam_fedora_post_select_profile_mismatch_aborts() {
+    local s log
+    s="$(setup_pam_sandbox fedora-postselect-mismatch)"
+    _pam_fedora_fixture "$s" "custom/name" "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 post-select: setup install rc 0"
+    printf 'sssd\n' > "$s/authselect-profile"
+    printf 'with-silent-firstboot\n' > "$s/authselect-features"
+    _pam_baseline_lying_select_wrapper "$s"
+    : > "$s/tool.log"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" fedora
+    assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "#55 post-select: uninstall rc 1 when select did not switch profile"
+    assert_contains "authselect select custom/name" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 post-select: select was attempted"
+    assert_not_contains "enable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 post-select: NO enable-feature before the profile check"
+    assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 post-select: NO disable-feature before the profile check"
+    assert_not_contains "apply-changes" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 post-select: NO apply-changes"
+    if [ -f "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 post-select: baseline retained"; fi
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "did not switch to the baseline profile" "$log" \
+        "#55 post-select: the mismatch is named"
+}
+
+# n2: bogus profile tokens (any-case "none", dot/slash-only) fail capture
+# closed with no baseline published and no mutation.
+test_pam_baseline_token_validator_via_capture() {
+    local s profile i=0
+    for profile in None NONE nOnE . / ./ //; do
+        i=$((i + 1))
+        s="$(setup_pam_sandbox "baseline-token-$i")"
+        _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+        printf '%s\n' "$profile" > "$s/authselect-profile"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" fedora
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 token/$profile: capture fails closed"
+        if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 token/$profile: no baseline published"; fi
+        assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 token/$profile: NO authselect mutation"
+        assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+            "#55 token/$profile: features untouched"
+    done
+}
+
+# n3: duplicate `Profile ID:` lines and duplicate feature lines in
+# `authselect current` output are malformed — capture fails closed.
+test_pam_authselect_duplicate_lines_fail_closed() {
+    local s
+    s="$(setup_pam_sandbox fedora-dup-profile-id)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    # Emit a genuine SECOND `Profile ID:` line (a two-line profile state
+    # file cannot do this: the stub's printf prefixes only the first line
+    # of the multiline value, yielding a stray bare token line instead).
+    cp -a "$s/stub/authselect" "$s/stub/authselect.orig"
+    cat > "$s/stub/authselect" << EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "current" ]; then
+    "$s/stub/authselect.orig" "\$@"
+    _rc=\$?
+    printf 'Profile ID: sssd\n'
+    exit "\$_rc"
+fi
+exec "$s/stub/authselect.orig" "\$@"
+EOF
+    chmod +x "$s/stub/authselect"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 dup-profile: capture fails closed on duplicate Profile ID lines"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 dup-profile: no baseline published"; fi
+    assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 dup-profile: NO authselect mutation"
+
+    s="$(setup_pam_sandbox fedora-dup-feature)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    printf '%s\n' 'with-mkhomedir with-mkhomedir' > "$s/authselect-features"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "#55 dup-feature: capture fails closed on duplicate feature lines"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 dup-feature: no baseline published"; fi
+    assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "#55 dup-feature: NO authselect mutation"
+}
+
+# n4: garbage `pam-config -q --fprintd` output (including a valid auth line
+# followed by garbage) is inconclusive — capture fails closed, zero
+# mutation, no baseline. (The valid empty / `auth:` / `auth: debug` forms
+# remain covered by test_pam_suse_baseline_roundtrip.)
+test_pam_suse_garbage_query_fails_closed() {
+    local s i
+    for i in 1 2 3; do
+        s="$(setup_pam_sandbox "suse-garbage-$i")"
+        printf 'enabled\n' > "$s/pamconfig-fprintd"
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        case "$i" in
+            1) printf 'hello\nworld\n' > "$s/pamconfig-garbage" ;;
+            2) printf 'auth:\ngarbage\n' > "$s/pamconfig-garbage" ;;
+            3) printf 'auth: debug\ngarbage line\n' > "$s/pamconfig-garbage" ;;
+        esac
+        cat > "$s/stub/pam-config" << 'EOF'
+#!/usr/bin/env bash
+printf 'pam-config %s\n' "$*" >> "${STUB_TOOL_LOG:?}"
+_state_dir="$(cd "$(dirname "$0")/.." && pwd)"
+case "$*" in
+    *"-q"*"--fprintd"*) cat "$_state_dir/pamconfig-garbage" ;;
+    *"-d --fprintd"*) printf 'disabled\n' > "$_state_dir/pamconfig-fprintd" ;;
+    *"-a --fprintd"*) printf 'enabled\n' > "$_state_dir/pamconfig-fprintd" ;;
+    *) : ;;
+esac
+exit 0
+EOF
+        chmod +x "$s/stub/pam-config"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "#55 suse-garbage/$i: capture fails closed on garbage -q output"
+        if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse-garbage/$i: no baseline published"; fi
+        assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+            "#55 suse-garbage/$i: pam-config state untouched (zero mutation)"
+        assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+            "#55 suse-garbage/$i: NO pam-config mutation"
+    done
+}
+
 # PAM-144: on a minimal host without ACL/xattr tools the publication keeps the
 # exact bytes, mode and owner and only WARNS; it must not fail closed.
 test_pam_144_publish_metadata_without_acl_tools() {
@@ -30454,6 +31186,18 @@ test_r70_special_file_policy
 test_pam_fedora_baseline_roundtrip
 test_pam_fedora_baseline_first_wins_and_no_sidecar
 test_pam_suse_baseline_roundtrip
+test_pam_baseline_race_winner_malformed_fails_closed
+test_pam_debian_sidecar_dir_race_fails_closed
+test_pam_suse_baseline_race_winner_malformed_fails_closed
+test_pam_baseline_symlink_and_fifo_refused
+test_pam_baseline_tmp_symlink_not_followed
+test_pam_baseline_publish_fsync_warn_only
+test_pam_suse_restore_verify_mismatch_retains
+test_pam_suse_restore_inconclusive_verify_retains
+test_pam_fedora_post_select_profile_mismatch_aborts
+test_pam_baseline_token_validator_via_capture
+test_pam_authselect_duplicate_lines_fail_closed
+test_pam_suse_garbage_query_fails_closed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

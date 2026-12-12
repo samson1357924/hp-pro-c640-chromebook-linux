@@ -2856,7 +2856,10 @@ _pam_snapshot_selection() {
 
     # Hard-link publish. On a genuine race the existing sidecar must still be
     # proven COMPLETE before we are allowed to report success (first-wins).
-    if sudo ln "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
+    # WITH -T: a symlink-to-dir/real-dir dest fails EEXIST (→ winner
+    # validation below) instead of plain ln depositing $tmp inside it and
+    # reporting a bogus win with no sidecar published.
+    if sudo ln -T -- "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
         won=1
     fi
     _pam_remove_temp_file "$tmp"
@@ -3180,7 +3183,12 @@ _pam_rebuild_sidecar() {
         _pam_remove_temp_file "$tmp"
         return 1
     fi
-    if ! sudo ln "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
+    # WITH -T for the same reason as the snapshot publish: the dest is
+    # expected absent (the consume path rm -f'd it), so EEXIST semantics are
+    # unchanged for a genuine winner, while a symlink-to-dir/real-dir plant
+    # fails closed here instead of depositing $tmp inside it (the read-back
+    # below would also catch it, but leaving a stray hardlink behind).
+    if ! sudo ln -T -- "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
         log_error "Could not publish the rebuilt PAM selection sidecar."
         _pam_remove_temp_file "$tmp"
         return 1
@@ -7282,6 +7290,14 @@ _pam_verify_installed_no_fprintd() {
 
 _pam_read_baseline_file() { # $1=file -> stdout; caller runs as root, so a
     # plain read works; fall back to sudo cat for an unprivileged caller.
+    # Regular-file gate FIRST (the same `[ -f ] && [ ! -L ]` idiom used
+    # elsewhere in this repository): a plain cat would follow a symlink to
+    # attacker-chosen bytes and would block forever opening a FIFO. A
+    # symlink/FIFO/non-regular baseline is a parse failure for every caller
+    # (capture-existing check, restore), so they all fail closed/retain.
+    if [ ! -f "$1" ] || [ -L "$1" ]; then
+        return 1
+    fi
     if [ -r "$1" ]; then
         cat -- "$1"
     else
@@ -7289,9 +7305,41 @@ _pam_read_baseline_file() { # $1=file -> stdout; caller runs as root, so a
     fi
 }
 
-_pam_publish_baseline_file() { # $1=dest $2=content (multiline, no trailing NL)
-    local dest="$1" content="$2" tmp="${1}.tmp.$$"
-    sudo mkdir -p "$(dirname "$dest")" || return 1
+# Best-effort durability for a published (or validated race-winner)
+# baseline, mirroring the manifest writers' dir fsync (lib/backup.sh):
+# fsync the file and its parent directory in ONE python3 invocation.
+# A failure only warns and never fails the publish: baseline existence in
+# the page cache plus the atomic hardlink publish is the mutation-safety
+# invariant, so fsync must not gate it. Always returns 0.
+_pam_fsync_baseline_file() { # $1=file $2=parent-dir
+    if ! sudo python3 -c '# cros-pam-baseline-fsync
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+dfd = os.open(sys.argv[2], os.O_RDONLY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)' "$1" "$2" 2> /dev/null; then
+        log_warn "Could not fsync PAM baseline $1 and its directory; continuing (the published baseline is already visible and the hardlink publish was atomic)."
+    fi
+    return 0
+}
+
+_pam_publish_baseline_file() { # $1=dest $2=content (multiline, no trailing NL) $3=validator-fn
+    local dest="$1" content="$2" validator="${3:-}" tmp="" dir=""
+    dir="$(dirname "$dest")"
+    sudo mkdir -p "$dir" || return 1
+    # Unpredictable same-directory temp via mktemp (O_EXCL, mode 0600,
+    # root-owned under sudo): the old "${dest}.tmp.$$" name let a planted
+    # symlink redirect the following `sudo tee` into a victim file.
+    tmp="$(sudo mktemp "${dest}.tmp.XXXXXX")" || {
+        log_error "Could not create PAM baseline temp file for $dest"
+        return 1
+    }
     printf '%s\n' "$content" | sudo tee "$tmp" > /dev/null || {
         log_error "Could not write PAM baseline temp file $tmp"
         sudo rm -f -- "$tmp"
@@ -7302,14 +7350,29 @@ _pam_publish_baseline_file() { # $1=dest $2=content (multiline, no trailing NL)
         sudo rm -f -- "$tmp"
         return 1
     }
-    if sudo ln "$tmp" "$dest" 2> /dev/null; then
+    # WITH -T: a dest that is a symlink to a directory (or a real directory)
+    # fails EEXIST here and falls into the validator branch below, instead
+    # of plain ln rc0-without-publishing (depositing $tmp INSIDE that dir
+    # and reporting a bogus win while $dest stays unpublished).
+    if sudo ln -T -- "$tmp" "$dest" 2> /dev/null; then
         sudo rm -f -- "$tmp"
+        _pam_fsync_baseline_file "$dest" "$dir"
         return 0
     fi
     sudo rm -f -- "$tmp"
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-        log_info "Another installer published $dest first; keeping the first-wins PAM baseline."
-        return 0
+        # Race lost (EEXIST): first-wins holds ONLY for a baseline the SAME
+        # parser/validator the caller uses accepts. An empty/garbage/symlink
+        # winner from a non-cooperative writer must fail closed here, before
+        # the caller mutates anything (mirrors the Debian sidecar publisher,
+        # which validates the race winner before reporting success).
+        if [ -n "$validator" ] && "$validator" "$dest" > /dev/null 2>&1; then
+            log_info "Another installer published $dest first; keeping the first-wins PAM baseline."
+            _pam_fsync_baseline_file "$dest" "$dir"
+            return 0
+        fi
+        log_error "Another installer published $dest first, but it is not a valid PAM baseline; refusing to continue."
+        return 1
     fi
     log_error "Could not publish PAM baseline $dest"
     return 1
@@ -7351,11 +7414,17 @@ _pam_fedora_baseline_profile() { # $1=file -> stdout profile token
 # (option injection into `authselect select`), ".." components and any
 # other metacharacter are malformed and fail closed.
 _pam_valid_baseline_token() {
-    # "none" is rejected: a hypothetical rc0/no-profile output form must
-    # fail closed at capture, never publish a bogus baseline profile.
+    # "none" is rejected in ANY case: a hypothetical rc0/no-profile output
+    # form must fail closed at capture, never publish a bogus baseline
+    # profile. [Nn][Oo][Nn][Ee] covers every casing without a subshell.
     case "${1:-}" in
-        "" | none | -* | *".."* | *[!A-Za-z0-9_@+./-]*) return 1 ;;
-        *) return 0 ;;
+        "" | [Nn][Oo][Nn][Ee] | -* | *".."* | *[!A-Za-z0-9_@+./-]*) return 1 ;;
+    esac
+    # A token made ONLY of dots/slashes (".", "/", "./", "//", ...) names
+    # no profile/feature either; require at least one other character.
+    case "${1:-}" in
+        *[!./]*) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -7393,7 +7462,7 @@ _pam_feature_sets_equal() { # $1 $2 = space-separated feature lists (set equalit
 # current` exits non-zero — or when the output does not match that
 # contract. Callers treat rc 1 as "cannot capture/restore safely".
 _pam_read_authselect_current() {
-    local out="" rc=0 profile="" features="" in_features=0 line="" trimmed="" rest="" fname=""
+    local out="" rc=0 profile="" features="" in_features=0 seen_profile=0 line="" trimmed="" rest="" fname=""
     out="$(LC_ALL=C authselect current 2> /dev/null)" || rc=$?
     if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
         return 1
@@ -7402,6 +7471,11 @@ _pam_read_authselect_current() {
         trimmed="${line#"${line%%[![:space:]]*}"}"
         case "$trimmed" in
             "Profile ID:"*)
+                # Exactly one Profile ID line: a duplicate means the tool
+                # output does not match the real contract, so fail closed
+                # instead of silently taking the last one.
+                [ "$seen_profile" -eq 0 ] || return 1
+                seen_profile=1
                 rest="${trimmed#*:}"
                 rest="${rest#"${rest%%[![:space:]]*}"}"
                 read -r profile _ <<< "$rest"
@@ -7414,13 +7488,22 @@ _pam_read_authselect_current() {
                 read -r fname _ <<< "$rest"
                 [ -n "$fname" ] || return 1
                 _pam_valid_baseline_token "$fname" || return 1
-                if ! _pam_token_list_contains "$features" "$fname"; then
-                    if [ -z "$features" ]; then
-                        features="$fname"
-                    else
-                        features="$features $fname"
-                    fi
+                # authselect emits features as a SET: a duplicate `-` line
+                # cannot occur in legitimate output, so reject it as
+                # malformed instead of silently deduplicating.
+                if _pam_token_list_contains "$features" "$fname"; then
+                    return 1
                 fi
+                if [ -z "$features" ]; then
+                    features="$fname"
+                else
+                    features="$features $fname"
+                fi
+                ;;
+            *)
+                # Any other non-empty line ends the features section, so a
+                # later stray `-` line is never collected as a feature.
+                [ -z "$trimmed" ] || in_features=0
                 ;;
         esac
     done <<< "$out"
@@ -7454,6 +7537,44 @@ _pam_suse_baseline_feature() { # $1=file -> stdout enabled|disabled
     esac
 }
 
+# Whole-baseline validators passed to _pam_publish_baseline_file: the race
+# winner is accepted (first-wins) only when the caller's OWN parsers accept
+# it. The parsers go through _pam_read_baseline_file, so a symlink/FIFO/
+# non-regular winner fails here too.
+_pam_fedora_baseline_valid() { # $1=file
+    _pam_fedora_baseline_profile "$1" > /dev/null 2>&1 \
+        && _pam_fedora_baseline_features "$1" > /dev/null 2>&1
+}
+
+_pam_suse_baseline_valid() { # $1=file
+    _pam_suse_baseline_feature "$1" > /dev/null 2>&1
+}
+
+# Read the live pam-config fprintd state -> stdout enabled|disabled; rc 1 on
+# any inconclusive output. Real upstream contract (pam-module.c
+# def_print_module_type): with the tool present the query rc is 0 either
+# way; ENABLED prints exactly one config line — `auth:` optionally followed
+# by space-separated module args, e.g. `auth: debug` — and DISABLED prints
+# NOTHING. Accept ONLY those two forms; anything else (extra lines,
+# garbage, `auth` without the colon) is inconclusive and fails closed.
+_pam_read_suse_fprintd_state() {
+    local out="" rc=0
+    out="$(pam-config -q --fprintd 2> /dev/null)" || rc=$?
+    [ "$rc" -eq 0 ] || return 1
+    if [ -z "$out" ]; then
+        printf '%s\n' "disabled"
+        return 0
+    fi
+    case "$out" in
+        *$'\n'*) return 1 ;;
+    esac
+    if printf '%s\n' "$out" | LC_ALL=C grep -Eq '^auth:([[:space:]]+[^[:space:]].*)?$'; then
+        printf '%s\n' "enabled"
+        return 0
+    fi
+    return 1
+}
+
 # Capture the CURRENT authselect state (profile + FULL enabled-feature
 # list) before this project mutates anything. Sidecar format v2:
 #   <magic>
@@ -7484,13 +7605,13 @@ _pam_capture_fedora_baseline() {
     profile="${parsed%%$'\t'*}"
     features="${parsed#*$'\t'}"
     content="$(printf '%s\nprofile=%s\nfeatures=%s' "$_PAM_FEDORA_BASELINE_MAGIC" "$profile" "$features")"
-    _pam_publish_baseline_file "$dest" "$content" || return 1
+    _pam_publish_baseline_file "$dest" "$content" _pam_fedora_baseline_valid || return 1
     log_info "Captured Fedora authselect baseline (profile=$profile features=${features:-none}) to $dest."
     return 0
 }
 
 _pam_capture_suse_baseline() {
-    local dest="$_PAM_SUSE_BASELINE" out="" feature="" rc=0 content=""
+    local dest="$_PAM_SUSE_BASELINE" feature="" content=""
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if _pam_suse_baseline_feature "$dest" > /dev/null 2>&1; then
             log_info "Keeping the existing SUSE pam-config baseline at $dest (first-wins)."
@@ -7503,26 +7624,16 @@ _pam_capture_suse_baseline() {
         log_error "pam-config not found; cannot capture the SUSE PAM baseline, refusing to change pam-config state."
         return 1
     fi
-    out="$(pam-config -q --fprintd 2> /dev/null)" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        log_error "Failed to capture the SUSE pam-config baseline ('pam-config -q --fprintd' rc=$rc); refusing to change pam-config state."
-        return 1
-    fi
-    # Real upstream pam-config query contract (pam-module.c
-    # def_print_module_type): with the tool present the rc is 0 either
-    # way; ENABLED prints the module's config line(s) — `auth:` optionally
-    # followed by enabled options, e.g. `auth: debug` — and DISABLED
-    # prints NOTHING at all. Anything else is not a parseable verdict.
-    if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
-        feature="disabled"
-    elif printf '%s\n' "$out" | grep -Eq '^auth[[:space:]]*:'; then
-        feature="enabled"
-    else
-        log_error "Could not determine the pam-config fprintd state from 'pam-config -q --fprintd' output (expected empty output or an 'auth:' line); refusing to change pam-config state."
+    # Strict reader (see _pam_read_suse_fprintd_state): ONLY empty output
+    # (disabled) or exactly one `auth:` line (enabled) is a verdict;
+    # anything else — including a valid-looking line plus garbage — fails
+    # closed here, before any mutation.
+    if ! feature="$(_pam_read_suse_fprintd_state)"; then
+        log_error "Could not determine the pam-config fprintd state from 'pam-config -q --fprintd' output (expected empty output or a single 'auth:' line); refusing to change pam-config state."
         return 1
     fi
     content="$(printf '%s\nfprintd=%s' "$_PAM_SUSE_BASELINE_MAGIC" "$feature")"
-    _pam_publish_baseline_file "$dest" "$content" || return 1
+    _pam_publish_baseline_file "$dest" "$content" _pam_suse_baseline_valid || return 1
     log_info "Captured SUSE pam-config baseline (fprintd=$feature) to $dest."
     return 0
 }
@@ -7576,6 +7687,13 @@ _pam_restore_fedora_baseline() {
         fi
         cur_profile="${parsed%%$'\t'*}"
         cur_features="${parsed#*$'\t'}"
+        # The select rc0 is not proof: the re-read must show the baseline
+        # profile before ANY enable/disable-feature toggle replays against
+        # a profile we did not intend to restore.
+        if [ "$cur_profile" != "$profile" ]; then
+            log_error "Authselect select did not switch to the baseline profile '$profile' (live profile=$cur_profile); keeping $dest for retry."
+            return 1
+        fi
     fi
     read -r -a _want <<< "$features"
     read -r -a _have <<< "$cur_features"
@@ -7621,7 +7739,7 @@ _pam_restore_fedora_baseline() {
 }
 
 _pam_restore_suse_baseline() {
-    local dest="$_PAM_SUSE_BASELINE" probe_rc=0 feature="" rc=0
+    local dest="$_PAM_SUSE_BASELINE" probe_rc=0 feature="" current="" rc=0
     if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
         log_info "No SUSE pam-config baseline snapshot at $dest; leaving pam-config configuration untouched (this project recorded no pam-config change)."
         return 0
@@ -7649,6 +7767,18 @@ _pam_restore_suse_baseline() {
             log_error "Failed to re-disable pam-config fprintd from the baseline; keeping $dest for retry."
             return 1
         fi
+    fi
+    # Verify-before-consume (mirrors the Fedora restore): the -a/-d rc0 is
+    # not proof the tool applied the change. Re-query through the SAME
+    # strict parser capture uses and compare BEFORE the sidecar may be
+    # consumed; a mismatch or an inconclusive query retains the baseline.
+    if ! current="$(_pam_read_suse_fprintd_state)"; then
+        log_error "Cannot verify the restored SUSE pam-config state ('pam-config -q --fprintd' failed/unparseable after restore); keeping $dest for retry."
+        return 1
+    fi
+    if [ "$current" != "$feature" ]; then
+        log_error "SUSE pam-config restore verification failed (live fprintd=$current, baseline fprintd=$feature); keeping $dest for retry."
+        return 1
     fi
     sudo rm -f -- "$dest" || rc=$?
     if [ "$rc" -ne 0 ] || [ -e "$dest" ] || [ -L "$dest" ]; then
