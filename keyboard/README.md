@@ -104,10 +104,11 @@ so the only genuine legacy tolerance is absent top-level arrays, a keyd record m
 rejected, not coerced; service `name`/`component` and group `group`/`user`/`component`
 are required, other optional fields may be absent and unknown keys are ignored. A wrong
 type is a new `MANIFEST_INVALID` reason (not only corrupt JSON) and leaves the original
-bytes untouched. Non-absolute pseudo-targets such as the fingerprint
-`package:libfprint-crfpmoc` are skipped before a record is written, logging
-`skipping manifest entry with non-absolute target` (Meson install-plan destinations must
-be absolute too), so the installer never writes a record its own validator would reject.
+bytes untouched. Non-absolute targets are refused before a record is written:
+`manifest_add_entry` logs `refusing manifest entry with non-absolute target: …` and
+returns rc 1 (Meson install-plan destinations must be absolute too), so no installer
+writes a record its own validator would reject; fingerprint package ownership uses
+`manifest_add_package`/`packages[]` instead.
 
 **Whole component operations and manifest writes are serialized across processes:**
 `install_keyboard()`, `uninstall_keyboard()` and `install_keyd_step()` each take ONE
@@ -203,7 +204,7 @@ remain for retry)` and returns rc 1 instead of claiming success.
   `debconf-set-selections` + `--package` after rollback completes, and verifies the
   selection before consuming the snapshot. See [UNINSTALL.md](../docs/UNINSTALL.md) for the
   Tier 2 backup, the admin-override trade-off, the read-only stale-record check and the
-  authselect/pam-config limits.
+  Fedora/openSUSE baseline capture-and-restore contract.
 * **PAM stacks are modelled per management group (19th re-review).** The awk parser emits
   raw rule facts only; `lib/pam_stack_model.py` builds a **separate handler stack** for
   auth/account/password/session, expands `@include`, treats substack as an opaque frame,
@@ -749,8 +750,8 @@ session IDs) with root-journal fail-closed warnings, uid pin and reuse,
 `keyboard/tests/loginctl-contract-check.sh` is a read-only schema check (`CONTRACT OK`
 on a systemd host, `SKIP` otherwise — not a real-S3 test). The rollback suite
 (`tests/rollback-test.sh`, run as root) has 3271 cases, including corrupt and
-field-type-invalid manifest fail-closed, the pre-mutation rollback gate, pseudo-target
-skipping, unknown-state fail-closed, absent-target first-backup restore, atomic restores
+field-type-invalid manifest fail-closed, the pre-mutation rollback gate, non-absolute-target
+refusal (rc 1), unknown-state fail-closed, absent-target first-backup restore, atomic restores
 that keep the target on a failed swap, missing-backup rc 1, the root-only `0600` holder
 lock with absolute-path/canonical/literal-symlink/inode/ancestor/parent-dir rejection and fd
 8 pin, cross-component plugdev ownership with optional per-install `added_by_project`

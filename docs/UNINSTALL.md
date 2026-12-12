@@ -220,9 +220,14 @@ above).` instead:
   any mutation.
 * **Uninstall only touches components this project installed.** Every component
   uninstaller probes the manifest first (`manifest_component_state` in
-  `lib/backup.sh`): a missing manifest, or a valid manifest with no records for
-  that component, is a **no-op returning 0** — no service is disabled, no file or
-  seed is touched, no package is removed (this includes the EC binary and the
+  `lib/backup.sh`): a missing manifest, or a valid manifest with no entries for
+  that component in `records`, `services`, `groups` or `packages[]`, is a
+  **no-op returning 0** — no service is disabled, no file or seed is touched, no
+  package is removed. For keyboard this probe runs after the fail-closed
+  manifest-load gate and the legacy keyd-link component backfill
+  (`_normalize_keyd_link_manifest_component`), which may rewrite that one
+  manifest record — a manifest-only write — before the probe decides; no
+  service, group or file side effect precedes the probe. (This includes the EC binary and the
   keyboard backlight service, which are only ever executed or disabled for a
   tracked component — for EC that gate is per-target: the `c640-ec-control`
   resets additionally require a manifest record for that binary itself, and

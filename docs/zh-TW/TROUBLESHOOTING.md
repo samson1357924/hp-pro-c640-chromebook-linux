@@ -377,8 +377,11 @@
     切勿把無效的 manifest 當成空 manifest。若原因為 `duplicate key ...`，代表同一
     JSON 物件中同一 key 出現兩次：請手動移除重複的項目並保留預期的一項（失敗的執行
     未修改 manifest 位元組），然後重跑。
-  * `skipping manifest entry with non-absolute target` 代表安裝器略過了無法作為 record
-    `target` 的 pseudo-target（例如指紋的 `package:libfprint-crfpmoc`），這不是錯誤。
+  * `refusing manifest entry with non-absolute target: <target> (use
+    manifest_add_package for package ownership)` 代表呼叫端試著記錄非絕對路徑的
+    pseudo-target（例如舊指紋的 `package:libfprint-crfpmoc`）；`manifest_add_entry`
+    回傳 rc 1 且不寫入任何內容。這是響亮的呼叫端錯誤，不是略過：package ownership
+    應改由 `manifest_add_package` 記錄到 `packages[]`。
     `rollback of <component> failed; service/file state may be partial (retained records
     remain for retry)` 代表還原腳本執行到一半失敗（服務先於檔案還原）且 rollback 回傳
     rc 1——保留的紀錄可供下次重試。rollback、uninstall 與移除群組組成員都會在任何

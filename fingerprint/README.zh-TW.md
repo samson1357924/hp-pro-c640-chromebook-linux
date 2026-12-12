@@ -70,7 +70,10 @@ chmod +x install-fingerprint.sh
 * `./install-fingerprint.sh --release-tag <TAG>`：指定下載預編譯包的 GitHub Release 版本標籤。
 * `./install-fingerprint.sh --check`（或 `-c`）：檢查指紋硬體節點、驅動與已註冊指紋狀態。
 * `./install-fingerprint.sh --dry-run`（或 `-n`）：預覽安裝流程，不改動系統檔案。
-* `./install-fingerprint.sh --uninstall`（或 `-u`）：移除驅動、清理設定並還原發行版官方套件。
+* `./install-fingerprint.sh --uninstall`（或 `-u`）：還原 udev 規則與受追蹤檔案，
+  並還原備份的系統檔案。`libfprint-crfpmoc` package 僅在本專案記錄擁有它
+  （`packages[]`）時才會被移除；否則原地保留並給出手動移除警告——見
+  [UNINSTALL.md](../docs/UNINSTALL.md)。
 
 ---
 

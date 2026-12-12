@@ -450,9 +450,12 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     as an empty one. A `duplicate key ...` reason means the same JSON key appears twice
     in one object: remove the duplicated entry by hand, keeping the intended one (the
     manifest bytes were not modified by the failed run), then re-run.
-  * `skipping manifest entry with non-absolute target` means the installer skipped a
-    pseudo-target (such as the fingerprint `package:libfprint-crfpmoc`) that cannot be a
-    record `target`; it is not an error.
+  * `refusing manifest entry with non-absolute target: <target> (use
+    manifest_add_package for package ownership)` means a caller tried to record a
+    non-absolute pseudo-target (such as the old fingerprint
+    `package:libfprint-crfpmoc`); `manifest_add_entry` returns rc 1 and writes
+    nothing. It is a loud caller error, not a skip: package ownership belongs in
+    `packages[]` via `manifest_add_package`.
     `rollback of <component> failed; service/file state may be partial (retained records
     remain for retry)` means the restore script failed mid-run (services are restored
     before files) and rollback returned rc 1 — the retained records let a later run retry.

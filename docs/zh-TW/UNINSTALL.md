@@ -182,8 +182,13 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   configure 失敗。
 * **Uninstall 只會觸碰本專案安裝的元件。** 每個元件的 uninstaller 都先 probe manifest
   （`lib/backup.sh` 的 `manifest_component_state`）：manifest 缺失、或有效 manifest 中
-  沒有該元件的紀錄時，是**回傳 0 的 no-op**——不 disable 任何 service、不觸碰檔案或 seed、
-  不移除 package（EC binary 與鍵盤背光 service 亦同，只會對已追蹤元件執行或 disable——EC 的 gate 是以
+  在 `records`、`services`、`groups` 或 `packages[]` 沒有該元件的任何項目時，
+  是**回傳 0 的 no-op**——不 disable 任何 service、不觸碰檔案或 seed、不移除 package。
+  鍵盤的 probe 在 fail-closed 的 manifest-load gate 與 legacy keyd-link component
+  backfill（`_normalize_keyd_link_manifest_component`）之後才執行；該 backfill 可能
+  改寫那一筆 manifest 紀錄——僅屬 manifest 內部的寫入——之後才由 probe 判定；
+  probe 之前不會有 service、群組或檔案副作用。（EC binary 與鍵盤背光 service 亦同，
+  只會對已追蹤元件執行或 disable——EC 的 gate 是以
   個別目標為準：`c640-ec-control` 的 resets 另需 manifest 中有該 binary 本身的紀錄，`c640-battery-limit.service`
   也只有在 manifest 持有其 ec service 紀錄時才會被 disable，因此沒有啟用 battery-limit 選項的標準安裝
   不會試著 disable 一個從未部署的 unit）。**損毀的** manifest 則以 rc 1 fail closed 且零副作用。一個例外：若 manifest 紀錄已

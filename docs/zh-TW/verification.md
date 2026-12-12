@@ -701,6 +701,10 @@ Commits: `a03e4a0`, `461e18e`, `ff78712`.
   `package:libfprint-crfpmoc`）會被略過並記錄
   `skipping manifest entry with non-absolute target`（Meson plan 的目的路徑也必須是
   絕對路徑），讓安裝器不會寫出自己驗證器日後會拒絕的紀錄。
+  已被取代（#55）：`manifest_add_entry` 現在會以 rc 1 大聲拒絕非絕對 target
+  （`refusing manifest entry with non-absolute target: …`）且不寫入任何內容；
+  package ownership 已遷至 `manifest_add_package` 的真實 `packages[]` 項目。
+  上述 skip-and-log 行為僅屬歷史紀錄。
 
 #### 第八次 re-review 修復（2026-11-23，僅單元測試）
 

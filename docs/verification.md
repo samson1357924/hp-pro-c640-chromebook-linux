@@ -817,6 +817,10 @@ Commits: `a03e4a0`, `461e18e`, `ff78712`.
   `package:libfprint-crfpmoc` are skipped, logging
   `skipping manifest entry with non-absolute target` (Meson plan destinations must be
   absolute too), so the installer never writes a record its own validator would reject.
+  Superseded (#55): `manifest_add_entry` now refuses non-absolute targets loudly
+  with rc 1 (`refusing manifest entry with non-absolute target: …`) and writes
+  nothing; package ownership moved to real `packages[]` entries via
+  `manifest_add_package`. The skip-and-log behaviour above is the historical record.
 
 #### Eighth re-review fixes (2026-11-23, unit-tested)
 
