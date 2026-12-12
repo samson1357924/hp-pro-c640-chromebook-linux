@@ -215,7 +215,12 @@ above).` instead:
   that component, is a **no-op returning 0** — no service is disabled, no file or
   seed is touched, no package is removed (this includes the EC binary and the
   keyboard backlight service, which are only ever executed or disabled for a
-  tracked component). A **corrupt** manifest fails closed with rc 1 and zero side
+  tracked component — for EC that gate is per-target: the `c640-ec-control`
+  resets additionally require a manifest record for that binary itself, and
+  `c640-battery-limit.service` is disabled only when the manifest holds its
+  ec service record, so a standard install without the battery-limit opt-in
+  never tries to disable a unit that was never deployed). A **corrupt**
+  manifest fails closed with rc 1 and zero side
   effects. One exception: if the manifest records are already drained but a PAM
   restore snapshot is still pending, the fingerprint uninstaller proceeds so that
   pending restore can complete. The `libfprint-crfpmoc` package is removed **only**

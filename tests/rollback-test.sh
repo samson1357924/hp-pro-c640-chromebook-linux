@@ -16800,6 +16800,70 @@ test_uninstall_ownership_ec_absent_and_corrupt() {
     done
 }
 
+_add_ec_target_records() {
+    # $1=sandbox $2=1 to add the ec-control binary record, $3=1 to add the
+    # c640-battery-limit.service service record. Faithful manifest fixture:
+    # the shapes match backup_file_manifest_aware's records[] writer
+    # (target/component/was_existing) and manifest_add_service's
+    # services[] writer (name/component/was_enabled/was_active/scope).
+    # The binary target is the sandbox path prepare_caller_sandbox_script
+    # rewrites /usr/local/bin/c640-ec-control to — exactly what the
+    # per-target probe in the sandbox copy looks up.
+    local sandbox="$1" mp="$1/manifest/install-manifest.json"
+    python3 - "$mp" "$sandbox" "$2" "$3" << 'PY'
+import json, sys
+mp, sandbox, want_binary, want_service = sys.argv[1:5]
+data = json.load(open(mp))
+if want_binary == "1":
+    data["records"].append({"target": sandbox + "/ec/c640-ec-control",
+                            "component": "ec", "was_existing": False})
+if want_service == "1":
+    data["services"].append({"name": "c640-battery-limit.service",
+                             "component": "ec", "was_enabled": False,
+                             "was_active": False, "scope": "system"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_setup_ec_systemctl_stub() {
+    # $1=sandbox $2=nonexistent|fail|reload-fail. Overrides the caller
+    # sandbox's always-0 systemctl stub with a faithful contract for
+    # c640-battery-limit.service: nonexistent = rc 1 plus the real
+    # "Unit file ... does not exist" wording; fail = rc 1 plus generic
+    # wording; reload-fail = daemon-reload exits 1. Every other verb
+    # (stop, ...) exits 0.
+    local sandbox="$1" mode="$2"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_disable_mode=%s\n' "$mode"
+        cat << 'EOF'
+printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *disable*c640-battery-limit.service*)
+        case "$_disable_mode" in
+            nonexistent)
+                printf 'Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist.\n' >&2
+                exit 1
+                ;;
+            fail)
+                printf 'Failed to disable unit: Connection timed out.\n' >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    daemon-reload)
+        if [ "$_disable_mode" = "reload-fail" ]; then
+            printf 'Failed to reload daemon: Connection timed out.\n' >&2
+            exit 1
+        fi
+        ;;
+esac
+exit 0
+EOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+}
+
 test_uninstall_ownership_ec_tracked_reset_failure_folds() {
     local sandbox="/tmp/rollback-test-own-ec-tracked"
     setup_caller_uninstall_sandbox "$sandbox" ec
@@ -16807,6 +16871,11 @@ test_uninstall_ownership_ec_tracked_reset_failure_folds() {
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
+    # Per-target gating (m5): the resets need a record for the binary
+    # itself and the service disable needs the ec service record. The
+    # tracked fixture above only proves the component; add both records
+    # (assertions below are unchanged).
+    _add_ec_target_records "$sandbox" 1 1
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
     # ec-control stub exits 1 for both resets.
@@ -16822,6 +16891,168 @@ test_uninstall_ownership_ec_tracked_reset_failure_folds() {
     assert_contains "fan-auto failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 EC tracked: fan-auto failure logged"
     if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC tracked: rollback still consumed the tracked file"; fi
+}
+
+test_uninstall_ownership_ec_no_service_record_skips_disable() {
+    # B1 regression: a standard install (no --enable-battery-limit) has
+    # ec records but NO c640-battery-limit.service record, and the unit
+    # was never deployed. Real `systemctl disable` on a nonexistent unit
+    # exits 1, so calling it here used to fail every default uninstall.
+    # The stub faithfully fails disable with not-exist wording; the
+    # uninstall must never call it and must return 0.
+    local sandbox="/tmp/rollback-test-own-ec-nosvc"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0
+    _setup_ec_systemctl_stub "$sandbox" nonexistent
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC no-service-record: rc 0 (no spurious disable failure)"
+    assert_not_contains "c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC no-service-record: service disable never called"
+    assert_contains "skipping service disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC no-service-record: skip logged as never deployed"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC no-service-record: owned ec-control resets still ran"; fi
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC no-service-record: rollback still consumed the tracked file"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "#55 EC no-service-record: manifest records consumed"
+}
+
+test_uninstall_ownership_ec_service_record_disable_failure_folds() {
+    # m5 counterpart: WITH the ec service record the disable IS attempted,
+    # and a generic systemctl failure still folds into rc 1 with the
+    # service record retained for retry (rollback's own restore disable
+    # fails the same way, per the existing SERVICE_RESTORE_FAILED
+    # contract).
+    local sandbox="/tmp/rollback-test-own-ec-svc-fail"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1
+    _setup_ec_systemctl_stub "$sandbox" fail
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC service-record: generic disable failure folds into rc 1"
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC service-record: service disable attempted"
+    assert_contains "Failed to disable c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC service-record: disable failure logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC service-record: incomplete uninstall logged explicitly"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#55 EC service-record: service record retained for retry"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC service-record: file rollback still consumed the tracked file"; fi
+}
+
+test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_folds() {
+    # M1 end-to-end: a service record exists (was_enabled=false,
+    # was_active=false — the normal shape recorded before enable) but
+    # the unit file is gone. The ec pre-disable exemption (rc 1 plus
+    # the service-specific not-exist wording) is scoped to that step:
+    # it logs INFO and must NOT emit the ec generic failure line or
+    # fold ec_rc. Rollback's own service restore then attempts the
+    # same disable, fails SERVICE_RESTORE_FAILED, retains the record,
+    # and the final rc is 1 with the incomplete line.
+    local sandbox="/tmp/rollback-test-own-ec-unit-absent"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1
+    _setup_ec_systemctl_stub "$sandbox" nonexistent
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC unit-absent: final rc 1 (rollback restore still folds)"
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: pre-disable attempted (exemption path exercised)"
+    assert_contains "nothing for this step to disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: exemption INFO scoped to the pre-disable step"
+    assert_not_contains "Failed to disable c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: pre-disable must not claim failure"
+    assert_contains "disable c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: rollback restore disable attempted"
+    # The rollback python's SERVICE_RESTORE_FAILED WARN goes to its own
+    # stderr (terminal capture), not log.txt; the logger's rollback
+    # failure line plus the retained service record below are the
+    # log.txt evidence that the restore disable folded.
+    assert_contains "rollback of ec failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: rollback failure reported in log"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC unit-absent: incomplete final line present"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#55 EC unit-absent: service record retained for retry"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC unit-absent: file rollback still consumed the tracked file"; fi
+}
+
+test_uninstall_ownership_ec_binary_not_owned_skips_resets() {
+    # m5: an ec record for some OTHER target must not authorize executing
+    # whatever binary sits at the ec-control path (it could be foreign).
+    # With no record for the binary itself the resets are skipped, while
+    # rollback of the tracked component proceeds normally.
+    local sandbox="/tmp/rollback-test-own-ec-bin-not-owned"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC binary-not-owned: rc 0 (rollback of tracked targets proceeds)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC binary-not-owned: unowned ec-control binary must NEVER execute"; fi
+    assert_not_contains "ec-control" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 EC binary-not-owned: no ec-control call logged"
+    assert_contains "Skipping EC hardware resets" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC binary-not-owned: reset skip logged (no reset claimed)"
+    assert_not_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC binary-not-owned: no reset-failure claim for a reset that never ran"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC binary-not-owned: rollback still consumed the tracked file"; fi
+}
+
+test_uninstall_ownership_ec_daemon_reload_failure_folds() {
+    # n5: the post-rollback `systemctl daemon-reload` used to run bare
+    # under set -e, so a failure aborted the body and skipped the
+    # folding/report. It is now captured, logged and folded like every
+    # other step: rc 1 plus the explicit incomplete line (which the old
+    # abort never reached), with rollback itself already done.
+    local sandbox="/tmp/rollback-test-own-ec-reload-fail"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0
+    _setup_ec_systemctl_stub "$sandbox" reload-fail
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#55 EC daemon-reload-fail: rc 1 (failure folded, not aborted)"
+    assert_contains "daemon-reload failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC daemon-reload-fail: reload failure logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC daemon-reload-fail: final report still reached"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 EC daemon-reload-fail: no success claim after reload failure"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC daemon-reload-fail: rollback ran before the reload"; fi
 }
 
 test_uninstall_ownership_keyboard_missing_manifest() {
@@ -18204,6 +18435,11 @@ test_uninstall_ownership_fingerprint_legacy_package_left
 test_uninstall_ownership_fingerprint_package_removal_failure
 test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_tracked_reset_failure_folds
+test_uninstall_ownership_ec_no_service_record_skips_disable
+test_uninstall_ownership_ec_service_record_disable_failure_folds
+test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_folds
+test_uninstall_ownership_ec_binary_not_owned_skips_resets
+test_uninstall_ownership_ec_daemon_reload_failure_folds
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_fingerprint_configfiles_consumed
 test_uninstall_ownership_fingerprint_dpkg_query_error
