@@ -943,10 +943,10 @@ if not isinstance(data, dict):
     invalid("top-level JSON value is not an object")
 if not isinstance(data.get("records"), list):
     invalid("records is missing or not a list")
-for key in ("services", "groups", "packages"):
+for key in ("services", "groups", "packages", "actions"):
     if key in data and not isinstance(data[key], list):
         invalid("%s is not a list" % key)
-for key in ("records", "services", "groups", "packages"):
+for key in ("records", "services", "groups", "packages", "actions"):
     for i, item in enumerate(data.get(key, [])):
         if not isinstance(item, dict):
             invalid("%s[%d] is not an object" % (key, i))
@@ -1028,12 +1028,29 @@ for i, pkg in enumerate(data.get("packages", [])):
     if not pkg.get("component"):
         invalid("%s.component must be a non-empty string" % where)
 
+# actions[] (R73-03): explicit install-time action evidence, e.g. the
+# ec battery-full reset authorization recorded only after the battery
+# daemon was successfully enabled, and the ec uninstall daemon-reload
+# retry marker. component+name are both required: an entry without a
+# component could never prove WHICH component authorized the action, so
+# it must never authorize a hardware reset or a retry step.
+for i, act in enumerate(data.get("actions", [])):
+    where = "actions[%d]" % i
+    check(act, "name",      "str", where, required=True)
+    check(act, "component", "str", where, required=True)
+    check(act, "installed_at", "str", where)   # optional: no safety impact
+    if not act.get("name"):
+        invalid("%s.name must be a non-empty string" % where)
+    if not act.get("component"):
+        invalid("%s.component must be a non-empty string" % where)
+
 # Canonical output (unchanged): defaults are only added at the top level;
 # record-level fields are never injected/reordered, preserving first-wins.
 data.setdefault("version", "2.0")
 data.setdefault("services", [])
 data.setdefault("groups", [])
 data.setdefault("packages", [])
+data.setdefault("actions", [])
 print(json.dumps(data, sort_keys=True, separators=(",", ":")))
 '
 
@@ -1044,7 +1061,7 @@ manifest_load() {
     # -e/-L together: a dangling symlink is NOT "missing" and must never be
     # replaced with a fresh empty manifest.
     if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        MANIFEST_JSON='{"records":[],"services":[],"version":"2.0","groups":[],"packages":[]}'
+        MANIFEST_JSON='{"records":[],"services":[],"version":"2.0","groups":[],"packages":[],"actions":[]}'
         MANIFEST_CREATED=1
         return 0
     fi
@@ -1062,8 +1079,14 @@ manifest_load() {
 }
 
 manifest_has_target() {
-    # $1=target; 0=tracked (reinstall), 1=not tracked (safe to back up),
-    # 2=manifest corrupt/unreadable (fail closed; never conflated with 1).
+    # $1=target [$2=component]; 0=tracked (reinstall), 1=not tracked (safe
+    # to back up), 2=manifest corrupt/unreadable (fail closed; never
+    # conflated with 1). With $2 given (R73-04) the record must ALSO carry
+    # that component: a same-path record owned by another component must
+    # never authorize executing/replacing this component's artifact. The
+    # 1-arg form keeps the legacy any-component presence semantics its
+    # PAM callers rely on. Python argc is 4 (probe-class, below every
+    # writer-stub threshold).
     if ! manifest_load; then
         return 2
     fi
@@ -1082,13 +1105,15 @@ manifest_has_target() {
 import json, sys
 try:
     data = json.load(sys.stdin)
-    target = sys.argv[1]
-    if any(isinstance(r, dict) and r.get("target") == target for r in data.get("records", [])):
+    target, comp = sys.argv[1], sys.argv[2]
+    if any(isinstance(r, dict) and r.get("target") == target
+           and (not comp or r.get("component") == comp)
+           for r in data.get("records", [])):
         sys.exit(0)
     sys.exit(10)
 except Exception:
     sys.exit(20)
-' "$1" 2> /dev/null || rc=$?
+' "$1" "${2:-}" 2> /dev/null || rc=$?
     case "$rc" in
         0) return 0 ;;
         10) return 1 ;;
@@ -1608,7 +1633,8 @@ sys.exit(0 if inside else 1)
 # manifest_component_state <component> — shared uninstall ownership probe
 # (#55). Prints nothing; the verdict is the return code:
 #   0 = tracked: a valid manifest holds at least one entry for <component>
-#       in records, services, groups or packages
+#       in records, services, groups, packages or actions (the last so a
+#       manifest drained down to a retry marker alone still reads tracked)
 #   1 = absent: a valid manifest (or NO manifest file at all) holds no entry
 #       for <component> — the component was not installed by this project
 #   2 = corrupt: the manifest exists but failed manifest_load() validation
@@ -1640,7 +1666,7 @@ import json, sys
 try:
     data = json.load(sys.stdin)
     comp = sys.argv[1]
-    for key in ("records", "services", "groups", "packages"):
+    for key in ("records", "services", "groups", "packages", "actions"):
         for entry in data.get(key, []) or []:
             if isinstance(entry, dict) and entry.get("component") == comp:
                 sys.exit(0)
@@ -4884,7 +4910,7 @@ _manifest_add_entry_body() {
 
     # Create empty json if not exists
     if [ ! -f "$MANIFEST_FILE" ]; then
-        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
     fi
 
     # Append entry using python with atomic file write
@@ -4989,7 +5015,7 @@ _manifest_add_package_body() {
     fi
     sudo mkdir -p "$MANIFEST_DIR"
     if [ ! -f "$MANIFEST_FILE" ]; then
-        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
     fi
     local timestamp
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -5117,7 +5143,14 @@ except Exception:
 }
 
 manifest_has_service() {
-    # $1=name $2=component; 0=owned, 1=not owned, 2=manifest corrupt.
+    # $1=name $2=component [$3=scope]; 0=owned, 1=not owned, 2=manifest
+    # corrupt. With $3 given (R73-04) the record's EFFECTIVE scope must
+    # equal it: a missing scope field reads as "system", exactly as the
+    # rollback restore and _keyd_managed_by_us treat it. The match also
+    # requires bool was_enabled/was_active (the validator already enforces
+    # this at load; the predicate is belt-and-braces mirroring
+    # _keyd_managed_by_us). The 2-arg form keeps legacy any-scope
+    # semantics. Python argc is 5 (probe-class).
     if ! manifest_load; then
         return 2
     fi
@@ -5131,9 +5164,185 @@ manifest_has_service() {
 import json, sys
 try:
     data = json.load(sys.stdin)
-    name, comp = sys.argv[1:3]
+    name, comp, scope = sys.argv[1:4]
     if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+           and isinstance(s.get("was_enabled"), bool)
+           and isinstance(s.get("was_active"), bool)
+           and (not scope or s.get("scope", "system") == scope)
            for s in data.get("services", []) or []):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# systemctl_stderr_unit_absent <unit> <stderr-text> [verb] — shell-side
+# mirror of the rollback python's _systemctl_unit_absent (R73-11): rc 0
+# iff <text> is EXACTLY ONE non-empty line fully matching one of the
+# three real systemctl unit-absent forms (fullmatch semantics, no
+# substring grep), the captured unit is exactly <unit> or its
+# ".service" normalization (bare names only), and — when [verb] is
+# given — the message verb equals it. Callers must run systemctl with
+# LC_ALL=C (e.g. `sudo env LC_ALL=C systemctl …`; a prefix on sudo does
+# not survive env_reset) so the English forms are stable. Implemented
+# with literal string equality/prefix/suffix surgery, so no regex
+# escaping of the unit name is involved and locale cannot affect the
+# match beyond the caller's forced C locale.
+systemctl_stderr_unit_absent() {
+    local unit="${1:-}" text="${2:-}" verb="${3:-}"
+    [ -n "$unit" ] && [ -n "$text" ] || return 1
+    case "$text" in
+        *$'\n'*) return 1 ;;
+    esac
+    text="${text%$'\r'}"
+    [ -n "$text" ] || return 1
+    local -a cands=("$unit")
+    case "$unit" in
+        *.*) ;;
+        *) cands+=("${unit}.service") ;;
+    esac
+    local cand v literal prefix rest suffix before
+    for cand in "${cands[@]}"; do
+        case "$cand" in
+            '' | */* | *' '*) continue ;;
+        esac
+        # enable/disable forms (fullmatch, optional trailing period):
+        #   Failed to <verb> unit: Unit <cand> does not exist[.]
+        #   Failed to <verb> unit: Unit file /<path>/<cand> does not exist[.]
+        for v in enable disable; do
+            if [ -n "$verb" ] && [ "$verb" != "$v" ]; then
+                continue
+            fi
+            literal="Failed to ${v} unit: Unit ${cand} does not exist"
+            if [ "$text" = "$literal" ] || [ "$text" = "${literal}." ]; then
+                return 0
+            fi
+            prefix="Failed to ${v} unit: Unit file /"
+            case "$text" in
+                "$prefix"*)
+                    rest="${text#"$prefix"}"
+                    for suffix in "${cand} does not exist." "${cand} does not exist"; do
+                        case "$rest" in
+                            *"$suffix")
+                                before="${rest%"$suffix"}"
+                                case "$before" in
+                                    '') return 0 ;;
+                                    *' '* | *'//'* | /) ;;
+                                    */) return 0 ;;
+                                esac
+                                ;;
+                        esac
+                    done
+                    ;;
+            esac
+        done
+        # start/stop form: Failed to <verb> <cand>: Unit <cand> not found[.]
+        for v in start stop; do
+            if [ -n "$verb" ] && [ "$verb" != "$v" ]; then
+                continue
+            fi
+            literal="Failed to ${v} ${cand}: Unit ${cand} not found"
+            if [ "$text" = "$literal" ] || [ "$text" = "${literal}." ]; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+# --- actions[]: explicit action evidence / retry markers (R73-03) -------
+# manifest_add_action <component> <name> records that THIS project
+# performed (or, at uninstall time, still owes) the named action for
+# <component> (first-wins per component+name, mirroring
+# manifest_add_package). Only such an entry may authorize the matching
+# destructive/retry step: the ec "battery-full" hardware reset is
+# authorized solely by the entry recorded after the battery daemon was
+# successfully enabled, and the ec "uninstall-daemon-reload" entry is
+# the retry marker that survives record consumption until the reload
+# succeeds. manifest_has_action is the same tristate (0=present,
+# 1=absent, 2=corrupt) as manifest_has_package.
+# manifest_remove_action consumes the entry and MUST only be called
+# after the action it guards has been verified successful (reset rc 0,
+# daemon-reload rc 0); on failure the entry is retained for retry.
+# rollback_component preserves actions[] untouched (it rewrites only
+# records/services), so a retained entry survives a partial rollback.
+_manifest_add_action_body() {
+    # $1=component $2=name — called with the manifest lock held.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to record action $2 for $1"
+        return 1
+    fi
+    sudo mkdir -p "$MANIFEST_DIR"
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+    fi
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local write_rc=0
+    # argv is UNCHANGED in shape from manifest_add_package's original
+    # 4-arg form (argc=6: mp comp name ts): writer-class for the test
+    # stubs (argc>=6), never probe-class.
+    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+mp, comp, name, ts = sys.argv[1:5]
+data = json.load(sys.stdin)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+data.setdefault("packages", [])
+data.setdefault("actions", [])
+if not any(isinstance(a, dict) and a.get("component") == comp and a.get("name") == name
+           for a in data["actions"]):
+    data["actions"].append({"component": comp, "name": name, "installed_at": ts})
+atomic_write_json(mp, data)
+' "$MANIFEST_FILE" "$1" "$2" "$timestamp" || write_rc=$?
+    [ "$write_rc" -le 1 ] || write_rc=1
+    return "$write_rc"
+}
+
+manifest_add_action() {
+    # $1=component $2=name
+    local component="${1:-}" name="${2:-}"
+    if [ -z "$component" ] || [ -z "$name" ]; then
+        log_error "manifest_add_action requires a non-empty component and action name"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record action in manifest: [$component] $name"
+        return 0
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_add_action_body "$component" "$name" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+manifest_has_action() {
+    # $1=component $2=name; 0=present, 1=absent, 2=manifest corrupt.
+    # Python argc is 4 (probe-class; see manifest_has_target).
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=present, 10=absent, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_ACTION
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    comp, name = sys.argv[1:3]
+    if any(isinstance(a, dict) and a.get("component") == comp and a.get("name") == name
+           for a in data.get("actions", []) or []):
         sys.exit(0)
     sys.exit(10)
 except Exception:
@@ -5144,6 +5353,51 @@ except Exception:
         10) return 1 ;;
         *) return 2 ;;
     esac
+}
+
+_manifest_remove_action_body() {
+    # $1=component $2=name — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the package
+    # consumer. The python re-reads the file under the lock (no rewrite
+    # at all when nothing matches).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume action record $2"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_REMOVE_ACTION
+import json, sys, os
+mp, comp, name = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("actions", [])
+before = len(d["actions"])
+d["actions"] = [a for a in d["actions"]
+                if not (isinstance(a, dict) and a.get("component") == comp and a.get("name") == name)]
+if len(d["actions"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_remove_action() {
+    # $1=component $2=name — consume the action entry. Call ONLY after
+    # the guarded action succeeded and was verified (reset/reload rc 0).
+    local component="${1:-}" name="${2:-}"
+    if [ -z "$component" ] || [ -z "$name" ]; then
+        log_error "manifest_remove_action requires a non-empty component and action name"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume action record: [$component] $name"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_action_body "$component" "$name" || rc=$?
+    manifest_unlock
+    return "$rc"
 }
 
 _manifest_remove_package_body() {

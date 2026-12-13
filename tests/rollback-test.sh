@@ -16440,6 +16440,7 @@ prepare_caller_sandbox_script() {
         -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
         -e "s|/var/lib/fprint/crfpmoc.key|$sandbox/fp/crfpmoc.key|g" \
         -e "s|/usr/local/bin/c640-ec-control|$sandbox/ec/c640-ec-control|g" \
+        -e "s|/usr/local/lib/c640-ec|$sandbox/ec-lib|g" \
         -e '/^ACTION=/,$d' \
         "$src" > "$sandbox/install-caller-sandbox.sh"
 }
@@ -16490,6 +16491,11 @@ EOF
     for stub in udevadm ldconfig gpasswd; do
         printf '#!/usr/bin/env bash\nexit 0\n' > "$sandbox/stub/$stub"
     done
+    # env passthrough (R73-11): the EC pre-disable runs
+    # `sudo env LC_ALL=C systemctl …` — the sudo stub execs it only when
+    # an env stub exists, and the real env then resolves systemctl via
+    # PATH (the stub dir) with LC_ALL=C applied.
+    printf '#!/usr/bin/env bash\nexec /usr/bin/env "$@"\n' > "$sandbox/stub/env"
     # Direct package probes must report "not installed" so the uninstalls
     # never reach a package-removal branch.
     for stub in dpkg rpm pacman zypper; do
@@ -17208,6 +17214,9 @@ run_ownership_uninstall() {
             STUB_DPKG_QUERY_ERROR_FILE="$2/dpkg-query-error" \
             STUB_RPM_ERROR_FILE="$2/rpm-error" STUB_EC_MARKER="$2/ec-marker" \
             STUB_APT_REMOVE_RC="$7" STUB_APT_REMOVE_EFFECT="$8" STUB_EC_RC="$9" \
+            STUB_EC_BATTERY_RC="${STUB_EC_BATTERY_RC:-}" \
+            CROS_ENABLEMENT_EC_CONTROL_SRC="${CROS_ENABLEMENT_EC_CONTROL_SRC:-}" \
+            CROS_ENABLEMENT_EC_LIB_DIR="${CROS_ENABLEMENT_EC_LIB_DIR:-}" \
             STUB_AUTHSELECT_FAIL_CMD="${10:-}" \
             STUB_PACMAN_Q_NOTFOUND_STDERR="${STUB_PACMAN_Q_NOTFOUND_STDERR:-}" \
             STUB_RPM_Q_NOTINSTALLED_STDERR="${STUB_RPM_Q_NOTINSTALLED_STDERR:-}" \
@@ -17473,6 +17482,81 @@ PY
     assert_eq "1" "$(cat "$sandbox/hassvc-wrongname.rc" 2> /dev/null || echo MISSING)" \
         "#55 services: wrong name rc 1"
 
+    # Stage 6b (R73-04): manifest_has_target optional component filter.
+    # The audio record from the earlier segment is the fixture target:
+    # legacy 1-arg presence rc 0, wrong component rc 1, right one rc 0.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_has_target "/tmp/rollback-test-own-probe/etc/a.conf" || rc=$?; printf "%s\n" "$rc" > "$2/hastgt-legacy.rc"
+        rc=0; manifest_has_target "/tmp/rollback-test-own-probe/etc/a.conf" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/hastgt-wrongcomp.rc"
+        rc=0; manifest_has_target "/tmp/rollback-test-own-probe/etc/a.conf" "audio" || rc=$?; printf "%s\n" "$rc" > "$2/hastgt-rightcomp.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/hastgt-legacy.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b has_target: 1-arg legacy presence rc 0"
+    assert_eq "1" "$(cat "$sandbox/hastgt-wrongcomp.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b has_target: wrong component rc 1"
+    assert_eq "0" "$(cat "$sandbox/hastgt-rightcomp.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b has_target: right component rc 0"
+
+    # Stage 6b (R73-04): manifest_has_service optional scope filter.
+    # Effective scope: explicit system/user as recorded; a missing
+    # scope field reads as system (rollback/_keyd semantics).
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "svc-sys.service", "component": "ec",
+                         "was_enabled": False, "was_active": False, "scope": "system"})
+data["services"].append({"name": "svc-user.service", "component": "ec",
+                         "was_enabled": False, "was_active": False, "scope": "user"})
+data["services"].append({"name": "svc-legacy.service", "component": "ec",
+                         "was_enabled": False, "was_active": False})
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_has_service "svc-sys.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/scope-sys-sys.rc"
+        rc=0; manifest_has_service "svc-sys.service" "ec" "user" || rc=$?; printf "%s\n" "$rc" > "$2/scope-sys-user.rc"
+        rc=0; manifest_has_service "svc-user.service" "ec" "user" || rc=$?; printf "%s\n" "$rc" > "$2/scope-user-user.rc"
+        rc=0; manifest_has_service "svc-user.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/scope-user-sys.rc"
+        rc=0; manifest_has_service "svc-legacy.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/scope-legacy-sys.rc"
+        rc=0; manifest_has_service "svc-legacy.service" "ec" "user" || rc=$?; printf "%s\n" "$rc" > "$2/scope-legacy-user.rc"
+        rc=0; manifest_has_service "svc-legacy.service" "ec" || rc=$?; printf "%s\n" "$rc" > "$2/scope-legacy-any.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/scope-sys-sys.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: system record matches system probe"
+    assert_eq "1" "$(cat "$sandbox/scope-sys-user.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: system record does not match user probe"
+    assert_eq "0" "$(cat "$sandbox/scope-user-user.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: user record matches user probe"
+    assert_eq "1" "$(cat "$sandbox/scope-user-sys.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: user record does not match system probe"
+    assert_eq "0" "$(cat "$sandbox/scope-legacy-sys.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: missing scope reads as system"
+    assert_eq "1" "$(cat "$sandbox/scope-legacy-user.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: missing scope does not match user probe"
+    assert_eq "0" "$(cat "$sandbox/scope-legacy-any.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: 2-arg legacy any-scope rc 0"
+
+    # Stage 6b (R73-03): actions[] writer round-trip (first-wins).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-add.rc"
+        rc=0; manifest_add_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-add2.rc"
+        rc=0; manifest_has_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-has.rc"
+        rc=0; manifest_has_action "keyboard" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-has-wrongcomp.rc"
+        rc=0; manifest_has_action "ec" "fan-auto" || rc=$?; printf "%s\n" "$rc" > "$2/act-has-wrongname.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/act-add.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: add rc 0"
+    assert_eq "0" "$(cat "$sandbox/act-add2.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: re-add rc 0"
+    assert_eq "0" "$(cat "$sandbox/act-has.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: has rc 0"
+    assert_eq "1" "$(cat "$sandbox/act-has-wrongcomp.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: wrong component rc 1"
+    assert_eq "1" "$(cat "$sandbox/act-has-wrongname.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: wrong name rc 1"
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b actions: duplicate add writes no second entry"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_remove_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-rm.rc"
+        rc=0; manifest_has_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-has2.rc"
+        rc=0; manifest_remove_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/act-rm2.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/act-rm.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: remove rc 0"
+    assert_eq "1" "$(cat "$sandbox/act-has2.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: consumed"
+    assert_eq "0" "$(cat "$sandbox/act-rm2.rc" 2> /dev/null || echo MISSING)" "#73 6b actions: remove-absent is a no-op rc 0"
+
     # Corrupt + schema-invalid packages fail closed as corrupt (2).
     printf '{not json' > "$mp"
     run_sandboxed "$sandbox" '
@@ -17501,6 +17585,117 @@ PY
     '
     assert_eq "1" "$(cat "$sandbox/load-noname.rc" 2> /dev/null || echo MISSING)" \
         "#55 validator: package entry without name is invalid"
+
+    # Stage 6b: actions-only manifest reads tracked (retry marker alone
+    # must keep the component "installed" for the ownership probe).
+    python3 - "$mp" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
+           "packages": [], "actions": [{"component": "ec", "name": "battery-full",
+                                         "installed_at": "2026-01-01 00:00:00"}]},
+          open(sys.argv[1], "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_component_state "ec" || rc=$?; printf "%s\n" "$rc" > "$2/state-actonly.rc"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/state-actonly-fp.rc"
+        rc=0; manifest_has_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/actonly-has.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/state-actonly.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b probe: actions-only manifest is tracked for ec"
+    assert_eq "1" "$(cat "$sandbox/state-actonly-fp.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b probe: actions-only manifest is absent for fingerprint"
+    assert_eq "0" "$(cat "$sandbox/actonly-has.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b actions: fixture entry reads present"
+
+    # Legacy manifest without the actions key loads (defaulted) and
+    # simply has no actions.
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-noactions.rc"
+        rc=0; manifest_has_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/noactions-has.rc"
+        rc=0; manifest_component_state "ec" || rc=$?; printf "%s\n" "$rc" > "$2/state-noactions.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/load-noactions.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b validator: legacy manifest without actions loads"
+    assert_eq "1" "$(cat "$sandbox/noactions-has.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b actions: legacy manifest has no action (rc 1, not corrupt)"
+    assert_eq "1" "$(cat "$sandbox/state-noactions.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b probe: empty legacy manifest is absent for ec"
+
+    # Invalid actions fail closed: missing name, wrong container type,
+    # and corrupt JSON all read corrupt (2) from the probe.
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[{"component":"ec"}]}' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-actnoname.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/load-actnoname.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b validator: action entry without name is invalid"
+    printf '%s' '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":"bad"}' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-actbad.rc"
+        rc=0; manifest_component_state "ec" || rc=$?; printf "%s\n" "$rc" > "$2/state-actbad.rc"
+        rc=0; manifest_has_action "ec" "battery-full" || rc=$?; printf "%s\n" "$rc" > "$2/actbad-has.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/load-actbad.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b validator: actions-as-string is invalid"
+    assert_eq "2" "$(cat "$sandbox/state-actbad.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b probe: invalid actions section is corrupt"
+    assert_eq "2" "$(cat "$sandbox/actbad-has.rc" 2> /dev/null || echo MISSING)" \
+        "#73 6b actions: invalid actions section reads corrupt (2)"
+
+    # Rollback preserves actions[]: consuming a file record must not
+    # drop the retry/authorization entries (they are consumed only by
+    # manifest_remove_action after their guarded step succeeds).
+    python3 - "$mp" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
+           "packages": [], "actions": [{"component": "ec", "name": "uninstall-daemon-reload"}]},
+          open(sys.argv[1], "w"))
+PY
+    mkdir -p "$sandbox/etc"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/preserve.conf" "ec"
+        rollback_component "ec"
+    '
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b rollback: actions[] preserved across rollback_component"
+    assert_eq "uninstall-daemon-reload" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("actions", [])[0].get("name", ""))' "$mp" 2> /dev/null || echo MISSING)" \
+        "#73 6b rollback: preserved action entry is intact"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 6b rollback: file record consumed while actions preserved"
+
+    # Stage 6b (R73-11): systemctl_stderr_unit_absent shell mirror of
+    # the rollback python matcher — full-line forms only, exact unit
+    # (or .service normalization), verb must match when given.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-path.rc"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Failed to disable unit: Unit c640-battery-limit.service does not exist." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-short.rc"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Failed to disable unit: Unit file /c640-battery-limit.service does not exist" disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-zerodir.rc"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Failed to disable unit: Unit file /etc/systemd/system/other.service does not exist." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-otherunit.rc"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Failed to disable unit: Unit c640-battery-limit.service does not exist." enable || rc=$?; printf "%s\n" "$rc" > "$2/absent-verbmismatch.rc"
+        rc=0; systemctl_stderr_unit_absent "keyd" "Failed to disable unit: Unit keyd.service does not exist." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-bare.rc"
+        rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to stop keyd.service: Unit keyd.service not found." stop || rc=$?; printf "%s\n" "$rc" > "$2/absent-stop.rc"
+        rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to stop keyd.service: Unit keyd.service not found." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-stop-verbmismatch.rc"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Échec du désactivation : unité introuvable." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-locale.rc"
+        rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "$(printf "Failed to disable unit: Unit c640-battery-limit.service does not exist.\nsecond line")" disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-multiline.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent-path.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: path form matches"
+    assert_eq "0" "$(cat "$sandbox/absent-short.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: short form matches"
+    assert_eq "0" "$(cat "$sandbox/absent-zerodir.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: zero-dir path form matches"
+    assert_eq "1" "$(cat "$sandbox/absent-otherunit.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: other unit does not match"
+    assert_eq "1" "$(cat "$sandbox/absent-verbmismatch.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: verb mismatch does not match"
+    assert_eq "0" "$(cat "$sandbox/absent-bare.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: bare name matches .service normalization"
+    assert_eq "0" "$(cat "$sandbox/absent-stop.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: start/stop not-found form matches"
+    assert_eq "1" "$(cat "$sandbox/absent-stop-verbmismatch.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: stop form does not match a disable verb"
+    assert_eq "1" "$(cat "$sandbox/absent-locale.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: non-English text does not match"
+    assert_eq "1" "$(cat "$sandbox/absent-multiline.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: multi-line text does not match"
 }
 
 test_manifest_load_nonregular_and_probe_sentinel() {
@@ -20391,17 +20586,42 @@ EOF
 }
 
 _setup_ec_control_stub() {
-    # $1=sandbox. Foreign-looking EC binary at the rewritten sandbox path;
-    # records execution in STUB_EC_MARKER and logs to STUB_CALL_LOG.
+    # $1=sandbox. EC binary stub at the rewritten sandbox path; records
+    # execution in STUB_EC_MARKER and logs to STUB_CALL_LOG. Stage 6b
+    # (R73-03/04): per-subcommand rc (STUB_EC_BATTERY_RC for battery-full,
+    # falling back to STUB_EC_RC), plus TRUSTED artifact copies for the
+    # uninstaller's byte-compare seams: $sandbox/ec/c640-ec-control.src
+    # (the "checkout" the installer deployed from — tests export it as
+    # CROS_ENABLEMENT_EC_CONTROL_SRC) and $sandbox/ec-lib/{logger,syscheck}.sh
+    # (real repo libs, matching the sandbox lib-dir rewrite).
     local sandbox="$1"
-    mkdir -p "$sandbox/ec"
+    mkdir -p "$sandbox/ec" "$sandbox/ec-lib"
     cat > "$sandbox/ec/c640-ec-control" << 'EOF'
 #!/usr/bin/env bash
 printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 : > "${STUB_EC_MARKER:?}"
-exit "${STUB_EC_RC:-0}"
+case "${1:-}" in
+    battery-*) exit "${STUB_EC_BATTERY_RC:-${STUB_EC_RC:-0}}" ;;
+    *) exit "${STUB_EC_RC:-0}" ;;
+esac
 EOF
     chmod +x "$sandbox/ec/c640-ec-control"
+    cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
+    cp "$REPO_ROOT/lib/logger.sh" "$sandbox/ec-lib/logger.sh"
+    cp "$REPO_ROOT/lib/syscheck.sh" "$sandbox/ec-lib/syscheck.sh"
+}
+
+# Point the uninstaller's artifact-compare seams at the trusted fixture
+# copies made by _setup_ec_control_stub. Caller must unset both vars
+# after the run(s) so the seams do not leak into other tests.
+_ec_trust_seams() {
+    # $1=sandbox
+    export CROS_ENABLEMENT_EC_CONTROL_SRC="$1/ec/c640-ec-control.src"
+    export CROS_ENABLEMENT_EC_LIB_DIR="$1/ec-lib"
+}
+
+_ec_trust_seams_clear() {
+    unset CROS_ENABLEMENT_EC_CONTROL_SRC CROS_ENABLEMENT_EC_LIB_DIR STUB_EC_BATTERY_RC
 }
 
 test_uninstall_ownership_ec_absent_and_corrupt() {
@@ -20427,39 +20647,51 @@ test_uninstall_ownership_ec_absent_and_corrupt() {
 
 _add_ec_target_records() {
     # $1=sandbox $2=1 to add the ec-control binary record, $3=1 to add the
-    # c640-battery-limit.service service record. Faithful manifest fixture:
-    # the shapes match backup_file_manifest_aware's records[] writer
-    # (target/component/was_existing) and manifest_add_service's
-    # services[] writer (name/component/was_enabled/was_active/scope).
-    # The binary target is the sandbox path prepare_caller_sandbox_script
-    # rewrites /usr/local/bin/c640-ec-control to — exactly what the
-    # per-target probe in the sandbox copy looks up.
+    # c640-battery-limit.service service record, $4=comma-separated
+    # actions[] names for component ec (e.g. "battery-full" or
+    # "battery-full,uninstall-daemon-reload"; empty = none), $5=binary
+    # record component (default ec). Faithful manifest fixtures: the
+    # shapes match backup_file_manifest_aware's records[] writer,
+    # manifest_add_service's services[] writer and manifest_add_action's
+    # actions[] writer. The binary target is the sandbox path
+    # prepare_caller_sandbox_script rewrites /usr/local/bin/c640-ec-control
+    # to — exactly what the per-target probe in the sandbox copy looks up.
     local sandbox="$1" mp="$1/manifest/install-manifest.json"
-    python3 - "$mp" "$sandbox" "$2" "$3" << 'PY'
+    python3 - "$mp" "$sandbox" "$2" "$3" "${4:-}" "${5:-ec}" << 'PY'
 import json, sys
-mp, sandbox, want_binary, want_service = sys.argv[1:5]
+mp, sandbox, want_binary, want_service, actions, bin_comp = sys.argv[1:7]
 data = json.load(open(mp))
 if want_binary == "1":
     data["records"].append({"target": sandbox + "/ec/c640-ec-control",
-                            "component": "ec", "was_existing": False})
+                            "component": bin_comp, "was_existing": False})
 if want_service == "1":
     data["services"].append({"name": "c640-battery-limit.service",
                              "component": "ec", "was_enabled": False,
                              "was_active": False, "scope": "system"})
+data.setdefault("actions", [])
+for name in [a for a in actions.split(",") if a]:
+    data["actions"].append({"component": "ec", "name": name,
+                            "installed_at": "2026-01-01 00:00:00"})
 json.dump(data, open(mp, "w"), indent=2)
 PY
 }
 
 _setup_ec_systemctl_stub() {
-    # $1=sandbox $2=nonexistent|other-nonexistent|fail|reload-fail.
+    # $1=sandbox $2=nonexistent|other-nonexistent|locale-nonexistent|
+    # fail|reload-fail|reload-toggle.
     # Overrides the caller sandbox's always-0 systemctl stub with a
     # faithful contract for c640-battery-limit.service: nonexistent =
     # rc 1 plus the real "Unit file ... does not exist" wording for
     # THIS unit; other-nonexistent = rc 1 plus the same wording naming
-    # a DIFFERENT unit (must not satisfy the ec exemption grep, which
-    # is anchored on c640-battery-limit.service); fail = rc 1 plus
-    # generic wording; reload-fail = daemon-reload exits 1. Every
-    # other verb (stop, ...) exits 0.
+    # a DIFFERENT unit (must not satisfy the ec exemption matcher, which
+    # is anchored on c640-battery-limit.service); locale-nonexistent =
+    # rc 1 plus the English wording ONLY when LC_ALL=C reaches this
+    # process (non-English text otherwise — proves the caller forces
+    # the C locale through `sudo env`); fail = rc 1 plus generic
+    # wording; reload-fail = daemon-reload exits 1; reload-toggle =
+    # daemon-reload exits 1 only while $sandbox/reload-fail-on exists
+    # (two-uninstall retry tests remove it between runs). Every other
+    # verb (stop, ...) exits 0.
     local sandbox="$1" mode="$2"
     {
         printf '#!/usr/bin/env bash\n'
@@ -20477,6 +20709,14 @@ case "$*" in
                 printf 'Failed to disable unit: Unit file /etc/systemd/system/other.service does not exist.\n' >&2
                 exit 1
                 ;;
+            locale-nonexistent)
+                if [ "${LC_ALL:-}" = "C" ]; then
+                    printf 'Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist.\n' >&2
+                else
+                    printf 'Échec du désactivation : unité introuvable.\n' >&2
+                fi
+                exit 1
+                ;;
             fail)
                 printf 'Failed to disable unit: Connection timed out.\n' >&2
                 exit 1
@@ -20488,6 +20728,13 @@ case "$*" in
             printf 'Failed to reload daemon: Connection timed out.\n' >&2
             exit 1
         fi
+        if [ "$_disable_mode" = "reload-toggle" ]; then
+            _sb="$(cd "$(dirname "$0")/.." && pwd)"
+            if [ -e "$_sb/reload-fail-on" ]; then
+                printf 'Failed to reload daemon: Connection timed out.\n' >&2
+                exit 1
+            fi
+        fi
         ;;
 esac
 exit 0
@@ -20496,95 +20743,146 @@ EOF
     chmod +x "$sandbox/stub/systemctl"
 }
 
-test_uninstall_ownership_ec_tracked_reset_failure_folds() {
+test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
+    # Stage 6b (R73-03) replaces the old fold-and-consume behavior: a
+    # failed required battery reset aborts BEFORE rollback consumes
+    # anything (binary, tracked files, service + action records all
+    # retained), and a second uninstall with the reset fixed succeeds
+    # and consumes everything. No fan reset exists anymore (no install
+    # path ever changed fan state, so no authorization can exist).
     local sandbox="/tmp/rollback-test-own-ec-tracked"
     setup_caller_uninstall_sandbox "$sandbox" ec
     mkdir -p "$sandbox/etc"
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
-    # Per-target gating (m5): the resets need a record for the binary
-    # itself and the service disable needs the ec service record. The
-    # tracked fixture above only proves the component; add both records
-    # (assertions below are unchanged).
-    _add_ec_target_records "$sandbox" 1 1
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=1
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
-    # ec-control stub exits 1 for both resets.
-    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 1
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#55 EC tracked: reset failures fold into rc 1"
-    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC tracked: owned ec-control binary executed"; fi
+        "#73 6b EC reset-fail run1: rc 1"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC reset-fail run1: verified ec-control binary executed"; fi
+    assert_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC reset-fail run1: battery-full attempted"
+    assert_not_contains "fan-auto" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC reset-fail run1: fan-auto NEVER attempted"
     assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 EC tracked: service disable still attempted"
+        "#73 6b EC reset-fail run1: service pre-disable ran before the reset"
     assert_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC tracked: battery-full failure logged"
-    assert_contains "fan-auto failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC tracked: fan-auto failure logged"
-    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC tracked: rollback still consumed the tracked file"; fi
+        "#73 6b EC reset-fail run1: battery-full failure logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC reset-fail run1: incomplete uninstall logged explicitly"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC reset-fail run1: tracked file RETAINED (rollback must not consume)"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "#73 6b EC reset-fail run1: ec-control binary RETAINED for retry"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run1: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run1: service record retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run1: battery-full authorization retained"
+
+    # Run 2: reset fixed -> succeeds, consumes records and the action.
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run2: rc 0"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC reset-fail run2: success line"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC reset-fail run2: tracked file consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run2: file records consumed"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run2: service record consumed"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reset-fail run2: actions consumed (reset + reload marker)"
+    _ec_trust_seams_clear
 }
 
-test_uninstall_ownership_ec_no_service_record_skips_disable() {
-    # B1 regression: a standard install (no --enable-battery-limit) has
-    # ec records but NO c640-battery-limit.service record, and the unit
-    # was never deployed. Real `systemctl disable` on a nonexistent unit
-    # exits 1, so calling it here used to fail every default uninstall.
-    # The stub faithfully fails disable with not-exist wording; the
-    # uninstall must never call it and must return 0.
+test_uninstall_ownership_ec_standard_install_no_reset() {
+    # Stage 6b (R73-04) supersedes the B1 no-service-record case: a
+    # standard install (no --enable-battery-limit) has ec records, a
+    # binary record, but NO actions[] battery-full authorization and
+    # NO service record. It must never execute the ec-control binary
+    # (no forced hardware reset), never call disable on the
+    # never-deployed unit (the stub faithfully fails it), and rollback
+    # proceeds to rc 0.
     local sandbox="/tmp/rollback-test-own-ec-nosvc"
     setup_caller_uninstall_sandbox "$sandbox" ec
     mkdir -p "$sandbox/etc"
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
-    _add_ec_target_records "$sandbox" 1 0
+    _add_ec_target_records "$sandbox" 1 0 ""
+    _ec_trust_seams "$sandbox"
     _setup_ec_systemctl_stub "$sandbox" nonexistent
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#55 EC no-service-record: rc 0 (no spurious disable failure)"
+        "#73 6b EC standard-install: rc 0 (no spurious disable failure)"
     assert_not_contains "c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 EC no-service-record: service disable never called"
+        "#73 6b EC standard-install: service disable never called"
     assert_contains "skipping service disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC no-service-record: skip logged as never deployed"
-    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC no-service-record: owned ec-control resets still ran"; fi
-    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC no-service-record: rollback still consumed the tracked file"; fi
+        "#73 6b EC standard-install: skip logged as never deployed"
+    assert_contains "Skipping EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC standard-install: reset skip logged"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC standard-install: ec-control binary must NEVER execute without reset authorization"; fi
+    assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC standard-install: no battery-full call"
+    assert_not_contains "fan-auto" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC standard-install: no fan-auto call"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC standard-install: rollback still consumed the tracked file"; fi
     assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
-        "#55 EC no-service-record: manifest records consumed"
+        "#73 6b EC standard-install: manifest records consumed"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC standard-install: no actions left (reload marker consumed)"
+    _ec_trust_seams_clear
 }
 
-test_uninstall_ownership_ec_service_record_disable_failure_folds() {
-    # m5 counterpart: WITH the ec service record the disable IS attempted,
-    # and a generic systemctl failure still folds into rc 1 with the
-    # service record retained for retry (rollback's own restore disable
-    # fails the same way, per the existing SERVICE_RESTORE_FAILED
-    # contract).
+test_uninstall_ownership_ec_service_record_disable_failure_retains() {
+    # Stage 6b: WITH the ec system-scope service record the pre-disable
+    # IS attempted (via `sudo env LC_ALL=C systemctl …`), and a generic
+    # failure is REQUIRED: abort rc 1 before the reset and before
+    # rollback — service record, binary record, action and tracked
+    # file all retained for retry (previously rollback still consumed
+    # the file record).
     local sandbox="/tmp/rollback-test-own-ec-svc-fail"
     setup_caller_uninstall_sandbox "$sandbox" ec
     mkdir -p "$sandbox/etc"
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
-    _add_ec_target_records "$sandbox" 1 1
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
     _setup_ec_systemctl_stub "$sandbox" fail
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#55 EC service-record: generic disable failure folds into rc 1"
+        "#73 6b EC service-record: generic disable failure aborts rc 1"
     assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 EC service-record: service disable attempted"
+        "#73 6b EC service-record: service disable attempted"
+    assert_contains "env LC_ALL=C systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC service-record: disable forced LC_ALL=C through sudo env"
     assert_contains "Failed to disable c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC service-record: disable failure logged"
+        "#73 6b EC service-record: disable failure logged"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC service-record: incomplete uninstall logged explicitly"
+        "#73 6b EC service-record: incomplete uninstall logged explicitly"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC service-record: ec-control must not run after failed pre-disable"; fi
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
-        "#55 EC service-record: service record retained for retry"
-    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC service-record: file rollback still consumed the tracked file"; fi
+        "#73 6b EC service-record: service record retained for retry"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC service-record: battery-full authorization retained"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC service-record: tracked file RETAINED (no rollback after required failure)"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "#73 6b EC service-record: ec-control binary retained"; fi
+    _ec_trust_seams_clear
 }
 
 test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved() {
@@ -20603,7 +20901,8 @@ test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieve
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
-    _add_ec_target_records "$sandbox" 1 1
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
     _setup_ec_systemctl_stub "$sandbox" nonexistent
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
@@ -20630,6 +20929,9 @@ test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieve
     assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 EC unit-absent: EC success line present"
     if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC unit-absent: file rollback still consumed the tracked file"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC unit-absent: actions consumed after exempt pre-disable + reset + reload"
+    _ec_trust_seams_clear
 }
 
 test_uninstall_ownership_ec_other_unit_not_exist_not_exempt() {
@@ -20646,7 +20948,8 @@ test_uninstall_ownership_ec_other_unit_not_exist_not_exempt() {
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
-    _add_ec_target_records "$sandbox" 1 1
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
     _setup_ec_systemctl_stub "$sandbox" other-nonexistent
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
@@ -20664,62 +20967,200 @@ test_uninstall_ownership_ec_other_unit_not_exist_not_exempt() {
         "#55 EC other-unit: incomplete uninstall logged explicitly"
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
         "#55 EC other-unit: service record retained for retry"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC other-unit: battery-full authorization retained (abort before reset)"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC other-unit: tracked file RETAINED (no rollback after required failure)"; fi
+    _ec_trust_seams_clear
 }
 
-test_uninstall_ownership_ec_binary_not_owned_skips_resets() {
-    # m5: an ec record for some OTHER target must not authorize executing
-    # whatever binary sits at the ec-control path (it could be foreign).
-    # With no record for the binary itself the resets are skipped, while
-    # rollback of the tracked component proceeds normally.
+test_uninstall_ownership_ec_no_action_skips_resets() {
+    # Stage 6b: with NO actions[] authorization (legacy/standard shape:
+    # an ec record for some other target, no binary record, no action),
+    # the ec-control binary must never execute and rollback proceeds.
+    # (The authorized-but-untrusted binary case is
+    # test_uninstall_ownership_ec_cross_component_binary_untrusted.)
     local sandbox="/tmp/rollback-test-own-ec-bin-not-owned"
     setup_caller_uninstall_sandbox "$sandbox" ec
     mkdir -p "$sandbox/etc"
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
+    _ec_trust_seams "$sandbox"
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#55 EC binary-not-owned: rc 0 (rollback of tracked targets proceeds)"
-    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#55 EC binary-not-owned: unowned ec-control binary must NEVER execute"; fi
+        "#73 6b EC no-action: rc 0 (rollback of tracked targets proceeds)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC no-action: unowned ec-control binary must NEVER execute"; fi
     assert_not_contains "ec-control" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 EC binary-not-owned: no ec-control call logged"
-    assert_contains "Skipping EC hardware resets" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC binary-not-owned: reset skip logged (no reset claimed)"
+        "#73 6b EC no-action: no ec-control call logged"
+    assert_contains "Skipping EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC no-action: reset skip logged (no reset claimed)"
     assert_not_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC binary-not-owned: no reset-failure claim for a reset that never ran"
-    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC binary-not-owned: rollback still consumed the tracked file"; fi
+        "#73 6b EC no-action: no reset-failure claim for a reset that never ran"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC no-action: rollback still consumed the tracked file"; fi
+    _ec_trust_seams_clear
 }
 
-test_uninstall_ownership_ec_daemon_reload_failure_folds() {
-    # n5: the post-rollback `systemctl daemon-reload` used to run bare
-    # under set -e, so a failure aborted the body and skipped the
-    # folding/report. It is now captured, logged and folded like every
-    # other step: rc 1 plus the explicit incomplete line (which the old
-    # abort never reached), with rollback itself already done.
+test_uninstall_ownership_ec_daemon_reload_failure_retries_pending() {
+    # Stage 6b (R73-03) replaces the old fold-only behavior: the
+    # daemon-reload failure is REQUIRED and the actions[]
+    # "uninstall-daemon-reload" marker (written before rollback) is
+    # retained after the records are consumed, so a second uninstall
+    # re-enters (marker-only manifest reads tracked), retries only
+    # the reload, consumes the marker and succeeds — instead of the
+    # old absent-component rc 0 no-op that lost the reload forever.
     local sandbox="/tmp/rollback-test-own-ec-reload-fail"
     setup_caller_uninstall_sandbox "$sandbox" ec
     mkdir -p "$sandbox/etc"
     printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
     _setup_ec_control_stub "$sandbox"
     _write_ownership_manifest "$sandbox" ec tracked
-    _add_ec_target_records "$sandbox" 1 0
-    _setup_ec_systemctl_stub "$sandbox" reload-fail
+    _add_ec_target_records "$sandbox" 1 0 ""
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" reload-toggle
+    : > "$sandbox/reload-fail-on"
     rm -f "$sandbox/ec-marker"
     : > "$sandbox/caller.log"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#55 EC daemon-reload-fail: rc 1 (failure folded, not aborted)"
+        "#73 6b EC reload-fail run1: rc 1 (required failure, not aborted bare)"
     assert_contains "daemon-reload failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC daemon-reload-fail: reload failure logged"
+        "#73 6b EC reload-fail run1: reload failure logged"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC daemon-reload-fail: final report still reached"
+        "#73 6b EC reload-fail run1: final report still reached"
     assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 EC daemon-reload-fail: no success claim after reload failure"
-    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#55 EC daemon-reload-fail: rollback ran before the reload"; fi
+        "#73 6b EC reload-fail run1: no success claim after reload failure"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC reload-fail run1: rollback ran before the reload"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reload-fail run1: file records consumed (marker is the only retry state)"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reload-fail run1: pending reload marker retained"
+    assert_eq "uninstall-daemon-reload" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("actions", [])[0].get("name", ""))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reload-fail run1: retained marker is uninstall-daemon-reload"
+
+    # Run 2: reload now succeeds. The marker-only manifest must read
+    # as tracked (not an absent-component no-op), ec-control must not
+    # execute again, and the marker is consumed.
+    rm -f "$sandbox/reload-fail-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reload-fail run2: rc 0 (pending reload retried)"
+    assert_contains "pending daemon-reload" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC reload-fail run2: retry entry logged"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC reload-fail run2: success line"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC reload-fail run2: ec-control must not re-execute on reload retry"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC reload-fail run2: pending marker consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_cross_component_binary_untrusted() {
+    # Stage 6b (R73-04): a battery-full authorization exists, but the
+    # binary-path record belongs to ANOTHER component (keyboard) — the
+    # old manifest_has_target matched target-only and would have
+    # executed whatever sits at that path. Now: untrusted, no
+    # execution, rc 1, everything retained.
+    local sandbox="/tmp/rollback-test-own-ec-xcomp"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" "keyboard"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC cross-component: rc 1 (untrusted binary, required abort)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC cross-component: foreign-component binary must NEVER execute"; fi
+    assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC cross-component: no battery-full call"
+    assert_contains "not a verified project artifact" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC cross-component: untrusted-binary refusal logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC cross-component: incomplete uninstall logged explicitly"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC cross-component: tracked file RETAINED"; fi
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC cross-component: battery-full authorization retained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_external_replacement_untrusted() {
+    # Stage 6b (R73-04): externally replaced deployed artifacts must
+    # never be executed. Two variants: the binary itself mutated after
+    # install, and a runtime lib mutated (binary still matches).
+    local sandbox variant
+    for variant in binary lib; do
+        sandbox="/tmp/rollback-test-own-ec-extrepl-$variant"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full"
+        _ec_trust_seams "$sandbox"
+        case "$variant" in
+            binary) printf '# replaced after install\n' >> "$sandbox/ec/c640-ec-control" ;;
+            lib) printf '# replaced after install\n' >> "$sandbox/ec-lib/logger.sh" ;;
+        esac
+        rm -f "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#73 6b EC external-replacement($variant): rc 1"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC external-replacement($variant): replaced artifact must NEVER execute"; fi
+        assert_contains "not a verified project artifact" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#73 6b EC external-replacement($variant): refusal logged"
+        if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC external-replacement($variant): tracked file RETAINED"; fi
+        assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+            "#73 6b EC external-replacement($variant): authorization retained"
+        _ec_trust_seams_clear
+    done
+}
+
+test_uninstall_ownership_ec_locale_pre_disable_exempt() {
+    # Stage 6b (R73-11): the pre-disable exemption must recognize the
+    # unit-absent wording in a non-C locale environment. The systemctl
+    # stub speaks English ONLY when LC_ALL=C reaches it, which happens
+    # iff the uninstaller forces it through `sudo env LC_ALL=C …`
+    # (a plain `LC_ALL=C sudo …` prefix is stripped by env_reset and
+    # would fail this test). Exempt pre-disable + trusted reset +
+    # rollback goal-achieved => rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-locale"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" locale-nonexistent
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC locale: rc 0 (C-locale absent wording recognized)"
+    assert_contains "env LC_ALL=C systemctl disable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC locale: pre-disable forced LC_ALL=C via sudo env"
+    assert_contains "nothing for this step to disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC locale: exemption INFO logged"
+    assert_not_contains "Failed to disable c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC locale: pre-disable must not claim failure"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC locale: success line present"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC locale: actions consumed"
+    _ec_trust_seams_clear
 }
 
 test_uninstall_ownership_keyboard_missing_manifest() {
@@ -22163,13 +22604,16 @@ test_uninstall_ownership_fingerprint_legacy_package_left
 test_uninstall_ownership_fingerprint_package_removal_failure
 test_ec_control_provably_reports_results
 test_uninstall_ownership_ec_absent_and_corrupt
-test_uninstall_ownership_ec_tracked_reset_failure_folds
-test_uninstall_ownership_ec_no_service_record_skips_disable
-test_uninstall_ownership_ec_service_record_disable_failure_folds
+test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds
+test_uninstall_ownership_ec_standard_install_no_reset
+test_uninstall_ownership_ec_service_record_disable_failure_retains
 test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved
 test_uninstall_ownership_ec_other_unit_not_exist_not_exempt
-test_uninstall_ownership_ec_binary_not_owned_skips_resets
-test_uninstall_ownership_ec_daemon_reload_failure_folds
+test_uninstall_ownership_ec_no_action_skips_resets
+test_uninstall_ownership_ec_daemon_reload_failure_retries_pending
+test_uninstall_ownership_ec_cross_component_binary_untrusted
+test_uninstall_ownership_ec_external_replacement_untrusted
+test_uninstall_ownership_ec_locale_pre_disable_exempt
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest
 test_uninstall_ownership_fingerprint_configfiles_consumed

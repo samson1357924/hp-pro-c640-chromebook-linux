@@ -144,6 +144,13 @@ _enable_battery_service_body() {
             manifest_add_service "c640-battery-limit.service" "ec"
             sudo systemctl daemon-reload
             sudo systemctl enable --now c640-battery-limit.service
+            # R73-03/R73-04: only NOW (daemon successfully enabled, so
+            # this project may actually have changed charging state)
+            # record the reset authorization. A bare binary/service
+            # record — or a standard install — must never authorize a
+            # forced hardware reset on uninstall. The standard
+            # _install_ec_tools_body path writes no action at all.
+            manifest_add_action "ec" "battery-full"
             log_success "90% Battery protection service and resume hook enabled!"
         fi
     fi
@@ -156,13 +163,26 @@ enable_battery_service() {
 
 _uninstall_ec_tools_body() {
     log_section "Uninstalling ChromeOS EC Utilities"
-    # Ownership gate (#55) BEFORE executing anything: the installed
-    # c640-ec-control binary is only executed when the manifest holds a
-    # record for that binary path, and the battery service is only
-    # disabled with its own ec service record (per-target, below) —
-    # mere -x existence, or any ec record, could be a foreign binary or
-    # a never-deployed opt-in unit. A corrupt manifest fails closed
-    # with zero side effects; an absent component is a no-op.
+    # Ownership gate (#55) BEFORE executing anything. A corrupt manifest
+    # fails closed with zero side effects; an absent component is a
+    # no-op. R73-03/R73-04 evidence model (per-target, below):
+    #   * the battery hardware reset runs ONLY with the actions[]
+    #     "battery-full" authorization recorded after the battery
+    #     daemon was successfully enabled — never from a bare binary
+    #     record (a standard install therefore resets nothing; no
+    #     install path ever changed fan state, so there is no fan
+    #     reset at all);
+    #   * the binary is executed only when its ec-component manifest
+    #     record exists AND it (and its runtime libs) byte-match the
+    #     project artifacts of this checkout;
+    #   * the battery service is disabled only with its own ec,
+    #     system-scope service record;
+    #   * required failures (pre-disable, reset, marker writes) abort
+    #     BEFORE rollback_component consumes anything, so a re-run
+    #     retries; the "uninstall-daemon-reload" actions[] marker is
+    #     written before rollback and consumed only after a successful
+    #     daemon-reload, so a reload failure is retryable even though
+    #     the file/service records are already gone.
     local probe_rc=0
     manifest_component_state "ec" || probe_rc=$?
     case "$probe_rc" in
@@ -176,108 +196,171 @@ _uninstall_ec_tools_body() {
             return 1
             ;;
     esac
-    # Hardware resets + service disable for the tracked component. Every
-    # rc is captured and folded into the final result below (no more
-    # `|| true` false success); both resets run even if the first fails.
-    # Authorization is per-target: the resets run only with a manifest
-    # record for the ec-control binary itself, and the service disable
-    # only with the ec service record for that unit.
-    local ec_rc=0 reset_rc=0
-    local ec_binary_rc=0 svc_probe_rc=0
-    if [ "${DRY_RUN:-0}" != "1" ]; then
-        if [ -x "/usr/local/bin/c640-ec-control" ]; then
-            manifest_has_target "/usr/local/bin/c640-ec-control" || ec_binary_rc=$?
-            case "$ec_binary_rc" in
-                0)
-                    /usr/local/bin/c640-ec-control battery-full 2> /dev/null || reset_rc=$?
-                    if [ "$reset_rc" -ne 0 ]; then
-                        log_error "c640-ec-control battery-full failed (rc=$reset_rc); EC battery state may not have been reset."
-                        ec_rc="$reset_rc"
-                    fi
-                    reset_rc=0
-                    /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || reset_rc=$?
-                    if [ "$reset_rc" -ne 0 ]; then
-                        log_error "c640-ec-control fan-auto failed (rc=$reset_rc); EC fan state may not have been reset."
-                        ec_rc="$reset_rc"
-                    fi
-                    ;;
-                1)
-                    log_info "Skipping EC hardware resets: /usr/local/bin/c640-ec-control is not owned by this project (no manifest record for that binary)."
-                    ;;
-                *)
-                    log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute /usr/local/bin/c640-ec-control."
-                    ec_rc=1
-                    ;;
-            esac
+    local ec_binary="/usr/local/bin/c640-ec-control"
+    local reset_probe_rc=0 svc_probe_rc=0 pending_probe_rc=0
+    manifest_has_action "ec" "battery-full" || reset_probe_rc=$?
+    manifest_has_service "c640-battery-limit.service" "ec" "system" || svc_probe_rc=$?
+    manifest_has_action "ec" "uninstall-daemon-reload" || pending_probe_rc=$?
+    if [ "$reset_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall EC utilities (no side effects performed)."
+        return 1
+    fi
+    local reset_auth=0 svc_owned=0 pending_retry=0
+    if [ "$reset_probe_rc" -eq 0 ]; then reset_auth=1; fi
+    if [ "$svc_probe_rc" -eq 0 ]; then svc_owned=1; fi
+    if [ "$pending_probe_rc" -eq 0 ]; then pending_retry=1; fi
+
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ "$svc_owned" -eq 1 ]; then
+            log_dryrun "Would disable --now c640-battery-limit.service (project ec system-scope service record)"
+        else
+            log_dryrun "Would skip c640-battery-limit.service pre-disable (no project service record)"
         fi
-        manifest_has_service "c640-battery-limit.service" "ec" || svc_probe_rc=$?
-        case "$svc_probe_rc" in
-            0)
-                reset_rc=0
-                local disable_err=""
-                disable_err="$(sudo systemctl disable --now c640-battery-limit.service 2>&1 > /dev/null)" || reset_rc=$?
-                if [ "$reset_rc" -ne 0 ]; then
-                    # rc 1 + the service-specific "does not exist" wording
-                    # from systemctl means THIS pre-disable found no unit
-                    # file, so this step does not fold. Rollback's own
-                    # service restore applies the same goal-achieved rule
-                    # for a disabled+inactive record (was_enabled=false,
-                    # was_active=false): a missing unit there logs
-                    # [UNIT ABSENT] and does not fold either. Any other
-                    # failure folds here.
-                    if [ "$reset_rc" -eq 1 ] && LC_ALL=C grep -qF "c640-battery-limit.service does not exist" <<< "$disable_err"; then
-                        log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (rollback service restore applies the same goal-achieved rule for a disabled+inactive unit)."
-                    else
-                        log_error "Failed to disable c640-battery-limit.service (rc=$reset_rc)."
-                        ec_rc="$reset_rc"
-                    fi
-                fi
-                ;;
-            1)
-                log_info "c640-battery-limit.service was never deployed by this project (battery-limit opt-in not enabled); skipping service disable."
-                ;;
-            *)
-                log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to disable c640-battery-limit.service."
-                ec_rc=1
-                ;;
-        esac
+        if [ "$reset_auth" -eq 1 ]; then
+            log_dryrun "Would verify $ec_binary is the project artifact (ec record + byte-compare with this checkout) and run: $ec_binary battery-full"
+        else
+            log_dryrun "Would skip EC hardware reset (no battery-full authorization recorded)"
+        fi
+        if [ "$pending_retry" -eq 1 ]; then
+            log_dryrun "Would retry the pending EC daemon-reload from a previous incomplete uninstall"
+        fi
+        log_dryrun "Would record the ec uninstall-daemon-reload retry marker, roll back ec records, remove plugdev membership, run systemctl daemon-reload, and consume the marker"
+        return 0
+    fi
+    if [ "$pending_retry" -eq 1 ]; then
+        log_info "Previous EC uninstall left a pending daemon-reload; retrying the post-rollback steps (already-completed resets and consumed records are not repeated)."
     fi
 
-    # rollback_component now returns non-zero when a service/file could not be
-    # restored. With `set -e` an unguarded call would abort here and SKIP the
-    # group removal and the daemon-reload below. Capture the rc, finish every
-    # cleanup step, and propagate it at the very end of the function.
-    local rollback_rc=0
+    # Step 1 (REQUIRED when owned): stop the battery daemon first, so
+    # its loop cannot re-apply charge limits after the explicit reset
+    # below (its ExecStop also runs battery-full as a first pass).
+    if [ "$svc_owned" -eq 1 ]; then
+        local disable_rc=0 disable_err=""
+        # LC_ALL=C must reach systemctl itself: `sudo env LC_ALL=C …`
+        # (a prefix on sudo would be stripped by env_reset). The
+        # unit-absent exemption is the anchored full-line matcher from
+        # lib/backup.sh, scoped to exactly this pre-disable step.
+        disable_err="$(sudo env LC_ALL=C systemctl disable --now c640-battery-limit.service 2>&1 > /dev/null)" || disable_rc=$?
+        if [ "$disable_rc" -ne 0 ]; then
+            if [ "$disable_rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-battery-limit.service" "$disable_err" "disable"; then
+                log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (rollback service restore applies the same goal-achieved rule for a disabled+inactive unit)."
+            else
+                log_error "Failed to disable c640-battery-limit.service (rc=$disable_rc)."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
+        fi
+    else
+        log_info "c640-battery-limit.service was never deployed by this project (battery-limit opt-in not enabled); skipping service disable."
+    fi
+
+    # Step 2 (REQUIRED when authorized): prove the charging reset with
+    # the verified project binary BEFORE any record is consumed. Only
+    # c640-ec-control's DONE rc (0) counts — FAIL (1) and UNSUPPORTED
+    # (2) both abort with everything retained for a retry.
+    if [ "$reset_auth" -eq 1 ]; then
+        local ec_src="${CROS_ENABLEMENT_EC_CONTROL_SRC:-$ROOT_DIR/scripts/c640-ec-control.sh}"
+        local ec_lib_dir="${CROS_ENABLEMENT_EC_LIB_DIR:-/usr/local/lib/c640-ec}"
+        local bin_rc=0 trusted=1 trust_reason=""
+        manifest_has_target "$ec_binary" "ec" || bin_rc=$?
+        if [ "$bin_rc" -gt 1 ]; then
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute $ec_binary."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
+        if [ "$bin_rc" -ne 0 ]; then
+            trusted=0
+            trust_reason="no ec-component manifest record for the binary"
+        fi
+        if [ "$trusted" -eq 1 ] && [ ! -x "$ec_binary" ]; then
+            trusted=0
+            trust_reason="$ec_binary is missing or not executable"
+        fi
+        if [ "$trusted" -eq 1 ] && ! cmp -s "$ec_binary" "$ec_src"; then
+            trusted=0
+            trust_reason="$ec_binary differs from the project artifact $ec_src"
+        fi
+        if [ "$trusted" -eq 1 ] && ! cmp -s "$ec_lib_dir/logger.sh" "$ROOT_DIR/lib/logger.sh"; then
+            trusted=0
+            trust_reason="installed runtime library logger.sh ($ec_lib_dir/logger.sh) differs from the project artifact"
+        fi
+        if [ "$trusted" -eq 1 ] && ! cmp -s "$ec_lib_dir/syscheck.sh" "$ROOT_DIR/lib/syscheck.sh"; then
+            trusted=0
+            trust_reason="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) differs from the project artifact"
+        fi
+        if [ "$trusted" -eq 0 ]; then
+            log_error "Refusing to execute $ec_binary for the EC hardware reset: not a verified project artifact (${trust_reason}). EC battery state may not have been reset."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
+        local battery_rc=0
+        "$ec_binary" battery-full 2> /dev/null || battery_rc=$?
+        if [ "$battery_rc" -ne 0 ]; then
+            log_error "c640-ec-control battery-full failed (rc=$battery_rc); EC battery state may not have been reset. Records retained for retry."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
+        # Consume the authorization only now that the reset is proven.
+        local consume_rc=0
+        manifest_remove_action "ec" "battery-full" || consume_rc=$?
+        if [ "$consume_rc" -ne 0 ]; then
+            log_error "Failed to consume the battery-full reset authorization after a successful reset (rc=$consume_rc); records retained for retry."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
+    else
+        log_info "Skipping EC hardware reset: no battery-full reset authorization pending (a standard install without the battery-limit opt-in never changed charging state)."
+    fi
+
+    # Step 3 (REQUIRED write): the daemon-reload retry marker, durable
+    # BEFORE rollback_component consumes the records it protects.
+    local marker_rc=0
+    manifest_add_action "ec" "uninstall-daemon-reload" || marker_rc=$?
+    if [ "$marker_rc" -ne 0 ]; then
+        log_error "Failed to record the EC daemon-reload retry marker (rc=$marker_rc); refusing to consume EC records before the marker is durable."
+        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+        return 1
+    fi
+
+    # Step 4: rollback + group removal. rollback_component now returns
+    # non-zero when a service/file could not be restored (its records
+    # are retained). With `set -e` an unguarded call would abort here
+    # and SKIP the group removal and the daemon-reload below. Capture
+    # the rc, finish every cleanup step, and propagate it at the end.
+    local rollback_rc=0 group_rc=0
     rollback_component "ec" || rollback_rc=$?
-    # gpasswd -d failure is reported by the helper as rc 1; capture it here so
-    # `set -e` does not skip the daemon-reload below, then fold it in.
-    local group_rc=0
+    # gpasswd -d failure is reported by the helper as rc 1; capture it
+    # here so `set -e` does not skip the daemon-reload below, then fold.
     remove_group_membership "plugdev" "$(get_real_user)" "ec" || group_rc=$?
     [ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"
 
+    # Step 5 (REQUIRED): daemon-reload. A failure is folded as rc 1
+    # (not warn-only: a stale unit cache means the service state
+    # rollback just restored may not be in effect) AND the retry
+    # marker from step 3 is retained, so a re-run retries exactly this
+    # reload instead of reporting an absent-component no-op.
     local reload_rc=0
-    if [ "${DRY_RUN:-0}" != "1" ]; then
-        # Capture daemon-reload like every other step: bare under set -e
-        # a failure would abort here and skip the folding/report below.
-        # Fold it (not warn-only) because a stale unit cache means the
-        # service state rollback just restored may not be in effect.
-        sudo systemctl daemon-reload || reload_rc=$?
-        if [ "$reload_rc" -ne 0 ]; then
-            log_error "systemctl daemon-reload failed (rc=$reload_rc)."
-        fi
+    sudo systemctl daemon-reload || reload_rc=$?
+    if [ "$reload_rc" -ne 0 ]; then
+        log_error "systemctl daemon-reload failed (rc=$reload_rc); the EC uninstall retry marker is retained so a re-run retries the reload."
+        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+        return 1
     fi
-    # Fold the hardware-reset/service-disable failures captured above.
-    [ "$ec_rc" -eq 0 ] || rollback_rc="$ec_rc"
-    [ "$reload_rc" -eq 0 ] || rollback_rc="$reload_rc"
-    # Only report success when rollback fully succeeded. A failed rollback
-    # retains state for a later retry, so a SUCCESS line here
+    local pending_consume_rc=0
+    manifest_remove_action "ec" "uninstall-daemon-reload" || pending_consume_rc=$?
+    if [ "$pending_consume_rc" -ne 0 ]; then
+        log_error "Failed to consume the EC daemon-reload retry marker (rc=$pending_consume_rc); marker retained for retry."
+        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+        return 1
+    fi
+    # Only report success when rollback fully succeeded. A failed
+    # rollback retains state for a later retry, so a SUCCESS line here
     # would mislead both users and log parsers (see docs/UNINSTALL.md).
     if [ "$rollback_rc" -eq 0 ]; then
         log_success "EC utilities removed."
     else
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
     fi
-    # Propagate a rollback failure only after ALL cleanup above has run.
     return "$rollback_rc"
 }
 
