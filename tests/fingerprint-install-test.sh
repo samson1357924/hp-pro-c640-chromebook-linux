@@ -211,7 +211,11 @@ write_stubs() {
     #   cp -a of the named source — the torn copy itself, unlike the
     #   source hooks above which mutate $2; once-only via
     #   $STUB_SANDBOX/cp-mutate-backup-dest.done, delete that marker to
-    #   re-arm for a retry run); sha256sum fail-once hook
+    #   re-arm for a retry run); rm recreate hook (R72-16,
+    #   STUB_RM_RECREATE_ON_BASENAME + STUB_RM_RECREATE_FILE (+_CONTENT)
+    #   recreates STUB_RM_RECREATE_FILE after a successful sudo rm of
+    #   the named usrlocal basename, exactly once via
+    #   $STUB_SANDBOX/rm-recreate.done); sha256sum fail-once hook
     #   (STUB_SHA256SUM_FAIL_BACKUP_ONCE=1 fails once when an argument
     #   path is under $STUB_SANDBOX/backups/, marker
     #   $STUB_SANDBOX/sha256sum-fail-backup-once.done, delete to re-arm;
@@ -248,6 +252,21 @@ if [ "${1:-}" = "rm" ] && [ -n "${STUB_RM_FAIL_BASENAME:-}" ]; then
     _last=""
     for _a in "$@"; do _last="$_a"; done
     if [ "${_last##*/}" = "$STUB_RM_FAIL_BASENAME" ]; then exit 1; fi
+fi
+if [ "${1:-}" = "rm" ] && [ -n "${STUB_RM_RECREATE_ON_BASENAME:-}" ] \
+    && [ -n "${STUB_RM_RECREATE_FILE:-}" ] && [ -n "${STUB_SANDBOX:-}" ] \
+    && [ ! -e "$STUB_SANDBOX/rm-recreate.done" ]; then
+    _rm_last=""; for _a in "$@"; do _rm_last="$_a"; done
+    case "$_rm_last" in "$STUB_SANDBOX"/usrlocal/*)
+        if [ "${_rm_last##*/}" = "$STUB_RM_RECREATE_ON_BASENAME" ]; then
+            /usr/bin/rm "${@:2}"; _rm_rc=$?
+            if [ "$_rm_rc" -eq 0 ]; then
+                : > "$STUB_SANDBOX/rm-recreate.done"
+                mkdir -p -- "$(dirname -- "$STUB_RM_RECREATE_FILE")"
+                printf '%s\n' "${STUB_RM_RECREATE_CONTENT:-RECREATED-DURING-CLEANUP}" > "$STUB_RM_RECREATE_FILE"
+            fi
+            exit "$_rm_rc"
+        fi ;; esac
 fi
 exec "$@"
 EOF
@@ -3104,6 +3123,84 @@ EOF
     assert_eq "MANUAL-TYPELIB" "$(cat "$s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0/FPrint-2.0.typelib")" "P3 T4 created during staging: original typelib conflict intact"
     assert_eq "MANUAL-GIR" "$(cat "$s/usrlocal/share/gir-1.0/FPrint-2.0.gir")" "P3 T4 created during staging: original gir conflict intact"
     assert_eq "MANUAL-HDR" "$(cat "$s/usrlocal/include/libfprint-2/fprint.h")" "P3 T4 created during staging: original headers conflict intact (cleanup never ran)"
+}
+
+test_source_conflict_recreated_during_cleanup_refused() {
+    # R72-16: a conflict removed earlier in the removal loop and
+    # recreated at the same pathname while later artifacts are still
+    # being removed must refuse at the post-cleanup revalidation
+    # (empty-set requirement), not pass on snapshot membership.
+    # Hook: the sudo stub recreates libfprint-2.so.2.0.0 after its
+    # successful rm (the symlink libfprint-2.so.2 was removed first);
+    # later artifacts are still removed before the refusal.
+    setup_case_sandbox "src-conflict-recreated-during-cleanup"
+    local s="$CASE_SANDBOX"
+    local recreated="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+export STUB_RM_RECREATE_ON_BASENAME=libfprint-2.so.2.0.0
+export STUB_RM_RECREATE_FILE="$SANDBOX/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+export STUB_RM_RECREATE_CONTENT=RECREATED-DURING-CLEANUP
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "R72-16 recreated during cleanup: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "R72-16 recreated during cleanup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-16 recreated during cleanup: staged journal aborted (absent)"
+    assert_contains "conflict(s) remain under $s/usrlocal after cleanup" "$(run_log "$s")" "R72-16 recreated during cleanup: refusal logged"
+    assert_contains "$recreated" "$(run_log "$s")" "R72-16 recreated during cleanup: recreated path listed"
+    assert_eq "RECREATED-DURING-CLEANUP" "$(cat "$recreated" 2> /dev/null || echo MISSING)" "R72-16 recreated during cleanup: recreated bytes left intact"
+    local rm_count=""
+    rm_count="$(grep -cF "sudo rm -rf -- $recreated" "$s/calls.log" || true)"
+    assert_eq "1" "$rm_count" "R72-16 recreated during cleanup: exactly one sudo rm targeted the recreated path"
+    assert_absent "$s/usrlocal/lib/libfprint-2.so" "R72-16 recreated during cleanup: later direct .so removed"
+    assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/pkgconfig/libfprint-2.pc" "R72-16 recreated during cleanup: later pkgconfig removed"
+    assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/girepository-1.0/FPrint-2.0.typelib" "R72-16 recreated during cleanup: later typelib removed"
+    assert_absent "$s/usrlocal/share/gir-1.0/FPrint-2.0.gir" "R72-16 recreated during cleanup: later gir removed"
+    assert_absent "$s/usrlocal/include/libfprint-2" "R72-16 recreated during cleanup: later headers dir removed"
+    if manifest_record_backup_ok "$s" "$recreated"; then
+        ok
+    else
+        fail "R72-16 recreated during cleanup: pre-removal backup record remains restorable"
+    fi
+}
+
+test_source_new_conflict_created_during_cleanup_refused() {
+    # R72-16: a NEW conflict path created during the removal loop
+    # (triggered on the libfprint-2.so.2.0.0 rm) must
+    # refuse at the post-cleanup revalidation and be left intact:
+    # never backed up, never removed, ninja never invoked.
+    setup_case_sandbox "src-conflict-created-during-cleanup"
+    local s="$CASE_SANDBOX"
+    local created="$s/usrlocal/lib/libfprint-2.so.cleanuplate"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+export STUB_RM_RECREATE_ON_BASENAME=libfprint-2.so.2.0.0
+export STUB_RM_RECREATE_FILE="$SANDBOX/usrlocal/lib/libfprint-2.so.cleanuplate"
+export STUB_RM_RECREATE_CONTENT=CREATED-DURING-CLEANUP
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "R72-16 created during cleanup: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "R72-16 created during cleanup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-16 created during cleanup: staged journal aborted (absent)"
+    assert_contains "conflict(s) remain under $s/usrlocal after cleanup" "$(run_log "$s")" "R72-16 created during cleanup: refusal logged"
+    assert_contains "$created" "$(run_log "$s")" "R72-16 created during cleanup: created path listed"
+    assert_eq "CREATED-DURING-CLEANUP" "$(cat "$created" 2> /dev/null || echo MISSING)" "R72-16 created during cleanup: created bytes left intact"
+    assert_not_contains "rm -rf -- $created" "$(calls_log "$s")" "R72-16 created during cleanup: created path never rm-targeted"
+    assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0" "R72-16 created during cleanup: snapshot .so.2.0.0 removed (not recreated)"
 }
 
 test_source_dryrun_conflict_preview() {
@@ -7134,6 +7231,8 @@ test_source_backup_failure_aborts_staged_plan_rollback_sentinel_survives
 test_source_partial_removal_aborts_staged_plan_rollback_restores_first
 test_source_torn_backup_aborts_staged_plan_rollback_sentinel_survives
 test_source_conflict_created_during_staging_refused
+test_source_conflict_recreated_during_cleanup_refused
+test_source_new_conflict_created_during_cleanup_refused
 test_source_dryrun_conflict_preview
 test_install_fp_body_source_failure_blocks_pam
 test_source_build_step_failures_hardened

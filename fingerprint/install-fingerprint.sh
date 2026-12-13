@@ -3223,32 +3223,25 @@ sys.exit(0)
             done
         fi
 
-        # Second revalidation after cleanup, immediately before
-        # marking attempted: re-enumerate conflicts and refuse on any
-        # NEW path beyond the snapshot set. Vanished snapshot paths
-        # are expected post-cleanup (they were legitimately removed),
-        # so shrinkage does not fail here — unlike the after-staging
-        # revalidation above, which compares both directions
-        # pre-cleanup.
+        # Second revalidation after cleanup, immediately before marking
+        # attempted: re-enumerate conflicts and require the set to be EMPTY
+        # (R72-16). Snapshot membership is not sufficient: a conflict
+        # removed earlier in the removal loop and recreated at the same
+        # pathname while later artifacts were still being removed would
+        # otherwise pass, leaving a /usr/local artifact shadowing the /usr
+        # library about to be installed. ANY remaining conflict -- snapshot
+        # pathname or new -- refuses here. It is NOT deleted: it appeared
+        # outside the verified backup/removal sequence, so its bytes are not
+        # the backed-up bytes; it is left intact for manual removal + re-run.
         enumerate_local_libfprint_conflicts
-        local post_cleanup_conflict="" snapshot_conflict="" post_cleanup_found=0
         if [ "${#LOCAL_LIBFPRINT_CONFLICTS[@]}" -gt 0 ]; then
+            local post_cleanup_conflict=""
             for post_cleanup_conflict in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
-                post_cleanup_found=0
-                if [ "${#local_conflicts[@]}" -gt 0 ]; then
-                    for snapshot_conflict in "${local_conflicts[@]}"; do
-                        if [ "$snapshot_conflict" = "$post_cleanup_conflict" ]; then
-                            post_cleanup_found=1
-                            break
-                        fi
-                    done
-                fi
-                if [ "$post_cleanup_found" -ne 1 ]; then
-                    log_error "conflict list changed during cleanup: new conflict $post_cleanup_conflict appeared after cleanup; refusing to run 'ninja install' (staged meson plan aborted; conflict backups already recorded remain restorable)"
-                    _abort_staged_meson_plan
-                    return 1
-                fi
+                log_error "  conflict: $post_cleanup_conflict"
             done
+            log_error "conflict(s) remain under /usr/local after cleanup; refusing to run 'ninja install' with a /usr/local libfprint conflict still present (staged meson plan aborted; conflict backups already recorded remain restorable; remaining conflict(s) left intact -- remove them manually and re-run)"
+            _abort_staged_meson_plan
+            return 1
         fi
 
         # Mark attempted immediately before the privileged install:
