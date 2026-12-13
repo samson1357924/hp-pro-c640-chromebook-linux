@@ -13885,7 +13885,8 @@ test_rollback_disable_failure_keeps_record() {
 }
 
 _setup_absent_unit_systemctl_stub() {
-    # $1=sandbox $2=absent|generic-stop|absent-normalized|absent-short.
+    # $1=sandbox $2=absent|generic-stop|absent-normalized|absent-short|
+    #   extra-lines-after|extra-lines-before|similar-unit|verb-mismatch|locale.
     # Sandbox-local systemctl stub with a faithful gone-unit contract:
     # enable/disable exit 1 with the real "Unit file ... does not exist"
     # wording, start/stop exit 1 with "Unit <name> not found". In
@@ -13895,14 +13896,19 @@ _setup_absent_unit_systemctl_stub() {
     # is reported the way real systemctl reports it: normalized to
     # "keyd.service" in both message forms. absent-short is the systemd
     # 259 form: same normalization, but enable/disable emit the SHORT
-    # "Unit <normalized> does not exist." (no unit-file path). Every
-    # other call exits 0.
+    # "Unit <normalized> does not exist." (no unit-file path). The R73-11
+    # modes emit near-miss diagnostics that must NOT be exempted:
+    # extra-lines-* append/prepend a timeout line to the absent line,
+    # similar-unit names "<unit>-foo.service", verb-mismatch reports the
+    # other verb's absent form, and locale emits localized wording unless
+    # LC_ALL=C reaches the stub (logged as an "LC_ALL=<v> " prefix on every
+    # call line). Every other call exits 0.
     local sandbox="$1" mode="$2"
     {
         printf '#!/usr/bin/env bash\n'
         printf '_absent_mode=%s\n' "$mode"
         cat << 'EOF'
-printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:?}"
+printf 'LC_ALL=%s %s\n' "${LC_ALL:-unset}" "$*" >> "${STUB_SYSTEMCTL_LOG:?}"
 _last=""
 for _a in "$@"; do _last="$_a"; done
 _norm="$_last"
@@ -13912,6 +13918,7 @@ if [ "$_absent_mode" = "absent-normalized" ] || [ "$_absent_mode" = "absent-shor
         *) _norm="${_last}.service" ;;
     esac
 fi
+_sim="${_norm%.service}-foo.service"
 _verb=""
 case "$*" in
     *disable*) _verb="disable" ;;
@@ -13921,7 +13928,19 @@ case "$*" in
 esac
 case "$_verb" in
     disable | enable)
-        if [ "$_absent_mode" = "absent-short" ]; then
+        if [ "$_absent_mode" = "extra-lines-after" ]; then
+            printf 'Failed to %s unit: Unit file /etc/systemd/system/%s does not exist.\n' "$_verb" "$_norm" >&2
+            printf 'Failed to %s unit: Connection timed out.\n' "$_verb" >&2
+        elif [ "$_absent_mode" = "extra-lines-before" ]; then
+            printf 'Failed to %s unit: Connection timed out.\n' "$_verb" >&2
+            printf 'Failed to %s unit: Unit file /etc/systemd/system/%s does not exist.\n' "$_verb" "$_norm" >&2
+        elif [ "$_absent_mode" = "similar-unit" ]; then
+            printf 'Failed to %s unit: Unit file /etc/systemd/system/%s does not exist.\n' "$_verb" "$_sim" >&2
+        elif [ "$_absent_mode" = "verb-mismatch" ] && [ "$_verb" = "disable" ]; then
+            printf 'Failed to stop %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
+        elif [ "$_absent_mode" = "locale" ] && [ "${LC_ALL:-}" != "C" ]; then
+            printf 'Einheit %s existiert nicht.\n' "$_norm" >&2
+        elif [ "$_absent_mode" = "absent-short" ]; then
             printf 'Failed to %s unit: Unit %s does not exist.\n' "$_verb" "$_norm" >&2
         else
             printf 'Failed to %s unit: Unit file /etc/systemd/system/%s does not exist.\n' "$_verb" "$_norm" >&2
@@ -13931,6 +13950,18 @@ case "$_verb" in
     stop)
         if [ "$_absent_mode" = "generic-stop" ]; then
             printf 'Failed to stop %s: Connection timed out.\n' "$_last" >&2
+        elif [ "$_absent_mode" = "extra-lines-after" ]; then
+            printf 'Failed to stop %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
+            printf 'Failed to stop %s: Connection timed out.\n' "$_last" >&2
+        elif [ "$_absent_mode" = "extra-lines-before" ]; then
+            printf 'Failed to stop %s: Connection timed out.\n' "$_last" >&2
+            printf 'Failed to stop %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
+        elif [ "$_absent_mode" = "similar-unit" ]; then
+            printf 'Failed to stop %s: Unit %s not found.\n' "$_sim" "$_sim" >&2
+        elif [ "$_absent_mode" = "verb-mismatch" ]; then
+            printf 'Failed to enable unit: Unit %s does not exist.\n' "$_norm" >&2
+        elif [ "$_absent_mode" = "locale" ] && [ "${LC_ALL:-}" != "C" ]; then
+            printf 'Einheit %s nicht gefunden.\n' "$_norm" >&2
         else
             printf 'Failed to stop %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
         fi
@@ -14212,6 +14243,178 @@ test_rollback_absent_unit_short_form_goal_achieved() {
         assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
             "[$case_name] absent short form: finished line printed"
     done
+}
+
+test_rollback_absent_unit_extra_lines_keeps_record() {
+    # R73-11: an absent message plus ANY extra diagnostic line (before or
+    # after) is not a whole-line match, so the per-call exemption must not
+    # fire: disable is SERVICE_RESTORE_FAILED, the record is kept, and the
+    # sibling stop is never attempted (first-verb failure short-circuits).
+    local sandbox mode
+    for mode in extra-lines-after extra-lines-before; do
+        sandbox="/tmp/rollback-test-absent-goal-$mode"
+        setup_keyd_caller_sandbox "$sandbox" valid
+        local manifest="$sandbox/manifest/install-manifest.json"
+        write_demo_services_manifest "$sandbox" \
+            '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+        _setup_absent_unit_systemctl_stub "$sandbox" "$mode"
+        : > "$sandbox/systemctl.log"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rc=0; rollback_component "demo" || rc=$?
+            printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        ' 2> "$sandbox/rollback.log"
+        assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+            "[$mode] extra lines: rc 1 retained"
+        assert_eq "1" "$(manifest_count "$manifest" services)" \
+            "[$mode] extra lines: record retained"
+        assert_contains "SERVICE_RESTORE_FAILED name=absent.service action=disable rc=1" \
+            "$(cat "$sandbox/rollback.log")" "[$mode] extra lines: disable failure marker"
+        assert_not_contains "[UNIT ABSENT]" \
+            "$(cat "$sandbox/rollback.log")" "[$mode] extra lines: no absent exemption"
+        assert_not_contains "stop absent.service" "$(cat "$sandbox/systemctl.log")" \
+            "[$mode] extra lines: stop never attempted after failed disable"
+    done
+}
+
+test_rollback_absent_unit_similar_unit_keeps_record() {
+    # R73-11: the absent wording names a DIFFERENT unit
+    # ("absent-foo.service", and by construction a bare "bsent.service"
+    # prefix form could never fullmatch either) — exact-unit matching must
+    # refuse the exemption and keep the record.
+    local sandbox="/tmp/rollback-test-absent-goal-similar"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" similar-unit
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "similar unit: rc 1 retained"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "similar unit: record retained"
+    assert_contains "SERVICE_RESTORE_FAILED name=absent.service action=disable rc=1" \
+        "$(cat "$sandbox/rollback.log")" "similar unit: disable failure marker"
+    assert_not_contains "[UNIT ABSENT]" \
+        "$(cat "$sandbox/rollback.log")" "similar unit: no absent exemption"
+}
+
+test_rollback_absent_unit_verb_mismatch_keeps_record() {
+    # R73-11: the message uses the stop absent form while the attempted
+    # verb is disable — verb must match the attempted verb, so no exemption.
+    local sandbox="/tmp/rollback-test-absent-goal-verbmismatch"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" verb-mismatch
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "verb mismatch: rc 1 retained"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "verb mismatch: record retained"
+    assert_contains "SERVICE_RESTORE_FAILED name=absent.service action=disable rc=1" \
+        "$(cat "$sandbox/rollback.log")" "verb mismatch: disable failure marker"
+    assert_not_contains "[UNIT ABSENT]" \
+        "$(cat "$sandbox/rollback.log")" "verb mismatch: no absent exemption"
+}
+
+test_rollback_absent_unit_locale_system_scope_goal_achieved() {
+    # R73-11: under a non-C parent locale the stub would emit localized
+    # wording, but rollback forces LC_ALL=C on systemctl itself (logged by
+    # the stub), so the exact English absent forms still exempt per-call.
+    local sandbox="/tmp/rollback-test-absent-goal-locale-system"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" locale
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            LC_ALL=de_DE.UTF-8 LANG=de_DE.UTF-8
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "locale system: rc 0 (LC_ALL=C forced on the tool)"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "locale system: services consumed"
+    assert_contains "[UNIT ABSENT] name=absent.service action=disable" \
+        "$(cat "$sandbox/rollback.log")" "locale system: disable marker"
+    assert_contains "[UNIT ABSENT] name=absent.service action=stop" \
+        "$(cat "$sandbox/rollback.log")" "locale system: stop marker"
+    assert_contains "LC_ALL=C disable absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "locale system: tool saw LC_ALL=C on disable"
+    assert_contains "LC_ALL=C stop absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "locale system: tool saw LC_ALL=C on stop"
+}
+
+test_rollback_absent_unit_locale_user_scope_goal_achieved() {
+    # R73-11 user scope: the sudo stub models real sudo's environment reset
+    # (LC_ALL/LANG stripped), so only the explicit `env LC_ALL=C …` argv in
+    # the --user call can deliver C locale to systemctl. The --global call
+    # is direct and must also see LC_ALL=C.
+    local sandbox="/tmp/rollback-test-absent-goal-locale-user"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    local uid user
+    user="${SUDO_USER:-}"
+    if [ -z "$user" ] || [ "$user" = "root" ]; then
+        user="$(id -un)"
+    fi
+    uid="$(id -u "$user" 2> /dev/null || echo 0)"
+    mkdir -p "$sandbox/run-user/$uid"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"absent.service","component":"demo","was_enabled":false,"was_active":false,"scope":"user"}]'
+    _setup_absent_unit_systemctl_stub "$sandbox" locale
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "-u" ] && shift 2
+unset LC_ALL LANG LANGUAGE
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            SUDO_USER="$4" CROS_ENABLEMENT_TEST_XDG_ROOT="$2/run-user" \
+            LC_ALL=de_DE.UTF-8 LANG=de_DE.UTF-8
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' "$uid" "$user" 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "locale user: rc 0 (env LC_ALL=C argv reaches the tool past sudo)"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "locale user: services consumed"
+    assert_contains "LC_ALL=C --global disable absent.service" "$(cat "$sandbox/systemctl.log")" \
+        "locale user: --global tool saw LC_ALL=C"
+    if grep -qF -- "--user stop absent.service" "$sandbox/systemctl.log"; then
+        assert_contains "LC_ALL=C --user stop absent.service" "$(cat "$sandbox/systemctl.log")" \
+            "locale user: --user tool saw LC_ALL=C past the sudo env reset"
+        assert_contains "[UNIT ABSENT] name=absent.service action=--user stop" \
+            "$(cat "$sandbox/rollback.log")" "locale user: --user stop marker"
+    else
+        assert_not_contains "--user stop" "$(cat "$sandbox/systemctl.log")" \
+            "locale user: no --user stop without a reachable user manager"
+    fi
+    assert_not_contains "SERVICE_RESTORE_FAILED name=absent.service" \
+        "$(cat "$sandbox/rollback.log")" "locale user: no SERVICE_RESTORE_FAILED for the unit"
 }
 
 test_rollback_stop_failure_keeps_record() {
@@ -17096,6 +17299,142 @@ PY
         "#55 validator: package entry without name is invalid"
 }
 
+test_manifest_load_nonregular_and_probe_sentinel() {
+    # R73-09: manifest_load must reject non-regular manifests (FIFO,
+    # dangling symlink, directory, symlink-to-valid regular file) WITHOUT
+    # blocking — O_NOFOLLOW|O_NONBLOCK + fstat in the validator — and every
+    # ownership probe must then answer corrupt (2), never absent (1).
+    # Each variant is timeout-bounded (RB_TEST_TIMEOUT=15) so a regression
+    # to a blocking open fails instead of hanging the suite.
+    local sandbox="/tmp/rollback-test-r73-09-nonregular"
+    local variant
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+    local mp="$sandbox/manifest/install-manifest.json"
+    printf 'ORIGINAL BYTES\n' > "$sandbox/elsewhere.json"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' \
+        > "$sandbox/valid-target.json"
+    for variant in fifo dangling directory symlink-valid symlink-dir; do
+        rm -rf -- "$mp"
+        case "$variant" in
+            fifo) mkfifo "$mp" ;;
+            dangling) ln -s "$sandbox/missing-target.json" "$mp" ;;
+            directory) mkdir -p "$mp" ;;
+            symlink-valid) ln -s "$sandbox/valid-target.json" "$mp" ;;
+            symlink-dir) ln -s "$sandbox/manifest" "$mp" ;;
+        esac
+        RB_TEST_TIMEOUT=15 run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load.rc"
+            rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/comp.rc"
+            rc=0; manifest_has_target "/tmp/r73-probe" || rc=$?; printf "%s\n" "$rc" > "$2/target.rc"
+            rc=0; manifest_has_group "plugdev" "alice" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/group.rc"
+            rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg.rc"
+            rc=0; manifest_has_service "demo.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/svc.rc"
+            rc=0; manifest_resolve_backup_path "/tmp/r73-probe" "demo" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/resolve.rc"
+        ' > "$sandbox/probe-$variant.log" 2>&1
+        unset RB_TEST_TIMEOUT
+        assert_eq "1" "$(cat "$sandbox/load.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: manifest_load rc 1 bounded"
+        assert_eq "2" "$(cat "$sandbox/comp.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: component probe corrupt (2), never absent"
+        assert_eq "2" "$(cat "$sandbox/target.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: has_target corrupt (2)"
+        assert_eq "2" "$(cat "$sandbox/group.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: has_group corrupt (2)"
+        assert_eq "2" "$(cat "$sandbox/pkg.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: has_package corrupt (2)"
+        assert_eq "2" "$(cat "$sandbox/svc.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: has_service corrupt (2)"
+        assert_eq "2" "$(cat "$sandbox/resolve.rc" 2> /dev/null || echo MISSING)" \
+            "R73-09/$variant: resolve_backup_path corrupt (2)"
+        assert_contains "MANIFEST_INVALID" "$(cat "$sandbox/log.txt" 2> /dev/null || echo '')" \
+            "R73-09/$variant: MANIFEST_INVALID logged"
+        # The non-regular path itself is left exactly in place.
+        case "$variant" in
+            fifo)
+                if [ -p "$mp" ]; then ok; else fail "R73-09/fifo: FIFO left in place"; fi
+                ;;
+            dangling)
+                if [ -L "$mp" ] && [ ! -e "$sandbox/missing-target.json" ]; then ok; else fail "R73-09/dangling: link untouched, target never created"; fi
+                ;;
+            directory)
+                if [ -d "$mp" ] && [ ! -L "$mp" ]; then ok; else fail "R73-09/directory: directory left in place"; fi
+                ;;
+            symlink-valid)
+                if [ -L "$mp" ] && [ "$(cat "$sandbox/valid-target.json")" = '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[]}' ]; then ok; else fail "R73-09/symlink-valid: link and target untouched"; fi
+                ;;
+            symlink-dir)
+                if [ -L "$mp" ]; then ok; else fail "R73-09/symlink-dir: link left in place"; fi
+                ;;
+        esac
+    done
+
+    # R73-09 sentinel: a python probe that CRASHES (traceback rc 1) must
+    # read as corrupt (2) for every probe, never as absent (1). Control:
+    # with the real python3 the same probes give tracked/absent verdicts.
+    sandbox="/tmp/rollback-test-r73-09-probe-crash"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+    mp="$sandbox/manifest/install-manifest.json"
+    python3 - "$mp" "$sandbox" << 'PY'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": "/tmp/r73-probe/demo.conf", "component": "fingerprint", "was_existing": False}],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": [{"group": "plugdev", "user": "alice", "component": "demo", "was_member": False}],
+           "packages": [{"name": "libfprint-crfpmoc", "component": "fingerprint"}]},
+          open(sys.argv[1], "w"))
+PY
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-c" ] && printf '%s' "${2:-}" | grep -qF 'R73_PROBE_'; then
+    printf 'Traceback (most recent call last):\nRuntimeError: injected probe crash\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-comp.rc"
+        rc=0; manifest_has_target "/tmp/r73-probe/demo.conf" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-target.rc"
+        rc=0; manifest_component_state "audio" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-absent.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/ctl-comp.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 control: tracked component rc 0 with real python3"
+    assert_eq "0" "$(cat "$sandbox/ctl-target.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 control: tracked target rc 0 with real python3"
+    assert_eq "1" "$(cat "$sandbox/ctl-absent.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 control: absent component rc 1 with real python3"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:/usr/bin:/bin"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/comp.rc"
+        rc=0; manifest_has_target "/tmp/r73-probe/demo.conf" || rc=$?; printf "%s\n" "$rc" > "$2/target.rc"
+        rc=0; manifest_has_group "plugdev" "alice" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/group.rc"
+        rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg.rc"
+        rc=0; manifest_has_service "demo.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/svc.rc"
+        rc=0; manifest_resolve_backup_path "/tmp/r73-probe/demo.conf" "fingerprint" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/resolve.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/comp.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 crash: component probe corrupt (2), never absent"
+    assert_eq "2" "$(cat "$sandbox/target.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 crash: has_target corrupt (2), never absent"
+    assert_eq "2" "$(cat "$sandbox/group.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 crash: has_group corrupt (2), never absent"
+    assert_eq "2" "$(cat "$sandbox/pkg.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 crash: has_package corrupt (2), never absent"
+    assert_eq "2" "$(cat "$sandbox/svc.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 crash: has_service corrupt (2), never absent"
+    assert_eq "2" "$(cat "$sandbox/resolve.rc" 2> /dev/null || echo MISSING)" \
+        "R73-09 crash: resolve_backup_path corrupt (2), never no-backup"
+}
+
 test_uninstall_ownership_fingerprint_absent() {
     local sandbox="/tmp/rollback-test-own-fp-absent"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
@@ -19899,6 +20238,11 @@ test_rollback_absent_unit_enable_was_enabled_keeps_record
 test_rollback_absent_unit_user_scope_goal_achieved
 test_rollback_absent_unit_bare_name_goal_achieved
 test_rollback_absent_unit_short_form_goal_achieved
+test_rollback_absent_unit_extra_lines_keeps_record
+test_rollback_absent_unit_similar_unit_keeps_record
+test_rollback_absent_unit_verb_mismatch_keeps_record
+test_rollback_absent_unit_locale_system_scope_goal_achieved
+test_rollback_absent_unit_locale_user_scope_goal_achieved
 test_rollback_stop_failure_keeps_record
 test_rollback_user_scope_global_failure_keeps_record
 test_rollback_user_scope_no_manager_keeps_record
@@ -19923,6 +20267,7 @@ test_fingerprint_uninstall_cleanup_order_unchanged
 test_caller_uninstall_regression_detects_unguarded_rollback
 # #55 uninstall ownership gates (probe, packages[], FP/EC/keyboard gating)
 test_manifest_component_state_and_packages
+test_manifest_load_nonregular_and_probe_sentinel
 test_uninstall_ownership_fingerprint_absent
 test_uninstall_ownership_fingerprint_corrupt
 test_uninstall_ownership_fingerprint_rollback_failure

@@ -842,22 +842,24 @@ if not os.path.exists(mp):
 try:
     with open(mp) as f:
         data = json.load(f)
+    matches = [g for g in data.get("groups", [])
+               if isinstance(g, dict) and g.get("group") == group and g.get("user") == user]
+    if not matches:
+        sys.exit(1)
+    for g in matches:
+        w = g.get("was_member")
+        if not isinstance(w, bool):
+            sys.exit(2)          # defence in depth; the validator gate rejects this too
+        if "added_by_project" in g and not isinstance(g["added_by_project"], bool):
+            sys.exit(2)          # defence in depth; wrong type is never permission evidence
+    for g in matches:
+        if g["was_member"] is False or g.get("added_by_project") is True:
+            sys.exit(0)          # explicit false OR a per-install added flag proves we added it
+    sys.exit(3)                  # all true, no added flag: pre-existing, safe to drop stale metadata
 except Exception:
+    # Any non-SystemExit failure (bad shape, stub crash): rc 2, never the
+    # rc 1 "no record" verdict the caller would treat as a safe no-op.
     sys.exit(2)
-matches = [g for g in data.get("groups", [])
-           if isinstance(g, dict) and g.get("group") == group and g.get("user") == user]
-if not matches:
-    sys.exit(1)
-for g in matches:
-    w = g.get("was_member")
-    if not isinstance(w, bool):
-        sys.exit(2)          # defence in depth; the validator gate rejects this too
-    if "added_by_project" in g and not isinstance(g["added_by_project"], bool):
-        sys.exit(2)          # defence in depth; wrong type is never permission evidence
-for g in matches:
-    if g["was_member"] is False or g.get("added_by_project") is True:
-        sys.exit(0)          # explicit false OR a per-install added flag proves we added it
-sys.exit(3)                  # all true, no added flag: pre-existing, safe to drop stale metadata
 '
 
 # Single validation source for all manifest readers/writers. Reads the path
@@ -877,7 +879,7 @@ sys.exit(3)                  # all true, no added flag: pre-existing, safe to dr
 # field with the wrong type is still invalid and fails closed. Canonical output
 # never injects it into existing records (first-wins byte semantics).
 _MANIFEST_VALIDATE_PY='
-import json, sys, os
+import json, sys, os, stat
 
 mp = sys.argv[1]
 
@@ -919,9 +921,20 @@ def no_dupes(pairs):
         obj[k] = v
     return obj
 
+# R73-09: open without following symlinks and without blocking. O_NOFOLLOW
+# makes a dangling (or any) symlink fail ELOOP here instead of being silently
+# followed; O_NONBLOCK + fstat makes a FIFO/device fail the S_ISREG check
+# immediately instead of blocking forever on open/read (callers may hold the
+# manifest lock). The fstat on the opened fd is authoritative against TOCTOU.
 try:
-    with open(mp, "r") as f:
+    fd = os.open(mp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        invalid("manifest is not a regular file")
+    with os.fdopen(fd, "r") as f:
         data = json.load(f, object_pairs_hook=no_dupes)
+except SystemExit:
+    raise
 except Exception as e:
     invalid("cannot parse manifest: %s" % e)
 
@@ -1056,18 +1069,26 @@ manifest_has_target() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel: python 0=found, 10=absent, 20=corrupt. Python's default
+    # exception exit (1) must never read as "absent", so absent is 10 and the
+    # shell maps every other non-zero rc (incl. 1 and 127) to corrupt (2).
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_TARGET
 import json, sys
-data = json.load(sys.stdin)
-target = sys.argv[1]
-if any(isinstance(r, dict) and r.get("target") == target for r in data.get("records", [])):
-    sys.exit(0)
-sys.exit(1)
+try:
+    data = json.load(sys.stdin)
+    target = sys.argv[1]
+    if any(isinstance(r, dict) and r.get("target") == target for r in data.get("records", [])):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
 ' "$1" 2> /dev/null || rc=$?
-    if [ "$rc" -gt 1 ]; then
-        return 2
-    fi
-    return "$rc"
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 manifest_target_state() {
@@ -1292,7 +1313,8 @@ manifest_resolve_backup_path() {
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local rc=0 out=""
-    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, stat, sys
+    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'# R73_PROBE_RESOLVE_BACKUP (internal rc: 0=resolved, 10=no backup, 20=error)
+import fnmatch, json, os, stat, sys
 backup_base = sys.argv[2]
 target = sys.argv[1]
 component = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -1344,7 +1366,7 @@ if os.path.lexists(journal_path):
                     and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
             raise ValueError("journal shape invalid")
     except Exception:
-        sys.exit(2)
+        sys.exit(20)
     if journal["state"] in ("attempted", "classified"):
         _mtxn = data.get("meson_txn")
         _manifest_txn_id = _mtxn.get("id") if isinstance(_mtxn, dict) else None
@@ -1354,7 +1376,7 @@ if os.path.lexists(journal_path):
                 for jentry in journal["entries"]:
                     if (isinstance(jentry, dict)
                             and scope_key(jentry.get("target")) == query_key):
-                        sys.exit(1)
+                        sys.exit(10)
 
 def group_key(t):
     k = scope_key(t)
@@ -1369,36 +1391,36 @@ for rec in data.get("records", []):
     groups.setdefault(group_key(rec["target"]), []).append(rec)
 all_matches = groups.get(group_key(target), [])
 if len(all_matches) > 1:
-    sys.exit(1)
+    sys.exit(10)
 scoped = [r for r in all_matches
           if component in ("", "all") or r.get("component") == component]
 if not scoped:
-    sys.exit(1)
+    sys.exit(10)
 was_existing = scoped[0].get("was_existing")
 if not isinstance(was_existing, bool):
-    sys.exit(2)
+    sys.exit(20)
 # Rollback predicate on the scoped record target, before the was_false
 # shortcut (was_false exits 1 either way): rollback retains
 # non-canonical, protected and out-of-scope records untouched, so the
 # resolver must not hand out a backup path for them.
 scoped_target = scoped[0].get("target")
 if not isinstance(scoped_target, str):
-    sys.exit(1)
+    sys.exit(10)
 scoped_lex = os.path.normpath(scoped_target)
 scoped_cand = scope_key(scoped_target)
 if (scoped_target != scoped_lex or scoped_target.startswith("//")
         or scoped_lex in PROTECTED14 or scoped_cand in PROTECTED14
         or scoped_cand is None or not in_scope_cand(scoped_cand)):
-    sys.exit(1)
+    sys.exit(10)
 if was_existing is False:
-    sys.exit(1)
+    sys.exit(10)
 outcome, path, _count = resolve_record_backup(scoped[0])
 if outcome == "ok":
     print(path)
     sys.exit(0)
 if outcome == "error":
-    sys.exit(2)
-sys.exit(1)
+    sys.exit(20)
+sys.exit(10)
 ' "$target" "$BACKUP_BASE_DIR" "$component" 2> /dev/null)" || rc=$?
     case "$rc" in
         0)
@@ -1409,11 +1431,15 @@ sys.exit(1)
             fi
             return 2
             ;;
-        1 | 2)
-            return "$rc"
+        10)
+            return 1
+            ;;
+        20)
+            return 2
             ;;
         *)
-            # python3 missing/crashed or an unexpected rc: fail closed.
+            # R73-09: python3 missing/crashed (incl. traceback rc 1) or any
+            # unexpected rc is corrupt/error (2), never "no backup" (1).
             return 2
             ;;
     esac
@@ -1437,17 +1463,25 @@ manifest_has_group() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=found, 10=absent, else corrupt.
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_GROUP
 import json, sys
-group, user, comp = sys.argv[1:4]
-data = json.load(sys.stdin)
-if any(g.get("group") == group and g.get("user") == user and g.get("component") == comp
-        for g in data.get("groups", [])):
-    sys.exit(0)
-sys.exit(1)
+try:
+    group, user, comp = sys.argv[1:4]
+    data = json.load(sys.stdin)
+    if any(g.get("group") == group and g.get("user") == user and g.get("component") == comp
+            for g in data.get("groups", [])):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
 ' "$1" "$2" "$3" 2> /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 _path_inside_backup_base() {
@@ -1505,18 +1539,26 @@ manifest_component_state() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=tracked, 10=absent, else corrupt.
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_COMPONENT_STATE
 import json, sys
-data = json.load(sys.stdin)
-comp = sys.argv[1]
-for key in ("records", "services", "groups", "packages"):
-    for entry in data.get(key, []) or []:
-        if isinstance(entry, dict) and entry.get("component") == comp:
-            sys.exit(0)
-sys.exit(1)
+try:
+    data = json.load(sys.stdin)
+    comp = sys.argv[1]
+    for key in ("records", "services", "groups", "packages"):
+        for entry in data.get(key, []) or []:
+            if isinstance(entry, dict) and entry.get("component") == comp:
+                sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
 ' "$component" 2> /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 _remove_created_backup_orphan() {
@@ -4881,17 +4923,25 @@ manifest_has_package() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=owned, 10=absent, else corrupt.
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_PACKAGE
 import json, sys
-data = json.load(sys.stdin)
-name, comp = sys.argv[1:3]
-if any(isinstance(p, dict) and p.get("name") == name and p.get("component") == comp
-       for p in data.get("packages", []) or []):
-    sys.exit(0)
-sys.exit(1)
+try:
+    data = json.load(sys.stdin)
+    name, comp = sys.argv[1:3]
+    if any(isinstance(p, dict) and p.get("name") == name and p.get("component") == comp
+           for p in data.get("packages", []) or []):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
 ' "$1" "$2" 2> /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 manifest_has_service() {
@@ -4903,17 +4953,25 @@ manifest_has_service() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=owned, 10=absent, else corrupt.
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_SERVICE
 import json, sys
-data = json.load(sys.stdin)
-name, comp = sys.argv[1:3]
-if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
-       for s in data.get("services", []) or []):
-    sys.exit(0)
-sys.exit(1)
+try:
+    data = json.load(sys.stdin)
+    name, comp = sys.argv[1:3]
+    if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+           for s in data.get("services", []) or []):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
 ' "$1" "$2" 2> /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 _manifest_remove_package_body() {
@@ -5070,7 +5128,7 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, stat, sys, shutil, glob, fnmatch, subprocess, secrets
+        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -5104,6 +5162,39 @@ def problem(kind, detail):
     problems.append("%s %s" % (kind, detail))
     print("  [WARN] %s %s" % (kind, detail), file=sys.stderr)
 
+# R73-11: exact systemctl unit-absent recognition. systemctl is always run
+# with LC_ALL=C (subprocess env below, plus LC_ALL=C in the --user sudo env
+# argv, which sudo would otherwise strip), so the English forms are stable.
+# All three real forms must match the WHOLE single stderr line, the captured
+# unit must be exactly the record name (or its .service normalization: real
+# systemctl normalizes bare "keyd" to "keyd.service" in its messages), and
+# the message verb must be the verb actually attempted. Any extra diagnostic
+# line, a similar-but-different unit, or a verb mismatch is NOT absent.
+_SYSTEMCTL_ABSENT_RES = (
+    re.compile(r"Failed to (?P<verb>enable|disable) unit: Unit file /(?:[^/\s]+/)*(?P<cand>[^\s/]+) does not exist\.?"),
+    re.compile(r"Failed to (?P<verb>enable|disable) unit: Unit (?P<cand>[^\s]+) does not exist\.?"),
+    re.compile(r"Failed to (?P<verb>start|stop) (?P<cand>[^\s:]+): Unit (?P=cand) not found\.?"),
+)
+
+def _systemctl_unit_absent(stderr_text, name, verb):
+    lines = [ln.rstrip("\r") for ln in (stderr_text or "").splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return False
+    cands = {name}
+    if "." not in name:
+        cands.add(name + ".service")
+    for pat in _SYSTEMCTL_ABSENT_RES:
+        m = pat.fullmatch(lines[0])
+        if m and m.group("verb") == verb and m.group("cand") in cands:
+            return True
+    return False
+
+def _cmd_verb(argv, action):
+    for tok in reversed(argv):
+        if tok in ("enable", "disable", "start", "stop"):
+            return tok
+    return action.rsplit(" ", 1)[-1]
+
 def run_cmd(argv, name, action, absent_goal_ok=False):
     """True only when the command exits 0; spawn errors count as failures."""
     try:
@@ -5123,21 +5214,7 @@ def run_cmd(argv, name, action, absent_goal_ok=False):
         # problems[] entry; the sibling verb is still attempted on its own.
         if absent_goal_ok and p.returncode == 1:
             err = p.stderr or ""
-            # systemctl normalizes bare record names ("keyd" ->
-            # "keyd.service") in its messages, so match every candidate
-            # form, anchored: "/<cand> does not exist" (the older full
-            # unit-file path form), "Unit <cand> does not exist" (the
-            # current short enable/disable form) and "Unit <cand> not
-            # found" (the start/stop form). The anchors keep
-            # "eyd.service" from matching "keyd.service" output and
-            # "keyd" from matching "keyd-foo.service".
-            cands = {name}
-            if "." not in name:
-                cands.add(name + ".service")
-            if any(f"/{cand} does not exist" in err
-                   or f"Unit {cand} does not exist" in err
-                   or f"Unit {cand} not found" in err
-                   for cand in cands):
+            if _systemctl_unit_absent(err, name, _cmd_verb(argv, action)):
                 print("  [UNIT ABSENT] name=%s action=%s rc=1 stderr=%r; "
                       "target disabled+inactive state already achieved" %
                       (name, action, err.strip()[:200]),
@@ -5216,6 +5293,7 @@ for svc in services:
             if xdg:
                 verb2 = "start" if was_active else "stop"
                 ok = run_cmd(["sudo", "-u", user, "env", "XDG_RUNTIME_DIR=" + xdg,
+                              "LC_ALL=C",
                               "systemctl", "--user", verb2, name],
                              name, "--user " + verb2, absent_goal_ok)
             elif was_active:
