@@ -16,12 +16,16 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from agent_orchestrator import (  # noqa: E402
+    AgentOrchestrator,
+    ReviewContext,
     extract_suggested_labels,
+    parse_review_verdict,
     validate_triage_report,
 )
 from deterministic_scanner import DeterministicScanner  # noqa: E402
 from github_runner import GitHubAPIClient  # noqa: E402
 from llm_client import (  # noqa: E402
+    LLMClientError,
     interpolate_env_vars,
     unusable_completion_reason,
 )
@@ -393,6 +397,12 @@ class TestGithubRunnerFlows(unittest.TestCase):
         os.environ.pop("GITHUB_TOKEN", None)
         os.environ.pop("PR_NUMBER", None)
         os.environ.pop("ISSUE_NUMBER", None)
+        # The ai-bot workflow exports REVIEW_* via $GITHUB_ENV before the
+        # Unit Tests step; without popping them here the pinned-refs branch
+        # would leak into these legacy dry-run flows (mocked git rev-parse
+        # returning diff text vs the real exported SHAs -> false abort).
+        for name in ("REVIEW_BASE_REF", "REVIEW_HEAD_REF", "REVIEW_BASE_SHA", "REVIEW_HEAD_SHA"):
+            os.environ.pop(name, None)
 
     def tearDown(self) -> None:
         os.environ.clear()
@@ -817,6 +827,516 @@ class TestGitHubAPIClientIssueCommentsPagination(unittest.TestCase):
                 self.client.get_issue_comments(7)
 
         self.assertEqual(mock_request.call_count, 10)
+
+
+_BENIGN_DIFF = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+hello\n"
+_BLOCKER_DIFF = "diff --git a/scripts/x.sh b/scripts/x.sh\n@@ -0,0 +1 @@\n+rm -rf $TARGET/\n"
+_APPROVE_REPLY = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n"
+_NEEDS_CHANGES_REPLY = "### Review\n- **Verdict**: `NEEDS_CHANGES`\n"
+_COMMENT_REPLY = "### Review\n- **Verdict**: `COMMENT`\n"
+
+
+def _make_stub_orchestrator(replies):
+    """Real orchestrator with a mocked LLM client returning queued replies in order."""
+    stub = mock.MagicMock()
+    stub.get_dynamic_fallback_chain.return_value = []
+    stub.resolve_model_id.side_effect = lambda model_id: model_id
+    stub.call_model.side_effect = list(replies)
+    orch = AgentOrchestrator(Path(__file__).resolve().parents[1], stub)
+    return orch, stub
+
+
+def _review_context(diff_text=_BENIGN_DIFF, **overrides):
+    kwargs = {
+        "pr_number": 42,
+        "base_ref": "main",
+        "head_ref": "feat",
+        "diff_text": diff_text,
+        "changed_files": ["docs/x.md"],
+        "title": "title",
+        "body": "body",
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+    }
+    kwargs.update(overrides)
+    return ReviewContext(**kwargs)
+
+
+class TestPRFilesPagination(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = GitHubAPIClient("owner/repo", "token")
+
+    def test_get_pr_files_paginates_beyond_first_page(self) -> None:
+        page1 = [{"filename": f"file-{i}.txt"} for i in range(100)]
+        page2 = [{"filename": f"file-{100 + i}.txt"} for i in range(100)]
+        page3 = [{"filename": f"file-{200 + i}.txt"} for i in range(37)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[(page1, {}), (page2, {}), (page3, {})]) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(len(result), 237)
+        self.assertEqual(result[0], "file-0.txt")
+        self.assertEqual(result[-1], "file-236.txt")
+        self.assertEqual(
+            mock_request.call_args_list,
+            [
+                mock.call("pulls/42/files?per_page=100&page=1", return_headers=True),
+                mock.call("pulls/42/files?per_page=100&page=2", return_headers=True),
+                mock.call("pulls/42/files?per_page=100&page=3", return_headers=True),
+            ],
+        )
+
+    def test_get_pr_files_follows_link_next_when_server_ignores_per_page(self) -> None:
+        # Non-conforming server: 30/page despite per_page=100, Link: rel="next" present.
+        base = "https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100"
+        page1 = [{"filename": f"file-{i}.txt"} for i in range(30)]
+        page2 = [{"filename": f"file-{30 + i}.txt"} for i in range(30)]
+        page3 = [{"filename": f"file-{60 + i}.txt"} for i in range(5)]
+        link1 = f'<{base}&page=2>; rel="next", <{base}&page=3>; rel="last"'
+        link2 = f'<{base}&page=3>; rel="next", <{base}&page=3>; rel="last"'
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": link1}), (page2, {"Link": link2}), (page3, {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(len(result), 65)
+        self.assertEqual(result[-1], "file-64.txt")
+        self.assertEqual(
+            mock_request.call_args_list,
+            [
+                mock.call("pulls/42/files?per_page=100&page=1", return_headers=True),
+                mock.call(f"{base}&page=2", return_headers=True),
+                mock.call(f"{base}&page=3", return_headers=True),
+            ],
+        )
+
+    def test_get_pr_files_raises_on_error_mid_pagination(self) -> None:
+        page1 = [{"filename": f"file-{i}.txt"} for i in range(100)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[(page1, {}), RuntimeError("boom")]) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+
+        self.assertEqual(mock_request.call_count, 2)
+
+    def test_get_pr_files_raises_on_non_list_page(self) -> None:
+        page1 = [{"filename": f"file-{i}.txt"} for i in range(100)]
+
+        with mock.patch.object(self.client, "_request", side_effect=[(page1, {}), (None, {})]):
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+
+
+class TestPinnedReviewPaths(unittest.TestCase):
+    """#68: pinned git refs win over the live API; API fallback is SHA-pinned."""
+
+    def setUp(self) -> None:
+        self._saved_env = dict(os.environ)
+        self._event_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
+        os.environ["GITHUB_EVENT_PATH"] = self._event_file.name
+        os.environ["GITHUB_REPOSITORY"] = "samson1357924/hp-pro-c640-chromebook-linux"
+        for name in ("GITHUB_TOKEN", "PR_NUMBER", "REVIEW_BASE_REF", "REVIEW_HEAD_REF", "REVIEW_BASE_SHA", "REVIEW_HEAD_SHA"):
+            os.environ.pop(name, None)
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._saved_env)
+        self._event_file.close()
+        Path(self._event_file.name).unlink(missing_ok=True)
+
+    def _write_event(self, payload: dict) -> None:
+        self._event_file.seek(0)
+        self._event_file.truncate()
+        json.dump(payload, self._event_file)
+        self._event_file.flush()
+
+    def _pr_event(self, base_sha: str, head_sha: str) -> None:
+        self._write_event({
+            "pull_request": {
+                "number": 42,
+                "title": "title",
+                "body": "body",
+                "base": {"ref": "main", "sha": base_sha},
+                "head": {"ref": "feat", "sha": head_sha},
+            }
+        })
+
+    def test_pinned_refs_env_uses_git_path_with_api_client_present(self) -> None:
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._pr_event(base_sha, head_sha)
+
+        git_calls: list[list[str]] = []
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if cmd[:2] == ["git", "rev-parse"] and cmd[2].endswith("review-base"):
+                return base_sha + "\n"
+            if cmd[:2] == ["git", "rev-parse"] and cmd[2].endswith("review-head"):
+                return head_sha + "\n"
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        captured_ctxs = []
+        original_run = github_runner.AgentOrchestrator.run_pr_review
+
+        def capturing_run(self_orch, ctx):
+            captured_ctxs.append(ctx)
+            return original_run(self_orch, ctx)
+
+        llm_stub = mock.MagicMock()
+        llm_stub.get_dynamic_fallback_chain.return_value = []
+        llm_stub.resolve_model_id.side_effect = lambda model_id: model_id
+        llm_stub.call_model.return_value = _APPROVE_REPLY
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient", return_value=llm_stub
+        ), mock.patch("github_runner.subprocess.check_output", side_effect=fake_git), mock.patch.object(
+            github_runner.AgentOrchestrator, "run_pr_review", capturing_run
+        ):
+            api_instance = mock_api_cls.return_value
+            rc = github_runner.main(["--mode=review"])
+
+        self.assertEqual(rc, 0)
+        # Exact diff range the code constructs from the pinned env refs (F5).
+        expected_range = "refs/c640-bot/review-base...refs/c640-bot/review-head"
+        self.assertIn(["git", "diff", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--name-only", expected_range], git_calls)
+        api_instance.get_pr_diff.assert_not_called()
+        api_instance.get_pr_files.assert_not_called()
+        self.assertEqual(len(captured_ctxs), 1)
+        self.assertEqual(captured_ctxs[0].base_sha, base_sha)
+        self.assertEqual(captured_ctxs[0].head_sha, head_sha)
+        api_instance.publish_sticky_comment.assert_called_once()
+        published_body = api_instance.publish_sticky_comment.call_args.args[1]
+        self.assertIn(head_sha, published_body)
+        self.assertIn(base_sha, published_body)
+        self.assertEqual(api_instance.publish_sticky_comment.call_args.kwargs.get("expected_head_sha"), head_sha)
+
+    def test_pinned_sha_mismatch_aborts_without_publish(self) -> None:
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._pr_event(base_sha, head_sha)
+
+        def fake_git(cmd, **kwargs):
+            # Base ref resolves to a different SHA than the workflow verified.
+            return "c" * 40 + "\n"
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.subprocess.check_output", side_effect=fake_git), mock.patch(
+            "github_runner.AgentOrchestrator"
+        ) as mock_orch:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+
+        mock_orch.return_value.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_aborts_when_head_moves_between_calls(self) -> None:
+        import github_runner
+
+        base_sha, head_before, head_after = "a" * 40, "b" * 40, "c" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        self._pr_event(base_sha, head_before)
+
+        meta_before = {
+            "number": 42,
+            "title": "title",
+            "body": "body",
+            "base": {"ref": "main", "sha": base_sha},
+            "head": {"ref": "feat", "sha": head_before},
+        }
+        meta_after = {
+            "number": 42,
+            "title": "title",
+            "body": "body",
+            "base": {"ref": "main", "sha": base_sha},
+            "head": {"ref": "feat", "sha": head_after},
+        }
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = [meta_before, meta_after]
+            api_instance.get_pr_files.return_value = ["docs/x.md"]
+            api_instance.get_pr_diff.return_value = _BENIGN_DIFF
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+
+        self.assertEqual(api_instance.get_pr.call_count, 2)
+        api_instance.get_pr_files.assert_called_once_with(42)
+        api_instance.get_pr_diff.assert_called_once_with(42)
+        mock_orch.return_value.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_happy_path_publishes_with_pinned_shas(self) -> None:
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        self._pr_event(base_sha, head_sha)
+        meta = {
+            "number": 42,
+            "title": "title",
+            "body": "body",
+            "base": {"ref": "main", "sha": base_sha},
+            "head": {"ref": "feat", "sha": head_sha},
+        }
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = [meta, meta]
+            api_instance.get_pr_files.return_value = ["docs/x.md"]
+            api_instance.get_pr_diff.return_value = _BENIGN_DIFF
+            orch_instance = mock_orch.return_value
+            orch_instance.run_pr_review.return_value = "REPORT"
+            orch_instance.config = {"commentMarker": "<!-- MARKER -->"}
+            rc = github_runner.main(["--mode=review"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(api_instance.get_pr.call_count, 2)
+        ctx = orch_instance.run_pr_review.call_args.args[0]
+        self.assertEqual((ctx.base_sha, ctx.head_sha), (base_sha, head_sha))
+        self.assertEqual(ctx.changed_files, ["docs/x.md"])
+        api_instance.publish_sticky_comment.assert_called_once_with(
+            42, "REPORT", "<!-- MARKER -->", expected_head_sha=head_sha
+        )
+
+    def test_invalid_pinned_ref_aborts_before_any_git_call(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "--output=/tmp/x"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = "a" * 40
+        os.environ["REVIEW_HEAD_SHA"] = "b" * 40
+        self._pr_event("a" * 40, "b" * 40)
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output"
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review", "--dry-run"])
+
+        mock_git.assert_not_called()
+        mock_orch.return_value.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_non_hex_pinned_sha_env_aborts_before_any_git_call(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = "not-a-sha"
+        os.environ["REVIEW_HEAD_SHA"] = "b" * 40
+        self._pr_event("a" * 40, "b" * 40)
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output"
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review", "--dry-run"])
+
+        mock_git.assert_not_called()
+        mock_orch.return_value.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_sticky_publish_recheck_skips_when_head_moved(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(
+            client, "get_pr", return_value={"head": {"sha": "c" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        ), mock.patch.object(client, "get_issue_comments", return_value=[]) as mock_comments, mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(42, "body", "<!-- MARKER -->", expected_head_sha="b" * 40)
+
+        mock_request.assert_not_called()
+        mock_comments.assert_not_called()
+
+    def test_sticky_publish_recheck_allows_matching_head(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(
+            client, "get_pr", return_value={"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        ), mock.patch.object(client, "get_issue_comments", return_value=[]), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(42, "body", "<!-- MARKER -->", expected_head_sha="b" * 40)
+
+        mock_request.assert_called_once_with("issues/42/comments", method="POST", data={"body": "body"})
+
+    def test_sticky_recheck_before_patch_skips_when_head_moves_late(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        matching = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        moved = {"head": {"sha": "c" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        bot_comment = [
+            {"id": 42, "body": "<!-- MARKER -->\nold", "user": {"login": "github-actions[bot]", "type": "Bot"}}
+        ]
+        with mock.patch.object(client, "get_pr", side_effect=[matching, moved]) as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=bot_comment
+        ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(42, "body", "<!-- MARKER -->", expected_head_sha="b" * 40)
+
+        self.assertEqual(mock_get_pr.call_count, 2)
+        mock_request.assert_not_called()
+
+    def test_explain_report_includes_pinned_head_sha(self) -> None:
+        orch, _stub = _make_stub_orchestrator(["### 💡 Plain-Language Summary\n- **Overview**: hi"])
+        summary = orch.run_explanation("title", "body", _BENIGN_DIFF, head_sha="b" * 40)
+        self.assertIn("b" * 40, summary)
+
+
+class TestReviewVerdictFailClosed(unittest.TestCase):
+    """#62: approval requires an explicit anchored APPROVE from every mandatory role."""
+
+    def test_parse_review_verdict_anchored_only_most_conservative_wins(self) -> None:
+        self.assertEqual(parse_review_verdict("text\n- **Verdict**: `APPROVE`\n"), "APPROVE")
+        self.assertEqual(parse_review_verdict("**Verdict**: NEEDS_CHANGES\n"), "NEEDS_CHANGES")
+        self.assertIsNone(parse_review_verdict("I do not APPROVE this change."))
+        self.assertIsNone(parse_review_verdict("The **Verdict**: APPROVE was mentioned in prose."))
+        # Most-conservative precedence (NEEDS_CHANGES > COMMENT > APPROVE), any order.
+        self.assertEqual(
+            parse_review_verdict("- **Verdict**: `COMMENT`\n- **Verdict**: `APPROVE`\n"),
+            "COMMENT",
+        )
+        self.assertEqual(
+            parse_review_verdict("- **Verdict**: `APPROVE`\n- **Verdict**: `COMMENT`\n"),
+            "COMMENT",
+        )
+        self.assertEqual(
+            parse_review_verdict("- **Verdict**: `APPROVE`\n- **Verdict**: `NEEDS_CHANGES`\n"),
+            "NEEDS_CHANGES",
+        )
+
+    def test_approve_then_needs_changes_reply_is_needs_changes(self) -> None:
+        mixed = "### Review\n- **Verdict**: `APPROVE`\n- **Verdict**: `NEEDS_CHANGES`\n"
+        orch, _stub = _make_stub_orchestrator([mixed, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+
+    def test_comment_plus_approve_reply_is_comment_incomplete(self) -> None:
+        mixed = "### Review\n- **Verdict**: `APPROVE`\n- **Verdict**: `COMMENT`\n"
+        orch, _stub = _make_stub_orchestrator([mixed, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: COMMENT", report)
+
+    def test_unanimous_anchored_approve_is_approved(self) -> None:
+        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: APPROVE", report)
+        self.assertIn("b" * 40, report)
+        self.assertEqual(stub.call_model.call_args_list[0].kwargs.get("required_markers"), ["Verdict"])
+
+    def test_all_llm_failures_are_incomplete_not_approved(self) -> None:
+        orch, _stub = _make_stub_orchestrator(
+            [LLMClientError("down"), LLMClientError("down"), LLMClientError("down")]
+        )
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("**APPROVED**", report)
+        self.assertIn("script_safety: ERROR", report)
+
+    def test_one_llm_failure_is_incomplete_not_approved(self) -> None:
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, LLMClientError("boom"), _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("script_safety: ERROR", report)
+
+    def test_missing_role_definition_is_incomplete_not_skipped(self) -> None:
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY])
+        orch.config["roles"].pop("script_safety", None)
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("script_safety: MISSING_ROLE", report)
+
+    def test_malformed_no_verdict_reply_is_incomplete(self) -> None:
+        malformed = "Looks fine overall, ship it.\n"
+        orch, _stub = _make_stub_orchestrator([malformed, malformed, malformed])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: NO_VERDICT", report)
+
+    def test_comment_only_verdicts_are_incomplete(self) -> None:
+        orch, _stub = _make_stub_orchestrator([_COMMENT_REPLY, _COMMENT_REPLY, _COMMENT_REPLY])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("docs_public: COMMENT", report)
+
+    def test_prose_approve_without_anchored_verdict_is_incomplete(self) -> None:
+        prose = "### Review\nThis does not APPROVE the change; also APPROVE APPROVE in prose.\n"
+        orch, _stub = _make_stub_orchestrator([prose, prose, prose])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: NO_VERDICT", report)
+
+    def test_one_needs_changes_verdict_is_needs_changes(self) -> None:
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _NEEDS_CHANGES_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("script_safety: NEEDS_CHANGES", report)
+
+    def test_scanner_blocker_overrides_unanimous_approve(self) -> None:
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context(diff_text=_BLOCKER_DIFF, changed_files=["scripts/x.sh"]))
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+
+    def test_empty_diff_is_incomplete_even_with_unanimous_approve(self) -> None:
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context(diff_text="  \n", changed_files=[]))
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("EMPTY", report)
 
 
 if __name__ == "__main__":

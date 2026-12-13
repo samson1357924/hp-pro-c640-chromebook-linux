@@ -28,6 +28,30 @@ class ReviewContext:
     changed_files: list[str]
     title: str = ""
     body: str = ""
+    base_sha: str = ""
+    head_sha: str = ""
+
+
+# Reviewer prompts (prompts/roles/reviewer_*.md, "Output Format") specify the
+# verdict as a bullet line: ``- **Verdict**: `APPROVE` | `NEEDS_CHANGES` | `COMMENT```.
+# Only a line-anchored match of that exact shape may count as a verdict, so
+# prose such as "this does not APPROVE" can never be misread as approval.
+# When several anchored verdict lines are present in one reply, the most
+# conservative wins (NEEDS_CHANGES > COMMENT > APPROVE) regardless of order,
+# so a stray APPROVE line can never mask an explicit NEEDS_CHANGES/COMMENT.
+_VERDICT_LINE_RE = re.compile(
+    r"^[ \t]*[-*]?[ \t]*\*\*Verdict\*\*:[ \t]*`?(APPROVE|NEEDS_CHANGES|COMMENT)`?[ \t]*$",
+    re.MULTILINE,
+)
+_VERDICT_PRIORITY = {"APPROVE": 0, "COMMENT": 1, "NEEDS_CHANGES": 2}
+
+
+def parse_review_verdict(report_text: str) -> str | None:
+    """Return the most conservative anchored ``**Verdict**: ...`` value, else None."""
+    verdicts = _VERDICT_LINE_RE.findall(report_text or "")
+    if not verdicts:
+        return None
+    return max(verdicts, key=_VERDICT_PRIORITY.__getitem__)
 
 
 @dataclass
@@ -96,14 +120,21 @@ class AgentOrchestrator:
         scanner_markdown = self.scanner.format_findings_markdown(all_findings)
         has_blocker = any(f.severity == "BLOCKER" for f in all_findings)
 
-        # 2. Multi-Agent Review Roles
+        # 2. Multi-Agent Review Roles. Every role in reviewPipeline is
+        # mandatory: a role missing from config, an LLM error, a missing or
+        # malformed verdict, or a COMMENT verdict all leave coverage
+        # incomplete and must never aggregate to approval (see step 3).
         pipeline_roles = self.config.get("reviewPipeline", ["hardware_driver", "script_safety", "docs_public"])
         role_reports: list[str] = []
-        role_verdicts: list[str] = []
+        # Per-role outcome: APPROVE / NEEDS_CHANGES / COMMENT / ERROR /
+        # MISSING_ROLE / NO_VERDICT, in pipeline order.
+        role_outcomes: list[tuple[str, str]] = []
 
         for role_name in pipeline_roles:
             role_def = self.config.get("roles", {}).get(role_name)
             if not role_def:
+                role_outcomes.append((role_name, "MISSING_ROLE"))
+                role_reports.append(f"### Role: {role_name}\n*[Role definition missing from config; review coverage incomplete]*")
                 continue
 
             role_prompt = self.load_role_prompt(role_def["promptFile"])
@@ -119,6 +150,8 @@ class AgentOrchestrator:
                 f"- **Title**: {self._sanitize_title(context.title) or 'N/A'}\n"
                 f"- **Base Ref**: {context.base_ref}\n"
                 f"- **Head Ref**: {context.head_ref}\n"
+                f"- **Base SHA**: {context.base_sha or 'unknown'}\n"
+                f"- **Head SHA**: {context.head_sha or 'unknown'}\n"
                 f"- **Changed Files**: {', '.join(context.changed_files)}\n\n"
                 f"{self._untrusted_section('PR Description', context.body, max_body_chars)}"
                 f"{self._untrusted_section('Git Diff', context.diff_text, max_diff_chars)}"
@@ -131,30 +164,65 @@ class AgentOrchestrator:
 
             fallbacks = self._resolve_role_fallbacks(role_def)
             try:
+                # Defence in depth: the llm_client gate rejects completions
+                # without the prompts' verdict marker before we even parse.
                 report = self.llm_client.call_model(
                     model_id,
                     messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    required_markers=["Verdict"],
                     fallback_models=fallbacks,
                 )
                 role_reports.append(report.strip())
-                if "NEEDS_CHANGES" in report:
-                    role_verdicts.append("NEEDS_CHANGES")
-                elif "APPROVE" in report:
-                    role_verdicts.append("APPROVE")
+                verdict = parse_review_verdict(report)
+                role_outcomes.append((role_name, verdict if verdict is not None else "NO_VERDICT"))
             except LLMClientError as exc:
+                role_outcomes.append((role_name, "ERROR"))
                 role_reports.append(f"### Role: {role_name}\n*[Review execution failed: {exc}]*")
 
-        # 3. Aggregate Verdict & Risk Score
-        overall_verdict = "NEEDS_CHANGES" if (has_blocker or "NEEDS_CHANGES" in role_verdicts) else "APPROVE"
-        verdict_badge = "❌ **NEEDS CHANGES**" if overall_verdict == "NEEDS_CHANGES" else "✅ **APPROVED**"
+        # 3. Aggregate Verdict. APPROVE requires every mandatory role to
+        # have returned an explicit anchored APPROVE, no scanner BLOCKER,
+        # and a non-empty diff. An explicit NEEDS_CHANGES or BLOCKER wins
+        # as NEEDS_CHANGES; anything else is INCOMPLETE, never approval.
+        diff_is_empty = not (context.diff_text or "").strip()
+        outcomes_by_role = dict(role_outcomes)
+        has_needs_changes = any(outcome == "NEEDS_CHANGES" for _, outcome in role_outcomes)
+        all_approved = (
+            bool(pipeline_roles)
+            and not diff_is_empty
+            and all(outcomes_by_role.get(role_name) == "APPROVE" for role_name in pipeline_roles)
+        )
+        if has_blocker or has_needs_changes:
+            overall_verdict = "NEEDS_CHANGES"
+        elif not all_approved:
+            overall_verdict = "INCOMPLETE"
+        else:
+            overall_verdict = "APPROVE"
+        verdict_badge = {
+            "APPROVE": "✅ **APPROVED**",
+            "NEEDS_CHANGES": "❌ **NEEDS CHANGES**",
+            "INCOMPLETE": "⚠️ **INCOMPLETE — review coverage incomplete, not approved**",
+        }[overall_verdict]
+
+        def _sha_provenance(label: str, sha: str) -> str:
+            sha = (sha or "").strip()
+            if not sha:
+                return f"- **Reviewed {label} SHA**: unknown"
+            return f"- **Reviewed {label} SHA**: `{sha}` (short: `{sha[:12]}`)"
+
+        coverage_lines = "\n".join(f"- {role_name}: {outcome}" for role_name, outcome in role_outcomes)
+        if diff_is_empty:
+            coverage_lines += "\n- diff: EMPTY (cannot approve an empty diff)"
 
         marker = self.config.get("commentMarker", "<!-- C640_LINUX_AI_REVIEW_REPORT -->")
         assembled = (
             f"{marker}\n"
             f"# 💻 HP Pro c640 Linux AI Review Report\n\n"
             f"**Overall Verdict**: {verdict_badge}\n\n"
+            f"{_sha_provenance('base', context.base_sha)}\n"
+            f"{_sha_provenance('head', context.head_sha)}\n\n"
+            f"**Review coverage**:\n{coverage_lines}\n\n"
             f"---\n\n"
             f"{scanner_markdown}\n\n"
             f"---\n\n"
@@ -262,8 +330,13 @@ class AgentOrchestrator:
     # Plain-Language Explainer Pipeline
     # -------------------------------------------------------------------------
 
-    def run_explanation(self, title: str, body: str, diff_or_context: str) -> str:
-        """Generate a maintainer-friendly plain language summary."""
+    def run_explanation(self, title: str, body: str, diff_or_context: str, head_sha: str = "") -> str:
+        """Generate a maintainer-friendly plain language summary.
+
+        ``head_sha`` is the pinned PR head the diff was fetched for (see
+        github_runner's pinned-refs / API-snapshot fetch); when known it is
+        recorded in the payload and shown in the report provenance line.
+        """
         role_def = self.config.get("roles", {}).get("explainer_agent", {})
         role_prompt = self.load_role_prompt(role_def.get("promptFile", "./prompts/roles/explainer_agent.md"))
         model_id = role_def.get("model", "grok-4.6")
@@ -272,7 +345,8 @@ class AgentOrchestrator:
 
         system_instruction = f"{self.soul_prompt}\n\n---\n\n{role_prompt}"
         user_payload = (
-            f"# Subject\n**Title**: {self._sanitize_title(title)}\n\n"
+            f"# Subject\n**Title**: {self._sanitize_title(title)}\n"
+            f"**Reviewed Head SHA**: {(head_sha or '').strip() or 'unknown'}\n\n"
             f"{self._untrusted_section('Content', body)}"
             f"{self._untrusted_section('Context / Diff', diff_or_context, 60000)}"
         )
@@ -296,7 +370,8 @@ class AgentOrchestrator:
         marker = self.config.get("commandMarker", "<!-- C640_LINUX_AI_COMMAND_REPORT -->")
         actual_model = self.llm_client.resolve_model_id(model_id)
         display_model = sanitize_model_name_for_display(actual_model)
-        return f"{marker}\n{report}\n\n---\n*HP Pro c640 Linux AI Bot ({display_model})*"
+        provenance = f"**Reviewed head SHA**: `{(head_sha or '').strip()}`\n\n" if (head_sha or "").strip() else ""
+        return f"{marker}\n{provenance}{report}\n\n---\n*HP Pro c640 Linux AI Bot ({display_model})*"
 
     def _format_thread_comments(self, comments: list[dict[str, Any]]) -> str:
         if not comments:

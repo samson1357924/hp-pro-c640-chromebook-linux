@@ -76,9 +76,13 @@ jobs:
           git fetch --no-tags origin "+${base_sha}:refs/c640-bot/review-base" "+${head_sha}:refs/c640-bot/review-head"
           test "$(git rev-parse refs/c640-bot/review-base)" = "$base_sha"
           test "$(git rev-parse refs/c640-bot/review-head)" = "$head_sha"
+          # Export the verified SHAs alongside the refs so the runner can
+          # re-verify `git rev-parse <ref>` and record provenance in the report.
           {
             echo "REVIEW_BASE_REF=refs/c640-bot/review-base"
             echo "REVIEW_HEAD_REF=refs/c640-bot/review-head"
+            echo "REVIEW_BASE_SHA=${base_sha}"
+            echo "REVIEW_HEAD_SHA=${head_sha}"
           } >> "$GITHUB_ENV"
 
       - name: Validate PR comment metadata and fetch immutable refs
@@ -107,9 +111,13 @@ jobs:
             echo "Fetched refs did not match PR metadata; API diff fallback will be used."
             exit 0
           fi
+          # The rev-parse check above verified the fetched refs match the
+          # PR metadata SHAs; export those verified SHAs with the refs.
           {
             echo "REVIEW_BASE_REF=refs/c640-bot/review-base"
             echo "REVIEW_HEAD_REF=refs/c640-bot/review-head"
+            echo "REVIEW_BASE_SHA=${base_sha}"
+            echo "REVIEW_HEAD_SHA=${head_sha}"
             echo "SAFE_PR_REVIEW=true"
           } >> "$GITHUB_ENV"
           echo "safe_pr_review=true" >> "$GITHUB_OUTPUT"
