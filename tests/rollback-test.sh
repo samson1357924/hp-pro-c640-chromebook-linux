@@ -5023,6 +5023,310 @@ PY
     assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
         "validate-staged absent-valid: journal still staged"
     if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "validate-staged absent-valid: dest still absent"; fi
+
+    # (9) R72-17A retarget: plan dest via lib-alias -> A; origins binds
+    #     the alias spelling to A/foo.so. Retargeting the alias to B
+    #     after staging -> validate rc1, journal still staged, neither
+    #     tree gains foo.so, and abort rc0 leaves both trees intact.
+    sandbox="/tmp/rollback-test-journal-validate-origin-retarget"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-alias"
+    dest="$sandbox/root/usr/lib-alias/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin retarget: stage rc0"
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin retarget: origins binds alias dest to canonical A/foo.so"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin retarget: exactly one origin recorded"
+    ln -sfn "$sandbox/root/usr/lib-b" "$sandbox/root/usr/lib-alias"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin retarget: validate rc1 (alias retargeted to B)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin retarget: journal still staged"
+    if [ ! -e "$sandbox/root/usr/lib/foo.so" ] && [ ! -e "$sandbox/root/usr/lib-b/foo.so" ]; then ok; else fail "validate-staged origin retarget: neither A nor B gained foo.so"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        arc=0; backup_meson_install_plan_abort || arc=$?
+        printf "%s\n" "$arc" > "$2/abort-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/abort-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin retarget: abort rc0"
+    if [ ! -e "$journal" ]; then ok; else fail "validate-staged origin retarget: abort cleared journal"; fi
+    assert_eq "$sandbox/root/usr/lib-b" "$(readlink "$sandbox/root/usr/lib-alias")" \
+        "validate-staged origin retarget: alias still points at B (trees intact)"
+    if [ -d "$sandbox/root/usr/lib" ] && [ -d "$sandbox/root/usr/lib-b" ] \
+        && [ ! -e "$sandbox/root/usr/lib/foo.so" ] && [ ! -e "$sandbox/root/usr/lib-b/foo.so" ]; then ok; else fail "validate-staged origin retarget: both trees intact, no foo.so"; fi
+
+    # (10) R72-17A control (alias unchanged): validate rc0, a write via
+    #      the ORIGIN spelling lands at the canonical dest, and the
+    #      mark/classify/commit + rollback lifecycle removes the
+    #      canonical file (canonical lifecycle unaffected).
+    sandbox="/tmp/rollback-test-journal-validate-origin-control"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-alias"
+    dest="$sandbox/root/usr/lib-alias/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        mrc=0; backup_meson_install_plan_mark_attempted || mrc=$?
+        printf "%s\n" "$mrc" > "$2/mark-rc.txt"
+        printf "CUSTOM\n" > "$2/root/usr/lib-alias/foo.so"
+        krc=0; backup_meson_install_plan_classify_record || krc=$?
+        printf "%s\n" "$krc" > "$2/classify-rc.txt"
+        crc=0; backup_meson_install_plan_commit --classify || crc=$?
+        printf "%s\n" "$crc" > "$2/commit-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: stage rc0"
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: validate rc0 (alias unchanged)"
+    assert_eq "0" "$(cat "$sandbox/mark-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: mark rc0"
+    assert_eq "0" "$(cat "$sandbox/classify-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: classify rc0"
+    assert_eq "0" "$(cat "$sandbox/commit-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: commit rc0"
+    assert_eq "CUSTOM" "$(cat "$sandbox/root/usr/lib/foo.so" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: write via origin landed at canonical A/foo.so"
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["target"])' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: record committed at canonical target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin control: rollback rc0"
+    if [ ! -e "$sandbox/root/usr/lib/foo.so" ] && [ ! -e "$sandbox/root/usr/lib-b/foo.so" ]; then ok; else fail "validate-staged origin control: rollback deletes canonical file"; fi
+
+    # (11) R72-17A deduped alias: plan dests at A/foo.so AND via
+    #      lib-alias/foo.so stage one entry (dup), but both spellings
+    #      are origin-bound; retargeting the alias -> validate rc1.
+    sandbox="/tmp/rollback-test-journal-validate-origin-dedup"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-alias"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s/root/usr/lib/foo.so","b.c":"%s/root/usr/lib-alias/foo.so"}' "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin dedup: stage rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin dedup: one staged entry (dup)"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin dedup: both spellings origin-bound"
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$sandbox/root/usr/lib-alias/foo.so" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin dedup: alias spelling maps to A/foo.so"
+    ln -sfn "$sandbox/root/usr/lib-b" "$sandbox/root/usr/lib-alias"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin dedup: validate rc1 (deduped alias retargeted)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin dedup: journal still staged"
+    if [ ! -e "$sandbox/root/usr/lib/foo.so" ] && [ ! -e "$sandbox/root/usr/lib-b/foo.so" ]; then ok; else fail "validate-staged origin dedup: neither A nor B gained foo.so"; fi
+
+    # (12) R72-17A tracked-skip: seed a restorable record for cand
+    #      A/foo.so first, plan the dest ONLY via the alias -> stage
+    #      entries [] but the origin is still recorded; retargeting
+    #      the alias -> validate rc1 (empty-entries binding enforced).
+    sandbox="/tmp/rollback-test-journal-validate-origin-tracked-skip"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-alias"
+    dest="$sandbox/root/usr/lib-alias/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$sandbox/root/usr/lib/foo.so"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        src_rc=0; backup_file_manifest_aware "$2/root/usr/lib/foo.so" "demo" || src_rc=$?
+        printf "%s\n" "$src_rc" > "$2/seed-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/seed-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin tracked-skip: seed restorable record rc0"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin tracked-skip: stage rc0"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin tracked-skip: entries [] (tracked-skip)"
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin tracked-skip: origin recorded despite empty entries"
+    ln -sfn "$sandbox/root/usr/lib-b" "$sandbox/root/usr/lib-alias"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin tracked-skip: validate rc1 (skip origin retargeted)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin tracked-skip: journal still staged"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/root/usr/lib/foo.so")" \
+        "validate-staged origin tracked-skip: A/foo.so intact"
+    if [ ! -e "$sandbox/root/usr/lib-b/foo.so" ]; then ok; else fail "validate-staged origin tracked-skip: B gained no foo.so"; fi
+
+    # (13) R72-17A skip-alias: one good emit dest plus one
+    #      installed-tests-skip dest via an alias into the skip prefix
+    #      (skip prefixes from run_sandboxed); retargeting the skip
+    #      alias -> validate rc1 even though the skip dest has no entry.
+    sandbox="/tmp/rollback-test-journal-validate-origin-skip-alias"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b" \
+        "$sandbox/root/usr/libexec/installed-tests"
+    ln -s "$sandbox/root/usr/libexec/installed-tests" "$sandbox/root/usr/skip-alias"
+    dest="$sandbox/root/usr/skip-alias/skip.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"good.c":"%s/root/usr/lib/good.so","skip.c":"%s"}' "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin skip-alias: stage rc0"
+    assert_eq "$sandbox/root/usr/libexec/installed-tests/skip.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin skip-alias: skip origin binds to installed-tests cand"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin skip-alias: only the good dest has an entry"
+    ln -sfn "$sandbox/root/usr/lib-b" "$sandbox/root/usr/skip-alias"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin skip-alias: validate rc1 (skip alias retargeted)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin skip-alias: journal still staged"
+    if [ ! -e "$sandbox/root/usr/lib/good.so" ] \
+        && [ ! -e "$sandbox/root/usr/libexec/installed-tests/skip.so" ] \
+        && [ ! -e "$sandbox/root/usr/lib-b/skip.so" ]; then ok; else fail "validate-staged origin skip-alias: no dest file created anywhere"; fi
+
+    # (14) R72-17A missing origins: a staged journal with the origins
+    #      key removed -> validate rc2 (fail-closed, no legacy accept).
+    sandbox="/tmp/rollback-test-journal-validate-origin-missing"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin missing: stage rc0"
+    python3 - "$journal" << 'PY'
+import json, sys
+journal = sys.argv[1]
+data = json.load(open(journal))
+data.pop("origins", None)
+json.dump(data, open(journal, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin missing: validate rc2 (missing origins fail-closed)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin missing: journal still staged"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "validate-staged origin missing: dest still absent"; fi
+
+    # (15) R72-17A journal-write origins handling: a corrupt PROVIDED
+    #      origins file (relative mapped value) -> rc1 with nothing
+    #      published (never identity-synthesized); an OMITTED origins
+    #      argument (direct-caller compat) -> rc0 with identity origins.
+    sandbox="/tmp/rollback-test-journal-validate-origin-write"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '[{"target":"%s","was_existing":false,"pre":{"exists":false}}]\n' "$dest" \
+        > "$sandbox/stage.json"
+    printf '{"relative/origin":"%s"}' "$dest" > "$sandbox/origins.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_write "$2/stage.json" "demo" "$2/origins.json" || rc=$?
+        printf "%s\n" "$rc" > "$2/write-corrupt-rc.txt"
+        if [ -e "$BACKUP_BASE_DIR/.meson-plan-journal.json" ]; then
+            printf "present\n" > "$2/write-corrupt-journal.txt"
+        else
+            printf "absent\n" > "$2/write-corrupt-journal.txt"
+        fi
+        rc=0; _meson_plan_journal_write "$2/stage.json" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/write-omitted-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/write-corrupt-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin write: corrupt provided origins rc1"
+    assert_eq "absent" "$(cat "$sandbox/write-corrupt-journal.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin write: corrupt provided origins publishes nothing"
+    assert_eq "0" "$(cat "$sandbox/write-omitted-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin write: omitted origins rc0 (identity synthesis)"
+    assert_eq "$dest" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin write: omitted origins synthesized identity mapping"
 }
 
 test_r72_stage_append_coherence() {

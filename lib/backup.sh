@@ -1696,7 +1696,9 @@ fsync_dir_chain(sys.argv[1])
 }
 
 _meson_plan_journal_write() {
-    # $1 = stage file, $2 = component. Writes the staged-state journal
+    # $1 = stage file, $2 = component, $3 = optional origins file
+    # (parser-recorded origin -> mapped dict; omitted/empty synthesizes
+    # identity origins for direct callers). Writes the staged-state journal
     # through the STRICT transactional writer (same-dir mkstemp 0600 + file
     # fsync + replace + ancestor-directory fsync). Any file/dir fsync error
     # propagates rc1; if the rename became visible before the directory fsync
@@ -1717,6 +1719,7 @@ _meson_plan_journal_write() {
 # R70_R2_JOURNAL_WRITE
 import hashlib, json, os, stat, sys, tempfile
 stage_path, journal_path, comp = sys.argv[1:4]
+origins_path = sys.argv[4] if len(sys.argv) > 4 else ""
 
 # snapshot() mirror (keep copies in sync): dir snapshots capture entry
 # names/types only (mode/owner not captured); file content is covered
@@ -1835,9 +1838,28 @@ for entry in staged:
         print("meson journal write: incoherent stage entry for %s: %r" % (target, assembled), file=sys.stderr)
         sys.exit(1)
     entries.append(assembled)
-data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries}
+# R72-17A origin alias binding: embed the parser-recorded origin->mapped
+# dict when an origins file is provided (corrupt provided -> rc1, nothing
+# published); only an omitted/empty $3 synthesizes identity origins for
+# direct callers (entries already assembled above).
+if origins_path:
+    try:
+        with open(origins_path, "r") as f:
+            origins = json.load(f)
+    except Exception as e:
+        print("meson journal write: cannot parse origins %s: %s" % (origins_path, e), file=sys.stderr)
+        sys.exit(1)
+    if (not isinstance(origins, dict) or not origins
+            or any(not isinstance(k, str) or not k or not os.path.isabs(k)
+                   or not isinstance(v, str) or not v or not os.path.isabs(v)
+                   for k, v in origins.items())):
+        print("meson journal write: origins %s is not a non-empty dict of absolute paths: %r" % (origins_path, origins), file=sys.stderr)
+        sys.exit(1)
+else:
+    origins = {entry["target"]: entry["target"] for entry in entries}
+data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries, "origins": origins}
 strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
-' "$1" "$journal_path" "$2"
+' "$1" "$journal_path" "$2" "${3:-}"
 }
 
 _meson_plan_stage_append() {
@@ -2228,6 +2250,7 @@ backup_meson_install_plan() {
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local dest_tmp=""
     local summary_tmp=""
+    local origins_tmp=""
     dest_tmp="$(mktemp)" || {
         log_error "Could not create a temporary file for the meson install plan; refusing to install $component"
         return 1
@@ -2235,6 +2258,11 @@ backup_meson_install_plan() {
     summary_tmp="$(mktemp)" || {
         rm -f -- "$dest_tmp"
         log_error "Could not create a temporary file for the meson install plan summary; refusing to install $component"
+        return 1
+    }
+    origins_tmp="$(mktemp)" || {
+        rm -f -- "$dest_tmp" "$summary_tmp"
+        log_error "Could not create a temporary file for the meson install plan origins; refusing to install $component"
         return 1
     }
     local parse_rc=0
@@ -2245,6 +2273,7 @@ plan_path = sys.argv[1]
 skip = tuple(sys.argv[2].split())
 allowed = tuple(sys.argv[3].split())
 summary_path = sys.argv[4]
+origins_path = sys.argv[5]
 
 def fail(reason):
     print("backup_meson_install_plan: invalid install plan %s: %s" % (plan_path, reason), file=sys.stderr)
@@ -2288,6 +2317,7 @@ skipped = 0
 emit = 0
 dup = 0
 seen = set()
+origins = {}
 for src, dest in plan.items():
     if not isinstance(dest, str):
         fail("destination for %s is not a string: %r" % (src, dest))
@@ -2369,6 +2399,10 @@ for src, dest in plan.items():
     cand = os.path.join(os.path.realpath(os.path.dirname(dest) or "/"), basename)
     if dest in PROTECTED or cand in PROTECTED:
         fail("destination for %s is a protected directory: %s" % (src, dest))
+    # R72-17A: bind the plan spelling (origin) to its staging-time mapped
+    # candidate before skip/allowlist/dedup classification, so validate
+    # can detect a parent-alias retarget even for skipped/deduped dests.
+    origins[dest] = cand
     if prefix_match(cand, skip):
         skipped += 1
         continue
@@ -2382,17 +2416,20 @@ for src, dest in plan.items():
     emit += 1
 if emit == 0:
     fail("no trackable destinations (all %d destination(s) were intentional skips)" % skipped)
+with open(origins_path, "w") as f:
+    json.dump(origins, f, sort_keys=True)
+    f.write("\n")
 with open(summary_path, "w") as f:
     f.write("%d %d %d %d\n" % (len(plan), skipped, emit, dup))
-' "$plan" "$skip_prefixes" "$allowed_prefixes" "$summary_tmp" > "$dest_tmp" || parse_rc=$?
+' "$plan" "$skip_prefixes" "$allowed_prefixes" "$summary_tmp" "$origins_tmp" > "$dest_tmp" || parse_rc=$?
     if [ "$parse_rc" -ne 0 ]; then
-        rm -f -- "$dest_tmp" "$summary_tmp"
+        rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
         log_error "Meson install plan for $builddir is invalid; refusing to install $component without rollback coverage"
         return 1
     fi
     local total_count="" skipped_count="" emit_count="" dup_count=""
     if ! read -r total_count skipped_count emit_count dup_count < "$summary_tmp"; then
-        rm -f -- "$dest_tmp" "$summary_tmp"
+        rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
         log_error "Could not read the meson install plan summary for $builddir; refusing to install $component"
         return 1
     fi
@@ -2400,14 +2437,14 @@ with open(summary_path, "w") as f:
     for count_value in "$total_count" "$skipped_count" "$emit_count" "$dup_count"; do
         case "$count_value" in
             '' | *[!0-9]*)
-                rm -f -- "$dest_tmp" "$summary_tmp"
+                rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
                 log_error "Meson install plan summary for $builddir is malformed; refusing to install $component"
                 return 1
                 ;;
         esac
     done
     if [ $((emit_count + skipped_count + dup_count)) -ne "$total_count" ] || [ "$emit_count" -le 0 ]; then
-        rm -f -- "$dest_tmp" "$summary_tmp"
+        rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
         log_error "Meson install plan summary for $builddir is inconsistent (total=$total_count skipped=$skipped_count emit=$emit_count dup=$dup_count); refusing to install $component"
         return 1
     fi
@@ -2416,12 +2453,12 @@ with open(summary_path, "w") as f:
     # successful privileged install.
     local stage_file=""
     stage_file="$(mktemp)" || {
-        rm -f -- "$dest_tmp" "$summary_tmp"
+        rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
         log_error "Could not create a temporary stage file for the meson install plan; refusing to install $component"
         return 1
     }
     printf '[]\n' > "$stage_file" || {
-        rm -f -- "$dest_tmp" "$summary_tmp" "$stage_file"
+        rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp" "$stage_file"
         log_error "Could not initialize the stage file for the meson install plan; refusing to install $component"
         return 1
     }
@@ -2445,7 +2482,7 @@ with open(summary_path, "w") as f:
             *)
                 log_error "Meson destination $dest is not safely trackable (manifest_target_state rc=$probe_rc token=${probe_state:-unknown}); aborting staged meson install plan for $component"
                 backup_meson_install_plan_abort
-                rm -f -- "$dest_tmp" "$summary_tmp"
+                rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
                 return 1
                 ;;
         esac
@@ -2462,7 +2499,7 @@ with open(summary_path, "w") as f:
             if [ "$backup_rc" -ne 0 ]; then
                 log_error "Backup of meson destination $dest failed; aborting staged meson install plan for $component"
                 backup_meson_install_plan_abort
-                rm -f -- "$dest_tmp" "$summary_tmp"
+                rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
                 return 1
             fi
             created_backup="$BACKUP_FILE_LAST_PATH"
@@ -2476,7 +2513,7 @@ with open(summary_path, "w") as f:
                 _remove_created_backup_orphan "$created_backup" "$dest"
                 log_error "Meson destination $dest backup path $created_backup is not absolute; aborting staged meson install plan for $component"
                 backup_meson_install_plan_abort
-                rm -f -- "$dest_tmp" "$summary_tmp"
+                rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
                 return 1
             elif [ -e "$dest" ] || [ -L "$dest" ]; then
                 # Existing destination but backup_file captured nothing:
@@ -2484,7 +2521,7 @@ with open(summary_path, "w") as f:
                 # file on rollback, so fail closed and abort the stage.
                 log_error "Meson destination $dest exists but no backup was captured for it; aborting staged meson install plan for $component"
                 backup_meson_install_plan_abort
-                rm -f -- "$dest_tmp" "$summary_tmp"
+                rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
                 return 1
             else
                 existed=0
@@ -2496,17 +2533,20 @@ with open(summary_path, "w") as f:
             _remove_created_backup_orphan "$created_backup" "$dest"
             log_error "Could not stage meson destination $dest; aborting staged meson install plan for $component"
             backup_meson_install_plan_abort
-            rm -f -- "$dest_tmp" "$summary_tmp"
+            rm -f -- "$dest_tmp" "$summary_tmp" "$origins_tmp"
             return 1
         fi
         staged_count=$((staged_count + 1))
     done < "$dest_tmp"
+    # origins_tmp deliberately survives this cleanup: journal_write below
+    # embeds it (dry-run leaves it unused; removed on every exit below).
     rm -f -- "$dest_tmp" "$summary_tmp"
     if [ $((staged_count + tracked_skip + skipped_count + dup_count)) -ne "$total_count" ] \
         || [ $((staged_count + tracked_skip)) -ne "$emit_count" ] \
         || [ "$emit_count" -le 0 ]; then
         log_error "Meson install plan staged $staged_count of $emit_count destination(s) for $component (tracked=$tracked_skip skipped=$skipped_count dup=$dup_count total=$total_count); aborting staged meson install plan"
         backup_meson_install_plan_abort
+        rm -f -- "$origins_tmp"
         return 1
     fi
     # Journal the staged plan (skipped in dry-run: dry creates no journal):
@@ -2514,13 +2554,15 @@ with open(summary_path, "w") as f:
     # losing the stage state.
     if [ "${DRY_RUN:-0}" != "1" ]; then
         local journal_write_rc=0
-        _meson_plan_journal_write "$_MESON_PLAN_STAGE_FILE" "$component" || journal_write_rc=$?
+        _meson_plan_journal_write "$_MESON_PLAN_STAGE_FILE" "$component" "$origins_tmp" || journal_write_rc=$?
         if [ "$journal_write_rc" -ne 0 ]; then
             log_error "Could not write meson plan journal for $component; aborting staged meson install plan"
             backup_meson_install_plan_abort
+            rm -f -- "$origins_tmp"
             return 1
         fi
     fi
+    rm -f -- "$origins_tmp"
     log_info "Meson install plan for $component: $total_count destination(s), $skipped_count installed-tests destination(s) skipped, $staged_count staged, $tracked_skip already tracked, $dup_count duplicate destination(s)"
     return 0
 }
@@ -2666,13 +2708,19 @@ backup_meson_install_plan_validate_staged() {
     # The caller MUST call this immediately before mark_attempted.
     # rc contract: 0 = every staged entry still matches its pre
     # snapshot (and, for was_existing entries, its staged backup's
-    # content identity); 1 = mismatch or incoherent entry (R72-17B:
+    # content identity); 1 = mismatch, incoherent entry (R72-17B:
     # pre.exists is not the exact bool was_existing, a false entry
     # carrying a backup or a non-absent pre, or a true entry lacking
     # an absolute backup or a file/link pre type; mirrored in
-    # stage-append + journal-write) or no journal (caller must not
-    # install); 2 = journal unreadable/malformed (could not
-    # validate). Empty entries -> rc0. Read-only: never writes.
+    # stage-append + journal-write), origin retarget (R72-17A:
+    # resolve(origin) != mapped or mapped non-canonical), or no
+    # journal (caller must not install); 2 = journal
+    # unreadable/malformed (could not validate; R72-17A also
+    # missing/malformed origins: missing/not-a-dict/empty origins, a
+    # non-string/non-absolute origin or mapped value, or an entry
+    # target absent from the origins values; fail-closed, no legacy
+    # accept). Empty entries -> rc0 only when origins are present,
+    # well-formed, and still resolve as staged. Read-only: never writes.
     # Locking mirrors mark_attempted: a pre-lock lexists check is
     # fail-closed only; the authoritative read runs under
     # manifest_lock (nested-safe). Dry-run -> preview rc0.
@@ -2787,6 +2835,45 @@ if (not isinstance(data, dict) or data.get("version") != 2
         or not isinstance(data.get("entries"), list)):
     print("meson journal validate-staged: journal %s shape invalid (version/state/entries)" % journal_path, file=sys.stderr)
     sys.exit(2)
+
+# R72-17A origin alias binding: the parser-recorded origin->mapped dict
+# must be present and well-formed (rc2), every entry target must be a
+# mapped value (rc2), and each origin must still resolve to its mapped
+# candidate (rc1 on retarget; mapped itself must still be canonical).
+# For non-empty journals this runs at the same slot after shape+
+# coherence and before the canonical check (see entry loop); for an
+# empty-entries journal (e.g. tracked-skip only) it runs here so the
+# binding is still enforced.
+def resolve_path(path):
+    return os.path.join(os.path.realpath(os.path.dirname(path) or "/"), os.path.basename(path))
+
+def check_origins():
+    origins = data.get("origins")
+    if not isinstance(origins, dict) or not origins:
+        print("meson journal validate-staged: journal %s origins missing or malformed" % journal_path, file=sys.stderr)
+        sys.exit(2)
+    for origin, mapped in origins.items():
+        if (not isinstance(origin, str) or not origin or not os.path.isabs(origin)
+                or not isinstance(mapped, str) or not mapped or not os.path.isabs(mapped)):
+            print("meson journal validate-staged: journal %s origins entry malformed: %r -> %r" % (journal_path, origin, mapped), file=sys.stderr)
+            sys.exit(2)
+    mapped_targets = set(origins.values())
+    for journal_entry in data["entries"]:
+        entry_target = journal_entry.get("target") if isinstance(journal_entry, dict) else None
+        if entry_target not in mapped_targets:
+            print("meson journal validate-staged: staged entry target %r not in journal origins values" % (entry_target,), file=sys.stderr)
+            sys.exit(2)
+    for origin, mapped in origins.items():
+        if resolve_path(mapped) != mapped:
+            print("meson journal validate-staged: staged origin changed since staging: origin %s mapped %s (non-canonical mapped target)" % (origin, mapped), file=sys.stderr)
+            sys.exit(1)
+        resolved_origin = resolve_path(origin)
+        if resolved_origin != mapped:
+            print("meson journal validate-staged: staged origin changed since staging: origin %s resolves to %s, expected mapped %s" % (origin, resolved_origin, mapped), file=sys.stderr)
+            sys.exit(1)
+
+if not data["entries"]:
+    check_origins()
 for entry in data["entries"]:
     if not isinstance(entry, dict):
         print("meson journal validate-staged: entry is not an object: %r" % (entry,), file=sys.stderr)
@@ -2824,6 +2911,8 @@ for entry in data["entries"]:
         if pre != {"exists": False}:
             print("meson journal validate-staged: incoherent staged entry for %s (absent pre is not the exact absent snapshot)" % target, file=sys.stderr)
             sys.exit(1)
+    # R72-17A origin binding slot: after shape+coherence, before canonical.
+    check_origins()
     canonical = os.path.join(
         os.path.realpath(os.path.dirname(target) or "/"),
         os.path.basename(target))

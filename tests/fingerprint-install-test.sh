@@ -206,6 +206,12 @@ write_stubs() {
     #   late-conflict hook (STUB_CP_CREATE_ON_BACKUP_BASENAME +
     #   STUB_CP_CREATE_FILE (+_CONTENT) creates the file after a
     #   successful cp -a of the named source basename, exactly once);
+    #   alias-retarget hook (R72-17A,
+    #   STUB_CP_RETARGET_ALIAS_ON_BACKUP_BASENAME +
+    #   STUB_CP_RETARGET_ALIAS_PATH + STUB_CP_RETARGET_ALIAS_TARGET
+    #   repoints the ALIAS_PATH symlink at ALIAS_TARGET via ln -sfn
+    #   after a successful cp -a of the named source basename, exactly
+    #   once via $STUB_SANDBOX/cp-retarget-alias.done);
     #   torn-backup dest hook (R72-14, STUB_CP_MUTATE_BACKUP_DEST_BASENAME
     #   same-size X-fills the backup DEST ($3) after a successful
     #   cp -a of the named source — the torn copy itself, unlike the
@@ -402,6 +408,20 @@ if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_CREATE_ON_BACKU
     && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-create-late.done" ]; then
     : > "$STUB_SANDBOX/cp-create-late.done"
     printf '%s\n' "${STUB_CP_CREATE_CONTENT:-CREATED-DURING-STAGING}" > "$STUB_CP_CREATE_FILE"
+fi
+# Alias-retarget hook (R72-17A): after a successful backup cp -a of the
+# named source basename, repoint STUB_CP_RETARGET_ALIAS_PATH at
+# STUB_CP_RETARGET_ALIAS_TARGET exactly once, so a staged plan dest
+# named through that parent alias must refuse at validate-staged --
+# ninja would otherwise write through the retargeted alias to a victim
+# path the staged entries (recorded at the pre-retarget canonical cand)
+# never claimed. Env-unset: byte-identical fallthrough (no-op).
+if [ "$_cp_rc" -eq 0 ] && [ "${1:-}" = "-a" ] && [ -n "${STUB_CP_RETARGET_ALIAS_ON_BACKUP_BASENAME:-}" ] \
+    && [ -n "${STUB_CP_RETARGET_ALIAS_PATH:-}" ] && [ -n "${STUB_CP_RETARGET_ALIAS_TARGET:-}" ] \
+    && [ -n "${2:-}" ] && [ "${2##*/}" = "$STUB_CP_RETARGET_ALIAS_ON_BACKUP_BASENAME" ] \
+    && [ -n "${STUB_SANDBOX:-}" ] && [ ! -e "$STUB_SANDBOX/cp-retarget-alias.done" ]; then
+    : > "$STUB_SANDBOX/cp-retarget-alias.done"
+    ln -sfn -- "$STUB_CP_RETARGET_ALIAS_TARGET" "$STUB_CP_RETARGET_ALIAS_PATH"
 fi
 exit "$_cp_rc"
 EOF
@@ -3294,6 +3314,124 @@ EOF
     assert_eq "0" "$(cat "$s/run.rc")" "R72-17 T6 dest replaced during cleanup: rollback rc 0"
     assert_eq "REPLACED-DURING-CLEANUP" "$(cat "$dest" 2> /dev/null || echo MISSING)" "R72-17 T6 dest replaced during cleanup: no stale ORIGINAL restore after rollback"
     assert_no_manifest_record "$s" "$dest"
+    assert_conflict_tree_intact "$s"
+}
+
+test_source_parent_alias_retargeted_during_cleanup_refused() {
+    # R72-17A: the plan's libfprint dest is named through a parent
+    # alias (usr/lib-alias -> usr/lib), so staging records the origin
+    # spelling bound to the canonical A/foo cand. Retargeting the
+    # alias to B during /usr/local conflict cleanup (cp hook on the
+    # libfprint-2.so.2.0.0 conflict backup) must refuse at
+    # validate-staged BEFORE mark attempted: ninja never runs (it
+    # would write B's victim through the alias), the staged journal
+    # is aborted, neither A nor B spelling gains a manifest record,
+    # and the recorded conflict backups stay rollback-restorable.
+    setup_case_sandbox "src-parent-alias-retargeted"
+    local s="$CASE_SANDBOX"
+    local dest_a="$s/usr/lib/libfprint-2.so.2"
+    local dest_origin="$s/usr/lib-alias/libfprint-2.so.2"
+    local victim_b="$s/usr/lib-b/libfprint-2.so.2"
+    setup_source_fixture "$s" valid
+    python3 - "$s/crfpmoc/build/meson-info/intro-installed.json" "$s" << 'PY'
+import json, sys
+plan_path, sandbox = sys.argv[1:3]
+plan = {
+    "libfprint.so": sandbox + "/usr/lib-alias/libfprint-2.so.2",
+    "fprint.h": sandbox + "/usr/include/libfprint-2/fprint.h",
+}
+json.dump(plan, open(plan_path, "w"))
+PY
+    mkdir -p "$s/usr/lib" "$s/usr/lib-b"
+    ln -s "$s/usr/lib" "$s/usr/lib-alias"
+    printf 'B-VICTIM\n' > "$victim_b"
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_CP_RETARGET_ALIAS_ON_BACKUP_BASENAME=libfprint-2.so.2.0.0
+export STUB_CP_RETARGET_ALIAS_PATH="$SANDBOX/usr/lib-alias"
+export STUB_CP_RETARGET_ALIAS_TARGET="$SANDBOX/usr/lib-b"
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "R72-17A parent alias retargeted: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "R72-17A parent alias retargeted: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-17A parent alias retargeted: staged journal aborted (absent)"
+    assert_contains "staged meson destinations changed since staging" "$(run_log "$s")" "R72-17A parent alias retargeted: validate refusal logged"
+    assert_contains "$dest_origin" "$(run_log "$s")$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-17A parent alias retargeted: origin path logged"
+    assert_absent "$dest_a" "R72-17A parent alias retargeted: canonical A dest absent"
+    assert_eq "B-VICTIM" "$(cat "$victim_b" 2> /dev/null || echo MISSING)" "R72-17A parent alias retargeted: B victim intact"
+    assert_conflict_tree_removed "$s"
+    assert_conflicts_backed_up "$s"
+    assert_no_manifest_record "$s" "$dest_a"
+    assert_no_manifest_record "$s" "$victim_b"
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-17A parent alias retargeted: rollback rc 0"
+    assert_conflict_tree_intact "$s"
+    assert_absent "$dest_a" "R72-17A parent alias retargeted: A dest still absent after rollback"
+    assert_eq "B-VICTIM" "$(cat "$victim_b" 2> /dev/null || echo MISSING)" "R72-17A parent alias retargeted: B victim intact after rollback"
+}
+
+test_source_parent_alias_unchanged_proceeds_rollback_removes_canonical() {
+    # R72-17A control: same alias-named plan dest as the retarget case
+    # but the alias is never repointed (no cp hook env). Validate must
+    # pass, the install commits a record at the canonical A dest, and
+    # rollback removes the canonical file; B is never touched.
+    setup_case_sandbox "src-parent-alias-unchanged"
+    local s="$CASE_SANDBOX"
+    local dest_a="$s/usr/lib/libfprint-2.so.2"
+    local victim_b="$s/usr/lib-b/libfprint-2.so.2"
+    setup_source_fixture "$s" valid
+    python3 - "$s/crfpmoc/build/meson-info/intro-installed.json" "$s" << 'PY'
+import json, sys
+plan_path, sandbox = sys.argv[1:3]
+plan = {
+    "libfprint.so": sandbox + "/usr/lib-alias/libfprint-2.so.2",
+    "fprint.h": sandbox + "/usr/include/libfprint-2/fprint.h",
+}
+json.dump(plan, open(plan_path, "w"))
+PY
+    mkdir -p "$s/usr/lib" "$s/usr/lib-b"
+    ln -s "$s/usr/lib" "$s/usr/lib-alias"
+    printf 'B-VICTIM\n' > "$victim_b"
+    seed_local_conflicts "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-17A parent alias unchanged: rc 0"
+    assert_present "$s/ninja-install.called" "R72-17A parent alias unchanged: ninja install invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-17A parent alias unchanged: journal cleared by commit"
+    if manifest_has_record "$s" "$dest_a"; then
+        ok
+    else
+        fail "R72-17A parent alias unchanged: canonical plan record for libfprint-2.so.2"
+    fi
+    assert_no_manifest_record "$s" "$victim_b"
+    assert_eq "INSTALLED-BY-NINJA-STUB" "$(cat "$dest_a" 2> /dev/null || echo MISSING)" "R72-17A parent alias unchanged: canonical dest written"
+    assert_eq "B-VICTIM" "$(cat "$victim_b" 2> /dev/null || echo MISSING)" "R72-17A parent alias unchanged: B victim intact"
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-17A parent alias unchanged: rollback rc 0"
+    assert_absent "$dest_a" "R72-17A parent alias unchanged: rollback removes canonical dest"
+    assert_eq "B-VICTIM" "$(cat "$victim_b" 2> /dev/null || echo MISSING)" "R72-17A parent alias unchanged: B victim intact after rollback"
     assert_conflict_tree_intact "$s"
 }
 
@@ -7329,6 +7467,8 @@ test_source_conflict_recreated_during_cleanup_refused
 test_source_new_conflict_created_during_cleanup_refused
 test_source_dest_created_during_cleanup_refused
 test_source_dest_replaced_during_cleanup_refused
+test_source_parent_alias_retargeted_during_cleanup_refused
+test_source_parent_alias_unchanged_proceeds_rollback_removes_canonical
 test_source_dryrun_conflict_preview
 test_install_fp_body_source_failure_blocks_pam
 test_source_build_step_failures_hardened
