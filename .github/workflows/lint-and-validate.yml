@@ -46,6 +46,11 @@ jobs:
         run: |
           python3 -m unittest discover -s github_bot/tests -v
 
+      - name: Run Diagnostic Script Tests
+        run: |
+          bash tests/sysreport-test.sh
+          bash tests/check-s0ix-test.sh
+
       - name: Run actionlint (Workflow & Inline Shell Validation)
         run: |
           actionlint -color
