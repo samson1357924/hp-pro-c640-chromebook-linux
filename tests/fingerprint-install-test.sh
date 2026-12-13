@@ -1213,6 +1213,11 @@ EOF
     fi
     cat >> "$sandbox/run.sh" << 'EOF'
 get_real_user() { echo testuser; }
+# R73-05 Stage 3: the guarded cleanup/uninstall removal is TTY-bound
+# (apt/dnf/zypper execute interactively); this harness has no terminal,
+# so claim one via the function seam (a snippet may re-override after
+# this header to model the no-TTY refusal).
+_fp_remove_tty_ok() { return 0; }
 EOF
 }
 
@@ -4500,13 +4505,52 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: body rc 1 (fail, no fallback)"
     assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: simulate ran"
-    assert_not_contains "apt-get remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: real remove NEVER ran"
+    assert_not_contains "apt-get remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: real remove NEVER ran"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: half-configured state intact"
     assert_contains "would also remove: fprintd" "$(run_log "$s")" "R73-05 cleanup plan-extra: extra package named in refusal"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 manual guidance logged"
     assert_not_contains "absence verified" "$(run_log "$s")" "R73-05 cleanup plan-extra: no verified-absence claim"
     assert_not_contains "source" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: PAM configuration NEVER invoked"
+}
+
+test_prebuilt_cleanup_no_tty_blocks_removal_rc3() {
+    # R73-05 Stage 3 (cleanup site): same TTY-bound path as the owned
+    # uninstall. With _fp_remove_tty_ok forced false (overriding the
+    # runner-header seam), the clean simulate still runs but the real
+    # remove must NEVER run; cleanup lands rc 3 (manual guidance,
+    # exact manual command), partial state intact, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-cleanup-no-tty"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+_fp_remove_tty_ok() { return 1; }
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: advisory simulate ran"
+    assert_not_contains "apt-get remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: real remove NEVER ran"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: half-configured state intact"
+    assert_contains "sudo apt-get remove libfprint-crfpmoc" "$(run_log "$s")" "R73-05s3 cleanup no-tty: exact manual command logged"
+    assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 manual guidance logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R73-05s3 cleanup no-tty: no verified-absence claim"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R73-05s3 cleanup no-tty: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05s3 cleanup no-tty: PAM configuration NEVER invoked"
 }
 
 test_auto_absent_half_cleanup_remove_fails() {
@@ -8449,6 +8493,7 @@ test_auto_preserved_healthy_old_rpm
 test_auto_preserved_healthy_old_arch
 test_auto_absent_half_cleanup_removes_verified
 test_prebuilt_cleanup_transaction_plan_extra_blocks_removal
+test_prebuilt_cleanup_no_tty_blocks_removal_rc3
 test_auto_absent_half_cleanup_remove_fails
 test_auto_absent_half_cleanup_query_error
 test_auto_same_version_manager_fail_rc3

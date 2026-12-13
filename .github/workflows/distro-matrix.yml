@@ -151,6 +151,54 @@ jobs:
           ./setup.sh --check --dry-run
           ./setup.sh --uninstall --dry-run
 
+      # R73-05 Stage 3: capture the REAL manager simulate formats
+      # (non-mutating only: apt -s / dnf --assumeno / zypper --dry-run)
+      # so the transaction-plan parsers in fingerprint/
+      # install-fingerprint.sh are anchored to observed output, not
+      # modeled text. These steps only print + grep canonical anchors
+      # (visible in the job log, saved via tee to /tmp); they install
+      # the stock libfprint package (+ fprintd where available, as the
+      # dependent-cascade witness) but never remove anything.
+      - name: Capture real apt remove plan format (non-mutating)
+        if: matrix.distro.family == 'debian'
+        run: |
+          set -euo pipefail
+          apt-get update -y
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfprint-2-2
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fprintd \
+            || echo "::warning::fprintd unavailable in this leg; dependent-cascade witness skipped"
+          apt-get -s remove -y libfprint-2-2 2>&1 | tee /tmp/apt-remove-plan.txt
+          grep -q 'The following packages will be REMOVED:' /tmp/apt-remove-plan.txt
+          grep -Eq '^0 upgraded, 0 newly installed, [0-9]+ to remove and 0 not upgraded\.$' /tmp/apt-remove-plan.txt
+          grep -Eq '^Remv libfprint-2-2(:| )' /tmp/apt-remove-plan.txt
+          echo "real apt remove plan anchors OK"
+
+      - name: Capture real dnf remove plan format (non-mutating)
+        if: matrix.distro.family == 'fedora'
+        run: |
+          set -euo pipefail
+          dnf install -y libfprint
+          dnf install -y fprintd \
+            || echo "::warning::fprintd unavailable in this leg; dependent-cascade witness skipped"
+          plan_rc=0
+          dnf remove --assumeno libfprint 2>&1 | tee /tmp/dnf-remove-plan.txt || plan_rc=$?
+          echo "dnf remove --assumeno rc=$plan_rc (0 or 1 expected; plan aborted by design)"
+          grep -q '^Removing:' /tmp/dnf-remove-plan.txt
+          grep -Eq 'Removing: [0-9]+ packages' /tmp/dnf-remove-plan.txt
+          grep -q 'libfprint' /tmp/dnf-remove-plan.txt
+          grep -Eq '^Operation aborted' /tmp/dnf-remove-plan.txt
+          echo "real dnf remove plan anchors OK"
+
+      - name: Capture real zypper remove plan format (non-mutating)
+        if: matrix.distro.family == 'suse'
+        run: |
+          set -euo pipefail
+          zypper --non-interactive install -y --no-recommends libfprint-2-2
+          zypper --non-interactive remove --dry-run libfprint-2-2 2>&1 | tee /tmp/zypper-remove-plan.txt
+          grep -Eq 'will be REMOVED:' /tmp/zypper-remove-plan.txt
+          grep -q 'libfprint-2-2' /tmp/zypper-remove-plan.txt
+          echo "real zypper remove plan anchors OK (trailer observed in log above; parser tightening waits for this capture)"
+
       # R73-07/R73-08: prove the Fedora baseline capture parser against the
       # REAL `authselect current` output format (Phase A, isolated manifest
       # dir in a subshell: the subshell discards Phase A's source-time

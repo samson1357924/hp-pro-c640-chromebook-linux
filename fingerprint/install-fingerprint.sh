@@ -179,59 +179,172 @@ _fp_pkg_manager_name() {
     esac
 }
 
+_fp_manual_remove_cmd() {
+    # Exact manual removal command for the current family (printed when
+    # automated removal refuses, e.g. the non-TTY gate below). Keep in
+    # sync with the executing commands in _fp_guarded_remove_package.
+    case "$DISTRO_FAMILY" in
+        debian) echo "sudo apt-get remove libfprint-crfpmoc" ;;
+        fedora) echo "sudo dnf remove libfprint-crfpmoc" ;;
+        suse) echo "sudo zypper remove libfprint-crfpmoc" ;;
+        arch) echo "sudo pacman -R libfprint-crfpmoc" ;;
+        *) echo "sudo $(_fp_pkg_manager_name) remove libfprint-crfpmoc" ;;
+    esac
+}
+
+_fp_remove_tty_ok() {
+    # Function seam for tests (harnesses override this after sourcing,
+    # following the get_real_user idiom); deliberately NO env backdoor.
+    [ -t 0 ]
+}
+
 # --- R73-05 transaction-plan gate -------------------------------------------
 # apt/dnf/zypper removals can cascade to untracked reverse dependencies
 # (e.g. stock libfprint consumers such as fprintd conflict with the
 # custom package). _fp_guarded_remove_package therefore simulates the
-# removal first and proceeds ONLY when the plan removes exactly
-# libfprint-crfpmoc and nothing else — no other removal names, no
-# non-removal action sections (dnf Installing*/Upgrading* sections or
-# counts, zypper will-be-installed/upgraded/... sections), and no
+# removal first and proceeds ONLY when the simulated plan removes
+# exactly libfprint-crfpmoc and nothing else — no other removal names,
+# no non-removal action sections (dnf Installing*/Upgrading* sections
+# or counts, zypper will-be-installed/upgraded/... sections), and no
 # unknown/unparseable plan; any violation rejects with NOTHING
 # removed, naming the extra packages where the plan named them.
+#
+# TRANSACTION BINDING (R73-05): the simulate above is an ADVISORY
+# pre-check only. No supported manager has a CLI to execute a saved
+# plan (`apt-get -s` is informational; `dnf --assumeno` resolves and
+# aborts; `zypper --dry-run` only reports), and the dependency
+# database can change between the simulate and the real invocation —
+# so a clean simulate is NOT proof of the actual transaction. The
+# binding is instead the EXECUTING invocation's own approval: the
+# real apt/dnf/zypper remove runs WITHOUT `-y`/`--assumeyes`/
+# `--non-interactive`, with stdin inherited untouched (never piped,
+# never /dev/null), so the prompt that executes presents the plan
+# that actually executes and requires an affirmative answer (apt
+# default [Y/n]; dnf/zypper default n — stated in the log). A plan
+# that gained collateral by execution time is seen and must be
+# declined by the user at that prompt; nothing is auto-confirmed.
+# TTY gate: without a terminal on stdin the executing prompt could
+# not be answered interactively, so automated removal refuses
+# (rc 1, _FP_REMOVE_PLAN_REJECTED=1, exact manual command printed)
+# and never reads non-TTY stdin (it cannot hang on a prompt).
+# Pacman is EXEMPT from both the simulate and the TTY gate: a single
+# `pacman -R --noconfirm` resolves and executes one libalpm
+# transaction in the same invocation and refuses to break
+# dependencies rather than cascading, so plan and execution are
+# already bound; it still runs only behind the Stage-2 identity
+# guard in the caller and never with -s/-n/-u.
 # Contract:
 #   rc 0  plan clean, real remove executed rc 0 (_FP_REMOVE_RC=0)
-#   rc 1  plan rejected/unknown, nothing removed
+#   rc 1  plan rejected/unknown OR non-TTY gate, nothing removed
 #         (_FP_REMOVE_PLAN_REJECTED=1, _FP_REMOVE_PLAN_EXTRA=extra names)
-#   rc 2  plan clean, real remove executed rc != 0 (_FP_REMOVE_RC set)
+#   rc 2  plan clean, real remove executed rc != 0 (_FP_REMOVE_RC set;
+#         includes declined-at-prompt: the manager's own rc governs)
 #   rc 3  unknown distro family (no removal command known)
-# Arch needs no simulation: `pacman -R` without -s/-n/-u refuses to
-# break dependencies and never cascades, so its plan is clean by
-# construction and the real remove runs directly.
 # Stage-5 interface: an rc1 rejection retains the caller's state (for
 # the owned caller, the packages[] record) — the uninstaller's PAM
-# finalize must stay deferred while that record is retained.
+# finalize must stay deferred while that record is retained. The
+# cleanup caller maps rc1 to its rc 3 (manual recovery) path.
 _FP_REMOVE_PLAN_REJECTED=0
 _FP_REMOVE_PLAN_EXTRA=""
 _FP_REMOVE_RC=0
 
 _fp_plan_parse_apt() {
-    # $1 = `apt-get -s remove` stdout. Accept iff exactly one anchored
-    # Remv line for the target (optional :arch suffix), no other
+    # $1 = `apt-get -s remove` stdout. Strict allowlist, fail-safe by
+    # design (a false reject only routes to the manual flow): blank
+    # lines, Reading.../Building... progress lines, the REMOVED
+    # header, indented header names, the summary, and
+    # Remv/Purg/Inst/Conf lines — anything else rejects. Accept iff
+    # exactly one REMOVED header and exactly one anchored summary
+    # "0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.",
+    # the header name set and the Remv name set are each exactly
+    # {libfprint-crfpmoc} (a header-only extra rejects by name; a
+    # summary-shaped line with any other counts rejects), no other
     # Remv/Purg line, and no Inst/Conf line at all.
     local plan_out="$1" line="" rest="" tok="" name="" extra=""
-    local target_count=0
+    local -a header_names=() remv_names=() toks=()
+    local target_count=0 summary_count=0 header_count=0 in_header=0 reject=0
+    local i=0
     while IFS= read -r line; do
         case "$line" in
-            Remv\ * | Purg\ *)
+            "")
+                in_header=0
+                ;;
+            Reading\ * | Building\ *)
+                in_header=0
+                ;;
+            "The following packages will be REMOVED:" | "The following package will be REMOVED:")
+                header_count=$((header_count + 1))
+                in_header=1
+                ;;
+            "0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.")
+                summary_count=$((summary_count + 1))
+                in_header=0
+                ;;
+            *" upgraded, "*" newly installed, "*" to remove and "*" not upgraded.")
+                reject=1
+                in_header=0
+                ;;
+            Remv\ *)
                 rest="${line#* }"
                 tok="${rest%% *}"
                 name="${tok%%:*}"
-                if [ "$name" = "libfprint-crfpmoc" ] && [ "${line%% *}" = "Remv" ]; then
+                remv_names+=("$name")
+                if [ "$name" = "libfprint-crfpmoc" ]; then
                     target_count=$((target_count + 1))
                 else
-                    extra="${extra}${tok} "
+                    case " $extra " in
+                        *" $tok "*) ;;
+                        *) extra="${extra}${tok} " ;;
+                    esac
                 fi
+                in_header=0
                 ;;
-            Inst\ * | Conf\ *)
+            Purg\ * | Inst\ * | Conf\ *)
                 rest="${line#* }"
                 tok="${rest%% *}"
-                extra="${extra}${tok} "
+                case " $extra " in
+                    *" $tok "*) ;;
+                    *) extra="${extra}${tok} " ;;
+                esac
+                in_header=0
+                ;;
+            [[:space:]]*)
+                if [ "$in_header" -eq 1 ]; then
+                    read -r -a toks <<< "$line" || true
+                    i=0
+                    while [ "$i" -lt "${#toks[@]}" ]; do
+                        tok="${toks[$i]}"
+                        case "$tok" in
+                            *[!A-Za-z0-9._+:-]* | :* | *:) reject=1 ;;
+                            *)
+                                name="${tok%%:*}"
+                                header_names+=("$name")
+                                if [ "$name" != "libfprint-crfpmoc" ]; then
+                                    case " $extra " in
+                                        *" $tok "*) ;;
+                                        *) extra="${extra}${tok} " ;;
+                                    esac
+                                fi
+                                ;;
+                        esac
+                        i=$((i + 1))
+                    done
+                else
+                    reject=1
+                fi
+                ;;
+            *)
+                reject=1
+                in_header=0
                 ;;
         esac
     done <<< "$plan_out"
     _FP_REMOVE_PLAN_EXTRA="${extra% }"
-    [ "$target_count" -eq 1 ] && [ -z "$extra" ]
+    [ "$reject" -eq 0 ] && [ "$header_count" -eq 1 ] \
+        && [ "$summary_count" -eq 1 ] && [ "$target_count" -eq 1 ] \
+        && [ "${#remv_names[@]}" -eq 1 ] && [ "${#header_names[@]}" -eq 1 ] \
+        && [ "${header_names[0]:-}" = "libfprint-crfpmoc" ] \
+        && [ "${remv_names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ]
 }
 
 _fp_plan_parse_dnf() {
@@ -248,11 +361,14 @@ _fp_plan_parse_dnf() {
     #   dnf4: the dnf5 summary is not required (wording differs);
     #         a present "Remove N Package" count must match the
     #         collected names, and no contradictory count may appear.
+    # More than one Removing:/Remove summary line, or any unlisted
+    # `...:` section header before the summary, rejects (fail-safe).
     local plan_out="$1" aborted_kind="${2:-}"
     local line="" tok="" trimmed="" rest="" word1="" word2=""
     local -a names=() bad_names=()
     local in_section=0 summary_seen=0 collected=0 extra="" i=0
     local summary_remove="" summary_bad=0 summary_ok=1
+    local summary_remove_count=0 unknown_section=0
     while IFS= read -r line; do
         case "$line" in
             "Transaction Summary" | "Transaction Summary:")
@@ -270,6 +386,7 @@ _fp_plan_parse_dnf() {
             case "$word1" in
                 Removing: | Remove)
                     summary_remove="$word2"
+                    summary_remove_count=$((summary_remove_count + 1))
                     ;;
                 Installing: | Upgrading: | Downgrading: | Reinstalling: | Replacing: | \
                     Install | Upgrade | Downgrade | Reinstall | Replace)
@@ -287,6 +404,20 @@ _fp_plan_parse_dnf() {
                 ;;
             "Installing:" | "Installing dependencies:" | "Installing weak dependencies:" | \
                 "Reinstalling:" | "Upgrading:" | "Downgrading:" | "Replacing:")
+                in_section=2
+                continue
+                ;;
+        esac
+        # Catch-all (fail-safe): any other non-indented line ending in
+        # ':' before the summary is an unlisted section header (e.g.
+        # "Upgrading dependent packages:"). Treat its indented names
+        # as bad (in_section=2, mirroring the enumerated non-removal
+        # sections) and reject overall via unknown_section — never
+        # silently end the current section and ignore its names.
+        case "$line" in
+            [[:space:]]* | "") ;;
+            *:)
+                unknown_section=1
                 in_section=2
                 continue
                 ;;
@@ -342,22 +473,35 @@ _fp_plan_parse_dnf() {
         fi
     fi
     [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] \
-        && [ -z "$extra" ] && [ "$summary_ok" -eq 1 ] && [ "$summary_bad" -eq 0 ]
+        && [ -z "$extra" ] && [ "$summary_ok" -eq 1 ] && [ "$summary_bad" -eq 0 ] \
+        && [ "$summary_remove_count" -le 1 ] && [ "$unknown_section" -eq 0 ]
 }
 
 _fp_plan_parse_zypper() {
     # $1 = `zypper remove --dry-run` stdout. Collect every name token
     # on the indented lines under "The following package(s) will be
-    # REMOVED:"; accept iff exactly the target once. Tokens under any
-    # non-removal action section ("... will be installed:", "... NEW
-    # packages ...", upgraded/downgraded/replaced variants) reject by
-    # name, mirroring the apt Inst/Conf and dnf Installing guards.
+    # REMOVED:"; accept iff exactly the target once, under exactly
+    # one REMOVED header whose singular/plural form matches the count.
+    # Tokens under any non-removal action section ("... will be
+    # installed:", "... NEW packages ...", upgraded/downgraded/
+    # replaced variants) reject by name, mirroring the apt Inst/Conf
+    # and dnf Installing guards; any other will-be/going-to-be section
+    # header not enumerated rejects via the catch-all below.
     local plan_out="$1" line="" tok="" extra=""
     local -a names=() toks=() bad_names=()
     local in_section=0 collected=0 i=0 j=0
+    local removed_header_count=0 removed_singular=0 unknown_will_be=0 plural_ok=1
     while IFS= read -r line; do
         case "$line" in
-            "The following package will be REMOVED:" | "The following packages will be REMOVED:")
+            "The following package will be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=1
+                in_section=1
+                continue
+                ;;
+            "The following packages will be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=0
                 in_section=1
                 continue
                 ;;
@@ -371,6 +515,17 @@ _fp_plan_parse_zypper() {
                 "The following package is going to be downgraded:" | "The following packages are going to be downgraded:" | \
                 "The following package will be replaced:" | "The following packages will be replaced:" | \
                 "The following package is going to be replaced:" | "The following packages are going to be replaced:")
+                in_section=2
+                continue
+                ;;
+            *"will be "*: | *"going to be "*:)
+                # Catch-all (fail-safe): any other will-be/going-to-be
+                # section header not enumerated above (e.g. a locked/
+                # downgraded variant). Its indented names collect as
+                # bad and the plan rejects overall — never ignored.
+                # No trailer/total shape is required: only observed
+                # duplicate-header and unknown-section shapes reject.
+                unknown_will_be=1
                 in_section=2
                 continue
                 ;;
@@ -410,7 +565,14 @@ _fp_plan_parse_zypper() {
         i=$((i + 1))
     done
     _FP_REMOVE_PLAN_EXTRA="${extra% }"
-    [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ]
+    # Singular/plural consistency: the singular header form takes
+    # exactly one name; the plural form must not take exactly one.
+    if [ "$removed_singular" -eq 0 ] && [ "$collected" -eq 1 ]; then
+        plural_ok=0
+    fi
+    [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ] \
+        && [ "$removed_header_count" -eq 1 ] && [ "$unknown_will_be" -eq 0 ] \
+        && [ "$plural_ok" -eq 1 ]
 }
 
 _fp_guarded_remove_package() {
@@ -492,28 +654,54 @@ _fp_guarded_remove_package() {
         else
             retained_note="its ownership record is retained for retry"
         fi
-        log_error "Refusing to remove libfprint-crfpmoc: package-manager transaction plan is ${reason}; no packages were removed and ${retained_note} — inspect reverse dependencies (e.g. stock libfprint consumers such as fprintd) and remove manually via ${manager} if desired."
+        log_error "Refusing to remove libfprint-crfpmoc: package-manager transaction plan is ${reason}; no packages were removed and ${retained_note} — inspect reverse dependencies (e.g. stock libfprint consumers such as fprintd) and remove manually via ${manager} if desired: $(_fp_manual_remove_cmd)"
+        return 1
+    fi
+    # TTY gate (apt/dnf/zypper only; pacman exempt — see contract):
+    # the executing invocation must be able to present its own plan
+    # for interactive confirmation. Without a terminal we refuse
+    # BEFORE the real remove (never read non-TTY stdin, never hang)
+    # and print the exact manual command. The cleanup caller maps
+    # this rc 1 to its existing rc 3 manual-recovery path.
+    if [ "$DISTRO_FAMILY" != "arch" ] && ! _fp_remove_tty_ok; then
+        _FP_REMOVE_PLAN_REJECTED=1
+        if [ "$context" = "cleanup" ]; then
+            retained_note="manual recovery is required"
+        else
+            retained_note="its ownership record is retained for retry"
+        fi
+        log_error "Refusing automated removal of libfprint-crfpmoc: stdin is not a terminal, so the executing package-manager invocation cannot obtain interactive confirmation of its actual transaction plan (the earlier simulate is advisory only and cannot bind the executing transaction; apt prompt default is [Y/n], dnf/zypper default is n); no packages were removed and ${retained_note} — remove manually if desired: $(_fp_manual_remove_cmd)"
         return 1
     fi
     case "$DISTRO_FAMILY" in
         debian)
-            log_info "Removing libfprint-crfpmoc package via apt..."
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            log_info "Removing libfprint-crfpmoc package via apt (interactive confirmation required: review the plan presented by the following executing apt-get invocation and confirm; apt prompt default is [Y/n])..."
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
             ;;
         fedora)
-            log_info "Removing libfprint-crfpmoc package via dnf..."
-            sudo dnf remove -y libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            log_info "Removing libfprint-crfpmoc package via dnf (interactive confirmation required: review the plan presented by the following executing dnf invocation and confirm; dnf prompt default is n [y/N])..."
+            sudo dnf remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
             ;;
         arch)
             log_info "Removing libfprint-crfpmoc package via pacman..."
             sudo pacman -R --noconfirm libfprint-crfpmoc || _FP_REMOVE_RC=$?
             ;;
         suse)
-            log_info "Removing libfprint-crfpmoc package via zypper..."
-            sudo zypper --non-interactive remove -y libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            log_info "Removing libfprint-crfpmoc package via zypper (interactive confirmation required: review the plan presented by the following executing zypper invocation and confirm; zypper prompt default is n [y/N])..."
+            sudo zypper remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
             ;;
     esac
     [ "$_FP_REMOVE_RC" -eq 0 ] && return 0
+    # Manager rc != 0 (declined at the executing prompt, or a genuine
+    # manager error — the interactive output is deliberately not
+    # captured, so the two are logged together): existing rc 2
+    # mapping; the caller retains its record while the package is
+    # still present (verified by its post-removal query).
+    if [ "$DISTRO_FAMILY" = "arch" ]; then
+        log_error "libfprint-crfpmoc removal via ${manager} failed (rc=$_FP_REMOVE_RC); remove manually if desired: $(_fp_manual_remove_cmd)"
+    else
+        log_error "libfprint-crfpmoc removal via ${manager} did not complete (rc=$_FP_REMOVE_RC): the transaction was declined at the manager prompt or the manager reported an error; remove manually if desired: $(_fp_manual_remove_cmd)"
+    fi
     return 2
 }
 
@@ -946,7 +1134,14 @@ _uninstall_fp_body() {
             case "$pkg_probe_rc" in
                 0)
                     if [ "$fp_pkg_family_known" = "1" ]; then
-                        log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present)"
+                        case "${DISTRO_FAMILY:-}" in
+                            arch)
+                                log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run executes pacman -R --noconfirm directly — single-transaction bound, no interactive confirmation or TTY required"
+                                ;;
+                            *)
+                                log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run requires interactive confirmation at the executing package-manager prompt — apt default [Y/n], dnf/zypper default n — and refuses automated removal without a terminal; manual alternative: $(_fp_manual_remove_cmd)"
+                                ;;
+                        esac
                     else
                         log_dryrun "Leave package libfprint-crfpmoc in place (owned, but distro family '${DISTRO_FAMILY:-}' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
                     fi
@@ -2063,7 +2258,11 @@ cleanup_failed_prebuilt_package() {
     # uninstall path): a rejected/unknown plan removes nothing and
     # maps to cleanup rc 3 (manual guidance via the reporter); a
     # clean plan runs the real remove and the final-query mapping
-    # below decides, exactly as before.
+    # below decides, exactly as before. R73-05 TTY binding applies
+    # uniformly here too: apt/dnf/zypper execute interactively (no
+    # -y, stdin inherited), a non-TTY stdin refuses with the manual
+    # command (guarded rc 1 -> cleanup rc 3 below), and a prompt
+    # decline surfaces as guarded rc 2 -> final-query mapping.
     local remove_rc=0 guarded_rc=0
     _fp_guarded_remove_package cleanup || guarded_rc=$?
     case "$guarded_rc" in
