@@ -141,26 +141,27 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-13 — rollback suite re-measured at `30ae8c9`; local pre-push)
+#### Current status and unit-test totals (as of 2026-12-13 — rollback and fingerprint-install suites re-measured at `2af009d`; local pre-push; docs commit follows)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | local pre-push on this HEAD (1189 + 51 new: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases); stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on this HEAD; stub |
-| `tests/rollback-test.sh` | **5299 passed, 3 failed (5302 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-13 at `30ae8c9` on this machine; the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (state/selection/byte copies) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
+| `tests/rollback-test.sh` | **6464 passed, 3 failed (6467 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-13 at `2af009d` on this machine; the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (state/selection/byte copies) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
+| `tests/fingerprint-install-test.sh` | **1569 passed, 0 failed** | root; measured 2026-12-13 at `2af009d` on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
 that HEAD). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)** are post-CI local additions on
 this machine and will be covered by CI on the next push. The local rollback run at
-`30ae8c9` (2026-12-13, this machine) is **5299 passed / 3 failed (5302 total)** on a
+`2af009d` (2026-12-13, this machine) is **6464 passed / 3 failed (6467 total)** on a
 `0750` home; the traversable-copy variant has not been re-measured at this SHA
 (pending CI) — the **3271/0** above is the historical `c840c01` CI run. Real-S3
 evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
 
-**Provenance:** the three numbers above are **local pre-push runs, not CI results** and **not
-real-S3 evidence**. At `30ae8c9` on this non-traversable `0750` home the rollback suite
-reports **5299/3 (5302 total)** — only the 3× PAM-164 same-uid sudo-backed helper probes
+**Provenance:** the four numbers above are **local pre-push runs, not CI results** and **not
+real-S3 evidence**. At `2af009d` on this non-traversable `0750` home the rollback suite
+reports **6464/3 (6467 total)** — only the 3× PAM-164 same-uid sudo-backed helper probes
 (state/selection/byte copies) fail, because uid 65534 cannot traverse the `0750` home to
 source `lib/pam.sh`; the traversable-copy variant is not re-measured at this SHA (pending
 CI). Historically, in the `c840c01`-era runs recorded here, **3271/0** was obtained only
@@ -962,7 +963,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   rollback with byte-identical PAM files (+5 assertions, bringing the total to
   **1392** at that point; the rollback suite was **2508** cases at that point
   (historical at that point; current totals are in the current block above; the
-  current rollback suite is **5302** cases)).
+  current rollback suite is **6467** cases)).
 
 #### Twelfth re-review fixes (2026-11-24, unit-tested)
 

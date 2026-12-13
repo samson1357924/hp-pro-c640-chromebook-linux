@@ -22,8 +22,11 @@ This command automatically:
    `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (+ `systemd-hwdb update`),
    `/etc/udev/rules.d/61-chromeos-kbd-backlight.rules` (+ `udevadm trigger`),
    `/usr/local/bin/c640-kbd-backlight-sync`,
-   `/etc/systemd/user/c640-kbd-backlight-sync.service` (`--global disable` + per-user),
-   `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`, and cleans
+   `/etc/systemd/user/c640-kbd-backlight-sync.service` (`--global disable` + per-user,
+   only with its own scoped manifest service record),
+   `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`, and — only
+   when daemon/service-file/user-service ownership records prove the
+   backlight sync is project-owned — restores brightness and cleans
    `/run/c640-kbd-backlight/state`.
 3. Removes `/etc/udev/rules.d/60-cros-fp.rules`.
 4. Removes the power management tweaks (logind config and suspend helpers).
@@ -38,8 +41,12 @@ This command automatically:
    added**. Ownership is decided from every component's original-state record,
    so memberships that existed before installation, or still required by other
    udev rules, are kept, and the uninstall order of the modules does not matter.
-8. Removes the fingerprint encryption seed `/var/lib/fprint/crfpmoc.key` and
-   shows the commands to reinstall the distro's native `libfprint` package.
+8. Handles the fingerprint encryption seed `/var/lib/fprint/crfpmoc.key` by
+   its install-time ownership record (see the seed bullet under Rollback
+   safety guarantees): deletes only a project-created seed, restores a
+   pre-existing seed from its install-time backup, and keeps a
+   legacy/untracked seed in place — and shows the commands to reinstall
+   the distro's native `libfprint` package.
 
 ### Rollback safety guarantees
 
@@ -217,7 +224,10 @@ above).` instead:
   between install and uninstall are reverted to the pre-install baseline (the
   same trade-off as the Debian selection snapshot). A failed capture (for example
   `authselect current` with no profile selected) fails configure closed before
-  any mutation.
+  any mutation. A pending PAM snapshot whose kind does not match the current
+  distro family (cross-family) fails closed with manual-recovery guidance,
+  and an openSUSE config carrying non-replayable fprintd options (anything
+  beyond `--fprintd-debug`) refuses configure fail-closed before any mutation.
 * **Uninstall only touches components this project installed.** Every component
   uninstaller probes the manifest first (`manifest_component_state` in
   `lib/backup.sh`): a missing manifest, or a valid manifest with no entries for
@@ -229,11 +239,9 @@ above).` instead:
   manifest record — a manifest-only write — before the probe decides; no
   service, group or file side effect precedes the probe. (This includes the EC binary and the
   keyboard backlight service, which are only ever executed or disabled for a
-  tracked component — for EC that gate is per-target: the `c640-ec-control`
-  resets additionally require a manifest record for that binary itself, and
-  `c640-battery-limit.service` is disabled only when the manifest holds its
-  ec service record, so a standard install without the battery-limit opt-in
-  never tries to disable a unit that was never deployed). A **corrupt**
+  tracked component — for EC that gate is per-target; see the EC reset
+  bullet below. Keyboard backlight disables are likewise scope-exact; see
+  the keyboard bullet below.) A **corrupt**
   manifest fails closed with rc 1 and zero side
   effects. One exception: if the manifest records are already drained but a PAM
   restore snapshot is still pending, the fingerprint uninstaller proceeds so that
@@ -242,14 +250,27 @@ above).` instead:
   for retry), but the PAM restore is still attempted: `lib/pam.sh` self-gates it
   and refuses to run while PAM manifest records survive, so a non-PAM rollback
   failure does not strand the PAM sidecar/baseline. The `libfprint-crfpmoc`
-  package is removed **only**
-  when the manifest's `packages[]` section records that this project installed it
-  (prebuilt installs record it after a postcondition check; source installs never
-  do), and the record is consumed only after the removal and a package-manager
-  absence check succeed. A package installed **before ownership tracking** (or
-  whose record write failed) is left in place with a warning telling you to
-  remove it manually via your package manager (for example `apt`) if desired —
-  the warning names the package manager rather than an exact command line.
+  package is removed **only** when it is project-owned: a `packages[]`
+  record exists, recorded only when the package was proven absent-clean
+  before installation or was already project-owned (prebuilt installs
+  record it after a postcondition check; source installs never do). A
+  pre-existing package — including one this project later installed over
+  or upgraded — gets no removable ownership record and is left in place,
+  as is a package installed **before ownership tracking** (or whose record
+  write failed); the log warning tells you to remove it manually via your
+  package manager (for example `apt`) if desired. Except on Arch, before
+  any removal the transaction is simulated and its plan must be exactly
+  `libfprint-crfpmoc` (no other removals or installs); an unknown or larger
+  plan removes nothing, retains the record, and directs you to inspect
+  reverse dependencies (for example stock `fprintd` consumers) and remove
+  manually via your package manager if desired. Arch needs no simulation:
+  `pacman -R` without `-s`/`-u` refuses to break dependencies and cannot
+  cascade, so the exact-target guarantee holds by construction. If the
+  installed package's identity
+  no longer matches the recorded evra/arch (externally replaced), removal
+  is likewise refused and the record retained for manual handling. The
+  record is consumed only after the removal and a package-manager absence
+  check succeed.
   On an **unknown distro family** the uninstall instead fails closed with
   rc 1 while owned state is pending — an owned `libfprint-crfpmoc` package
   record, or a PAM restore snapshot (`pam-selection*` / `pam-fedora-baseline` /
@@ -265,6 +286,43 @@ above).` instead:
   keyboard uninstall fails closed with rc 1 before any side effect, with
   the record retained for retry — fix the backfill failure, backfill
   `component=keyboard` manually, or remove the record (see the log).
+* **The fingerprint seed is ownership-tracked at install time.** Before first
+  driver use the installer records whether `/var/lib/fprint/crfpmoc.key`
+  already existed (a pre-existing seed is backed up, never overwritten).
+  Uninstall deletes the seed only for a project-created record, restores a
+  pre-existing seed from its install-time backup, and **keeps** a
+  legacy/untracked seed — including seeds from pre-fix installs, which keep
+  their seed on uninstall — stripping only the legacy record; remove such
+  a seed manually (`sudo rm /var/lib/fprint/crfpmoc.key`) and re-enroll
+  fingerprints if desired. Seed failures retain the records for retry.
+* **EC hardware resets run only for a recorded battery-limit opt-in, with a
+  verified binary.** A standard install never changed charging or fan
+  state, so its uninstall does **not** run `battery-full` or `fan-auto`.
+  Only when the battery-limit opt-in succeeded is a `battery-full`
+  authorization recorded (`actions[]`, written after the service was
+  successfully enabled); only then does uninstall reset charging, and
+  only via the installed `c640-ec-control` proven byte-identical (binary
+  and runtime libs) to the uninstalling checkout, under its own ec record.
+  For legacy opt-ins without that new record the explicit reset is
+  skipped, but stopping the still-owned `c640-battery-limit.service`
+  fires its `ExecStop`, which also runs `battery-full` as a first pass.
+  Any reset failure — including a version mismatch between the installed
+  binary and the uninstalling checkout, which fails closed — retains the
+  binary and its records for retry. Finishing the uninstall still requires
+  redeploying the matching binary (re-run that checkout's EC install step)
+  so the byte-compare passes on retry. Running
+  `scripts/c640-ec-control.sh battery-full` manually from a matching
+  checkout resets charging state only; by itself it does not redeploy the
+  binary, so the retry still fails the same byte-compare gate until the
+  redeploy happens. A reset never claimed successful without its proven
+  result is never reported as done.
+* **Keyboard backlight cleanup is scope-exact and ownership-gated.** The
+  user/global and system `c640-kbd-backlight-sync.service` disables each
+  require their own scoped manifest service record; a foreign same-name
+  unit in any scope is left untouched. Brightness restore and state
+  cleanup likewise require daemon + service-file + user-service evidence,
+  restore the daemon-saved value when valid, and are retained (not
+  repeated destructively) when keyboard rollback fails, for retry.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through
@@ -344,10 +402,15 @@ above).` instead:
   `/etc/pam.d/sudo`, and a `pam_fprintd` line already present is kept. It also
   restores the snapshotted debconf profile selection and `/var/lib/pam` files with
   `debconf-set-selections` + `pam-auth-update --package` once rollback is confirmed.
-  It removes the `fprintd-sleep.sh` system-sleep hook and `/var/lib/fprint/crfpmoc.key`,
+  It removes the `fprintd-sleep.sh` system-sleep hook and handles
+  `/var/lib/fprint/crfpmoc.key` by its install-time record (project-created
+  seeds are deleted, pre-existing seeds restored from backup, and
+  legacy/untracked seeds — including pre-fix installs — kept; remove such
+  a seed manually and re-enroll if desired),
   drops the installer-added plugdev membership (ownership decided across all
   components, including per-install `added_by_project` evidence), and rolls the
-  service states back.)*
+  service states back. Only project-owned `libfprint-crfpmoc` packages are
+  removed (see the package paragraph above).)*
 
 * **Remove only the keyboard top-row mapping & backlight sync** (5 artifacts above):
 
@@ -355,9 +418,14 @@ above).` instead:
   ./keyboard/install-keyboard.sh --uninstall
   ```
 
-  > This removes all 5 keyboard artifacts, disables the user service globally,
-  > restores brightness to 50% if left at 0, cleans `/run/c640-kbd-backlight/state`
-  > and `/run/user/$UID/c640-kbd-backlight.state`, and drops installer-added
+  > This removes all 5 keyboard artifacts, disables the backlight user
+  > service globally and the system unit only with their own scoped manifest
+  > service records (foreign same-name units untouched), and — only with
+  > daemon + service-file + user-service ownership evidence — restores
+  > brightness (the daemon-saved value when valid, otherwise the 50%
+  > heuristic if left at 0) and cleans `/run/c640-kbd-backlight/state`
+  > and `/run/user/$UID/c640-kbd-backlight.state`; these cleanups are
+  > retained for retry when rollback fails. It also drops installer-added
   > `plugdev` membership (ownership decided across all components;
   > pre-existing memberships kept; a `gpasswd -d` failure returns rc 1).
   >
@@ -413,9 +481,14 @@ prolong its lifespan. It is removed automatically by
 `./ec/install-ec.sh --uninstall` and by `./setup.sh --uninstall`.
 
 > [!NOTE]
-> **State left behind after uninstall**: uninstallation automatically
-> restores standard 100% full charging (`battery-full`) and automatic fan
-> control (`fan-auto`). The `plugdev` group itself is not removed (other
+> **State left behind after uninstall**: a standard install changed no
+> charging or fan state, so its uninstall does **not** restore 100% full
+> charging (`battery-full`) or automatic fan control (`fan-auto`). Only a
+> recorded battery-limit opt-in resets charging on uninstall, via the
+> verified project binary (see the EC bullet under Rollback safety
+> guarantees); for legacy opt-ins without that record, stopping the owned
+> `c640-battery-limit.service` still fires its `ExecStop` `battery-full`
+> first pass. The `plugdev` group itself is not removed (other
 > components or system packages may rely on it), only installer-created
 > memberships are dropped. `/dev/cros_ec` keeps mode `0660` until the device
 > is re-plugged or the machine reboots.
