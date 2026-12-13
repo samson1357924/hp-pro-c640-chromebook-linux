@@ -18466,6 +18466,299 @@ test_pam_disable_unknown_family_pending() {
         "A-m6 pam-direct clean: existing manual-revert advice preserved"
 }
 
+# R73-05b/R73-10 pam-direct phase runner: $1=sandbox $2=family
+# $3=restore|finalize|compat|dry $4=rollback-first(1/0). Each call re-sources
+# lib/pam.sh in a fresh snippet, so deferred-consume state must survive on
+# disk (the retained snapshot), never in memory. Writes phase.rc (dry writes
+# "restore/finalize/compat") and rollback.rc when rollback-first ran.
+_run_pam_disable_phase() {
+    local s="$1" family="$2" phase="$3" do_rollback="${4:-0}"
+    export CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        CROS_ENABLEMENT_PAM_SAVED_DIR="$s/savedir" \
+        CROS_ENABLEMENT_PAM_SELECTION_FILE="$s/manifest/pam-selection"
+    run_sandboxed "$s" '
+        export PATH="$2/stub:/usr/bin:/bin"
+        export STUB_SED_LOG="$2/sed.log" STUB_TOOL_LOG="$2/tool.log"
+        export STUB_DEBCONF_PROFILES="$2/debconf/profiles"
+        export STUB_DEBCONF_SEEN="$2/debconf/seen"
+        source "$1/lib/pam.sh"
+        DISTRO_FAMILY="$3" DISTRO_ID="$3"
+        if [ "${5:-0}" = "1" ]; then
+            rc=0
+            rollback_component "fingerprint" || rc=$?
+            printf "%s\n" "$rc" > "$2/rollback.rc"
+        fi
+        case "$4" in
+            restore) disable_pam_fingerprint_restore ;;
+            finalize) disable_pam_fingerprint_finalize ;;
+            compat) disable_pam_fingerprint ;;
+            dry)
+                DRY_RUN=1
+                rrc=0; disable_pam_fingerprint_restore || rrc=$?
+                frc=0; disable_pam_fingerprint_finalize || frc=$?
+                crc=0; disable_pam_fingerprint || crc=$?
+                printf "%s/%s/%s\n" "$rrc" "$frc" "$crc" > "$2/phase.rc"
+                exit 0
+                ;;
+        esac
+        printf "%s\n" "$?" > "$2/phase.rc"
+    ' "$family" "$phase" "$do_rollback"
+}
+
+# R73-10: a pending PAM snapshot whose kind the current family cannot restore
+# must fail closed rc1 in BOTH phases (and the compat wrapper) with manual
+# recovery guidance — never the old rc0 false-success that stranded it.
+# Matched combos (debian+sidecar/saved, fedora+fedora, suse+suse) are covered
+# by the existing round-trip tests and are skipped here; every mismatch case
+# must retain ALL snapshots byte-identical and make zero distro tool calls.
+test_pam_disable_cross_family_pending_matrix() {
+    local fam pend s before after expect_name
+    local -a _fams=(debian fedora suse arch nixos unsupported)
+    local -a _pends=(sidecar saved fedora suse fedora+suse debian+fedora)
+    for fam in "${_fams[@]}"; do
+        for pend in "${_pends[@]}"; do
+            case "$fam:$pend" in
+                debian:sidecar | debian:saved | fedora:fedora | suse:suse) continue ;;
+            esac
+            s="$(setup_pam_sandbox "xfamily-$fam-${pend//+/x}")"
+            case "$pend" in
+                sidecar)
+                    printf 'PENDING-DEBIAN-SIDECAR\n' > "$s/manifest/pam-selection"
+                    ;;
+                saved)
+                    mkdir -p "$s/manifest/pam-selection.saved"
+                    printf 'PENDING-SAVED\n' > "$s/manifest/pam-selection.saved/marker"
+                    ;;
+                fedora)
+                    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+                        'profile=sssd' 'features=with-mkhomedir' > "$s/manifest/pam-fedora-baseline"
+                    ;;
+                suse)
+                    printf '%s\n' '# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)' \
+                        'fprintd=enabled' 'options=' > "$s/manifest/pam-suse-baseline"
+                    ;;
+                fedora+suse)
+                    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+                        'profile=sssd' 'features=with-mkhomedir' > "$s/manifest/pam-fedora-baseline"
+                    printf '%s\n' '# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)' \
+                        'fprintd=enabled' 'options=' > "$s/manifest/pam-suse-baseline"
+                    ;;
+                debian+fedora)
+                    printf 'PENDING-DEBIAN-SIDECAR\n' > "$s/manifest/pam-selection"
+                    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+                        'profile=sssd' 'features=with-mkhomedir' > "$s/manifest/pam-fedora-baseline"
+                    ;;
+            esac
+            before="$(cd "$s/manifest" && find . -type f -exec md5sum {} + 2> /dev/null | sort)"
+            : > "$s/tool.log"
+            : > "$s/sed.log"
+            CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+                CROS_ENABLEMENT_PAM_SELECTION_FILE="$s/manifest/pam-selection" \
+                CROS_ENABLEMENT_PAM_FEDORA_BASELINE="$s/manifest/pam-fedora-baseline" \
+                CROS_ENABLEMENT_PAM_SUSE_BASELINE="$s/manifest/pam-suse-baseline" \
+                run_sandboxed "$s" '
+                    export PATH="$2/stub:/usr/bin:/bin"
+                    export STUB_SED_LOG="$2/sed.log" STUB_TOOL_LOG="$2/tool.log"
+                    source "$1/lib/pam.sh"
+                    DISTRO_FAMILY="$3" DISTRO_ID="$3"
+                    rc=0; disable_pam_fingerprint_restore || rc=$?
+                    printf "%s\n" "$rc" > "$2/restore.rc"
+                    rc=0; disable_pam_fingerprint_finalize || rc=$?
+                    printf "%s\n" "$rc" > "$2/finalize.rc"
+                    rc=0; disable_pam_fingerprint || rc=$?
+                    printf "%s\n" "$rc" > "$2/compat.rc"
+                ' "$fam"
+            local tag="R73-10 xfamily $fam/$pend"
+            assert_eq "1" "$(cat "$s/restore.rc" 2> /dev/null || echo MISSING)" \
+                "$tag: restore phase rc1 (wrong-family snapshot fails closed)"
+            assert_eq "1" "$(cat "$s/finalize.rc" 2> /dev/null || echo MISSING)" \
+                "$tag: finalize phase rc1"
+            assert_eq "1" "$(cat "$s/compat.rc" 2> /dev/null || echo MISSING)" \
+                "$tag: compat wrapper rc1"
+            assert_contains "manual recovery required" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+                "$tag: manual recovery guidance logged"
+            case "$pend" in
+                sidecar | saved) expect_name="pam-selection" ;;
+                fedora) expect_name="pam-fedora-baseline" ;;
+                suse) expect_name="pam-suse-baseline" ;;
+                fedora+suse)
+                    assert_contains "pam-fedora-baseline" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+                        "$tag: fedora snapshot path named"
+                    expect_name="pam-suse-baseline"
+                    ;;
+                debian+fedora)
+                    assert_contains "pam-selection" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+                        "$tag: debian snapshot path named"
+                    expect_name="pam-fedora-baseline"
+                    ;;
+            esac
+            assert_contains "$expect_name" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+                "$tag: pending snapshot path named"
+            if [ "$fam" = "unsupported" ]; then
+                assert_contains "Unknown distro family 'unsupported'" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+                    "$tag: unknown-family wording preserved"
+            else
+                assert_contains "different distro family than '$fam'" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+                    "$tag: wrong-family wording names current family"
+            fi
+            after="$(cd "$s/manifest" && find . -type f -exec md5sum {} + 2> /dev/null | sort)"
+            assert_eq "$before" "$after" \
+                "$tag: all snapshots retained byte-identical"
+            assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+                "$tag: zero distro tool calls (preflight blocks everything)"
+            assert_eq "" "$(cat "$s/sed.log" 2> /dev/null || echo MISSING)" \
+                "$tag: zero sed calls"
+        done
+    done
+}
+
+# R73-05b: restore phase replays+verifies but RETAINS the snapshot; finalize
+# re-verifies (tampered live state -> rc1, retained) and only then consumes.
+# Driven family by family with a fresh snippet per phase (on-disk state only).
+test_pam_disable_restore_finalize_split() {
+    local s before
+    # --- Fedora ---
+    s="$(setup_pam_sandbox split-fedora)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: install rc0"
+    _run_pam_disable_phase "$s" fedora restore 1
+    assert_eq "0" "$(cat "$s/rollback.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: rollback rc0"
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: restore phase rc0"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+        "R73-05b fedora: live state restored by restore phase"
+    if [ -f "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-05b fedora: baseline RETAINED after restore phase"; fi
+    assert_contains "retained for deferred consume" "$(cat "$s/log.txt" 2> /dev/null || echo "")" \
+        "R73-05b fedora: deferred consume logged"
+    # Tamper live state: finalize must refuse and retain.
+    printf 'with-mkhomedir\n' > "$s/authselect-features"
+    _run_pam_disable_phase "$s" fedora finalize 0
+    assert_eq "1" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: finalize rc1 on tampered live state"
+    if [ -f "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-05b fedora: baseline retained after failed finalize"; fi
+    # Restore again (idempotent repair), then finalize consumes.
+    _run_pam_disable_phase "$s" fedora restore 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: second restore rc0"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+        "R73-05b fedora: second restore repaired tampered state"
+    _run_pam_disable_phase "$s" fedora finalize 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: finalize rc0 after repair"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-05b fedora: baseline consumed by finalize"; fi
+    # Finalize with nothing pending is an rc0 no-op with no mutating tool call.
+    : > "$s/tool.log"
+    _run_pam_disable_phase "$s" fedora finalize 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b fedora: finalize no-pending rc0"
+    assert_not_contains "authselect select" "$(cat "$s/tool.log" 2> /dev/null || echo "")" \
+        "R73-05b fedora: no-pending finalize makes no mutating authselect call"
+
+    # --- Debian ---
+    s="$(setup_pam_sandbox split-debian)"
+    pam_install_for_restore_test "$s"
+    _run_pam_disable_phase "$s" debian restore 1
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b debian: restore phase rc0"
+    assert_eq 'unix, systemd, fprintd' "$(pam_selection "$s")" \
+        "R73-05b debian: live selection restored by restore phase"
+    if [ -f "$s/manifest/pam-selection" ] && [ -d "$s/manifest/pam-selection.saved" ] \
+        && [ -d "$s/manifest/pam-selection.common" ]; then
+        ok
+    else
+        fail "R73-05b debian: all three snapshot halves RETAINED after restore phase"
+    fi
+    pam_write_selection "$s" 'unix, systemd'
+    _run_pam_disable_phase "$s" debian finalize 0
+    assert_eq "1" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b debian: finalize rc1 on tampered selection"
+    if [ -f "$s/manifest/pam-selection" ]; then ok; else fail "R73-05b debian: sidecar retained after failed finalize"; fi
+    _run_pam_disable_phase "$s" debian restore 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b debian: second restore rc0"
+    assert_eq 'unix, systemd, fprintd' "$(pam_selection "$s")" \
+        "R73-05b debian: second restore repaired selection"
+    _run_pam_disable_phase "$s" debian finalize 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b debian: finalize rc0 after repair"
+    if [ ! -e "$s/manifest/pam-selection" ] && [ ! -e "$s/manifest/pam-selection.saved" ] \
+        && [ ! -e "$s/manifest/pam-selection.common" ]; then
+        ok
+    else
+        fail "R73-05b debian: all snapshot halves consumed by finalize"
+    fi
+    _run_pam_disable_phase "$s" debian finalize 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b debian: finalize no-pending rc0"
+
+    # --- SUSE (bare enabled baseline) ---
+    s="$(setup_pam_sandbox split-suse)"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    : > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b suse: install rc0"
+    _run_pam_disable_phase "$s" suse restore 1
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b suse: restore phase rc0"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-05b suse: live state restored by restore phase"
+    if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-05b suse: baseline RETAINED after restore phase"; fi
+    printf '%s\n' "disabled" > "$s/pamconfig-fprintd"
+    _run_pam_disable_phase "$s" suse finalize 0
+    assert_eq "1" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b suse: finalize rc1 on tampered live state"
+    if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-05b suse: baseline retained after failed finalize"; fi
+    _run_pam_disable_phase "$s" suse restore 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b suse: second restore rc0"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-05b suse: second restore repaired state"
+    _run_pam_disable_phase "$s" suse finalize 0
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b suse: finalize rc0 after repair"
+    if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-05b suse: baseline consumed by finalize"; fi
+
+    # --- Compat wrapper consumes end-to-end (standalone caller contract) ---
+    s="$(setup_pam_sandbox split-compat)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b compat: install rc0"
+    _run_pam_disable_phase "$s" fedora compat 1
+    assert_eq "0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b compat: disable_pam_fingerprint rc0"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+        "R73-05b compat: live state restored"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-05b compat: baseline consumed end-to-end"; fi
+
+    # --- DRY_RUN: all three entry points rc0, nothing consumed or called ---
+    s="$(setup_pam_sandbox split-dry)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b dry: install rc0"
+    before="$(file_hex "$s/manifest/pam-fedora-baseline")"
+    : > "$s/tool.log"
+    _run_pam_disable_phase "$s" fedora dry 0
+    assert_eq "0/0/0" "$(cat "$s/phase.rc" 2> /dev/null || echo MISSING)" \
+        "R73-05b dry: restore/finalize/compat all rc0 in dry-run"
+    assert_eq "$before" "$(file_hex "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo MISSING)" \
+        "R73-05b dry: baseline byte-identical (no consume)"
+    assert_eq "with-mkhomedir" "$(cat "$s/authselect-features")" \
+        "R73-05b dry: live state untouched"
+    assert_eq "" "$(cat "$s/tool.log" 2> /dev/null || echo MISSING)" \
+        "R73-05b dry: zero tool calls"
+}
+
 test_uninstall_ownership_audio_power_absent() {
     # B-L10: direct absent-gate coverage for the two probe-only bodies,
     # plus the corrupt gate (4a-c1): corrupt must fail closed rc 1 with
@@ -25675,6 +25968,7 @@ test_pam_45_common_restore_failure_keeps_all_halves
 test_pam_46_missing_common_auth_surviving_record_fails_closed
 test_pam_47_disable_propagates_probe_rc
 test_pam_disable_unknown_family_pending
+test_pam_disable_cross_family_pending_matrix
 test_pam_48_legacy_missing_saved_fail_closed
 test_pam_49_root_only_savedir_nonroot
 test_pam_50_tool_order_markers
@@ -33761,6 +34055,7 @@ test_p4_meson_plan_symlink_refused
 test_p4_empty_service_name_invalid
 test_r70_special_file_policy
 # #55 Fedora/SUSE PAM baselines
+test_pam_disable_restore_finalize_split
 test_pam_fedora_baseline_roundtrip
 test_pam_fedora_same_profile_disable_extra_replay
 test_pam_fedora_baseline_first_wins_and_no_sidecar

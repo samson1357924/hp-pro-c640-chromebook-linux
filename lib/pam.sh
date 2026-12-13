@@ -6792,7 +6792,8 @@ _pam_recover_failed_pam_transaction() {
     return 0
 }
 
-_pam_restore_debian_selection() {
+_pam_restore_debian_selection() { # $1=consume (default 1; 0 = retain snapshot for deferred consume)
+    local consume="${1:-1}"
     local snapshot="" seen="" restore_seen=0 current="" current_seen="" current_rc=0
     local tool_failed=0 is_legacy=0 empty_rc=0 has_common=0 common_rc=0
     # Defensive second gate: even if a caller forgot the disable-side check,
@@ -6973,10 +6974,187 @@ _pam_restore_debian_selection() {
         _pam_keep_retry_data
         return 1
     fi
+    # Deferred consume (R73-05b): live state is restored and verified, but the
+    # snapshot stays until the caller finishes the surrounding uninstall
+    # (e.g. package removal) and finalizes via _pam_finalize_debian_selection.
+    if [ "$consume" != "1" ]; then
+        if [ "$tool_failed" -eq 1 ]; then
+            log_info "A PAM tool failed during restore, but every managed state was verified identical; snapshot retained for deferred consume."
+        else
+            log_info "Original PAM profile selection restored; snapshot retained for deferred consume."
+        fi
+        return 0
+    fi
     if [ "$tool_failed" -eq 1 ]; then
         log_info "A PAM tool failed during restore, but every managed state was verified identical; consuming the snapshot."
     fi
     if ! _pam_consume_snapshot "$snapshot" "$seen" "$restore_seen" "$_PAM_VERIFY_SAVED" "$is_legacy"; then
+        return 1
+    fi
+    log_success "Original PAM profile selection restored; snapshot consumed."
+    return 0
+}
+
+# Deferred-consume state (R73-05b): filled by the verify-only helpers below
+# so the finalize step can consume without re-deriving restore-phase values.
+# _PAM_FINALIZE_PENDING=1 only when a matched snapshot exists and verified.
+_PAM_FINALIZE_PENDING=0
+_PAM_FINALIZE_SNAPSHOT=""
+_PAM_FINALIZE_SEEN=""
+_PAM_FINALIZE_RESTORE_SEEN=0
+_PAM_FINALIZE_SAVED_STATE=""
+_PAM_FINALIZE_LEGACY=0
+_PAM_FINALIZE_PROFILE=""
+_PAM_FINALIZE_FEATURES=""
+_PAM_FINALIZE_FEATURE=""
+_PAM_FINALIZE_OPTS=""
+
+# Verify-only counterpart of _pam_restore_debian_selection's checks: NO distro
+# tool call and NO mutation — re-read the retained sidecar/snapshot (incl. the
+# legacy saved-state inference) and prove the live selection, seen flag,
+# saved dir and common-*/sudo state still equal it exactly. rc 0 = verified
+# (or no snapshot pending at all); rc 1 = any mismatch/inconclusive state,
+# snapshot retained. On verified-pending, the _PAM_FINALIZE_* globals above
+# hold the exact _pam_consume_snapshot arguments.
+_pam_verify_debian_selection_restored() {
+    local snapshot="" seen="" restore_seen=0 current="" current_seen="" current_rc=0
+    local is_legacy=0 empty_rc=0 common_rc=0
+    _PAM_FINALIZE_PENDING=0
+    _PAM_FINALIZE_SNAPSHOT=""
+    _PAM_FINALIZE_SEEN=""
+    _PAM_FINALIZE_RESTORE_SEEN=0
+    _PAM_FINALIZE_SAVED_STATE=""
+    _PAM_FINALIZE_LEGACY=0
+    if ! _pam_rollback_complete; then
+        log_error "Rollback is incomplete; refusing to verify the restored PAM selection."
+        _pam_keep_retry_data
+        return 1
+    fi
+    if [ ! -f "$_PAM_SEL_SIDECAR" ]; then
+        if [ -e "$_PAM_SAVED_SNAPSHOT_DIR" ] || _pam_fs_probe e "$_PAM_COMMON_SNAPSHOT_DIR"; then
+            log_error "Orphaned PAM snapshot half ($_PAM_SAVED_SNAPSHOT_DIR / $_PAM_COMMON_SNAPSHOT_DIR) has no selection sidecar; verification is impossible and requires manual recovery."
+            return 1
+        fi
+        log_info "No PAM selection snapshot at $_PAM_SEL_SIDECAR; nothing to verify."
+        return 0
+    fi
+    if ! _pam_verify_sidecar_content; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    if _pam_fs_probe e "$_PAM_COMMON_SNAPSHOT_DIR"; then
+        if ! _pam_common_snapshot_readable; then
+            log_error "PAM common/sudo state snapshot is missing/corrupt; refusing to verify the restored PAM selection."
+            _pam_keep_retry_data
+            return 1
+        fi
+    elif [ "$_PAM_VERIFY_LEGACY" -eq 1 ]; then
+        log_warn "Legacy PAM snapshot has no $_PAM_COMMON_SNAPSHOT_DIR; uninstall falls back to manifest bytes only (no final mode/owner/type guarantee)."
+    else
+        log_error "PAM sidecar carries metadata but $_PAM_COMMON_SNAPSHOT_DIR is missing; refusing a truncated three-half verification."
+        _pam_keep_retry_data
+        return 1
+    fi
+    case "$_PAM_VERIFY_SAVED" in
+        complete)
+            if [ ! -d "$_PAM_SAVED_SNAPSHOT_DIR" ]; then
+                log_error "Sidecar requires $_PAM_SAVED_SNAPSHOT_DIR but it is missing; failing closed."
+                _pam_keep_retry_data
+                return 1
+            fi
+            ;;
+        absent)
+            if [ -e "$_PAM_SAVED_SNAPSHOT_DIR" ]; then
+                log_error "Sidecar says saved-snapshot=absent but $_PAM_SAVED_SNAPSHOT_DIR exists; failing closed."
+                _pam_keep_retry_data
+                return 1
+            fi
+            ;;
+        *)
+            if [ "$_PAM_VERIFY_LEGACY" -ne 1 ]; then
+                log_error "PAM sidecar has no usable saved-snapshot state '$_PAM_VERIFY_SAVED'; failing closed."
+                _pam_keep_retry_data
+                return 1
+            fi
+            is_legacy=1
+            if [ -d "$_PAM_SAVED_SNAPSHOT_DIR" ]; then
+                empty_rc=0
+                _pam_saved_snapshot_is_empty || empty_rc=$?
+                case "$empty_rc" in
+                    0)
+                        _PAM_VERIFY_SAVED="absent"
+                        log_info "Legacy PAM sidecar has an empty $_PAM_SAVED_SNAPSHOT_DIR; inferring saved-snapshot=absent (best-effort)."
+                        ;;
+                    1)
+                        _PAM_VERIFY_SAVED="complete"
+                        log_info "Legacy PAM sidecar has no saved metadata; inferring saved-snapshot=complete from $_PAM_SAVED_SNAPSHOT_DIR (best-effort)."
+                        ;;
+                    *)
+                        log_error "Could not inspect legacy $_PAM_SAVED_SNAPSHOT_DIR; failing closed."
+                        _pam_keep_retry_data
+                        return 1
+                        ;;
+                esac
+            else
+                _PAM_VERIFY_SAVED="absent"
+                log_info "Legacy PAM sidecar has no saved metadata and no $_PAM_SAVED_SNAPSHOT_DIR; inferring saved-snapshot=absent (best-effort)."
+            fi
+            ;;
+    esac
+    if ! snapshot="$(_pam_selection_from_sidecar)"; then
+        log_error "Could not read the selection sidecar $_PAM_SEL_SIDECAR."
+        _pam_keep_retry_data
+        return 1
+    fi
+    if seen="$(_pam_selection_seen_from_sidecar)"; then
+        restore_seen=1
+    fi
+    current="$(_pam_read_selection)" || current_rc=$?
+    if [ "$current_rc" -ne 0 ]; then
+        log_error "Could not read the debconf selection after restore."
+        _pam_keep_retry_data
+        return 1
+    fi
+    if [ "$restore_seen" -eq 1 ]; then
+        current_seen="$(_pam_read_selection_seen)" || current_seen="UNREADABLE"
+    fi
+    log_info "Verifying final PAM state before consuming the snapshot..."
+    if ! _pam_rollback_complete; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    _pam_verify_common_targets_against_snapshot || common_rc=$?
+    if [ "$common_rc" -ne 0 ] && [ "$common_rc" -ne 2 ]; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    if [ "$_PAM_VERIFY_SAVED" = "complete" ] && ! _pam_saved_snapshot_matches_live; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    if ! _pam_selection_equal "$snapshot" "$current" \
+        || { [ "$restore_seen" -eq 1 ] && [ "$current_seen" != "$seen" ]; }; then
+        log_error "PAM selection restore verification failed: expected '$snapshot' (seen=$seen), got '$current' (seen=$current_seen)."
+        _pam_keep_retry_data
+        return 1
+    fi
+    _PAM_FINALIZE_PENDING=1
+    _PAM_FINALIZE_SNAPSHOT="$snapshot"
+    _PAM_FINALIZE_SEEN="$seen"
+    _PAM_FINALIZE_RESTORE_SEEN="$restore_seen"
+    _PAM_FINALIZE_SAVED_STATE="$_PAM_VERIFY_SAVED"
+    _PAM_FINALIZE_LEGACY="$is_legacy"
+    return 0
+}
+
+# Deferred-consume finalization for Debian: re-verify the live state against
+# the retained snapshot, then consume it. No snapshot pending -> rc 0 no-op.
+_pam_finalize_debian_selection() {
+    _PAM_FINALIZE_PENDING=0
+    _pam_verify_debian_selection_restored || return 1
+    [ "$_PAM_FINALIZE_PENDING" = "1" ] || return 0
+    if ! _pam_consume_snapshot "$_PAM_FINALIZE_SNAPSHOT" "$_PAM_FINALIZE_SEEN" \
+        "$_PAM_FINALIZE_RESTORE_SEEN" "$_PAM_FINALIZE_SAVED_STATE" "$_PAM_FINALIZE_LEGACY"; then
         return 1
     fi
     log_success "Original PAM profile selection restored; snapshot consumed."
@@ -8275,7 +8453,8 @@ _pam_replay_fedora_state() { # $1=profile $2=features $3=retain-phrase
     return 0
 }
 
-_pam_restore_fedora_baseline() {
+_pam_restore_fedora_baseline() { # $1=consume (default 1; 0 = retain snapshot for deferred consume)
+    local consume="${1:-1}"
     local dest="$_PAM_FEDORA_BASELINE" probe_rc=0 profile="" features="" rc=0
     if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
         log_info "No Fedora authselect baseline snapshot at $dest; leaving authselect configuration untouched (this project recorded no authselect change)."
@@ -8300,12 +8479,84 @@ _pam_restore_fedora_baseline() {
     fi
     _pam_replay_fedora_state "$profile" "$features" "keeping $dest for retry" || rc=$?
     [ "$rc" -eq 0 ] || return 1
+    # Deferred consume (R73-05b): state is replayed and verified by the replay
+    # helper, but the baseline stays until the caller finalizes.
+    if [ "$consume" != "1" ]; then
+        log_info "Restored Fedora authselect baseline (profile=$profile features=${features:-none}); snapshot $dest retained for deferred consume."
+        return 0
+    fi
+    _pam_consume_fedora_baseline "$dest" || return 1
+    log_info "Restored Fedora authselect baseline (profile=$profile features=${features:-none})."
+    return 0
+}
+
+_pam_consume_fedora_baseline() { # $1=baseline path
+    local dest="$1" rc=0
     sudo rm -f -- "$dest" || rc=$?
     if [ "$rc" -ne 0 ] || [ -e "$dest" ] || [ -L "$dest" ]; then
         log_error "Could not consume the Fedora authselect baseline $dest; keeping it for retry."
         return 1
     fi
-    log_info "Restored Fedora authselect baseline (profile=$profile features=${features:-none})."
+    return 0
+}
+
+# Verify-only counterpart of the Fedora baseline restore: NO mutating tool
+# call — re-read `authselect current` and prove profile + feature SETS still
+# equal the retained baseline. rc 0 = verified (or no baseline pending);
+# otherwise rc 1 (2 = rollback probe untrustworthy), baseline retained. On
+# verified-pending, _PAM_FINALIZE_PROFILE/_FEATURES hold the baseline values.
+_pam_verify_fedora_baseline_restored() {
+    local dest="$_PAM_FEDORA_BASELINE" probe_rc=0 profile="" features="" parsed="" cur_profile="" cur_features=""
+    _PAM_FINALIZE_PENDING=0
+    _PAM_FINALIZE_PROFILE=""
+    _PAM_FINALIZE_FEATURES=""
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        log_info "No Fedora authselect baseline snapshot at $dest; nothing to verify."
+        return 0
+    fi
+    _pam_rollback_complete || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        log_error "Rollback is incomplete (rc=$probe_rc); refusing to verify the Fedora authselect baseline and keeping it for retry."
+        return "$probe_rc"
+    fi
+    profile="$(_pam_fedora_baseline_profile "$dest")" || {
+        log_error "Fedora authselect baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    }
+    features="$(_pam_fedora_baseline_features "$dest")" || {
+        log_error "Fedora authselect baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    }
+    if ! command -v authselect > /dev/null 2>&1; then
+        log_error "authselect is unavailable; cannot verify the restored Fedora baseline, keeping $dest for retry."
+        return 1
+    fi
+    if ! parsed="$(_pam_read_authselect_current)"; then
+        log_error "Cannot verify the restored Fedora authselect state ('authselect current' failed/unparseable); keeping $dest for retry."
+        return 1
+    fi
+    cur_profile="${parsed%%$'\t'*}"
+    cur_features="${parsed#*$'\t'}"
+    if [ "$cur_profile" != "$profile" ] || ! _pam_feature_sets_equal "$features" "$cur_features"; then
+        log_error "Authselect restore verification failed (live profile=$cur_profile features=${cur_features:-none}, target profile=$profile features=${features:-none}); keeping $dest for retry."
+        return 1
+    fi
+    _PAM_FINALIZE_PENDING=1
+    _PAM_FINALIZE_PROFILE="$profile"
+    _PAM_FINALIZE_FEATURES="$features"
+    return 0
+}
+
+# Deferred-consume finalization for Fedora: re-verify, then consume. No
+# baseline pending -> rc 0 no-op.
+_pam_finalize_fedora_baseline() {
+    local dest="$_PAM_FEDORA_BASELINE" rc=0
+    _PAM_FINALIZE_PENDING=0
+    _pam_verify_fedora_baseline_restored || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    [ "$_PAM_FINALIZE_PENDING" = "1" ] || return 0
+    _pam_consume_fedora_baseline "$dest" || return 1
+    log_info "Restored Fedora authselect baseline (profile=$_PAM_FINALIZE_PROFILE features=${_PAM_FINALIZE_FEATURES:-none})."
     return 0
 }
 
@@ -8359,7 +8610,8 @@ _pam_replay_suse_state() { # $1=feature $2=opts
     return 0
 }
 
-_pam_restore_suse_baseline() {
+_pam_restore_suse_baseline() { # $1=consume (default 1; 0 = retain snapshot for deferred consume)
+    local consume="${1:-1}"
     local dest="$_PAM_SUSE_BASELINE" probe_rc=0 feature="" opts="" state="" rc=0
     if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
         log_info "No SUSE pam-config baseline snapshot at $dest; leaving pam-config configuration untouched (this project recorded no pam-config change)."
@@ -8404,12 +8656,86 @@ _pam_restore_suse_baseline() {
             return 1
             ;;
     esac
+    # Deferred consume (R73-05b): state is replayed and verified above, but
+    # the baseline stays until the caller finalizes.
+    if [ "$consume" != "1" ]; then
+        log_info "Restored SUSE pam-config baseline (fprintd=$feature options=${opts:-none}); snapshot $dest retained for deferred consume."
+        return 0
+    fi
+    _pam_consume_suse_baseline "$dest" || return 1
+    log_info "Restored SUSE pam-config baseline (fprintd=$feature options=${opts:-none})."
+    return 0
+}
+
+_pam_consume_suse_baseline() { # $1=baseline path
+    local dest="$1" rc=0
     sudo rm -f -- "$dest" || rc=$?
     if [ "$rc" -ne 0 ] || [ -e "$dest" ] || [ -L "$dest" ]; then
         log_error "Could not consume the SUSE pam-config baseline $dest; keeping it for retry."
         return 1
     fi
-    log_info "Restored SUSE pam-config baseline (fprintd=$feature options=${opts:-none})."
+    return 0
+}
+
+# Verify-only counterpart of the SUSE baseline restore: NO mutating tool
+# call — re-query `pam-config -q --fprintd` and prove feature AND options
+# still equal the retained baseline exactly. rc 0 = verified (or no baseline
+# pending); otherwise rc 1 (2 = rollback probe untrustworthy), baseline
+# retained. On verified-pending, _PAM_FINALIZE_FEATURE/_OPTS hold the values.
+_pam_verify_suse_baseline_restored() {
+    local dest="$_PAM_SUSE_BASELINE" probe_rc=0 feature="" opts="" state="" current=""
+    _PAM_FINALIZE_PENDING=0
+    _PAM_FINALIZE_FEATURE=""
+    _PAM_FINALIZE_OPTS=""
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        log_info "No SUSE pam-config baseline snapshot at $dest; nothing to verify."
+        return 0
+    fi
+    _pam_rollback_complete || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        log_error "Rollback is incomplete (rc=$probe_rc); refusing to verify the SUSE pam-config baseline and keeping it for retry."
+        return "$probe_rc"
+    fi
+    state="$(_pam_suse_baseline_state "$dest")" || {
+        log_error "SUSE pam-config baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    }
+    feature="$(_pam_suse_state_feature "$state")"
+    opts="$(_pam_suse_state_options "$state")"
+    if ! _pam_suse_options_replayable "$opts"; then
+        log_error "SUSE pam-config baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    fi
+    if ! command -v pam-config > /dev/null 2>&1; then
+        log_error "pam-config is unavailable; cannot verify the restored SUSE baseline, keeping $dest for retry."
+        return 1
+    fi
+    if ! current="$(_pam_read_suse_fprintd_state)"; then
+        log_error "Cannot verify the restored SUSE pam-config state ('pam-config -q --fprintd' failed/unparseable); keeping $dest for retry."
+        return 1
+    fi
+    current="$(_pam_suse_state_canonical "$current")"
+    if [ "$(_pam_suse_state_feature "$current")" != "$feature" ] \
+        || [ "$(_pam_suse_state_options "$current")" != "$opts" ]; then
+        log_error "SUSE pam-config restore verification failed (live fprintd=$(_pam_suse_state_feature "$current") options=$(_pam_suse_state_options "$current"), baseline fprintd=$feature options=${opts:-none}); keeping $dest for retry."
+        return 1
+    fi
+    _PAM_FINALIZE_PENDING=1
+    _PAM_FINALIZE_FEATURE="$feature"
+    _PAM_FINALIZE_OPTS="$opts"
+    return 0
+}
+
+# Deferred-consume finalization for SUSE: re-verify, then consume. No
+# baseline pending -> rc 0 no-op.
+_pam_finalize_suse_baseline() {
+    local dest="$_PAM_SUSE_BASELINE" rc=0
+    _PAM_FINALIZE_PENDING=0
+    _pam_verify_suse_baseline_restored || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    [ "$_PAM_FINALIZE_PENDING" = "1" ] || return 0
+    _pam_consume_suse_baseline "$dest" || return 1
+    log_info "Restored SUSE pam-config baseline (fprintd=$_PAM_FINALIZE_FEATURE options=${_PAM_FINALIZE_OPTS:-none})."
     return 0
 }
 
@@ -8694,13 +9020,102 @@ _pam_rollback_complete() {
     return 0
 }
 
-disable_pam_fingerprint() {
-    local rc=0
+# --- Pending-snapshot kind vs distro family (R73-10) -------------------------
+# A pending PAM restore snapshot is only actionable by the family that owns
+# its kind: debian sidecar halves -> debian, Fedora baseline -> fedora, SUSE
+# baseline -> suse. arch/nixos/unknown have NO actionable kind. Dispatching
+# only the current family (the old behaviour) reported rc 0 while a
+# wrong-family snapshot stranded forever, so both disable phases preflight
+# the mismatch set and fail closed BEFORE any rollback probe or tool call.
+# Judge pending state from this library's own seam variables only (pam.sh
+# must source standalone; never call the fingerprint installer's probe).
+_pam_pending_paths_for_kind() { # $1=debian|fedora|suse -> stdout, one path per line
+    local kind="$1" path=""
+    local -a _paths=()
+    case "$kind" in
+        debian) _paths=("$_PAM_SEL_SIDECAR" "$_PAM_SAVED_SNAPSHOT_DIR" "$_PAM_COMMON_SNAPSHOT_DIR") ;;
+        fedora) _paths=("$_PAM_FEDORA_BASELINE") ;;
+        suse) _paths=("$_PAM_SUSE_BASELINE") ;;
+        *) return 0 ;;
+    esac
+    for path in "${_paths[@]}"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            printf '%s\n' "$path"
+        fi
+    done
+}
+
+# Prints every pending snapshot path whose kind the CURRENT family cannot
+# restore or consume, one per line. rc 0 = at least one mismatch, 1 = none.
+_pam_pending_mismatch_paths() {
+    local actionable="" kind="" path="" found=0
+    case "${DISTRO_FAMILY:-}" in
+        debian) actionable="debian" ;;
+        fedora) actionable="fedora" ;;
+        suse) actionable="suse" ;;
+    esac
+    for kind in debian fedora suse; do
+        [ "$kind" = "$actionable" ] && continue
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            printf '%s\n' "$path"
+            found=1
+        done < <(_pam_pending_paths_for_kind "$kind")
+    done
+    [ "$found" -eq 1 ]
+}
+
+# Fail-closed gate shared by the restore and finalize phases: any
+# non-actionable pending snapshot (including a wrong-family one alongside a
+# matched one) blocks EVERYTHING — rc 1, all snapshots retained, zero distro
+# tool calls. rc 0 = no mismatch, proceed.
+_pam_pending_mismatch_preflight() {
+    local mismatch="" matched="" actionable="" path="" pending=""
+    mismatch="$(_pam_pending_mismatch_paths)" || true
+    [ -n "$mismatch" ] || return 0
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        pending="${pending:+$pending, }$path"
+    done <<< "$mismatch"
+    case "${DISTRO_FAMILY:-}" in
+        debian) actionable="debian" ;;
+        fedora) actionable="fedora" ;;
+        suse) actionable="suse" ;;
+    esac
+    if [ -n "$actionable" ]; then
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            matched="${matched:+$matched, }$path"
+        done < <(_pam_pending_paths_for_kind "$actionable")
+    fi
+    case "${DISTRO_FAMILY:-}" in
+        debian | fedora | suse | arch | nixos)
+            log_error "A PAM restore snapshot is pending for a different distro family than '${DISTRO_FAMILY:-}' ($pending) and cannot be restored automatically — manual recovery required: restore the PAM state from the snapshot(s) manually (see docs/UNINSTALL.md), then remove the snapshot(s), or re-run the uninstall under the matching distro family; the snapshot(s) are retained and no PAM state was changed.${matched:+ Matched-kind snapshot(s) also retained: $matched.}"
+            ;;
+        *)
+            log_error "Unknown distro family '${DISTRO_FAMILY:-}'; a PAM restore snapshot is pending ($pending) and cannot be restored automatically — manual recovery required: restore the PAM state from the snapshot(s) manually (see docs/UNINSTALL.md), then remove the snapshot(s), or re-run the uninstall under the matching distro family; the snapshot(s) are retained for retry and no PAM state was changed."
+            ;;
+    esac
+    return 1
+}
+
+# Restore phase (R73-05b): replay the matched snapshot into live PAM state
+# and verify it there, but do NOT consume the snapshot. The caller finalizes
+# (verify + consume) only after the surrounding uninstall steps that could
+# re-mutate PAM (package operations) have finished successfully. Neither
+# phase calls _pam_sudo_post_rollback_check: the compat wrapper below does,
+# exactly once, as before.
+disable_pam_fingerprint_restore() {
+    local rc=0 probe_rc=0
     log_info "Disabling PAM fingerprint authentication on $DISTRO_FAMILY ($DISTRO_ID)..."
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "PAM rollback skipped in dry-run mode."
         return 0
+    fi
+
+    if ! _pam_pending_mismatch_preflight; then
+        return 1
     fi
 
     case "$DISTRO_FAMILY" in
@@ -8710,10 +9125,9 @@ disable_pam_fingerprint() {
             # are outside the manifest, so they are restored from the first-wins
             # sidecar snapshot and converged with --package ONLY after rollback
             # is confirmed complete (a surviving sudo record means "retry").
-            local probe_rc=0
             _pam_rollback_complete || probe_rc=$?
             case "$probe_rc" in
-                0) _pam_restore_debian_selection || rc=$? ;;
+                0) _pam_restore_debian_selection 0 || rc=$? ;;
                 # FINDING #3: propagate the probe rc (including rc 2 for a
                 # corrupt manifest) instead of warning and returning success.
                 *) rc="$probe_rc" ;; # warning logged by _pam_rollback_complete
@@ -8725,13 +9139,13 @@ disable_pam_fingerprint() {
             # configure time (#55) — only when that baseline exists (proof
             # we changed it) and rollback is complete; otherwise authselect
             # is not called at all. Tool failures fold into rc.
-            _pam_restore_fedora_baseline || rc=$?
+            _pam_restore_fedora_baseline 0 || rc=$?
             ;;
         suse)
             log_info "sudo PAM is restored by manifest rollback; $_PAM_SUDO_PATH is not edited."
             # Restore the first-wins pam-config baseline (#55), gated like
             # Fedora above; with no baseline pam-config is never called.
-            _pam_restore_suse_baseline || rc=$?
+            _pam_restore_suse_baseline 0 || rc=$?
             ;;
         arch)
             log_info "sudo PAM is restored by manifest rollback; $_PAM_SUDO_PATH is not edited."
@@ -8741,26 +9155,52 @@ disable_pam_fingerprint() {
             log_info "Revert the services.fprintd / PAM options in configuration.nix if needed."
             ;;
         *)
-            # A-m6: an unknown family cannot restore (or consume) a
-            # pending PAM snapshot, so it must not report success while
-            # one is stranded. Judge pending state from this library's
-            # own seam variables only (pam.sh must source standalone;
-            # never call the fingerprint installer's pending probe).
-            local _pam_unknown_pending="" _pam_unknown_path=""
-            for _pam_unknown_path in "$_PAM_SEL_SIDECAR" "$_PAM_SAVED_SNAPSHOT_DIR" "$_PAM_COMMON_SNAPSHOT_DIR" "$_PAM_FEDORA_BASELINE" "$_PAM_SUSE_BASELINE"; do
-                if [ -e "$_pam_unknown_path" ] || [ -L "$_pam_unknown_path" ]; then
-                    _pam_unknown_pending="${_pam_unknown_pending:+$_pam_unknown_pending, }$_pam_unknown_path"
-                fi
-            done
-            if [ -n "$_pam_unknown_pending" ]; then
-                log_error "Unknown distro family '$DISTRO_FAMILY'; a PAM restore snapshot is pending ($_pam_unknown_pending) and cannot be restored automatically — manual recovery required: restore the PAM state from the snapshot(s) manually (see docs/UNINSTALL.md), then remove the snapshot(s); they are retained for retry."
-                rc=1
-            else
-                log_info "Please revert any manual PAM fprintd entries from /etc/pam.d/system-auth if needed."
-            fi
+            log_info "Please revert any manual PAM fprintd entries from /etc/pam.d/system-auth if needed."
             ;;
     esac
+    return "$rc"
+}
 
+# Finalize phase (R73-05b): re-verify the live state against the retained
+# matched snapshot (no tool mutation) and consume it only on exact match.
+# No matched snapshot pending -> rc 0 no-op. Mismatched-kind snapshots were
+# already refused by the preflight above.
+disable_pam_fingerprint_finalize() {
+    local rc=0
+    log_info "Finalizing PAM fingerprint removal on $DISTRO_FAMILY ($DISTRO_ID)..."
+
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "PAM rollback finalization skipped in dry-run mode."
+        return 0
+    fi
+
+    if ! _pam_pending_mismatch_preflight; then
+        return 1
+    fi
+
+    case "$DISTRO_FAMILY" in
+        debian) _pam_finalize_debian_selection || rc=$? ;;
+        fedora) _pam_finalize_fedora_baseline || rc=$? ;;
+        suse) _pam_finalize_suse_baseline || rc=$? ;;
+        arch | nixos | *) ;;
+    esac
+    return "$rc"
+}
+
+# Compat wrapper: restore (deferred consume) then finalize, i.e. exactly the
+# pre-split behavior for standalone callers. The fingerprint uninstaller
+# drives the two phases separately so consumption can wait until package
+# operations have finished.
+disable_pam_fingerprint() {
+    local rc=0
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "PAM rollback skipped in dry-run mode."
+        return 0
+    fi
+    disable_pam_fingerprint_restore || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        disable_pam_fingerprint_finalize || rc=$?
+    fi
     # One check for every distro: silent when the record was consumed, explicit
     # warning when rollback failed or the manifest cannot be trusted. It stays
     # read-only and is ALWAYS called, but its own rc never masks the real rc.
