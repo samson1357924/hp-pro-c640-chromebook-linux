@@ -1697,8 +1697,9 @@ fsync_dir_chain(sys.argv[1])
 
 _meson_plan_journal_write() {
     # $1 = stage file, $2 = component, $3 = optional origins file
-    # (parser-recorded origin -> mapped dict; omitted/empty synthesizes
-    # identity origins for direct callers). Writes the staged-state journal
+    # (parser-recorded origin -> {"target", "kind"} dict; omitted/empty
+    # synthesizes identity copy-kind origins for direct callers). Writes
+    # the staged-state journal
     # through the STRICT transactional writer (same-dir mkstemp 0600 + file
     # fsync + replace + ancestor-directory fsync). Any file/dir fsync error
     # propagates rc1; if the rename became visible before the directory fsync
@@ -1838,10 +1839,12 @@ for entry in staged:
         print("meson journal write: incoherent stage entry for %s: %r" % (target, assembled), file=sys.stderr)
         sys.exit(1)
     entries.append(assembled)
-# R72-17A origin alias binding: embed the parser-recorded origin->mapped
-# dict when an origins file is provided (corrupt provided -> rc1, nothing
-# published); only an omitted/empty $3 synthesizes identity origins for
-# direct callers (entries already assembled above).
+# R72-17A origin alias binding + R72-18 entry kind: embed the
+# parser-recorded origin -> {"target", "kind"} dict when an origins file
+# is provided (corrupt provided -> rc1, nothing published, NO identity
+# synthesis); only an omitted/empty $3 synthesizes identity origins for
+# direct callers (entries already assembled above, incl. the R72-17B
+# coherence check; synthesized kind is always "copy").
 if origins_path:
     try:
         with open(origins_path, "r") as f:
@@ -1851,12 +1854,15 @@ if origins_path:
         sys.exit(1)
     if (not isinstance(origins, dict) or not origins
             or any(not isinstance(k, str) or not k or not os.path.isabs(k)
-                   or not isinstance(v, str) or not v or not os.path.isabs(v)
+                   or not isinstance(v, dict) or set(v) != {"target", "kind"}
+                   or not isinstance(v.get("target"), str) or not v.get("target")
+                   or not os.path.isabs(v.get("target"))
+                   or v.get("kind") not in ("copy", "symlink")
                    for k, v in origins.items())):
-        print("meson journal write: origins %s is not a non-empty dict of absolute paths: %r" % (origins_path, origins), file=sys.stderr)
+        print("meson journal write: origins %s is not a non-empty dict of absolute origins mapped to {target, kind} objects: %r" % (origins_path, origins), file=sys.stderr)
         sys.exit(1)
 else:
-    origins = {entry["target"]: entry["target"] for entry in entries}
+    origins = {entry["target"]: {"target": entry["target"], "kind": "copy"} for entry in entries}
 data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries, "origins": origins}
 strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
 ' "$1" "$journal_path" "$2" "${3:-}"
@@ -2388,11 +2394,19 @@ for src, dest in plan.items():
     # the link. Both are safe -- nothing outside is created or
     # written, and rollback restores the original link entry itself --
     # so symlink entries are allowed past this check.
-    if os.path.islink(dest) and not os.path.exists(dest):
-        src_is_symlink = (isinstance(src, str) and src not in ("", ".", "..")
-                          and os.path.basename(src) == src)
-        if not src_is_symlink:
-            fail("dangling symlink destination for %s: %s" % (src, dest))
+    # Entry kind (R72-18): keyed by the mintro flat-dict KEY FORM above --
+    # a bare basename is a symlink entry, anything else (incl. an absolute
+    # source path) is a regular copy. Computed once per destination: the
+    # dangling guard below consumes it now, and the origins record carries
+    # it so validate-staged can re-check dangling copy destinations after
+    # staging (a later cleanup may remove the referent a copy dest leaf
+    # pointed at, turning a safe non-dangling staging into a copy2-follow
+    # hazard that the link snapshot alone cannot see).
+    entry_kind = ("symlink" if (isinstance(src, str) and src not in ("", ".", "..")
+                                and os.path.basename(src) == src)
+                  else "copy")
+    if os.path.islink(dest) and not os.path.exists(dest) and entry_kind == "copy":
+        fail("dangling symlink destination for %s: %s" % (src, dest))
     # scope_cand mirror (rollback): parent realpath + verbatim basename.
     # The root degenerate case (basename already rejected above) would
     # fall back to dest itself.
@@ -2402,7 +2416,14 @@ for src, dest in plan.items():
     # R72-17A: bind the plan spelling (origin) to its staging-time mapped
     # candidate before skip/allowlist/dedup classification, so validate
     # can detect a parent-alias retarget even for skipped/deduped dests.
-    origins[dest] = cand
+    # R72-18: each origin also records its entry kind as
+    # {"target": cand, "kind": entry_kind}; when the same dest spelling
+    # repeats (copy + symlink entries for one dest), the copy kind wins
+    # so the dangling revalidation cannot be exempted by a symlink-keyed
+    # duplicate (target is the same cand for the same dest).
+    prev_origin = origins.get(dest)
+    if prev_origin is None or (prev_origin["kind"] == "symlink" and entry_kind == "copy"):
+        origins[dest] = {"target": cand, "kind": entry_kind}
     if prefix_match(cand, skip):
         skipped += 1
         continue
@@ -2705,6 +2726,14 @@ backup_meson_install_plan_validate_staged() {
     # misread as deployed/undeployed and could claim an independent
     # file for rollback. Refusing BEFORE attempted keeps the journal
     # staged, so the caller can abort the never-attempted stage.
+    # R72-18 adds dangling-copy revalidation to that set: a copy-kind
+    # origin whose mapped destination was a leaf symlink at staging
+    # (non-dangling then, so the parser allowed it) whose referent is
+    # removed before this check (e.g. by /usr/local conflict cleanup)
+    # would snapshot-compare equal -- the leaf entry is unchanged --
+    # yet meson's do_copyfile would follow the now-dangling link and
+    # write the untracked target, so copy kinds refuse rc1 here.
+    # Symlink-kind origins are exempt (do_symlink never follows).
     # The caller MUST call this immediately before mark_attempted.
     # rc contract: 0 = every staged entry still matches its pre
     # snapshot (and, for was_existing entries, its staged backup's
@@ -2713,14 +2742,26 @@ backup_meson_install_plan_validate_staged() {
     # carrying a backup or a non-absent pre, or a true entry lacking
     # an absolute backup or a file/link pre type; mirrored in
     # stage-append + journal-write), origin retarget (R72-17A:
-    # resolve(origin) != mapped or mapped non-canonical), or no
-    # journal (caller must not install); 2 = journal
-    # unreadable/malformed (could not validate; R72-17A also
-    # missing/malformed origins: missing/not-a-dict/empty origins, a
-    # non-string/non-absolute origin or mapped value, or an entry
-    # target absent from the origins values; fail-closed, no legacy
-    # accept). Empty entries -> rc0 only when origins are present,
-    # well-formed, and still resolve as staged. Read-only: never writes.
+    # resolve(origin) != mapped or mapped non-canonical), a dangling
+    # copy-kind destination (R72-18), or no journal (caller must not
+    # install); 2 = journal unreadable/malformed (could not
+    # validate; R72-17A/R72-18 also missing/malformed origins:
+    # missing/not-a-dict/empty origins, a non-string/non-absolute
+    # origin, an origins value that is not exactly {"target", "kind"}
+    # with a non-empty absolute target and kind in {copy, symlink}, or
+    # an entry target absent from the origins targets; fail-closed,
+    # no legacy accept). Empty entries -> rc0 only when origins are
+    # present, well-formed, and still resolve as staged. Read-only:
+    # never writes.
+    # Multi-fault precedence (R72-18 two-pass restructure): pass 1
+    # checks EVERY entry's shape (rc2) and coherence (rc1) before
+    # check_origins runs once, and pass 2 (canonical / snapshot /
+    # backup-identity) runs after it -- so a later entry's pass-1
+    # shape/coherence fault precedes an origins rc2, and an origins
+    # rc1 (retarget or dangling copy) precedes an earlier entry's
+    # pass-2 snapshot rc1. The installer treats rc1/rc2 identically
+    # (abort the staged plan), so this ordering is observable only
+    # to direct validate callers.
     # Locking mirrors mark_attempted: a pre-lock lexists check is
     # fail-closed only; the authoritative read runs under
     # manifest_lock (nested-safe). Dry-run -> preview rc0.
@@ -2836,14 +2877,19 @@ if (not isinstance(data, dict) or data.get("version") != 2
     print("meson journal validate-staged: journal %s shape invalid (version/state/entries)" % journal_path, file=sys.stderr)
     sys.exit(2)
 
-# R72-17A origin alias binding: the parser-recorded origin->mapped dict
-# must be present and well-formed (rc2), every entry target must be a
-# mapped value (rc2), and each origin must still resolve to its mapped
-# candidate (rc1 on retarget; mapped itself must still be canonical).
-# For non-empty journals this runs at the same slot after shape+
-# coherence and before the canonical check (see entry loop); for an
-# empty-entries journal (e.g. tracked-skip only) it runs here so the
-# binding is still enforced.
+# R72-17A origin alias binding + R72-18 entry kind: the
+# parser-recorded origin -> {"target", "kind"} dict must be present
+# and well-formed (rc2), every entry target must be an origin target
+# (rc2), and each origin must still resolve to its mapped candidate
+# (rc1 on retarget; mapped itself must still be canonical). R72-18
+# also re-checks dangling copy destinations here (rc1): a copy-kind
+# mapped path that is now a dangling symlink would be followed by
+# the do_copyfile install onto an untracked target, and the unchanged
+# leaf snapshot cannot see it. Two-pass order below: pass 1 runs
+# per-entry shape+coherence for ALL entries, check_origins runs
+# ONCE here (the hoist also covers empty-entries journals, e.g.
+# tracked-skip only, so the binding is still enforced), then pass 2
+# runs the canonical/snapshot/backup-identity checks per entry.
 def resolve_path(path):
     return os.path.join(os.path.realpath(os.path.dirname(path) or "/"), os.path.basename(path))
 
@@ -2852,18 +2898,23 @@ def check_origins():
     if not isinstance(origins, dict) or not origins:
         print("meson journal validate-staged: journal %s origins missing or malformed" % journal_path, file=sys.stderr)
         sys.exit(2)
-    for origin, mapped in origins.items():
+    for origin, info in origins.items():
         if (not isinstance(origin, str) or not origin or not os.path.isabs(origin)
-                or not isinstance(mapped, str) or not mapped or not os.path.isabs(mapped)):
-            print("meson journal validate-staged: journal %s origins entry malformed: %r -> %r" % (journal_path, origin, mapped), file=sys.stderr)
+                or not isinstance(info, dict) or set(info) != {"target", "kind"}
+                or not isinstance(info.get("target"), str) or not info.get("target")
+                or not os.path.isabs(info.get("target"))
+                or info.get("kind") not in ("copy", "symlink")):
+            print("meson journal validate-staged: journal %s origins entry malformed: %r -> %r" % (journal_path, origin, info), file=sys.stderr)
             sys.exit(2)
-    mapped_targets = set(origins.values())
+    mapped_targets = {info["target"] for info in origins.values()}
     for journal_entry in data["entries"]:
         entry_target = journal_entry.get("target") if isinstance(journal_entry, dict) else None
         if entry_target not in mapped_targets:
-            print("meson journal validate-staged: staged entry target %r not in journal origins values" % (entry_target,), file=sys.stderr)
+            print("meson journal validate-staged: staged entry target %r not in journal origins targets" % (entry_target,), file=sys.stderr)
             sys.exit(2)
-    for origin, mapped in origins.items():
+    checked_copy = set()
+    for origin, info in origins.items():
+        mapped = info["target"]
         if resolve_path(mapped) != mapped:
             print("meson journal validate-staged: staged origin changed since staging: origin %s mapped %s (non-canonical mapped target)" % (origin, mapped), file=sys.stderr)
             sys.exit(1)
@@ -2871,9 +2922,19 @@ def check_origins():
         if resolved_origin != mapped:
             print("meson journal validate-staged: staged origin changed since staging: origin %s resolves to %s, expected mapped %s" % (origin, resolved_origin, mapped), file=sys.stderr)
             sys.exit(1)
+        # R72-18 dangling-copy revalidation (once per mapped copy
+        # target): a leaf symlink whose referent vanished since
+        # staging is invisible to the snapshot compare, but a copy
+        # install would follow it. Message parity with the parser
+        # staged-time rejection.
+        if info["kind"] == "copy" and mapped not in checked_copy:
+            checked_copy.add(mapped)
+            if os.path.islink(mapped) and not os.path.exists(mapped):
+                print("meson journal validate-staged: dangling symlink destination for %s: %s" % (origin, mapped), file=sys.stderr)
+                sys.exit(1)
 
-if not data["entries"]:
-    check_origins()
+# Pass 1 (R72-18): per-entry shape (rc2) + coherence (rc1) for ALL
+# entries, before check_origins and the pass-2 checks below.
 for entry in data["entries"]:
     if not isinstance(entry, dict):
         print("meson journal validate-staged: entry is not an object: %r" % (entry,), file=sys.stderr)
@@ -2892,8 +2953,8 @@ for entry in data["entries"]:
         print("meson journal validate-staged: entry shape invalid for %r" % (target,), file=sys.stderr)
         sys.exit(2)
     # R72-17B entry coherence (mirror: stage-append + journal-write):
-    # shape (above, rc2) precedes coherence (rc1), which precedes the
-    # canonical/snapshot/backup-identity checks below.
+    # shape (above, rc2) precedes coherence (rc1) within pass 1; the
+    # canonical/snapshot/backup-identity checks run in pass 2 below.
     if pre["exists"] is not was_existing:
         print("meson journal validate-staged: incoherent staged entry for %s (pre.exists is not was_existing)" % target, file=sys.stderr)
         sys.exit(1)
@@ -2911,8 +2972,15 @@ for entry in data["entries"]:
         if pre != {"exists": False}:
             print("meson journal validate-staged: incoherent staged entry for %s (absent pre is not the exact absent snapshot)" % target, file=sys.stderr)
             sys.exit(1)
-    # R72-17A origin binding slot: after shape+coherence, before canonical.
-    check_origins()
+check_origins()
+# Pass 2 (R72-18): per-entry canonical / snapshot / backup-identity
+# (rc1), after pass 1 and check_origins. Pass 1 already validated
+# the shape of every entry, so the fields below are known well-formed.
+for entry in data["entries"]:
+    target = entry.get("target")
+    was_existing = entry.get("was_existing")
+    pre = entry.get("pre")
+    backup = entry.get("backup")
     canonical = os.path.join(
         os.path.realpath(os.path.dirname(target) or "/"),
         os.path.basename(target))

@@ -3435,6 +3435,142 @@ EOF
     assert_conflict_tree_intact "$s"
 }
 
+test_source_copy_dest_leaf_dangling_after_cleanup_refused() {
+    # R72-18: the plan's library dest is an ABSOLUTE-src-key copy
+    # entry whose destination is a leaf symlink into the seeded
+    # /usr/local conflict tree (referent libfprint-2.so.2.0.0).
+    # Staging sees a non-dangling link (parser allows it), then
+    # opt-in conflict cleanup removes the referent, leaving the
+    # copy dest dangling: meson's do_copyfile would follow the link
+    # and write the untracked referent path, and the unchanged leaf
+    # snapshot cannot see it -- validate-staged must refuse rc1
+    # BEFORE mark attempted (ninja never runs, staged journal
+    # aborted, no dest record), while the recorded conflict backups
+    # stay rollback-restorable (referent restored, leaf untouched).
+    setup_case_sandbox "src-copy-leaf-dangling-cleanup"
+    local s="$CASE_SANDBOX"
+    local dest="$s/usr/lib/libfprint-2.so.2"
+    local referent="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    setup_source_fixture "$s" valid
+    python3 - "$s/crfpmoc/build/meson-info/intro-installed.json" "$s" << 'PY'
+import json, sys
+plan_path, sandbox = sys.argv[1:3]
+plan = {
+    sandbox + "/crfpmoc/build/libfprint-2.so.2.0.0": sandbox + "/usr/lib/libfprint-2.so.2",
+    sandbox + "/crfpmoc/build/fprint.h": sandbox + "/usr/include/libfprint-2/fprint.h",
+}
+json.dump(plan, open(plan_path, "w"))
+PY
+    printf 'SRC-SO\n' > "$s/crfpmoc/build/libfprint-2.so.2.0.0"
+    printf 'SRC-HDR\n' > "$s/crfpmoc/build/fprint.h"
+    seed_local_conflicts "$s"
+    mkdir -p "$s/usr/lib"
+    ln -s "$referent" "$dest"
+    if [ -L "$dest" ] && [ -e "$dest" ]; then ok; else fail "R72-18 copy leaf dangling after cleanup setup: dest must be a non-dangling symlink pre-run"; fi
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "R72-18 copy leaf dangling after cleanup: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "R72-18 copy leaf dangling after cleanup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-18 copy leaf dangling after cleanup: staged journal aborted (absent)"
+    assert_contains "staged meson destinations changed since staging" "$(run_log "$s")" "R72-18 copy leaf dangling after cleanup: validate refusal logged"
+    assert_contains "dangling symlink destination" "$(run_log "$s")$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-18 copy leaf dangling after cleanup: dangling copy refusal logged"
+    assert_contains "$dest" "$(run_log "$s")$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-18 copy leaf dangling after cleanup: dangling dest path logged"
+    assert_contains "sudo rm -rf -- $referent" "$(calls_log "$s")" "R72-18 copy leaf dangling after cleanup: cleanup DID run (referent removed before validate)"
+    assert_conflict_tree_removed "$s"
+    if [ -L "$dest" ]; then ok; else fail "R72-18 copy leaf dangling after cleanup: leaf still a symlink"; fi
+    assert_eq "$referent" "$(readlink "$dest" 2> /dev/null || echo MISSING)" "R72-18 copy leaf dangling after cleanup: leaf still targets the referent (original text)"
+    assert_no_manifest_record "$s" "$dest"
+    assert_conflicts_backed_up "$s"
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-18 copy leaf dangling after cleanup: rollback rc 0"
+    assert_eq "MANUAL-SO-2.0.0" "$(cat "$referent" 2> /dev/null || echo MISSING)" "R72-18 copy leaf dangling after cleanup: referent restored by rollback"
+    if [ -L "$dest" ]; then ok; else fail "R72-18 copy leaf dangling after cleanup: leaf unchanged by rollback (still a symlink)"; fi
+    assert_eq "$referent" "$(readlink "$dest" 2> /dev/null || echo MISSING)" "R72-18 copy leaf dangling after cleanup: leaf text unchanged by rollback"
+    if [ -e "$dest" ]; then ok; else fail "R72-18 copy leaf dangling after cleanup: dest resolves again after rollback"; fi
+    if cmp -s "$dest" "$referent"; then ok; else fail "R72-18 copy leaf dangling after cleanup: cat dest equals referent bytes after rollback"; fi
+}
+
+test_source_copy_dest_leaf_nondangling_proceeds() {
+    # R72-18 control (i): same absolute-src copy plan shape, but the
+    # leaf dest points at a referent OUTSIDE the /usr/local cleanup
+    # globs, so cleanup cannot dangle it: validate passes and the
+    # install proceeds. Marker/rc only -- the ninja stub's `>` write
+    # semantics differ from meson's do_copyfile, so no leaf-type or
+    # referent-content asserts.
+    setup_case_sandbox "src-copy-leaf-nondangling"
+    local s="$CASE_SANDBOX"
+    local dest="$s/usr/lib/libfprint-2.so.2"
+    setup_source_fixture "$s" valid
+    python3 - "$s/crfpmoc/build/meson-info/intro-installed.json" "$s" << 'PY'
+import json, sys
+plan_path, sandbox = sys.argv[1:3]
+plan = {
+    sandbox + "/crfpmoc/build/libfprint-2.so.2.0.0": sandbox + "/usr/lib/libfprint-2.so.2",
+    sandbox + "/crfpmoc/build/fprint.h": sandbox + "/usr/include/libfprint-2/fprint.h",
+}
+json.dump(plan, open(plan_path, "w"))
+PY
+    printf 'SRC-SO\n' > "$s/crfpmoc/build/libfprint-2.so.2.0.0"
+    printf 'SRC-HDR\n' > "$s/crfpmoc/build/fprint.h"
+    seed_local_conflicts "$s"
+    mkdir -p "$s/usr/lib" "$s/usr/lib-real"
+    printf 'REAL-SO\n' > "$s/usr/lib-real/real.so"
+    ln -s "$s/usr/lib-real/real.so" "$dest"
+    if [ -L "$dest" ] && [ -e "$dest" ]; then ok; else fail "R72-18 copy leaf nondangling setup: dest must be a non-dangling symlink pre-run"; fi
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-18 copy leaf nondangling: rc 0 (proceeds)"
+    assert_present "$s/ninja-install.called" "R72-18 copy leaf nondangling: ninja install invoked"
+}
+
+test_source_symlink_entry_leaf_dangling_exempt_proceeds() {
+    # R72-18 control (ii): the UNMODIFIED fixture plan (bare src keys
+    # = symlink kind) with the leaf dest pointing at the seeded
+    # conflict referent. Cleanup dangles the leaf, but a symlink
+    # entry is exempt from dangling revalidation (do_symlink never
+    # follows the destination link), so the install proceeds.
+    # Marker/rc only (stub write semantics differ from meson).
+    setup_case_sandbox "src-symlink-leaf-dangling-exempt"
+    local s="$CASE_SANDBOX"
+    local dest="$s/usr/lib/libfprint-2.so.2"
+    local referent="$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    mkdir -p "$s/usr/lib"
+    ln -s "$referent" "$dest"
+    if [ -L "$dest" ] && [ -e "$dest" ]; then ok; else fail "R72-18 symlink leaf dangling exempt setup: dest must be a non-dangling symlink pre-run"; fi
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-18 symlink leaf dangling exempt: rc 0 (proceeds)"
+    assert_present "$s/ninja-install.called" "R72-18 symlink leaf dangling exempt: ninja install invoked"
+}
+
 test_source_dryrun_conflict_preview() {
     # No flag: preview lists conflicts as would-refuse, rc 0, zero
     # manifest writes, no cp/rm/ninja calls.
@@ -7469,6 +7605,9 @@ test_source_dest_created_during_cleanup_refused
 test_source_dest_replaced_during_cleanup_refused
 test_source_parent_alias_retargeted_during_cleanup_refused
 test_source_parent_alias_unchanged_proceeds_rollback_removes_canonical
+test_source_copy_dest_leaf_dangling_after_cleanup_refused
+test_source_copy_dest_leaf_nondangling_proceeds
+test_source_symlink_entry_leaf_dangling_exempt_proceeds
 test_source_dryrun_conflict_preview
 test_install_fp_body_source_failure_blocks_pam
 test_source_build_step_failures_hardened

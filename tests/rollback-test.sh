@@ -5045,7 +5045,7 @@ PY
     '
     assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
         "validate-staged origin retarget: stage rc0"
-    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
         "validate-staged origin retarget: origins binds alias dest to canonical A/foo.so"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
         "validate-staged origin retarget: exactly one origin recorded"
@@ -5151,7 +5151,7 @@ PY
         "validate-staged origin dedup: one staged entry (dup)"
     assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
         "validate-staged origin dedup: both spellings origin-bound"
-    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$sandbox/root/usr/lib-alias/foo.so" 2> /dev/null || echo MISSING)" \
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$sandbox/root/usr/lib-alias/foo.so" 2> /dev/null || echo MISSING)" \
         "validate-staged origin dedup: alias spelling maps to A/foo.so"
     ln -sfn "$sandbox/root/usr/lib-b" "$sandbox/root/usr/lib-alias"
     run_sandboxed "$sandbox" '
@@ -5198,7 +5198,7 @@ PY
         "validate-staged origin tracked-skip: stage rc0"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
         "validate-staged origin tracked-skip: entries [] (tracked-skip)"
-    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
         "validate-staged origin tracked-skip: origin recorded despite empty entries"
     ln -sfn "$sandbox/root/usr/lib-b" "$sandbox/root/usr/lib-alias"
     run_sandboxed "$sandbox" '
@@ -5238,7 +5238,7 @@ PY
     '
     assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
         "validate-staged origin skip-alias: stage rc0"
-    assert_eq "$sandbox/root/usr/libexec/installed-tests/skip.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+    assert_eq "$sandbox/root/usr/libexec/installed-tests/skip.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
         "validate-staged origin skip-alias: skip origin binds to installed-tests cand"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
         "validate-staged origin skip-alias: only the good dest has an entry"
@@ -5325,8 +5325,402 @@ PY
         "validate-staged origin write: corrupt provided origins publishes nothing"
     assert_eq "0" "$(cat "$sandbox/write-omitted-rc.txt" 2> /dev/null || echo MISSING)" \
         "validate-staged origin write: omitted origins rc0 (identity synthesis)"
-    assert_eq "$dest" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+    assert_eq "$dest" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
         "validate-staged origin write: omitted origins synthesized identity mapping"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin write: omitted origins synthesized copy kind (R72-18)"
+
+    # (16) R72-18 dangling copy: dest is a leaf symlink to sibling
+    #      referent real.so and the plan key is an ABSOLUTE src path
+    #      (copy kind). Stage + validate rc0 while the referent
+    #      exists; removing the referent after staging -> validate
+    #      rc1 (dangling-copy revalidation; the unchanged leaf
+    #      snapshot alone would compare equal), journal still
+    #      staged; recreating the referent -> validate rc0 again.
+    sandbox="/tmp/rollback-test-journal-validate-dangling-copy"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    ln -s real.so "$dest"
+    printf 'SRC\n' > "$sandbox/build/srcfile.c"
+    printf '{"%s/build/srcfile.c":"%s"}' "$sandbox" "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling copy: stage rc0 (leaf non-dangling at staging)"
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling copy: validate rc0 while referent exists"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling copy: absolute src key recorded as copy kind"
+    rm "$sandbox/root/usr/lib/real.so"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "validate-staged dangling copy setup: dest must be dangling after referent removal"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    ' > "$sandbox/validate-dangling.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling copy: validate rc1 after referent removal (dangling copy destination)"
+    assert_contains "dangling symlink destination" "$(cat "$sandbox/validate-dangling.log" 2> /dev/null || echo "")" \
+        "validate-staged dangling copy: dangling refusal logged"
+    assert_contains "$dest" "$(cat "$sandbox/validate-dangling.log" 2> /dev/null || echo "")" \
+        "validate-staged dangling copy: dest path logged"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling copy: journal still staged"
+    if [ -L "$dest" ]; then ok; else fail "validate-staged dangling copy: leaf link intact"; fi
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling copy: validate rc0 after referent recreated"
+
+    # (17) R72-18 symlink-kind exempt: same leaf/referent shape as
+    #      (16) but the plan key is the BARE basename "foo.so"
+    #      (soname pattern), recorded as symlink kind; removing the
+    #      referent -> validate still rc0 (do_symlink never follows
+    #      the destination link).
+    sandbox="/tmp/rollback-test-journal-validate-dangling-symlink-kind"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    ln -s real.so "$dest"
+    ln -s foo.so "$sandbox/build/foo.so"
+    printf '{"foo.so":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling symlink-kind: stage rc0"
+    assert_eq "symlink" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling symlink-kind: bare src key recorded as symlink kind"
+    rm "$sandbox/root/usr/lib/real.so"
+    if [ -L "$dest" ] && [ ! -e "$dest" ]; then ok; else fail "validate-staged dangling symlink-kind setup: dest must be dangling after referent removal"; fi
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling symlink-kind: validate rc0 (symlink kind exempt from dangling revalidation)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling symlink-kind: journal still staged"
+
+    # (18a) R72-18 dedup: origins at A/foo.so (abs key, copy) AND via
+    #       lib-alias/foo.so (abs key) stage ONE entry with TWO
+    #       copy origins for the same mapped target; removing the
+    #       referent of the leaf at A/foo.so -> validate rc1.
+    sandbox="/tmp/rollback-test-journal-validate-dangling-dedup"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-alias"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    ln -s real.so "$sandbox/root/usr/lib/foo.so"
+    printf 'SRC\n' > "$sandbox/build/a.c"
+    printf 'SRC\n' > "$sandbox/build/b.c"
+    printf '{"%s/build/a.c":"%s/root/usr/lib/foo.so","%s/build/b.c":"%s/root/usr/lib-alias/foo.so"}' "$sandbox" "$sandbox" "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: stage rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: one staged entry"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: two origins recorded"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$sandbox/root/usr/lib-alias/foo.so" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: alias origin recorded as copy kind"
+    assert_eq "$sandbox/root/usr/lib/foo.so" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$sandbox/root/usr/lib-alias/foo.so" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: alias origin maps to A/foo.so"
+    rm "$sandbox/root/usr/lib/real.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: validate rc1 after referent removal (deduped copy origin fires)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup: journal still staged"
+
+    # (18b) R72-18 dedup mixed kinds: the alias origin is keyed by a
+    #       BARE src name (symlink kind) while the A origin is an
+    #       absolute-src copy for the SAME mapped target; removing
+    #       the referent -> validate rc1 (the copy origin fires; a
+    #       symlink-kind origin for the same target must not exempt
+    #       the copy).
+    sandbox="/tmp/rollback-test-journal-validate-dangling-dedup-mixed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-b"
+    ln -s "$sandbox/root/usr/lib" "$sandbox/root/usr/lib-alias"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    ln -s real.so "$sandbox/root/usr/lib/foo.so"
+    printf 'SRC\n' > "$sandbox/build/a.c"
+    ln -s foo.so "$sandbox/build/foo.so"
+    printf '{"%s/build/a.c":"%s/root/usr/lib/foo.so","foo.so":"%s/root/usr/lib-alias/foo.so"}' "$sandbox" "$sandbox" "$sandbox" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: stage rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: one staged entry"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: two origins recorded"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$sandbox/root/usr/lib/foo.so" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: A origin recorded as copy kind"
+    assert_eq "symlink" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$sandbox/root/usr/lib-alias/foo.so" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: alias origin recorded as symlink kind"
+    rm "$sandbox/root/usr/lib/real.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: validate rc1 (copy origin fires despite symlink-kind alias origin)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling dedup mixed: journal still staged"
+
+    # (18c) R72-18 same-dest copy-wins merge: one dest spelling keyed
+    #       by BOTH a bare (symlink-kind) and an absolute (copy) src,
+    #       in BOTH plan orders, records a single origin whose kind
+    #       is "copy" (a symlink-keyed duplicate must never exempt
+    #       the copy); removing the referent -> validate rc1.
+    sandbox="/tmp/rollback-test-journal-validate-dangling-same-dest-merge"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    ln -s real.so "$dest"
+    printf 'SRC\n' > "$sandbox/build/srcfile.c"
+    ln -s foo.so "$sandbox/build/foo.so"
+    printf '{"foo.so":"%s","%s/build/srcfile.c":"%s"}' "$dest" "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge (bare first): stage rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["origins"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge (bare first): one origin recorded"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge (bare first): copy kind wins over earlier symlink kind"
+    printf '{"%s/build/srcfile.c":"%s","foo.so":"%s"}' "$sandbox" "$dest" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge (copy first): stage rc0 (prior stage recovered)"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge (copy first): copy kind kept over later symlink kind"
+    rm "$sandbox/root/usr/lib/real.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge: validate rc1 after referent removal"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling same-dest merge: journal still staged"
+
+    # (19) R72-18 tracked-skip: seed a restorable record for the
+    #      mapped leaf dest, plan it via a single absolute-src copy
+    #      -> entries [] with the copy origin still recorded;
+    #      removing the referent -> validate rc1 (empty-entries
+    #      origins binding includes the dangling revalidation).
+    sandbox="/tmp/rollback-test-journal-validate-dangling-tracked-skip"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'REFERENT\n' > "$sandbox/root/usr/lib/real.so"
+    ln -s real.so "$dest"
+    printf 'SRC\n' > "$sandbox/build/srcfile.c"
+    printf '{"%s/build/srcfile.c":"%s"}' "$sandbox" "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        src_rc=0; backup_file_manifest_aware "$2/root/usr/lib/foo.so" "demo" || src_rc=$?
+        printf "%s\n" "$src_rc" > "$2/seed-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/seed-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: seed restorable record rc0"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: stage rc0"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: entries [] (tracked-skip)"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: copy origin recorded despite empty entries"
+    assert_eq "$dest" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["target"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: origin maps to the leaf dest"
+    rm "$sandbox/root/usr/lib/real.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: validate rc1 after referent removal"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling tracked-skip: journal still staged"
+
+    # (20) R72-18 skip-kind: one good emit dest plus one
+    #      installed-tests-skip dest (prefix from run_sandboxed)
+    #      that is a leaf symlink to a sibling referent, keyed by an
+    #      absolute src (copy); removing the referent -> validate
+    #      rc1 even though the skip dest has no entry.
+    sandbox="/tmp/rollback-test-journal-validate-dangling-skip"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/libexec/installed-tests"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    dest="$sandbox/root/usr/libexec/installed-tests/skip.so"
+    printf 'REFERENT\n' > "$sandbox/root/usr/libexec/installed-tests/real.so"
+    ln -s real.so "$dest"
+    printf 'SRC\n' > "$sandbox/build/good.c"
+    printf 'SRC\n' > "$sandbox/build/skip.c"
+    printf '{"%s/build/good.c":"%s/root/usr/lib/good.so","%s/build/skip.c":"%s"}' "$sandbox" "$sandbox" "$sandbox" "$dest" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling skip: stage rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["entries"]))' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling skip: only the good dest has an entry"
+    assert_eq "copy" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["origins"][sys.argv[2]]["kind"])' "$journal" "$dest" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling skip: skip dest origin recorded as copy kind"
+    rm "$sandbox/root/usr/libexec/installed-tests/real.so"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling skip: validate rc1 after referent removal (skip copy origin fires)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged dangling skip: journal still staged"
+
+    # Kind-shape pins (R72-18): a legacy string-value origins entry,
+    # a bogus kind, and a missing kind key are each malformed origins
+    # -> validate rc2 (fail-closed; the good journal restores rc0).
+    sandbox="/tmp/rollback-test-journal-validate-origin-kind-shape"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin kind shape: stage rc0"
+    cp "$journal" "$sandbox/journal-good.json"
+    local shape_mut=""
+    for shape_mut in string bogus missing; do
+        python3 - "$journal" "$dest" "$shape_mut" << 'PY'
+import json, sys
+journal, dest, mut = sys.argv[1:4]
+data = json.load(open(journal))
+if mut == "string":
+    data["origins"][dest] = dest
+elif mut == "bogus":
+    data["origins"][dest]["kind"] = "bogus"
+else:
+    del data["origins"][dest]["kind"]
+json.dump(data, open(journal, "w"), indent=2)
+PY
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+            printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+            exit 0
+        '
+        assert_eq "2" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+            "validate-staged origin kind shape ($shape_mut): validate rc2 (malformed origins kind shape)"
+        cp "$sandbox/journal-good.json" "$journal"
+    done
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin kind shape: restored good journal validates rc0"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged origin kind shape: journal still staged"
 }
 
 test_r72_stage_append_coherence() {
