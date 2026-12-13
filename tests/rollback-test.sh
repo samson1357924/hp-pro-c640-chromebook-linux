@@ -20784,10 +20784,15 @@ EOF
     # production re-reads `current` after select before diff-replaying,
     # so the stub's empty reset is the harsher case, not a fidelity claim;
     # enable/disable-feature
-    # mutate the list. pam-config state file: pamconfig-fprintd
-    # (enabled|disabled); `-q --fprintd` is rc 0 either way, prints `auth:`
-    # (or `auth: debug` with STUB_PAMCONFIG_DEBUG=1) when enabled and
-    # NOTHING when disabled — the real pam-module.c query contract.
+    # mutate the list. pam-config state files: pamconfig-fprintd
+    # (enabled|disabled) + pamconfig-fprintd-options (module options,
+    # R73-08); `-q --fprintd` is rc 0 either way, prints `auth:` plus the
+    # persisted options when enabled and NOTHING when disabled — the real
+    # pam-module.c query contract. `-d` clears options; `-a --fprintd`
+    # sets bare enabled, `-a --fprintd --fprintd-debug` sets `debug`, any
+    # other --fprintd-* flag exits 1. STUB_PAMCONFIG_DEBUG=1 still forces
+    # `auth: debug` on -q when no options file exists (legacy round-trip
+    # fixture) but never overrides a persisted options file.
     # STUB_AUTHSELECT_FAIL_CMD / STUB_PAMCONFIG_FAIL_CMD (substrings of
     # "$*") inject a tool failure after logging.
     cat > "$s/stub/authselect" << 'EOF'
@@ -20856,21 +20861,47 @@ if [ -n "${STUB_PAMCONFIG_FAIL_CMD:-}" ] && [[ "$*" == *"$STUB_PAMCONFIG_FAIL_CM
     printf 'stub: refusing pam-config %s\n' "$*" >&2
     exit 1
 fi
-_state_file="$(cd "$(dirname "$0")/.." && pwd)/pamconfig-fprintd"
+_state_dir="$(cd "$(dirname "$0")/.." && pwd)"
+_state_file="$_state_dir/pamconfig-fprintd"
+_opts_file="$_state_dir/pamconfig-fprintd-options"
 _state="disabled"
 [ ! -f "$_state_file" ] || _state="$(cat "$_state_file")"
+_opts=""
+if [ -f "$_opts_file" ]; then
+    _opts="$(cat "$_opts_file")"
+elif [ "${STUB_PAMCONFIG_DEBUG:-0}" = "1" ]; then
+    _opts="debug"
+fi
 case "$*" in
     *"-q"*"--fprintd"*)
         if [ "$_state" = "enabled" ]; then
-            if [ "${STUB_PAMCONFIG_DEBUG:-0}" = "1" ]; then
-                printf 'auth: debug\n'
+            if [ -n "$_opts" ]; then
+                printf 'auth: %s\n' "$_opts"
             else
                 printf 'auth:\n'
             fi
         fi
         ;;
-    *"-d --fprintd"*) printf 'disabled\n' > "$_state_file" ;;
-    *"-a --fprintd"*) printf 'enabled\n' > "$_state_file" ;;
+    *"-d --fprintd"*)
+        printf 'disabled\n' > "$_state_file"
+        : > "$_opts_file"
+        ;;
+    *"-a --fprintd"*)
+        _new_opts=""
+        for _a in "$@"; do
+            case "$_a" in
+                --fprintd) ;;
+                --fprintd-debug) _new_opts="debug" ;;
+                --fprintd-*)
+                    printf 'stub: unknown pam-config flag %s\n' "$_a" >&2
+                    exit 1
+                    ;;
+                *) ;;
+            esac
+        done
+        printf 'enabled\n' > "$_state_file"
+        printf '%s\n' "$_new_opts" > "$_opts_file"
+        ;;
     *) : ;;
 esac
 exit 0
@@ -29231,6 +29262,360 @@ test_pam_suse_baseline_roundtrip() {
     if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "#55 suse restore-fail: baseline retained for retry"; fi
 }
 
+# R73-08: SUSE module options round-trip. The stateful pam-config stub
+# persists options (pamconfig-fprintd-options): -d clears them, -a with
+# --fprintd-debug restores exactly `debug`, any other --fprintd-* flag
+# exits 1. Baseline v2 must record options= and restore must replay+verify
+# them exactly; unstorable options fail capture closed before any -d.
+test_pam_suse_options_roundtrip_and_unstorable() {
+    local s initial
+    # enabled+debug and enabled-bare and disabled round-trips.
+    for initial in debug bare disabled; do
+        s="$(setup_pam_sandbox "suse-opts-$initial")"
+        case "$initial" in
+            debug)
+                printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+                printf '%s\n' "debug" > "$s/pamconfig-fprintd-options"
+                ;;
+            bare)
+                printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+                : > "$s/pamconfig-fprintd-options"
+                ;;
+            disabled)
+                printf '%s\n' "disabled" > "$s/pamconfig-fprintd"
+                : > "$s/pamconfig-fprintd-options"
+                ;;
+        esac
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "R73-08/$initial: install rc 0"
+        assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+            "R73-08/$initial: configure disables fprintd"
+        assert_eq "" "$(cat "$s/pamconfig-fprintd-options" 2> /dev/null || echo MISSING)" \
+            "R73-08/$initial: configure -d cleared options"
+        case "$initial" in
+            debug)
+                assert_contains "options=debug" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo '')" \
+                    "R73-08/debug: baseline v2 records options=debug"
+                ;;
+            bare)
+                if grep -qx 'options=' "$s/manifest/pam-suse-baseline" 2> /dev/null; then ok; else fail "R73-08/bare: baseline v2 has empty options="; fi
+                ;;
+            disabled)
+                assert_contains "fprintd=disabled" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo '')" \
+                    "R73-08/disabled: baseline records disabled"
+                if grep -qx 'options=' "$s/manifest/pam-suse-baseline" 2> /dev/null; then ok; else fail "R73-08/disabled: baseline v2 has empty options="; fi
+                ;;
+        esac
+        : > "$s/tool.log"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_uninstall "$s" suse
+        assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+            "R73-08/$initial: uninstall rc 0"
+        if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-08/$initial: baseline consumed"; fi
+        local q=""
+        q="$(STUB_TOOL_LOG="$s/tool.log" "$s/stub/pam-config" -q --fprintd 2> /dev/null)"
+        case "$initial" in
+            debug)
+                assert_eq "auth: debug" "$q" "R73-08/debug: final -q is exactly 'auth: debug'"
+                assert_contains "pam-config -a --fprintd --fprintd-debug" "$(cat "$s/tool.log")" \
+                    "R73-08/debug: restore argv carries --fprintd-debug"
+                ;;
+            bare)
+                assert_eq "auth:" "$q" "R73-08/bare: final -q is bare 'auth:'"
+                assert_contains "pam-config -a --fprintd" "$(cat "$s/tool.log")" \
+                    "R73-08/bare: restore argv -a --fprintd"
+                assert_not_contains "--fprintd-debug" "$(cat "$s/tool.log")" \
+                    "R73-08/bare: no debug flag replayed"
+                ;;
+            disabled)
+                assert_eq "" "$q" "R73-08/disabled: final -q empty"
+                assert_contains "pam-config -d --fprintd" "$(cat "$s/tool.log")" \
+                    "R73-08/disabled: restore argv -d --fprintd"
+                ;;
+        esac
+    done
+
+    # Unstorable options fail capture closed BEFORE publish or any -d.
+    local opts_case
+    for opts_case in frobnicate "debug=1" "debug debug"; do
+        s="$(setup_pam_sandbox "suse-opts-unstorable")"
+        printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+        printf '%s\n' "$opts_case" > "$s/pamconfig-fprintd-options"
+        printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+        CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+            run_pam_install "$s" suse
+        assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+            "R73-08/unstorable[$opts_case]: install fails closed"
+        if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-08/unstorable[$opts_case]: no baseline published"; fi
+        assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+            "R73-08/unstorable[$opts_case]: state untouched"
+        assert_eq "$opts_case" "$(cat "$s/pamconfig-fprintd-options")" \
+            "R73-08/unstorable[$opts_case]: options untouched"
+        assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+            "R73-08/unstorable[$opts_case]: NO pam-config -d mutation"
+        assert_not_contains "-a --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+            "R73-08/unstorable[$opts_case]: NO pam-config -a mutation"
+    done
+
+    # Legacy v1 baseline (no options= line): restore compat = bare enabled,
+    # consumed normally; and at capture time a v1 file is kept byte-identical.
+    s="$(setup_pam_sandbox suse-opts-legacy-restore)"
+    printf '%s\n' "disabled" > "$s/pamconfig-fprintd"
+    : > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    printf '%s\n' '# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)' 'fprintd=enabled' \
+        > "$s/manifest/pam-suse-baseline"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" suse
+    assert_eq "0" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "R73-08/legacy-restore: uninstall rc 0 (v1 compat)"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-08/legacy-restore: bare enabled restored"
+    assert_eq "" "$(cat "$s/pamconfig-fprintd-options")" \
+        "R73-08/legacy-restore: v1 has no options to replay (empty)"
+    assert_not_contains "--fprintd-debug" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+        "R73-08/legacy-restore: no debug flag for a v1 baseline"
+    if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-08/legacy-restore: v1 baseline consumed"; fi
+
+    s="$(setup_pam_sandbox suse-opts-legacy-keep)"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    printf '%s\n' "debug" > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    printf '%s\n' '# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)' 'fprintd=enabled' \
+        > "$s/manifest/pam-suse-baseline"
+    local before=""
+    before="$(file_hex "$s/manifest/pam-suse-baseline")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-08/legacy-keep: install rc 0"
+    assert_eq "$before" "$(file_hex "$s/manifest/pam-suse-baseline")" \
+        "R73-08/legacy-keep: v1 baseline byte-identical (never upgraded in place)"
+}
+
+test_pam_suse_lying_replay_retains_debug_baseline() {
+    # R73-08/R73-07: a lying -a (rc0, no state change) during debug restore
+    # must fail exact verification and retain the v2 baseline.
+    local s="" log=""
+    s="$(setup_pam_sandbox suse-opts-lying-replay)"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    printf '%s\n' "debug" > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-08 lying-replay: setup install rc 0"
+    _pam_baseline_lying_pamconfig_wrapper "$s"
+    : > "$s/tool.log"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_uninstall "$s" suse
+    assert_eq "1" "$(cat "$s/disable.rc" 2> /dev/null || echo MISSING)" \
+        "R73-08 lying-replay: uninstall rc 1 on verify mismatch"
+    assert_contains "pam-config -a --fprintd --fprintd-debug" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+        "R73-08 lying-replay: restore attempted exact debug replay"
+    assert_eq "disabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-08 lying-replay: state unchanged by lying -a"
+    if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-08 lying-replay: v2 baseline retained"; fi
+    log="$(cat "$s/log.txt" 2> /dev/null || echo '')"
+    assert_contains "restore verification failed" "$log" \
+        "R73-08 lying-replay: mismatch named in log"
+}
+
+# Wrap authselect so only the FIRST apply-changes fails (the configure-time
+# one); the handler's replay apply-changes then succeeds, modelling a
+# transient apply failure. Delegates everything else to the orig stub.
+_pam_authselect_fail_first_apply() { # $1=sandbox
+    local s="$1"
+    cp -a "$s/stub/authselect" "$s/stub/authselect.orig"
+    cat > "$s/stub/authselect" << EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "apply-changes" ] && [ ! -e "$s/apply-failed-once" ]; then
+    : > "$s/apply-failed-once"
+    printf 'authselect %s\\n' "\$*" >> "\${STUB_TOOL_LOG:?}"
+    printf 'stub: first apply-changes refused\\n' >&2
+    exit 1
+fi
+exec "$s/stub/authselect.orig" "\$@"
+EOF
+    chmod +x "$s/stub/authselect"
+}
+
+test_pam_fedora_txn_apply_failure_restores_pre() {
+    # R73-07: disable-feature succeeds, apply-changes fails -> the operation
+    # handler must restore THIS invocation's pre-op authselect state, leave
+    # sudo byte-identical, retain the first-wins baseline, and release txn.
+    local s="" before=""
+    s="$(setup_pam_sandbox fedora-txn-applyfail)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    before="$(file_hex "$s/pam/sudo")"
+    _pam_authselect_fail_first_apply "$s"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 fedora apply-fail: install rc non-zero"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+        "R73-07 fedora apply-fail: pre-op features restored"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "R73-07 fedora apply-fail: sudo untouched"
+    if [ -f "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-07 fedora apply-fail: baseline retained"; fi
+    assert_contains "features=with-mkhomedir with-fingerprint" "$(cat "$s/manifest/pam-fedora-baseline" 2> /dev/null || echo '')" \
+        "R73-07 fedora apply-fail: baseline is the pre-op state"
+    assert_contains "authselect disable-feature with-fingerprint" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+        "R73-07 fedora apply-fail: disable ran before the failing apply"
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d | wc -l)" \
+        "R73-07 fedora apply-fail: no txn left behind"
+    assert_contains "PAM operation rollback complete" "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
+        "R73-07 fedora apply-fail: handler completed the restore"
+}
+
+test_pam_suse_txn_sudo_plan_failure_restores_pre() {
+    # R73-07: pam-config -d succeeds, then the sudo plan fails (no anchor)
+    # -> handler restores this invocation's pre-op pam-config state+opts.
+    local s="" before=""
+    s="$(setup_pam_sandbox suse-txn-sudoplanfail)"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    printf '%s\n' "debug" > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth required pam_env.so' > "$s/pam/sudo"
+    before="$(file_hex "$s/pam/sudo")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 suse sudo-plan-fail: install rc non-zero"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-07 suse sudo-plan-fail: pre-op enabled restored"
+    assert_eq "debug" "$(cat "$s/pamconfig-fprintd-options")" \
+        "R73-07 suse sudo-plan-fail: pre-op debug option restored"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "R73-07 suse sudo-plan-fail: sudo untouched"
+    if [ -f "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-07 suse sudo-plan-fail: baseline retained"; fi
+    assert_contains "options=debug" "$(cat "$s/manifest/pam-suse-baseline" 2> /dev/null || echo '')" \
+        "R73-07 suse sudo-plan-fail: baseline is the pre-op v2 state"
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d | wc -l)" \
+        "R73-07 suse sudo-plan-fail: no txn left behind"
+    assert_contains "PAM operation rollback complete" "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
+        "R73-07 suse sudo-plan-fail: handler completed the restore"
+}
+
+test_pam_txn_begin_failure_distro_untouched() {
+    # R73-07: _pam_txn_begin fails (mktemp of the txn dir refused) BEFORE
+    # baseline capture and before any distro mutation -> zero distro change
+    # and no baseline published, for both Fedora and SUSE.
+    local s=""
+    s="$(setup_pam_sandbox fedora-txn-beginfail)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    cat > "$s/stub/mktemp" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *".pam-txn."*) printf 'stub: txn mktemp refused\n' >&2; exit 1 ;;
+esac
+exec /usr/bin/mktemp "$@"
+EOF
+    chmod +x "$s/stub/mktemp"
+    local before=""
+    before="$(file_hex "$s/pam/sudo")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 fedora txn-begin-fail: install rc non-zero"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$s/authselect-features")" \
+        "R73-07 fedora txn-begin-fail: distro state untouched"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "R73-07 fedora txn-begin-fail: sudo untouched"
+    if [ ! -e "$s/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-07 fedora txn-begin-fail: no baseline published before txn"; fi
+    assert_not_contains "disable-feature" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+        "R73-07 fedora txn-begin-fail: NO authselect mutation"
+
+    s="$(setup_pam_sandbox suse-txn-beginfail)"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    printf '%s\n' "debug" > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    cat > "$s/stub/mktemp" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *".pam-txn."*) printf 'stub: txn mktemp refused\n' >&2; exit 1 ;;
+esac
+exec /usr/bin/mktemp "$@"
+EOF
+    chmod +x "$s/stub/mktemp"
+    before="$(file_hex "$s/pam/sudo")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 suse txn-begin-fail: install rc non-zero"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-07 suse txn-begin-fail: distro state untouched"
+    assert_eq "debug" "$(cat "$s/pamconfig-fprintd-options")" \
+        "R73-07 suse txn-begin-fail: distro options untouched"
+    assert_eq "$before" "$(file_hex "$s/pam/sudo")" \
+        "R73-07 suse txn-begin-fail: sudo untouched"
+    if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-07 suse txn-begin-fail: no baseline published before txn"; fi
+    assert_not_contains "-d --fprintd" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
+        "R73-07 suse txn-begin-fail: NO pam-config mutation"
+}
+
+test_pam_txn_reinstall_restores_invocation_pre() {
+    # R73-07 discriminator: first-wins baseline (A) != per-invocation pre
+    # state (B) on a reinstall. A failing 2nd install must restore B and
+    # leave baseline A byte-identical — restoring A would be the old bug.
+    local s="" baseline_a="" before_sudo=""
+    # Fedora: A = mkhomedir+fp; admin B adds with-silent-firstboot.
+    s="$(setup_pam_sandbox fedora-txn-reinstall)"
+    _pam_fedora_fixture "$s" sssd "with-mkhomedir with-fingerprint"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 fedora reinstall: first install rc 0"
+    baseline_a="$(file_hex "$s/manifest/pam-fedora-baseline")"
+    printf '%s\n' "with-mkhomedir with-fingerprint with-silent-firstboot" > "$s/authselect-features"
+    before_sudo="$(file_hex "$s/pam/sudo")"
+    _pam_authselect_fail_first_apply "$s"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" fedora
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 fedora reinstall: failing 2nd install rc non-zero"
+    assert_eq "with-fingerprint with-mkhomedir with-silent-firstboot" \
+        "$(tr ' ' '\n' < "$s/authselect-features" | LC_ALL=C sort | paste -sd' ')" \
+        "R73-07 fedora reinstall: restored to invocation pre-state B as a set (incl. silent-firstboot)"
+    assert_eq "$baseline_a" "$(file_hex "$s/manifest/pam-fedora-baseline")" \
+        "R73-07 fedora reinstall: first-wins baseline A byte-identical"
+    assert_eq "$before_sudo" "$(file_hex "$s/pam/sudo")" \
+        "R73-07 fedora reinstall: sudo restored to 2nd-invocation pre bytes"
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d | wc -l)" \
+        "R73-07 fedora reinstall: no txn left behind"
+
+    # SUSE: A = enabled+debug; admin B = enabled bare (+ anchorless sudo).
+    s="$(setup_pam_sandbox suse-txn-reinstall)"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    printf '%s\n' "debug" > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > "$s/pam/sudo"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_eq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 suse reinstall: first install rc 0"
+    baseline_a="$(file_hex "$s/manifest/pam-suse-baseline")"
+    printf '%s\n' "enabled" > "$s/pamconfig-fprintd"
+    : > "$s/pamconfig-fprintd-options"
+    printf '%s\n' '# admin edited sudo' 'auth required pam_env.so' > "$s/pam/sudo"
+    before_sudo="$(file_hex "$s/pam/sudo")"
+    CROS_ENABLEMENT_PAM_SUDO_PATH="$s/pam/sudo" CROS_ENABLEMENT_PAM_DIR="$s/pam" \
+        run_pam_install "$s" suse
+    assert_neq "0" "$(cat "$s/install.rc" 2> /dev/null || echo MISSING)" \
+        "R73-07 suse reinstall: failing 2nd install rc non-zero"
+    assert_eq "enabled" "$(cat "$s/pamconfig-fprintd")" \
+        "R73-07 suse reinstall: restored to invocation pre-state B (enabled)"
+    assert_eq "" "$(cat "$s/pamconfig-fprintd-options")" \
+        "R73-07 suse reinstall: restored to B bare (NOT baseline A's debug)"
+    assert_eq "$baseline_a" "$(file_hex "$s/manifest/pam-suse-baseline")" \
+        "R73-07 suse reinstall: first-wins baseline A byte-identical"
+    assert_eq "$before_sudo" "$(file_hex "$s/pam/sudo")" \
+        "R73-07 suse reinstall: sudo restored to 2nd-invocation pre bytes"
+    assert_eq "0" "$(find "$s/manifest" -maxdepth 1 -name '.pam-txn.*' -type d | wc -l)" \
+        "R73-07 suse reinstall: no txn left behind"
+}
+
 # --- #55 baseline hardening (Review A stage 2) --------------------------------
 # Race-winner validation on publish, regular-file-only baseline reads,
 # unpredictable publish temps, strict authselect/pam-config parsers, and
@@ -30128,6 +30513,9 @@ seed_malformed_suse_baseline() { # $1=file $2=variant
     case "$2" in
         dup-fprintd) printf '%s\n' "$magic" 'fprintd=enabled' 'fprintd=enabled' > "$1" ;;
         bogus-value) printf '%s\n' "$magic" 'fprintd=bogus' > "$1" ;;
+        dup-options) printf '%s\n' "$magic" 'fprintd=enabled' 'options=debug' 'options=debug' > "$1" ;;
+        disabled-with-options) printf '%s\n' "$magic" 'fprintd=disabled' 'options=debug' > "$1" ;;
+        unstorable-options) printf '%s\n' "$magic" 'fprintd=enabled' 'options=frobnicate' > "$1" ;;
     esac
     chmod 0600 "$1"
 }
@@ -30182,7 +30570,7 @@ test_pam_malformed_seeded_baseline_fails_closed() {
         assert_contains "refusing to touch authselect" "$log" \
             "#55 malformed-fed/$variant restore: restore refusal logged"
     done
-    for variant in dup-fprintd bogus-value; do
+    for variant in dup-fprintd bogus-value dup-options disabled-with-options unstorable-options; do
         # Install drive.
         s="$(setup_pam_sandbox "malformed-suse-$variant")"
         printf 'enabled\n' > "$s/pamconfig-fprintd"
@@ -33377,6 +33765,12 @@ test_pam_fedora_baseline_roundtrip
 test_pam_fedora_same_profile_disable_extra_replay
 test_pam_fedora_baseline_first_wins_and_no_sidecar
 test_pam_suse_baseline_roundtrip
+test_pam_suse_options_roundtrip_and_unstorable
+test_pam_suse_lying_replay_retains_debug_baseline
+test_pam_fedora_txn_apply_failure_restores_pre
+test_pam_suse_txn_sudo_plan_failure_restores_pre
+test_pam_txn_begin_failure_distro_untouched
+test_pam_txn_reinstall_restores_invocation_pre
 test_pam_baseline_race_winner_malformed_fails_closed
 test_pam_debian_sidecar_dir_race_fails_closed
 test_pam_debian_sidecar_symlink_to_valid_fails_closed
