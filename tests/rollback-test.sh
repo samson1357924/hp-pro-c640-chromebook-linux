@@ -4771,6 +4771,119 @@ r70_journal_race_orchestrate() {
     worker_wait_pid "$p2"
 }
 
+test_r72_journal_validate_staged() {
+    # R72-17: direct backup_meson_install_plan_validate_staged cases
+    # over real staged journals (stage via backup_meson_install_plan).
+    local sandbox="" dest="" journal=""
+
+    # (1) Valid staged plan, dest untouched since staging -> rc0, and
+    # validate is read-only (journal still staged, dest intact).
+    sandbox="/tmp/rollback-test-journal-validate-valid"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged valid: stage rc0"
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged valid: validate rc0"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged valid: journal still staged (validate is read-only)"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "validate-staged valid: dest untouched"
+
+    # (2) Dest absent at staging, created externally after staging ->
+    # rc1 (classify would otherwise misread it as deployed).
+    sandbox="/tmp/rollback-test-journal-validate-created"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        printf "EXTERNAL\n" > "$2/root/usr/lib/foo.so"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged created: stage rc0"
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged created: validate rc1 (dest created since staging)"
+    assert_eq "EXTERNAL" "$(cat "$dest")" \
+        "validate-staged created: external dest intact"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged created: journal still staged (refusal before attempted)"
+
+    # (3) Dest present at staging, replaced externally after staging ->
+    # rc1.
+    sandbox="/tmp/rollback-test-journal-validate-replaced"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        printf "REPLACED\n" > "$2/root/usr/lib/foo.so"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged replaced: stage rc0"
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged replaced: validate rc1 (dest replaced since staging)"
+    assert_eq "REPLACED" "$(cat "$dest")" \
+        "validate-staged replaced: replaced dest intact"
+
+    # (4) Malformed journal -> rc2 (could not validate).
+    sandbox="/tmp/rollback-test-journal-validate-malformed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        printf "not json {" > "$2/backups/.meson-plan-journal.json"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged malformed: stage rc0"
+    assert_eq "2" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged malformed: validate rc2 (could not validate)"
+}
+
 test_r70_journal_recovery_lock_race() {
     local sandbox="" dest="" journal=""
     # P1 installer: run_manifest_operation around stage -> mark -> write
@@ -6220,8 +6333,8 @@ PY
     assert_eq "ORIGINAL" "$(cat "$dest")" \
         "fp-guard(f2): A still ORIGINAL after second rollback"
 
-    # (g) NEGATIVE CONTROL: the same sandbox copy with the stage+mark guard
-    #     blocks removed (python slice, mirroring the unguarded-rollback
+    # (g) NEGATIVE CONTROL: the same sandbox copy with the stage+validate+mark
+    #     guard blocks removed (python slice, mirroring the unguarded-rollback
     #     control) must REACH ninja install on a malformed plan.
     sandbox="/tmp/rollback-test-fp-source-guard-unguarded"
     setup_fp_source_guard_sandbox "$sandbox"
@@ -6234,9 +6347,13 @@ def span_end(s, start):
     return s.index('        fi\n', start) + len('        fi\n')
 stage = src.index('        if ! backup_meson_install_plan')
 stage_end = span_end(src, stage)
+validate_call = src.index('        backup_meson_install_plan_validate_staged || validate_rc=$?')
+validate = src.rindex('        local validate_rc=0\n', 0, validate_call)
+validate_end = span_end(src, validate)
 mark = src.index('        if ! backup_meson_install_plan_mark_attempted')
 mark_end = span_end(src, mark)
 src = src[:mark] + src[mark_end:]
+src = src[:validate] + src[validate_end:]
 src = src[:stage] + src[stage_end:]
 open(sys.argv[2], "w").write(src)
 PY
@@ -16092,6 +16209,7 @@ test_meson_plan_fail_closed
 test_meson_plan_batch_backup_failure
 test_meson_plan_parent_symlink_cases
 test_r70_journal_recovery
+test_r72_journal_validate_staged
 test_r70_journal_recovery_lock_race
 test_r70_r4_durability
 test_r70_r4_fp_operation_gate

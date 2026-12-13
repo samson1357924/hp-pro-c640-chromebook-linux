@@ -3203,6 +3203,100 @@ EOF
     assert_absent "$s/usrlocal/lib/x86_64-linux-gnu/libfprint-2.so.2.0.0" "R72-16 created during cleanup: snapshot .so.2.0.0 removed (not recreated)"
 }
 
+test_source_dest_created_during_cleanup_refused() {
+    # R72-17 (T5): a plan destination created externally after staging
+    # (here during the /usr/local conflict backup loop, via the cp
+    # create hook on the libfprint-2.so.2.0.0 conflict backup) must
+    # refuse at staged-destination revalidation, BEFORE mark attempted:
+    # ninja never runs, the staged journal is aborted, the independent
+    # dest bytes stay intact with no manifest record, and the already
+    # recorded conflict backups remain restorable by rollback.
+    setup_case_sandbox "src-dest-created-during-cleanup"
+    local s="$CASE_SANDBOX"
+    local dest="$s/usr/lib/libfprint-2.so.2"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    mkdir -p "$s/usr/lib"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+export STUB_CP_CREATE_ON_BACKUP_BASENAME=libfprint-2.so.2.0.0
+export STUB_CP_CREATE_FILE="$SANDBOX/usr/lib/libfprint-2.so.2"
+export STUB_CP_CREATE_CONTENT=INDEPENDENT-CREATED-DURING-CLEANUP
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "R72-17 T5 dest created during cleanup: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "R72-17 T5 dest created during cleanup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-17 T5 dest created during cleanup: staged journal aborted (absent)"
+    assert_contains "staged meson destinations changed since staging" "$(run_log "$s")" "R72-17 T5 dest created during cleanup: validate refusal logged"
+    assert_contains "$dest" "$(run_log "$s")$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-17 T5 dest created during cleanup: changed dest path logged"
+    assert_eq "INDEPENDENT-CREATED-DURING-CLEANUP" "$(cat "$dest" 2> /dev/null || echo MISSING)" "R72-17 T5 dest created during cleanup: independent dest bytes intact"
+    assert_conflict_tree_removed "$s"
+    assert_conflicts_backed_up "$s"
+    assert_no_manifest_record "$s" "$dest"
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-17 T5 dest created during cleanup: rollback rc 0"
+    assert_eq "INDEPENDENT-CREATED-DURING-CLEANUP" "$(cat "$dest" 2> /dev/null || echo MISSING)" "R72-17 T5 dest created during cleanup: independent dest byte-intact after rollback"
+    assert_no_manifest_record "$s" "$dest"
+    assert_conflict_tree_intact "$s"
+}
+
+test_source_dest_replaced_during_cleanup_refused() {
+    # R72-17 (T6): a plan destination present at staging (backed up,
+    # was_existing=true) and replaced externally during the conflict
+    # backup loop must refuse at staged-destination revalidation:
+    # ninja never runs, the staged journal is aborted, and neither
+    # the refusal nor a later rollback may restore the stale staged
+    # ORIGINAL over the replacement (no manifest record claims it).
+    setup_case_sandbox "src-dest-replaced-during-cleanup"
+    local s="$CASE_SANDBOX"
+    local dest="$s/usr/lib/libfprint-2.so.2"
+    setup_source_fixture "$s" valid
+    seed_local_conflicts "$s"
+    mkdir -p "$s/usr/lib"
+    printf 'ORIGINAL-PLAN-DEST\n' > "$dest"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+CLEAN_LOCAL_LIBFPRINT=1
+export STUB_NINJA_INSTALL_WRITE_DESTS=1
+export STUB_CP_CREATE_ON_BACKUP_BASENAME=libfprint-2.so.2.0.0
+export STUB_CP_CREATE_FILE="$SANDBOX/usr/lib/libfprint-2.so.2"
+export STUB_CP_CREATE_CONTENT=REPLACED-DURING-CLEANUP
+install_fp_from_source
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/run.rc")" "R72-17 T6 dest replaced during cleanup: rc 1 (refused)"
+    assert_absent "$s/ninja-install.called" "R72-17 T6 dest replaced during cleanup: ninja install never invoked"
+    assert_absent "$s/backups/.meson-plan-journal.json" "R72-17 T6 dest replaced during cleanup: staged journal aborted (absent)"
+    assert_contains "staged meson destinations changed since staging" "$(run_log "$s")" "R72-17 T6 dest replaced during cleanup: validate refusal logged"
+    assert_contains "$dest" "$(run_log "$s")$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R72-17 T6 dest replaced during cleanup: changed dest path logged"
+    assert_eq "REPLACED-DURING-CLEANUP" "$(cat "$dest" 2> /dev/null || echo MISSING)" "R72-17 T6 dest replaced during cleanup: replaced bytes still in place after refusal"
+    assert_conflict_tree_removed "$s"
+    assert_conflicts_backed_up "$s"
+    assert_no_manifest_record "$s" "$dest"
+
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rollback_component fingerprint
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "R72-17 T6 dest replaced during cleanup: rollback rc 0"
+    assert_eq "REPLACED-DURING-CLEANUP" "$(cat "$dest" 2> /dev/null || echo MISSING)" "R72-17 T6 dest replaced during cleanup: no stale ORIGINAL restore after rollback"
+    assert_no_manifest_record "$s" "$dest"
+    assert_conflict_tree_intact "$s"
+}
+
 test_source_dryrun_conflict_preview() {
     # No flag: preview lists conflicts as would-refuse, rc 0, zero
     # manifest writes, no cp/rm/ninja calls.
@@ -7233,6 +7327,8 @@ test_source_torn_backup_aborts_staged_plan_rollback_sentinel_survives
 test_source_conflict_created_during_staging_refused
 test_source_conflict_recreated_during_cleanup_refused
 test_source_new_conflict_created_during_cleanup_refused
+test_source_dest_created_during_cleanup_refused
+test_source_dest_replaced_during_cleanup_refused
 test_source_dryrun_conflict_preview
 test_install_fp_body_source_failure_blocks_pam
 test_source_build_step_failures_hardened

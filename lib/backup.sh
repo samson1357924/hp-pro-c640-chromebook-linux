@@ -2017,6 +2017,7 @@ backup_meson_install_plan() {
     # validates the plan, STAGES backups with ZERO manifest writes, and on
     # success writes the on-disk journal ($BACKUP_BASE_DIR/.meson-plan-
     # journal.json, state=staged, per-entry pre-install snapshots).
+    # The caller MUST validate_staged immediately before mark_attempted.
     # The caller MUST then mark_attempted before installing, run
     # classify_record immediately after the install attempt (any rc --
     # it persists per-dest deployed/undeployed outcomes + txn BEFORE
@@ -2585,6 +2586,202 @@ _meson_plan_abort_body() {
     fi
     _meson_plan_delete_staged_backups
     _meson_plan_clear_stage
+    return 0
+}
+
+backup_meson_install_plan_validate_staged() {
+    # Revalidates the staged journal's per-entry pre-state immediately
+    # before mark_attempted (R72-17): classify_record compares post vs
+    # pre snapshots, so any external change between staging and the
+    # privileged install (a dest created, replaced, deleted, or
+    # re-typed, or its staged backup altered) would otherwise be
+    # misread as deployed/undeployed and could claim an independent
+    # file for rollback. Refusing BEFORE attempted keeps the journal
+    # staged, so the caller can abort the never-attempted stage.
+    # The caller MUST call this immediately before mark_attempted.
+    # rc contract: 0 = every staged entry still matches its pre
+    # snapshot (and, for was_existing entries, its staged backup's
+    # content identity); 1 = mismatch (or no journal: caller must not
+    # install); 2 = journal unreadable/malformed (could not
+    # validate). Empty entries -> rc0. Read-only: never writes.
+    # Locking mirrors mark_attempted: a pre-lock lexists check is
+    # fail-closed only; the authoritative read runs under
+    # manifest_lock (nested-safe). Dry-run -> preview rc0.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would validate staged meson install plan destinations against staged pre-state"
+        return 0
+    fi
+    local journal_path=""
+    journal_path="$(_meson_plan_journal_path)"
+    if [ ! -e "$journal_path" ] && [ ! -L "$journal_path" ]; then
+        log_error "No meson plan journal at $journal_path; refusing to validate staged meson destinations (stage first)"
+        return 1
+    fi
+    local lock_rc=0
+    manifest_lock || lock_rc=$?
+    if [ "$lock_rc" -ne 0 ]; then
+        log_error "Could not take the manifest lock to validate staged meson plan journal at $journal_path"
+        return 1
+    fi
+    local validate_rc=0
+    python3 -c "$_MESON_TXN_DURABILITY_PY"'
+# R72_17_JOURNAL_VALIDATE_STAGED
+import hashlib, json, os, stat, sys
+journal_path = sys.argv[1]
+
+def snapshot(path):
+    # Mirror of the other snapshot() copies (append/journal-write/
+    # classify-record/validate-staged; keep in sync). Equality is
+    # dict equality INCLUDING ino/mtime_ns: an identical-content
+    # rewrite differs by mtime/ino and classifies as changed ->
+    # committed, which is safe (was_true restores identical bytes;
+    # was_false existence dominates). Caveats: dir snapshots capture
+    # entry names/types only (mode/owner not captured); only a
+    # rewrite preserving ino+mtime_ns AND content, dir-content edits,
+    # and mode/owner-only changes escape -- production-unreachable-ish
+    # (parser rejects dir dests, do_copyfile replaces the inode).
+    if not os.path.lexists(path):
+        return {"exists": False}
+    st = os.lstat(path)
+    base = {"exists": True, "ino": st.st_ino, "dev": st.st_dev,
+            "mtime_ns": st.st_mtime_ns}
+    if stat.S_ISLNK(st.st_mode):
+        base["type"] = "link"
+        base["link"] = os.readlink(path)
+        return base
+    if stat.S_ISREG(st.st_mode):
+        # O_NONBLOCK + fstat-verify: a path swapped to a FIFO (or other
+        # special file) between lstat and open must never block the
+        # snapshot; a type mismatch classifies as "other" (changed).
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                base["type"] = "other"
+                base["mode"] = oct(fst.st_mode)
+                return base
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        except OSError:
+            base["type"] = "other"
+            base["mode"] = oct(st.st_mode)
+            return base
+        finally:
+            os.close(fd)
+        base["type"] = "file"
+        base["sha256"] = h.hexdigest()
+        base["size"] = st.st_size
+        return base
+    if stat.S_ISDIR(st.st_mode):
+        names = []
+        for name in sorted(os.listdir(path)):
+            try:
+                st2 = os.lstat(os.path.join(path, name))
+            except OSError:
+                names.append({"name": name, "type": "other"})
+                continue
+            if stat.S_ISLNK(st2.st_mode):
+                kind = "link"
+            elif stat.S_ISREG(st2.st_mode):
+                kind = "file"
+            elif stat.S_ISDIR(st2.st_mode):
+                kind = "dir"
+            else:
+                kind = "other"
+            names.append({"name": name, "type": kind})
+        base["type"] = "dir"
+        base["names"] = names
+        return base
+    base["type"] = "other"
+    base["mode"] = oct(st.st_mode)
+    return base
+
+try:
+    if not stat.S_ISREG(os.lstat(journal_path).st_mode):
+        raise ValueError("journal is not a regular file")
+    with open(journal_path, "r") as f:
+        data = json.load(f)
+except Exception as e:
+    print("meson journal validate-staged: cannot parse %s: %s" % (journal_path, e), file=sys.stderr)
+    sys.exit(2)
+if (not isinstance(data, dict) or data.get("version") != 2
+        or data.get("state") != "staged"
+        or not isinstance(data.get("entries"), list)):
+    print("meson journal validate-staged: journal %s shape invalid (version/state/entries)" % journal_path, file=sys.stderr)
+    sys.exit(2)
+for entry in data["entries"]:
+    if not isinstance(entry, dict):
+        print("meson journal validate-staged: entry is not an object: %r" % (entry,), file=sys.stderr)
+        sys.exit(2)
+    target = entry.get("target")
+    was_existing = entry.get("was_existing")
+    pre = entry.get("pre")
+    backup = entry.get("backup")
+    if (not isinstance(target, str) or not target or not os.path.isabs(target)
+            or not isinstance(was_existing, bool)
+            or not isinstance(pre, dict)
+            or not (backup is None
+                    or (isinstance(backup, str) and backup
+                        and os.path.isabs(backup)))):
+        print("meson journal validate-staged: entry shape invalid for %r" % (target,), file=sys.stderr)
+        sys.exit(2)
+    canonical = os.path.join(
+        os.path.realpath(os.path.dirname(target) or "/"),
+        os.path.basename(target))
+    if canonical != target:
+        print("meson journal validate-staged: staged destination changed since staging: %s (non-canonical target)" % target, file=sys.stderr)
+        sys.exit(1)
+    try:
+        post = snapshot(target)
+    except OSError as e:
+        print("meson journal validate-staged: staged destination changed since staging: %s (%s)" % (target, e), file=sys.stderr)
+        sys.exit(1)
+    if post != pre:
+        print("meson journal validate-staged: staged destination changed since staging: %s" % target, file=sys.stderr)
+        sys.exit(1)
+    if was_existing:
+        if not backup:
+            print("meson journal validate-staged: staged destination changed since staging: %s (staged backup missing)" % target, file=sys.stderr)
+            sys.exit(1)
+        try:
+            backup_snap = snapshot(backup)
+        except OSError as e:
+            print("meson journal validate-staged: staged destination changed since staging: %s (staged backup unreadable: %s)" % (target, e), file=sys.stderr)
+            sys.exit(1)
+        if not backup_snap.get("exists"):
+            print("meson journal validate-staged: staged destination changed since staging: %s (staged backup missing: %s)" % (target, backup), file=sys.stderr)
+            sys.exit(1)
+        for field in ("type", "sha256", "link", "size"):
+            if backup_snap.get(field) != pre.get(field):
+                print("meson journal validate-staged: staged destination changed since staging: %s (staged backup content differs: %s)" % (target, backup), file=sys.stderr)
+                sys.exit(1)
+sys.exit(0)
+' "$journal_path" || validate_rc=$?
+    manifest_unlock
+    if [ "$validate_rc" -ne 0 ]; then
+        # Payload rc1/rc2 pass through; any other status (e.g.
+        # python3 absent) collapses to rc2 (could not validate).
+        if [ "$validate_rc" -le 2 ]; then
+            :
+        else
+            validate_rc=2
+        fi
+        if [ "$validate_rc" -eq 2 ]; then
+            log_error "Could not validate staged meson destinations against staged pre-state at $journal_path (rc=2); journal retained staged"
+        else
+            log_error "Staged meson destinations changed since staging (journal at $journal_path, rc=1); refusing to mark attempted"
+        fi
+        return "$validate_rc"
+    fi
     return 0
 }
 

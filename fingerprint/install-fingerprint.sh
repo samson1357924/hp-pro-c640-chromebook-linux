@@ -3010,7 +3010,10 @@ install_fp_from_source() {
         # leaves an attempted journal that recovery would treat as
         # authoritative (R72-08). Abort deletes only the journal-listed
         # staged /usr backups; conflict backups already recorded in the
-        # manifest remain restorable. backup_meson_install_plan_mark_attempted
+        # manifest remain restorable. backup_meson_install_plan_validate_staged
+        # revalidates every staged pre-state immediately before the mark
+        # below (R72-17); any change since staging refuses and aborts
+        # the staged plan. backup_meson_install_plan_mark_attempted
         # is called immediately before `sudo ninja -C build install`
         # below; immediately after ninja (any rc) this caller
         # classify-records the live outcomes into the journal --
@@ -3240,6 +3243,23 @@ sys.exit(0)
                 log_error "  conflict: $post_cleanup_conflict"
             done
             log_error "conflict(s) remain under /usr/local after cleanup; refusing to run 'ninja install' with a /usr/local libfprint conflict still present (staged meson plan aborted; conflict backups already recorded remain restorable; remaining conflict(s) left intact -- remove them manually and re-run)"
+            _abort_staged_meson_plan
+            return 1
+        fi
+
+        # Staged-destination revalidation immediately before marking
+        # attempted (R72-17): every staged dest must still match its
+        # pre snapshot (and staged backup identity); any intervening
+        # external change refuses BEFORE attempted, so the staged
+        # abort below can never claim an independent file.
+        local validate_rc=0
+        backup_meson_install_plan_validate_staged || validate_rc=$?
+        if [ "$validate_rc" -eq 2 ]; then
+            log_error "could not validate staged meson destinations since staging; refusing to run 'ninja install' (staged meson plan aborted; independent files untouched; already-recorded conflict backups remain restorable)"
+            _abort_staged_meson_plan
+            return 1
+        elif [ "$validate_rc" -ne 0 ]; then
+            log_error "staged meson destinations changed since staging; refusing to run 'ninja install' (staged meson plan aborted; independent files untouched; already-recorded conflict backups remain restorable)"
             _abort_staged_meson_plan
             return 1
         fi
