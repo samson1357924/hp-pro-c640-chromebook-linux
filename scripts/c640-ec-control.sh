@@ -26,16 +26,32 @@ ECTOOL_LOCAL_BIN="${C640_EC_ECTOOL_LOCAL_BIN:-/usr/local/bin/ectool}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Resolve lib dir for both layouts:
-#   repo/dev:   <repo>/lib
-#   installed:  /usr/local/lib/c640-ec (deployed by ec/install-ec.sh)
+# Resolve lib dir for both layouts (R73-04):
+#   installed:  <bin>/../lib/c640-ec ONLY (real layout:
+#               /usr/local/bin/../lib/c640-ec = /usr/local/lib/c640-ec,
+#               deployed and byte-verified by ec/install-ec.sh). An
+#               installed copy (SCRIPT_DIR ends in /bin) must NEVER
+#               fall back to $ROOT_DIR/lib (/usr/local/lib): same-named
+#               unverified files there would otherwise be sourced
+#               before the verified runtime libs. No env override.
+#   repo/dev:   <repo>/lib, then /usr/local/lib/c640-ec (unchanged).
 LIB_DIR=""
-for cand in "$ROOT_DIR/lib" "/usr/local/lib/c640-ec"; do
+_lib_cands=()
+case "$SCRIPT_DIR" in
+    */bin)
+        _lib_cands=("$ROOT_DIR/lib/c640-ec")
+        ;;
+    *)
+        _lib_cands=("$ROOT_DIR/lib" "/usr/local/lib/c640-ec")
+        ;;
+esac
+for cand in "${_lib_cands[@]}"; do
     if [ -f "$cand/logger.sh" ] && [ -f "$cand/syscheck.sh" ]; then
         LIB_DIR="$cand"
         break
     fi
 done
+unset _lib_cands cand
 if [ -z "$LIB_DIR" ]; then
     echo "c640-ec-control: required libraries (lib/logger.sh, lib/syscheck.sh) not found; re-run ./ec/install-ec.sh" >&2
     exit 1

@@ -161,6 +161,95 @@ enable_battery_service() {
     run_manifest_operation _enable_battery_service_body "$@"
 }
 
+# _EC_EFFECTIVE_UNIT_DETAIL: machine-readable reason token set by
+# _ec_effective_unit_trusted on failure (dropin|fragment|execstart|
+# execstop|show-failed|unparseable); empty when trusted/absent.
+_EC_EFFECTIVE_UNIT_DETAIL=""
+
+_ec_effective_unit_trusted() {
+    # $1=expected FragmentPath ($ec_unit_dst) $2=expected effective
+    # ExecStart argv string $3=expected effective ExecStop argv string.
+    # Verify the unit systemd would ACTUALLY run (R73-04): the on-disk
+    # fragment byte-compare alone missed drop-ins and a cached/different
+    # ExecStop. Runs UNPRIVILEGED `systemctl show` (read-only, so it is
+    # safe in DRY_RUN; never sudo). The python3 stdin probe mirrors the
+    # manifest_has_action sentinel pattern (lib/backup.sh): exit 0 =
+    # trusted, 10 = untrusted, 20 = effective-absent; python also prints
+    # a one-word detail token on stdout for the caller's recovery text.
+    # Returns: 0 trusted, 1 effective-absent, 2 untrusted/parse failure.
+    # Effective-absent is ONLY rc!=0 with the exact line
+    # "Unit c640-battery-limit.service could not be found."; any other
+    # rc!=0 (or unparseable output) fails closed as untrusted.
+    local expected_fragment="${1:-}" expected_start="${2:-}" expected_stop="${3:-}"
+    local show_out="" show_rc=0 probe_out="" probe_rc=0
+    _EC_EFFECTIVE_UNIT_DETAIL=""
+    show_out="$(LC_ALL=C systemctl show --property=FragmentPath,DropInPaths,ExecStart,ExecStop c640-battery-limit.service 2>&1)" || show_rc=$?
+    probe_out="$(printf '%s\n' "$show_out" | python3 -c '
+import re, sys
+show_rc = int(sys.argv[1])
+expected_fragment, expected_start, expected_stop = sys.argv[2:5]
+text = sys.stdin.read()
+if show_rc != 0:
+    if text.strip() == "Unit c640-battery-limit.service could not be found.":
+        print("absent")
+        sys.exit(20)
+    print("show-failed")
+    sys.exit(10)
+props = {}
+cur = None
+bad = False
+for line in text.splitlines():
+    m = re.match(r"^([A-Za-z]+)=", line)
+    if m:
+        cur = m.group(1)
+        props[cur] = line[m.end():]
+    elif cur is not None:
+        props[cur] += "\n" + line
+    else:
+        bad = True
+        break
+if bad or not all(k in props for k in ("FragmentPath", "DropInPaths", "ExecStart", "ExecStop")):
+    print("unparseable")
+    sys.exit(10)
+if props["FragmentPath"].strip() != expected_fragment:
+    print("fragment")
+    sys.exit(10)
+if props["DropInPaths"].strip():
+    print("dropin")
+    sys.exit(10)
+def argvs(value):
+    return [a.strip() for a in re.findall(r"argv\[\]=([^;]*);", value)]
+if argvs(props["ExecStart"]) != [expected_start]:
+    print("execstart")
+    sys.exit(10)
+if argvs(props["ExecStop"]) != [expected_stop]:
+    print("execstop")
+    sys.exit(10)
+print("ok")
+sys.exit(0)
+' "$show_rc" "$expected_fragment" "$expected_start" "$expected_stop" 2> /dev/null)" || probe_rc=$?
+    case "$probe_rc" in
+        0)
+            return 0
+            ;;
+        20)
+            _EC_EFFECTIVE_UNIT_DETAIL=""
+            return 1
+            ;;
+        *)
+            case "$probe_out" in
+                dropin | fragment | execstart | execstop | show-failed | unparseable)
+                    _EC_EFFECTIVE_UNIT_DETAIL="$probe_out"
+                    ;;
+                *)
+                    _EC_EFFECTIVE_UNIT_DETAIL="unparseable"
+                    ;;
+            esac
+            return 2
+            ;;
+    esac
+}
+
 _uninstall_ec_tools_body() {
     log_section "Uninstalling ChromeOS EC Utilities"
     # Ownership gate (#55) BEFORE executing anything. A corrupt manifest
@@ -219,14 +308,24 @@ _uninstall_ec_tools_body() {
     # svc_owned==1 (disable --now fires ExecStop) or reset_auth==1
     # (explicit battery-full). The installed unit file is byte-compared
     # too when svc_owned, so a tampered unit cannot smuggle a foreign
-    # ExecStop past the binary check. Read-only probes (safe in
-    # DRY_RUN): manifest record + -x + byte-compare of binary, runtime
-    # libs, and (svc_owned) the installed unit against this checkout.
+    # ExecStop past the binary check. R73-04: byte-comparing the
+    # on-disk fragment is not enough — systemd may additionally apply
+    # drop-ins or a cached definition — so when svc_owned the
+    # EFFECTIVE unit (FragmentPath / DropInPaths / ExecStart /
+    # ExecStop via unprivileged `systemctl show`) must also match
+    # (see _ec_effective_unit_trusted). Effective-absent (systemd
+    # reports the unit could not be found) waives ONLY the on-disk
+    # unit compare: binary/lib trust still gates the reset, and the
+    # pre-disable exemption below handles the missing unit. Read-only
+    # probes (safe in DRY_RUN): manifest record + -x + byte-compare of
+    # binary, runtime libs, and (svc_owned) the installed unit against
+    # this checkout, plus the effective-unit show.
     local ec_unit_dst="${CROS_ENABLEMENT_EC_UNIT_DST:-/etc/systemd/system/c640-battery-limit.service}"
     local ec_unit_src="${CROS_ENABLEMENT_EC_UNIT_SRC:-$SCRIPT_DIR/systemd/c640-battery-limit.service}"
     local ec_src="${CROS_ENABLEMENT_EC_CONTROL_SRC:-$ROOT_DIR/scripts/c640-ec-control.sh}"
     local ec_lib_dir="${CROS_ENABLEMENT_EC_LIB_DIR:-/usr/local/lib/c640-ec}"
     local need_trust=0 trusted=1 trust_reason=""
+    local ec_eff_absent=0 ec_eff_detail="" eff_rc=0
     if [ "$svc_owned" -eq 1 ] || [ "$reset_auth" -eq 1 ]; then
         need_trust=1
     fi
@@ -257,7 +356,41 @@ _uninstall_ec_tools_body() {
             trusted=0
             trust_reason="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) differs from the project artifact"
         fi
-        if [ "$trusted" -eq 1 ] && [ "$svc_owned" -eq 1 ] && ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
+        # Effective-unit check (svc_owned only; runs before the
+        # on-disk compare so effective-absent can waive it). All
+        # earlier checks in the chain still gate it (trusted==1).
+        if [ "$trusted" -eq 1 ] && [ "$svc_owned" -eq 1 ]; then
+            _EC_EFFECTIVE_UNIT_DETAIL=""
+            _ec_effective_unit_trusted "$ec_unit_dst" "$ec_binary battery-daemon 90" "$ec_binary battery-full" || eff_rc=$?
+            ec_eff_detail="$_EC_EFFECTIVE_UNIT_DETAIL"
+            case "$eff_rc" in
+                0) ;;
+                1)
+                    ec_eff_absent=1
+                    ;;
+                *)
+                    trusted=0
+                    case "$ec_eff_detail" in
+                        dropin)
+                            trust_reason="systemd effective unit for c640-battery-limit.service has drop-in override(s) (DropInPaths is non-empty)"
+                            ;;
+                        fragment)
+                            trust_reason="systemd effective unit FragmentPath does not match the installed unit $ec_unit_dst"
+                            ;;
+                        execstart)
+                            trust_reason="systemd effective ExecStart does not match expected '$ec_binary battery-daemon 90'"
+                            ;;
+                        execstop)
+                            trust_reason="systemd effective ExecStop does not match expected '$ec_binary battery-full'"
+                            ;;
+                        *)
+                            trust_reason="could not verify the systemd effective unit for c640-battery-limit.service (systemctl show failed or output unparseable)"
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
+        if [ "$trusted" -eq 1 ] && [ "$svc_owned" -eq 1 ] && [ "$ec_eff_absent" -eq 0 ] && ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
             trusted=0
             trust_reason="installed unit file $ec_unit_dst differs from the project artifact $ec_unit_src"
         fi
@@ -266,6 +399,9 @@ _uninstall_ec_tools_body() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
             log_dryrun "Would REFUSE to disable c640-battery-limit.service or execute $ec_binary (untrusted artifacts: ${trust_reason}); nothing would execute"
+            if [ "$ec_eff_detail" = "dropin" ]; then
+                log_dryrun "Would refuse because of systemd drop-in override(s): remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* and redeploy via ./ec/install-ec.sh, then retry"
+            fi
         elif [ "$svc_owned" -eq 1 ]; then
             log_dryrun "Would disable --now c640-battery-limit.service (project ec system-scope service record; verified binary/unit, ExecStop runs battery-full as first pass)"
         else
@@ -296,6 +432,9 @@ _uninstall_ec_tools_body() {
     if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
         log_error "Refusing to disable c640-battery-limit.service or execute $ec_binary: not verified project artifacts (${trust_reason}). Nothing was executed; EC battery state may not have been reset."
         log_error "Recovery: redeploy the matching binary and unit from this checkout via ./ec/install-ec.sh (with --enable-battery-limit for the unit), then retry the uninstall. To reset charging state only, run scripts/c640-ec-control.sh battery-full directly from a trusted checkout."
+        if [ "$ec_eff_detail" = "dropin" ]; then
+            log_error "Recovery: remove systemd drop-in override(s) under $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* (e.g. remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/*), daemon-reload, and redeploy via ./ec/install-ec.sh, then retry the uninstall."
+        fi
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
         return 1
     fi

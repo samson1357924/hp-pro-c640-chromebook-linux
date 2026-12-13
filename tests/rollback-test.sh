@@ -16505,7 +16505,29 @@ EOF
     for stub in dpkg rpm pacman zypper; do
         printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/$stub"
     done
-    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "${STUB_CALL_LOG:?}"\nexit 0\n' > "$sandbox/stub/systemctl"
+    # Default systemctl stub: log + exit 0, PLUS a show-ok answer for
+    # the EC effective-unit probe (Stage 5): FragmentPath is the sandbox
+    # unit-dst seam and the ExecStart/ExecStop argv use the
+    # sandbox-rewritten binary ($sandbox/ec/c640-ec-control, matching
+    # prepare_caller_sandbox_script's sed rewrite), so the trusted
+    # svc_owned EC tests pass the effective-unit gate by default.
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_CROS_SANDBOX=%q\n' "$sandbox"
+        cat << 'EOF'
+printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *show*c640-battery-limit.service*)
+        _bin="$_CROS_SANDBOX/ec/c640-ec-control"
+        printf 'FragmentPath=%s/etc/systemd/system/c640-battery-limit.service\n' "$_CROS_SANDBOX"
+        printf 'DropInPaths=\n'
+        printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        ;;
+esac
+exit 0
+EOF
+    } > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/"*
 
     prepare_caller_sandbox_script "$sandbox" "$comp"
@@ -21931,7 +21953,8 @@ PY
 
 _setup_ec_systemctl_stub() {
     # $1=sandbox $2=nonexistent|other-nonexistent|locale-nonexistent|
-    # fail|reload-fail|reload-toggle.
+    # fail|reload-fail|reload-toggle|show-ok|show-absent|show-dropin|
+    # show-badexec|show-garbage.
     # Overrides the caller sandbox's always-0 systemctl stub with a
     # faithful contract for c640-battery-limit.service: nonexistent =
     # rc 1 plus the real "Unit file ... does not exist" wording for
@@ -21945,15 +21968,62 @@ _setup_ec_systemctl_stub() {
     # daemon-reload exits 1 only while $sandbox/reload-fail-on exists
     # (two-uninstall retry tests remove it between runs). Every other
     # verb (stop, ...) exits 0.
+    # Effective-unit `show` contract (Stage 5): the disable/reload modes
+    # above default to show-ok (FragmentPath = sandbox unit-dst seam,
+    # DropInPaths empty, ExecStart/ExecStop argv using the
+    # sandbox-rewritten binary). show-absent = rc 1 plus the exact
+    # "Unit c640-battery-limit.service could not be found." line (and a
+    # matching nonexistent disable, as real systemctl would); show-
+    # dropin = show-ok plus a DropInPaths entry; show-badexec = show-ok
+    # with a mismatched ExecStop argv; show-garbage = rc 1 plus generic
+    # (non-absent) wording.
     local sandbox="$1" mode="$2"
     {
         printf '#!/usr/bin/env bash\n'
         printf '_disable_mode=%s\n' "$mode"
+        printf '_CROS_SANDBOX=%q\n' "$sandbox"
         cat << 'EOF'
 printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *show*c640-battery-limit.service*)
+        _bin="$_CROS_SANDBOX/ec/c640-ec-control"
+        _frag="$_CROS_SANDBOX/etc/systemd/system/c640-battery-limit.service"
+        case "$_disable_mode" in
+            show-absent)
+                printf 'Unit c640-battery-limit.service could not be found.\n' >&2
+                exit 1
+                ;;
+            show-garbage)
+                printf 'stub: show failed unexpectedly\n' >&2
+                exit 1
+                ;;
+            show-dropin)
+                printf 'FragmentPath=%s\n' "$_frag"
+                printf 'DropInPaths=%s/etc/systemd/system/c640-battery-limit.service.d/10-override.conf\n' "$_CROS_SANDBOX"
+                printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+                printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+                ;;
+            show-badexec)
+                printf 'FragmentPath=%s\n' "$_frag"
+                printf 'DropInPaths=\n'
+                printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+                printf 'ExecStop={ path=%s ; argv[]=%s battery-full --force ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+                ;;
+            *)
+                printf 'FragmentPath=%s\n' "$_frag"
+                printf 'DropInPaths=\n'
+                printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+                printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+                ;;
+        esac
+        exit 0
+        ;;
     *disable*c640-battery-limit.service*)
         case "$_disable_mode" in
+            show-absent)
+                printf 'Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist.\n' >&2
+                exit 1
+                ;;
             nonexistent)
                 printf 'Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist.\n' >&2
                 exit 1
@@ -22425,6 +22495,342 @@ test_uninstall_ownership_ec_locale_pre_disable_exempt() {
     assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
         "#73 6b EC locale: actions consumed"
     _ec_trust_seams_clear
+}
+
+_run_ec_ownership_uninstall_dryrun() {
+    # $1=sandbox. EC uninstall under DRY_RUN=1 with the trust seams
+    # passed through from the caller's exported env (same idiom as
+    # run_ownership_uninstall). The effective-unit `show` probe is
+    # read-only, so it runs even here.
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
+            STUB_EC_MARKER="$2/ec-marker" STUB_EC_RC=0 \
+            STUB_EC_BATTERY_RC="${STUB_EC_BATTERY_RC:-}" \
+            CROS_ENABLEMENT_EC_CONTROL_SRC="${CROS_ENABLEMENT_EC_CONTROL_SRC:-}" \
+            CROS_ENABLEMENT_EC_LIB_DIR="${CROS_ENABLEMENT_EC_LIB_DIR:-}" \
+            CROS_ENABLEMENT_EC_UNIT_DST="${CROS_ENABLEMENT_EC_UNIT_DST:-}" \
+            CROS_ENABLEMENT_EC_UNIT_SRC="${CROS_ENABLEMENT_EC_UNIT_SRC:-}" \
+            DRY_RUN=1
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        DISTRO_FAMILY=debian
+        uninstall_ec_tools < /dev/null
+    '; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+test_uninstall_ownership_ec_effective_unit_mismatch_refuses() {
+    # Stage 5 (R73-04 EC effective unit): a drop-in override, a
+    # mismatched effective ExecStop, or an unparseable/failing
+    # `systemctl show` must refuse BEFORE any disable (whose ExecStop
+    # would run the effective — not on-disk — definition as root) and
+    # before any binary execution, with all records retained. The
+    # on-disk unit fragment still byte-matches in every variant, so
+    # only the effective-unit check can catch these.
+    local sandbox variant
+    for variant in dropin badexec garbage; do
+        sandbox="/tmp/rollback-test-own-ec-eff-$variant"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" "show-$variant"
+        rm -f "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#73 6b EC effective($variant): rc 1 (effective-unit refusal)"
+        assert_contains "show --property=FragmentPath,DropInPaths,ExecStart,ExecStop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): unprivileged systemctl show probed"
+        assert_not_contains "systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): NO systemctl disable in caller log (trust precedes ExecStop)"
+        assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): pre-disable never attempted"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC effective($variant): ec binary must NEVER execute"; fi
+        assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): no battery-full execution"
+        assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): refusal logged"
+        assert_contains "systemd effective" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): effective-unit reason logged"
+        if [ "$variant" = "dropin" ]; then
+            assert_contains "c640-battery-limit.service.d/*" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "#73 6b EC effective(dropin): drop-in removal recovery logged"
+        fi
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#73 6b EC effective($variant): incomplete uninstall logged explicitly"
+        if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC effective($variant): tracked file RETAINED"; fi
+        if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "#73 6b EC effective($variant): binary RETAINED"; fi
+        assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+            "#73 6b EC effective($variant): service record retained"
+        assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+            "#73 6b EC effective($variant): battery-full authorization retained"
+        assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+            "#73 6b EC effective($variant): file records retained"
+        _ec_trust_seams_clear
+    done
+}
+
+test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp() {
+    # Stage 5 (R73-04 EC effective unit, Stage-6-pending semantics):
+    # `systemctl show` reports the exact effective-absent line AND
+    # the on-disk unit file is MISSING (so the byte-compare would
+    # fail if it ran). Effective-absent waives only the on-disk unit
+    # compare: binary/lib trust still applies, the pre-disable takes
+    # the existing unit-absent exemption, the authorized reset runs,
+    # and the current flow completes rc 0 (records consumed via the
+    # rollback goal-achieved service restore). Stage 6 staging may
+    # re-order these steps; this test pins the Stage 5 behavior.
+    local sandbox="/tmp/rollback-test-own-ec-eff-absent"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-absent
+    rm -f "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC effective-absent: rc 0 (unit cmp waived, reset runs, exemption reachable)"
+    assert_not_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective-absent: NOT refused on unit-trust grounds"
+    assert_contains "nothing for this step to disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective-absent: pre-disable exemption INFO logged"
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC effective-absent: pre-disable attempted (exemption path)"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC effective-absent: verified binary executed for the reset"; fi
+    assert_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC effective-absent: battery-full reset ran"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective-absent: success line present"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#73 6b EC effective-absent: service record consumed (goal achieved)"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 6b EC effective-absent: actions consumed after reset + reload"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC effective-absent: tracked file consumed"; fi
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
+    # Stage 5 (R73-04 EC effective unit, DRY_RUN): the read-only
+    # `systemctl show` probe runs under DRY_RUN, so a bad effective
+    # ExecStop produces the existing refuse previews (Would REFUSE /
+    # Would refuse) with no disable and no binary execution. Per the
+    # established dry-preview semantics the preview itself stays rc 0
+    # (the real, non-dry badexec path rc 1 is covered by
+    # test_uninstall_ownership_ec_effective_unit_mismatch_refuses);
+    # records/manifest bytes are untouched.
+    local sandbox="/tmp/rollback-test-own-ec-eff-dry-badexec"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-badexec
+    local before
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC effective dry-run: preview rc 0 (dry semantics; real path rc 1)"
+    assert_contains "show --property=FragmentPath,DropInPaths,ExecStart,ExecStop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: read-only show probed in DRY_RUN"
+    assert_contains "Would REFUSE to disable c640-battery-limit.service or execute" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: REFUSE preview for the disable/execute step"
+    assert_contains "Would refuse EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: refuse preview for the reset step"
+    assert_contains "systemd effective ExecStop does not match" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: effective ExecStop reason in preview"
+    assert_not_contains "systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: NO systemctl disable call"
+    assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: no battery-full execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC effective dry-run: ec binary must NEVER execute"; fi
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "#73 6b EC effective dry-run: manifest bytes unchanged (records retained)"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC effective dry-run: tracked file untouched"; fi
+    _ec_trust_seams_clear
+}
+
+test_ec_control_installed_layout_lib_pinning() {
+    # Stage 5 (R73-04 lib pinning): an INSTALLED c640-ec-control
+    # ($sb/bin) must resolve ONLY $sb/lib/c640-ec (real:
+    # /usr/local/lib/c640-ec) — poisoned same-named libs at
+    # $sb/lib (real: /usr/local/lib) must never be sourced, and a
+    # missing c640-ec dir must fail closed rather than fall back.
+    # Control: a repo-layout copy ($sb/scripts) still resolves
+    # $ROOT_DIR/lib first. Real script copies are executed against a
+    # fake BAT0 sysfs (C640_EC_BAT0_DIR seam, already at want) with a
+    # PATH ectool stub; host EC/sysfs is never touched.
+    local sb rc out
+    # --- installed layout: poison at $ROOT_DIR/lib must be ignored ---
+    sb="/tmp/rollback-test-ec-libpin-installed"
+    rm -rf "$sb"
+    mkdir -p "$sb/bin" "$sb/lib/c640-ec" "$sb/bat0" "$sb/stub"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sb/bin/c640-ec-control"
+    printf '[auto] inhibit-charge\n' > "$sb/bat0/charge_behaviour"
+    cat > "$sb/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+    cat > "$sb/stub/ectool" << EOF
+#!/usr/bin/env bash
+printf 'ectool %s\n' "\$*" >> "$sb/ectool.log"
+exit 0
+EOF
+    chmod +x "$sb/stub/sudo" "$sb/stub/ectool"
+    cat > "$sb/lib/c640-ec/logger.sh" << 'EOF'
+log_info() { printf 'GOODLIB %s\n' "$*"; }
+log_success() { printf 'GOODLIB-SUCCESS %s\n' "$*"; }
+log_warn() { printf 'GOODLIB-WARN %s\n' "$*"; }
+log_error() { printf 'GOODLIB-ERROR %s\n' "$*" >&2; }
+log_section() { printf 'GOODLIB %s\n' "$*"; }
+log_dryrun() { printf 'GOODLIB %s\n' "$*"; }
+log_step() { printf 'GOODLIB %s\n' "$*"; }
+EOF
+    cat > "$sb/lib/c640-ec/syscheck.sh" << 'EOF'
+check_dmi_board() { return 0; }
+EOF
+    cat > "$sb/lib/logger.sh" << EOF
+: > "$sb/poison-marker"
+log_info() { :; }
+log_success() { :; }
+log_warn() { :; }
+log_error() { :; }
+log_section() { :; }
+log_dryrun() { :; }
+log_step() { :; }
+EOF
+    cat > "$sb/lib/syscheck.sh" << EOF
+: > "$sb/poison-marker"
+check_dmi_board() { return 0; }
+EOF
+    : > "$sb/ectool.log"
+    rc=0
+    (
+        export PATH="$sb/stub:/usr/bin:/bin"
+        export C640_EC_BAT0_DIR="$sb/bat0"
+        export C640_EC_ECTOOL_LOCAL_BIN="$sb/no-such-ectool"
+        export LOG_FILE="$sb/log.txt"
+        bash "$sb/bin/c640-ec-control" battery-full > "$sb/out.txt" 2> "$sb/err.txt"
+    ) || rc=$?
+    out="$(cat "$sb/out.txt" "$sb/err.txt" 2> /dev/null || echo "")"
+    assert_eq "0" "$rc" "#73 6b EC libpin installed: battery-full rc 0 via good libs"
+    assert_contains "GOODLIB-SUCCESS" "$out" \
+        "#73 6b EC libpin installed: good logger.sh (lib/c640-ec) executed"
+    assert_contains "restored to 100% standard mode" "$out" \
+        "#73 6b EC libpin installed: command completed via good libs"
+    if [ ! -e "$sb/poison-marker" ]; then ok; else fail "#73 6b EC libpin installed: POISON lib at \$ROOT_DIR/lib must NEVER be sourced"; fi
+
+    # --- installed layout, c640-ec dir missing: fail closed, no fallback ---
+    sb="/tmp/rollback-test-ec-libpin-installed-missing"
+    rm -rf "$sb"
+    mkdir -p "$sb/bin" "$sb/lib" "$sb/bat0" "$sb/stub"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sb/bin/c640-ec-control"
+    printf '[auto] inhibit-charge\n' > "$sb/bat0/charge_behaviour"
+    cat > "$sb/lib/logger.sh" << EOF
+: > "$sb/poison-marker"
+log_info() { :; }
+log_success() { :; }
+log_warn() { :; }
+log_error() { :; }
+log_section() { :; }
+log_dryrun() { :; }
+log_step() { :; }
+EOF
+    cat > "$sb/lib/syscheck.sh" << EOF
+: > "$sb/poison-marker"
+check_dmi_board() { return 0; }
+EOF
+    rc=0
+    (
+        export PATH="$sb/stub:/usr/bin:/bin"
+        export C640_EC_BAT0_DIR="$sb/bat0"
+        export C640_EC_ECTOOL_LOCAL_BIN="$sb/no-such-ectool"
+        export LOG_FILE="$sb/log.txt"
+        bash "$sb/bin/c640-ec-control" battery-full > "$sb/out.txt" 2> "$sb/err.txt"
+    ) || rc=$?
+    assert_eq "1" "$rc" "#73 6b EC libpin installed-missing: rc 1 fail-closed (no fallback to \$ROOT_DIR/lib)"
+    assert_contains "required libraries" "$(cat "$sb/err.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC libpin installed-missing: not-found error logged"
+    if [ ! -e "$sb/poison-marker" ]; then ok; else fail "#73 6b EC libpin installed-missing: POISON lib must NEVER be sourced as fallback"; fi
+
+    # --- repo layout control: $ROOT_DIR/lib still wins first ---
+    sb="/tmp/rollback-test-ec-libpin-repo"
+    rm -rf "$sb"
+    mkdir -p "$sb/scripts" "$sb/lib/c640-ec" "$sb/bat0" "$sb/stub"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sb/scripts/c640-ec-control.sh"
+    printf '[auto] inhibit-charge\n' > "$sb/bat0/charge_behaviour"
+    cat > "$sb/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+    cat > "$sb/stub/ectool" << EOF
+#!/usr/bin/env bash
+printf 'ectool %s\n' "\$*" >> "$sb/ectool.log"
+exit 0
+EOF
+    chmod +x "$sb/stub/sudo" "$sb/stub/ectool"
+    cat > "$sb/lib/logger.sh" << 'EOF'
+log_info() { printf 'REPOLIB %s\n' "$*"; }
+log_success() { printf 'REPOLIB-SUCCESS %s\n' "$*"; }
+log_warn() { printf 'REPOLIB-WARN %s\n' "$*"; }
+log_error() { printf 'REPOLIB-ERROR %s\n' "$*" >&2; }
+log_section() { printf 'REPOLIB %s\n' "$*"; }
+log_dryrun() { printf 'REPOLIB %s\n' "$*"; }
+log_step() { printf 'REPOLIB %s\n' "$*"; }
+EOF
+    cat > "$sb/lib/syscheck.sh" << 'EOF'
+check_dmi_board() { return 0; }
+EOF
+    cat > "$sb/lib/c640-ec/logger.sh" << EOF
+: > "$sb/poison2-marker"
+log_info() { :; }
+log_success() { :; }
+log_warn() { :; }
+log_error() { :; }
+log_section() { :; }
+log_dryrun() { :; }
+log_step() { :; }
+EOF
+    cat > "$sb/lib/c640-ec/syscheck.sh" << EOF
+: > "$sb/poison2-marker"
+check_dmi_board() { return 0; }
+EOF
+    : > "$sb/ectool.log"
+    rc=0
+    (
+        export PATH="$sb/stub:/usr/bin:/bin"
+        export C640_EC_BAT0_DIR="$sb/bat0"
+        export C640_EC_ECTOOL_LOCAL_BIN="$sb/no-such-ectool"
+        export LOG_FILE="$sb/log.txt"
+        bash "$sb/scripts/c640-ec-control.sh" battery-full > "$sb/out.txt" 2> "$sb/err.txt"
+    ) || rc=$?
+    out="$(cat "$sb/out.txt" "$sb/err.txt" 2> /dev/null || echo "")"
+    assert_eq "0" "$rc" "#73 6b EC libpin repo control: battery-full rc 0"
+    assert_contains "REPOLIB-SUCCESS" "$out" \
+        "#73 6b EC libpin repo control: \$ROOT_DIR/lib resolved first (existing behavior retained)"
+    if [ ! -e "$sb/poison2-marker" ]; then ok; else fail "#73 6b EC libpin repo control: lib/c640-ec subdir must not shadow repo lib"; fi
 }
 
 test_uninstall_ownership_keyboard_missing_manifest() {
@@ -24260,6 +24666,10 @@ test_uninstall_ownership_ec_daemon_reload_failure_retries_pending
 test_uninstall_ownership_ec_cross_component_binary_untrusted
 test_uninstall_ownership_ec_external_replacement_untrusted
 test_uninstall_ownership_ec_locale_pre_disable_exempt
+test_uninstall_ownership_ec_effective_unit_mismatch_refuses
+test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
+test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
+test_ec_control_installed_layout_lib_pinning
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest
 test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched
