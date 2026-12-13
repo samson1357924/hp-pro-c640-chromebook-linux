@@ -28,6 +28,9 @@ INSTALL_MODE="auto" # "auto" (Hybrid), "source" (Plan A), "prebuilt" (Plan C)
 # never silently opt in to deleting /usr/local artifacts, so this is reset
 # unconditionally here rather than defaulted from the environment.
 CLEAN_LOCAL_LIBFPRINT=0
+# Encryption seed created by the crfpmoc driver at first device open
+# (R73-02): ownership is recorded at install time, before first use.
+_FP_SEED_PATH="/var/lib/fprint/crfpmoc.key"
 
 # Validate PKG_VERSION format (e.g. 1.94.10 or 1.94.10-2) to prevent path traversal
 if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
@@ -644,6 +647,22 @@ _fp_remove_owned_package() {
     return 0
 }
 
+# Record seed ownership BEFORE first driver/device use (R73-02): the seed
+# file is created by the driver at first device open, so install time is
+# the only point where "pre-existing" vs "project-created" is knowable.
+# Absent -> was_existing=false+added_by_project (rollback deletes the
+# driver-created seed); present -> manifest-aware backup + was_existing=true
+# (rollback restores the original seed). First-wins on reinstall. Failure
+# refuses the install before udev/package/fprintd mutation; retry is
+# idempotent. DRY_RUN is a read-only probe + logger via the aware helper.
+_fp_record_seed_ownership() {
+    if ! backup_file_manifest_aware "$_FP_SEED_PATH" "fingerprint" "1"; then
+        log_error "Could not record fingerprint seed ownership for $_FP_SEED_PATH; refusing to install before any driver/device use (a seed created later without this record is treated conservatively and kept on uninstall)"
+        return 1
+    fi
+    return 0
+}
+
 # True when a PAM restore snapshot survives next to the manifest (the
 # Debian selection sidecar halves, or a Fedora/SUSE baseline). Uses
 # lib/pam.sh's env-seam variables (this installer sources lib/pam.sh, and
@@ -666,7 +685,7 @@ _fp_pam_restore_pending() {
 
 _uninstall_fp_body() {
     # Global operation-entry recovery gate (see _fingerprint_recovery_gate).
-    # It MUST run before the crfpmoc.key ownership record, rollback_component,
+    # It MUST run before the crfpmoc.key seed gate, rollback_component,
     # group removal, package removal and udev/PAM/ldconfig cleanup below: an
     # ambiguous pending source transaction must refuse the WHOLE uninstall
     # before anything (especially package removal) can mutate the destinations
@@ -683,16 +702,21 @@ _uninstall_fp_body() {
     # restore snapshot is still pending (#55 strand): an earlier partial
     # uninstall may have drained every manifest record while its PAM
     # restore failed, and a no-op here would strand that restore forever.
-    # In that case fall through the tracked flow (rollback/group/package
-    # steps no-op on the drained manifest; disable_pam_fingerprint runs
-    # the pending restore). This probe is read-only.
-    local probe_rc=0
+    # In that case run a PAM-ONLY retry (R73-02): seed/rollback/group/
+    # package/udev/ldconfig steps are scoped out entirely (they would no-op
+    # on the drained manifest, except the old seed-record mint, which could
+    # delete a seed this lifecycle never owned). A mismatched-kind pending
+    # snapshot also enters here, solely so the PAM restore phase's
+    # preflight can fail closed rc1 with recovery guidance instead of a
+    # false-success no-op. This probe is read-only.
+    local probe_rc=0 pam_only=0
     manifest_component_state "fingerprint" || probe_rc=$?
     case "$probe_rc" in
         0) ;;
         1)
             if _fp_pam_restore_pending; then
-                log_info "No fingerprint records in the manifest, but a PAM restore snapshot is pending; proceeding so the PAM restore can complete (manifest records already drained by an earlier partial uninstall)."
+                pam_only=1
+                log_info "No fingerprint records in the manifest, but a PAM restore snapshot is pending; proceeding in PAM-only mode so the PAM restore can complete (manifest records already drained by an earlier partial uninstall)."
             else
                 log_info "Fingerprint component was not installed by this project; nothing to do (no fingerprint records in the manifest)."
                 return 0
@@ -703,35 +727,102 @@ _uninstall_fp_body() {
             return 1
             ;;
     esac
-    # The encryption seed is created at driver runtime (first device open),
-    # not at install time, so it can only be cleaned up on uninstall.
-    # Record it BEFORE rollback so rollback deletes it; capture the rc
-    # (#55 A3) — an unrecorded seed deletion would be unrecoverable, so a
-    # failed record also gates the destructive cleanup below.
-    local seed_rc=0
-    if [ -f /var/lib/fprint/crfpmoc.key ]; then
-        if ! manifest_add_entry /var/lib/fprint/crfpmoc.key "fingerprint" "0"; then
-            seed_rc=1
-            log_error "Could not record the fingerprint seed /var/lib/fprint/crfpmoc.key in the manifest; refusing the destructive cleanup steps below."
-            log_error "The seed file /var/lib/fprint/crfpmoc.key remains on disk unrecorded and will not be cleaned up; if a later uninstall finds no fingerprint records it will no-op, so the stranded seed may then need manual removal."
-        else
-            log_warn "Will remove /var/lib/fprint/crfpmoc.key (enrolled prints must be re-enrolled after reinstall)"
-        fi
+    # Seed ownership gate (R73-02), BEFORE rollback_component: the seed is
+    # created at driver runtime, but its ownership was recorded at install
+    # time (before first driver use, see _fp_record_seed_ownership). NEVER
+    # mint a record here — existence alone is not evidence. created ->
+    # rollback deletes; existing -> rollback restores the install-time
+    # backup (seed kept); legacy (no-evidence record) -> strip the record
+    # first so rollback cannot delete, seed KEPT; untracked -> keep seed.
+    # duplicate/corrupt/unrestorable/strip-failure fail closed: seed_rc=1,
+    # rollback skipped entirely, every record retained for retry. In
+    # DRY_RUN the gate is read-only (no strip) and failure tokens only
+    # change the preview wording, never the dry-run rc.
+    local seed_rc=0 seed_skip_rollback=0 seed_token="" seed_probe_rc=0
+    local seed_state_rc=0 seed_state="" reprobe_token="" reprobe_rc=0
+    if [ "$pam_only" != "1" ]; then
+        seed_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || seed_probe_rc=$?
+        case "$seed_token" in
+            created)
+                if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
+                    log_warn "Will remove $_FP_SEED_PATH (enrolled prints must be re-enrolled after reinstall)"
+                fi
+                ;;
+            existing)
+                seed_state="$(manifest_target_state "$_FP_SEED_PATH")" || seed_state_rc=$?
+                if [ "$seed_state_rc" -eq 0 ]; then
+                    log_info "Pre-existing fingerprint seed $_FP_SEED_PATH will be restored from its install-time backup (seed kept)"
+                else
+                    log_error "Pre-existing fingerprint seed $_FP_SEED_PATH has no restorable install-time backup (manifest_target_state rc=$seed_state_rc token=${seed_state:-none}); keeping the seed and all records for retry/manual recovery"
+                    seed_skip_rollback=1
+                    [ "${DRY_RUN:-0}" = "1" ] || seed_rc=1
+                fi
+                ;;
+            legacy)
+                if [ "${DRY_RUN:-0}" != "1" ]; then
+                    # Strip first, then RE-PROBE (defense in depth): a
+                    # zero-row strip (legacy record under another
+                    # component, or a record rewritten after the first
+                    # probe) still reads legacy/duplicate here and must
+                    # fail closed exactly like a writer failure, so
+                    # rollback can never see a no-evidence seed record.
+                    # Scope-alias duplicates need no gate of their own:
+                    # rollback's scope grouping retains duplicates
+                    # untouched, so the seed cannot be deleted through one.
+                    if manifest_remove_record "$_FP_SEED_PATH" "fingerprint"; then
+                        reprobe_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || reprobe_rc=$?
+                        case "$reprobe_token" in
+                            legacy | duplicate | corrupt)
+                                log_error "Legacy fingerprint seed record for $_FP_SEED_PATH still present after consume attempt (re-probe provenance=$reprobe_token rc=$reprobe_rc); keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
+                                seed_rc=1
+                                seed_skip_rollback=1
+                                ;;
+                            *)
+                                log_warn "Fingerprint seed $_FP_SEED_PATH has no install-time ownership evidence (legacy record consumed); keeping it on disk — remove it manually if desired (enrolled prints must be re-enrolled after reinstall)"
+                                ;;
+                        esac
+                    else
+                        log_error "Could not consume the legacy fingerprint seed record for $_FP_SEED_PATH; keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
+                        seed_rc=1
+                        seed_skip_rollback=1
+                    fi
+                fi
+                ;;
+            untracked)
+                if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
+                    log_warn "Fingerprint seed $_FP_SEED_PATH has no install-time ownership record; keeping it on disk — remove it manually if desired (enrolled prints must be re-enrolled after reinstall)"
+                fi
+                ;;
+            *)
+                log_error "Cannot establish fingerprint seed ownership for $_FP_SEED_PATH (provenance=${seed_token:-none} rc=$seed_probe_rc); keeping the seed and all records for retry/manual recovery"
+                seed_skip_rollback=1
+                [ "${DRY_RUN:-0}" = "1" ] || seed_rc=1
+                ;;
+        esac
     fi
     # rollback_component now returns non-zero when a service/file could not be
     # restored. With `set -e` an unguarded call would abort here. Capture
     # the rc and propagate it at the very end. When rollback (or the seed
-    # record) failed, the group/package/udev/ldconfig steps are SKIPPED
+    # gate) failed, the group/package/udev/ldconfig steps are SKIPPED
     # (#55): their records stay in the manifest for a later retry instead
     # of being consumed by cleanup that assumes the files were restored.
-    # The PAM restore below is still attempted in that case: lib/pam.sh
-    # self-gates it via _pam_rollback_complete (it refuses to run while
-    # PAM manifest records survive), so a purely non-PAM rollback failure
-    # no longer strands the PAM sidecar/baseline.
+    # The PAM restore phase below is still attempted in that case:
+    # lib/pam.sh self-gates it via _pam_rollback_complete (it refuses to
+    # run while PAM manifest records survive), so a purely non-PAM
+    # rollback failure no longer strands the PAM sidecar/baseline.
     local rollback_rc=0
-    rollback_component "fingerprint" || rollback_rc=$?
+    if [ "$pam_only" = "1" ]; then
+        : # PAM-only retry: no rollback (manifest already drained for fp)
+    elif [ "$seed_skip_rollback" = "1" ] && [ "${DRY_RUN:-0}" != "1" ]; then
+        # Real path only: in DRY_RUN the seed gate must never fold rc1
+        # (failure tokens change preview wording only, contract above);
+        # fall through to rollback_component's dry-run logger below.
+        rollback_rc=1
+    else
+        rollback_component "fingerprint" || rollback_rc=$?
+    fi
     local cleanup_ok=0
-    if [ "$rollback_rc" -eq 0 ] && [ "$seed_rc" -eq 0 ]; then
+    if [ "$rollback_rc" -eq 0 ] && [ "$seed_rc" -eq 0 ] && [ "$pam_only" != "1" ]; then
         cleanup_ok=1
     fi
 
@@ -752,20 +843,23 @@ _uninstall_fp_body() {
 
             sudo udevadm control --reload-rules 2> /dev/null || true
             log_info "Reloaded udev rules."
-        else
+        elif [ "$pam_only" != "1" ]; then
             log_error "Skipping group/package/udev/ldconfig cleanup because fingerprint rollback (or the seed record) failed; records are retained for retry. Attempting the PAM restore, which itself refuses to run while PAM manifest records survive."
         fi
 
-        # Revert PAM. Hoisted out of the cleanup_ok gate above: lib/pam.sh
-        # self-gates the sidecar/baseline restore via
-        # _pam_rollback_complete, so it is safe (and necessary, lest a
-        # non-PAM rollback failure strand it) to attempt it even when
+        # Revert PAM (restore phase, R73-05b). Hoisted out of the
+        # cleanup_ok gate above: lib/pam.sh self-gates the sidecar/baseline
+        # restore via _pam_rollback_complete, so it is safe (and necessary,
+        # lest a non-PAM rollback failure strand it) to attempt it even when
         # rollback failed, while it still refuses to run whenever a PAM
-        # manifest record survives. Do not swallow a restore failure:
-        # fold its rc into the final rollback_rc, but only AFTER all
-        # cleanup below has run.
+        # manifest record survives. The restore phase replays live PAM
+        # state to the snapshot but does NOT consume it: consumption is
+        # deferred to disable_pam_fingerprint_finalize at the very end,
+        # after package operations can no longer re-mutate PAM, so a
+        # package-removal failure retains the snapshot for the retry's
+        # re-restore. Do not swallow a restore failure: fold its rc.
         local pam_rc=0
-        disable_pam_fingerprint || pam_rc=$?
+        disable_pam_fingerprint_restore || pam_rc=$?
         [ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"
 
         if [ "$cleanup_ok" = "1" ]; then
@@ -781,47 +875,90 @@ _uninstall_fp_body() {
                 *) echo "  Reinstall libfprint package via your distribution's package manager." ;;
             esac
         fi
+
+        # Finalize PAM (consume): only now — after rollback, seed gate,
+        # group and package operations have ALL succeeded and PAM was
+        # re-verified against the retained snapshot by the finalize phase.
+        # Any pre-PAM failure (rollback/seed/group/package/restore) defers
+        # consumption; the retained snapshot (or the surviving manifest
+        # records) re-enters the retry, PAM-only if fully drained.
+        if [ "$pam_rc" -eq 0 ] && [ "$seed_rc" -eq 0 ] && [ "$rollback_rc" -eq 0 ]; then
+            local pam_fin_rc=0
+            disable_pam_fingerprint_finalize || pam_fin_rc=$?
+            [ "$pam_fin_rc" -eq 0 ] || rollback_rc="$pam_fin_rc"
+        fi
     else
         # Owned-aware preview: manifest_has_package is read-only and
         # lock-free, so it is safe to probe in DRY_RUN; a corrupt manifest
         # was already refused closed by the probe gate above, but stay
         # fail-closed in wording if that state is somehow reached here.
-        # Two distinct known sets, mirroring the real paths by
-        # construction: package removal (_fp_remove_owned_package /
+        # Package-known set mirrors the real path by construction:
+        # package removal (_fp_remove_owned_package /
         # _fp_pkg_query_state) knows debian|fedora|arch|suse only —
         # nixos falls into its `*)' unknown branch and fails closed
-        # rc1 for an owned package — while lib/pam.sh's
-        # disable_pam_fingerprint also has an explicit rc0 nixos
-        # branch, so its PAM-unknown set excludes nixos.
-        local pkg_probe_rc=0 fp_pkg_family_known=0 fp_pam_family_known=0
-        case "${DISTRO_FAMILY:-}" in
-            debian | fedora | arch | suse)
-                fp_pkg_family_known=1
-                fp_pam_family_known=1
-                ;;
-            nixos)
-                fp_pam_family_known=1
-                ;;
-        esac
-        manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_probe_rc=$?
-        case "$pkg_probe_rc" in
-            0)
-                if [ "$fp_pkg_family_known" = "1" ]; then
-                    log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present)"
-                else
-                    log_dryrun "Leave package libfprint-crfpmoc in place (owned, but distro family '${DISTRO_FAMILY:-}' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
-                fi
-                ;;
-            1) log_dryrun "Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)" ;;
-            *) log_dryrun "Cannot preview package ownership for libfprint-crfpmoc (manifest corrupt); a real uninstall would fail closed before any package removal" ;;
-        esac
-        log_dryrun "udevadm control --reload-rules"
-        log_dryrun "disable_pam_fingerprint"
-        if [ "$fp_pam_family_known" != "1" ] && _fp_pam_restore_pending; then
-            log_dryrun "PAM restore would fail closed rc1 on unknown distro family '${DISTRO_FAMILY:-}' with a PAM restore snapshot pending (snapshot retained for retry/manual recovery)"
+        # rc1 for an owned package. The PAM note instead uses lib/pam.sh's
+        # kind-mismatch probe (R73-10): any pending snapshot kind the
+        # current family cannot restore fails closed rc1 in a real run,
+        # on every family (arch/nixos included).
+        if [ "$pam_only" = "1" ]; then
+            log_dryrun "PAM-only retry: would restore then finalize the pending PAM snapshot (no seed/rollback/group/package/udev/ldconfig steps)"
+            if _pam_pending_mismatch_paths > /dev/null; then
+                case "${DISTRO_FAMILY:-}" in
+                    debian | fedora | suse | arch | nixos)
+                        log_dryrun "PAM restore would fail closed rc1: a PAM restore snapshot pending does not match distro family '${DISTRO_FAMILY:-}' (snapshot retained for manual recovery)"
+                        ;;
+                    *)
+                        log_dryrun "PAM restore would fail closed rc1 on unknown distro family '${DISTRO_FAMILY:-}' with a PAM restore snapshot pending (snapshot retained for retry/manual recovery)"
+                        ;;
+                esac
+            fi
+        else
+            local pkg_probe_rc=0 fp_pkg_family_known=0
+            case "${DISTRO_FAMILY:-}" in
+                debian | fedora | arch | suse)
+                    fp_pkg_family_known=1
+                    ;;
+            esac
+            manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_probe_rc=$?
+            case "$pkg_probe_rc" in
+                0)
+                    if [ "$fp_pkg_family_known" = "1" ]; then
+                        log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present)"
+                    else
+                        log_dryrun "Leave package libfprint-crfpmoc in place (owned, but distro family '${DISTRO_FAMILY:-}' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
+                    fi
+                    ;;
+                1) log_dryrun "Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)" ;;
+                *) log_dryrun "Cannot preview package ownership for libfprint-crfpmoc (manifest corrupt); a real uninstall would fail closed before any package removal" ;;
+            esac
+            case "$seed_token" in
+                created) log_dryrun "Would remove fingerprint seed $_FP_SEED_PATH via rollback (install-time ownership record)" ;;
+                existing)
+                    if [ "$seed_state_rc" -eq 0 ]; then
+                        log_dryrun "Would restore pre-existing fingerprint seed $_FP_SEED_PATH from its install-time backup (seed kept)"
+                    else
+                        log_dryrun "Would NOT restore pre-existing fingerprint seed $_FP_SEED_PATH (no restorable install-time backup; a real uninstall would skip rollback, keep the seed and retain all records, rc1)"
+                    fi
+                    ;;
+                legacy) log_dryrun "Would keep fingerprint seed $_FP_SEED_PATH in place (legacy record without install-time ownership evidence; remove manually if desired)" ;;
+                untracked) log_dryrun "Leave fingerprint seed $_FP_SEED_PATH untouched (no install-time ownership record)" ;;
+                *) log_dryrun "Cannot preview fingerprint seed ownership for $_FP_SEED_PATH (provenance=${seed_token:-none}); a real uninstall would fail closed and retain all records" ;;
+            esac
+            log_dryrun "udevadm control --reload-rules"
+            log_dryrun "disable_pam_fingerprint"
+            if _pam_pending_mismatch_paths > /dev/null; then
+                case "${DISTRO_FAMILY:-}" in
+                    debian | fedora | suse | arch | nixos)
+                        log_dryrun "PAM restore would fail closed rc1: a PAM restore snapshot pending does not match distro family '${DISTRO_FAMILY:-}' (snapshot retained for manual recovery)"
+                        ;;
+                    *)
+                        log_dryrun "PAM restore would fail closed rc1 on unknown distro family '${DISTRO_FAMILY:-}' with a PAM restore snapshot pending (snapshot retained for retry/manual recovery)"
+                        ;;
+                esac
+            fi
+            log_dryrun "ldconfig"
+            log_dryrun "Reinstall stock libfprint package via your distribution's package manager"
         fi
-        log_dryrun "ldconfig"
-        log_dryrun "Reinstall stock libfprint package via your distribution's package manager"
     fi
     [ "$seed_rc" -eq 0 ] || rollback_rc="$seed_rc"
     # Only report success after EVERY cleanup step (rollback, group removal,
@@ -4024,6 +4161,14 @@ _install_fp_body() {
             log_error "Explicit source install refused before udev/dependency/plan setup by the /usr/local libfprint conflict preflight (see above)"
             return 1
         fi
+    fi
+
+    # Record the encryption-seed ownership before udev trigger, package
+    # deployment and the fprintd restart below (first driver/device use):
+    # afterwards the driver may create _FP_SEED_PATH at first open.
+    if ! _fp_record_seed_ownership; then
+        log_error "Fingerprint seed ownership recording failed; refusing to continue"
+        return 1
     fi
 
     # Configure udev & sleep hook first (explicit rc capture: wrapping the

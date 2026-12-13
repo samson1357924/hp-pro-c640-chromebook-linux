@@ -958,7 +958,9 @@ if "version" in data:
 # Downgrade note (A7): schema-wise, older readers preserve the unknown
 # "backup" field (unknown keys are ignored), but an old rollback ignores
 # the binding and picks the oldest glob match instead. Do not downgrade
-# between install and uninstall of a bound lifecycle.
+# between install and uninstall of a bound lifecycle. The same applies to
+# "added_by_project" (R73-02 seed provenance): a present non-bool is invalid
+# here, but an old reader ignores it and would treat the record as legacy.
 for i, rec in enumerate(data["records"]):
     where = "records[%d]" % i
     check(rec, "target",       "abspath", where, required=True)
@@ -966,6 +968,7 @@ for i, rec in enumerate(data["records"]):
     check(rec, "was_existing", "bool",    where, required=True)
     check(rec, "installed_at", "str",     where)   # optional: no safety impact
     check(rec, "backup",       "abspath", where)   # optional: bound backup (#58)
+    check(rec, "added_by_project", "bool", where)  # optional: install-time provenance (R73-02)
 
 # meson_txn (optional): written atomically with the meson commit batch;
 # its id is the journal replay guard (post-batch crash recovery compares
@@ -1090,6 +1093,95 @@ except Exception:
         0) return 0 ;;
         10) return 1 ;;
         *) return 2 ;;
+    esac
+}
+
+manifest_record_provenance() {
+    # $1=target; prints exactly one token and returns:
+    #   untracked   rc 1 (no record for the target)
+    #   created     rc 0 (was_existing=false + added_by_project=true:
+    #               install-time evidence the project created the target)
+    #   existing    rc 0 (was_existing=true: target pre-existed at install)
+    #   legacy      rc 0 (record exists but carries no install-time
+    #               provenance: was_existing=false without the flag —
+    #               deletion evidence is absent, treat conservatively)
+    #   duplicate   rc 3 (more than one exact-target record)
+    #   corrupt     rc 2 (manifest_load failed, was_existing/added flag not
+    #               a bool, or python3 unavailable/crashed)
+    # Validator-backed via manifest_load exactly like manifest_has_target;
+    # the python uses the R73-09 sentinel pattern (0=token, 10=untracked,
+    # 20=corrupt) so an interpreter exception can never read as a token.
+    # Read-only and lock-free; safe in DRY_RUN.
+    local target="$1" state="" rc=0
+    if ! manifest_load; then
+        printf '%s\n' "corrupt"
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        printf '%s\n' "untracked"
+        return 1
+    fi
+    state="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_PROVENANCE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    target = sys.argv[1]
+    matches = [r for r in data.get("records", [])
+               if isinstance(r, dict) and r.get("target") == target]
+    if not matches:
+        print("untracked")
+        sys.exit(10)
+    if len(matches) > 1:
+        print("duplicate")
+        sys.exit(0)
+    rec = matches[0]
+    was_existing = rec.get("was_existing")
+    if not isinstance(was_existing, bool):
+        sys.exit(20)
+    if "added_by_project" in rec and not isinstance(rec.get("added_by_project"), bool):
+        sys.exit(20)
+    if was_existing:
+        print("existing")
+    elif rec.get("added_by_project") is True:
+        print("created")
+    else:
+        print("legacy")
+    sys.exit(0)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$target" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            case "$state" in
+                created | existing | legacy)
+                    printf '%s\n' "$state"
+                    return 0
+                    ;;
+                duplicate)
+                    printf '%s\n' "duplicate"
+                    return 3
+                    ;;
+                *)
+                    printf '%s\n' "corrupt"
+                    return 2
+                    ;;
+            esac
+            ;;
+        10)
+            if [ "$state" = "untracked" ]; then
+                printf '%s\n' "untracked"
+                return 1
+            fi
+            printf '%s\n' "corrupt"
+            return 2
+            ;;
+        *)
+            printf '%s\n' "corrupt"
+            return 2
+            ;;
     esac
 }
 
@@ -1587,7 +1679,9 @@ _remove_created_backup_orphan() {
 _backup_file_manifest_aware_body() {
     # Gate -> backup -> record as ONE transaction. Called with the manifest
     # lock already held (or in DRY_RUN, where every helper is a no-op logger).
-    local target="$1" component="$2"
+    # $3 = optional added_by_project flag threaded to manifest_add_entry
+    # (only the fingerprint seed record passes "1"; default "" omits it).
+    local target="$1" component="$2" added_flag="${3:-}"
     # Reuse gate (R70-02): a tracked target is only "keep the original"
     # when its existing record is still restorable (was_existing=false, or
     # a usable bound/legacy backup exists). A tracked-but-unrestorable
@@ -1675,7 +1769,7 @@ _backup_file_manifest_aware_body() {
         log_error "Refusing to record $target in the manifest: $bind_error; its backup is NOT claimed in the manifest; refusing to continue"
         return 1
     fi
-    if ! manifest_add_entry "$target" "$component" "$existed" "$created_backup"; then
+    if ! manifest_add_entry "$target" "$component" "$existed" "$created_backup" "$added_flag"; then
         # Orphan hygiene: this call created that backup file, so remove it
         # rather than leave an unclaimed file a later lifecycle could
         # mistake for the original. The first-wins gate above returns
@@ -1688,7 +1782,7 @@ _backup_file_manifest_aware_body() {
 }
 
 backup_file_manifest_aware() {
-    # $1=target $2=component
+    # $1=target $2=component [$3=added_by_project flag, default "" = omit]
     # On re-install of an already-tracked target, keep the ORIGINAL backup
     # (first backup) instead of overwriting it with our custom version, so
     # rollback can always restore the pre-customization file.
@@ -1696,16 +1790,16 @@ backup_file_manifest_aware() {
     # The first-wins GATE and the record WRITE must be one transaction: holding
     # the lock across both means a concurrent installer cannot slip a record in
     # between "is this tracked?" and "append my record" (review #9 finding #1).
-    local target="$1" component="$2"
+    local target="$1" component="$2" added_flag="${3:-}"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         # No lock in dry-run: no lock file / sudo side effects. The body's
         # helpers each log their own dry-run message and return 0.
-        _backup_file_manifest_aware_body "$target" "$component" || return $?
+        _backup_file_manifest_aware_body "$target" "$component" "$added_flag" || return $?
         return 0
     fi
     manifest_lock || return 1
     local rc=0
-    _backup_file_manifest_aware_body "$target" "$component" || rc=$?
+    _backup_file_manifest_aware_body "$target" "$component" "$added_flag" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -4774,6 +4868,7 @@ _manifest_add_entry_body() {
     local component="$2"
     local was_existing="$3"    # 1 = yes, 0 = created new
     local backup_path="${4:-}" # optional: exact backup created by this call (#58)
+    local added_flag="${5:-}"  # optional: "1" = record added_by_project=true (R73-02)
 
     # Re-read (and validate) INSIDE the lock, immediately before the write: a
     # corrupt manifest must never be replaced with an empty skeleton, and a
@@ -4799,7 +4894,7 @@ _manifest_add_entry_body() {
     fi
     local write_rc=0
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
-manifest_path, target, comp, existing, ts, backup = sys.argv[1:7]
+manifest_path, target, comp, existing, ts, backup, added = sys.argv[1:8]
 data = json.load(sys.stdin)
 
 data.setdefault("version", "2.0")
@@ -4807,6 +4902,12 @@ data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
 data.setdefault("packages", [])
+# Flagged calls are first-wins (R73-02): an existing record for this target
+# is the original install-time evidence and must NEVER be overwritten by a
+# later flagged write (the unflagged path keeps its legacy replace
+# semantics for its existing callers).
+if added == "1" and any(isinstance(r, dict) and r.get("target") == target for r in data["records"]):
+    sys.exit(0)
 data["records"] = [r for r in data["records"] if r.get("target") != target]
 record = {
     "target": target,
@@ -4819,10 +4920,12 @@ record = {
 # base must never poison our own manifest on the next load.
 if backup and os.path.isabs(backup) and "\x00" not in backup:
     record["backup"] = backup
+if added == "1":
+    record["added_by_project"] = True
 data["records"].append(record)
 
 atomic_write_json(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "$backup_path" || write_rc=$?
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "$backup_path" "$added_flag" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
 }
@@ -4832,9 +4935,14 @@ manifest_add_entry() {
     local component="$2"
     local was_existing="$3"    # 1 = yes, 0 = created new
     local backup_path="${4:-}" # optional: exact backup created by this call (#58)
+    local added_flag="${5:-}"  # optional: "1" = added_by_project=true + first-wins (R73-02)
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
+        if [ "$added_flag" = "1" ]; then
+            log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing added_by_project)"
+        else
+            log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
+        fi
         return 0
     fi
 
@@ -4852,7 +4960,7 @@ manifest_add_entry() {
 
     manifest_lock || return 1
     local rc=0
-    _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" || rc=$?
+    _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" "$added_flag" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -5079,6 +5187,55 @@ manifest_remove_package() {
     manifest_lock || return 1
     local rc=0
     _manifest_remove_package_body "$name" "$component" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_manifest_remove_record_body() {
+    # $1=target $2=component — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the package
+    # consumer. The python re-reads the file under the lock (no rewrite at
+    # all when nothing matches). Consumes ONLY exact target+component
+    # records; callers must have established provenance before stripping.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume record $1"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_REMOVE_RECORD
+import json, sys, os
+mp, target, comp = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("records", [])
+before = len(d["records"])
+d["records"] = [r for r in d["records"]
+                if not (isinstance(r, dict) and r.get("target") == target and r.get("component") == comp)]
+if len(d["records"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_remove_record() {
+    # $1=target $2=component — consume exact records[] entries for the
+    # target. Used by the fingerprint seed gate (R73-02) to strip a legacy
+    # no-evidence seed record BEFORE rollback so rollback cannot delete a
+    # seed it has no install-time evidence for. Callers must check
+    # manifest_record_provenance first and handle rc1 as "record retained".
+    local target="${1:-}" component="${2:-}"
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "manifest_remove_record requires a non-empty target and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume record in manifest: [$component] $target"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_record_body "$target" "$component" || rc=$?
     manifest_unlock
     return "$rc"
 }

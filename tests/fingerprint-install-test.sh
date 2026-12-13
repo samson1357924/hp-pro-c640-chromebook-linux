@@ -111,6 +111,7 @@ prepare_fp_sandbox_script() {
             -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
             -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
             -e "s|/usr/local|$sandbox/usrlocal|g" \
+            -e "s|/var/lib/fprint/crfpmoc.key|$sandbox/fp/crfpmoc.key|g" \
             -e '/^ACTION=/,$d' \
             "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
     else
@@ -118,6 +119,7 @@ prepare_fp_sandbox_script() {
             -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
             -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
             -e "s|/usr/local|$sandbox/usrlocal|g" \
+            -e "s|/var/lib/fprint/crfpmoc.key|$sandbox/fp/crfpmoc.key|g" \
             -e "s|/proc/self/mountinfo|$sandbox/mountinfo.fixture|g" \
             -e '/^ACTION=/,$d' \
             "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
@@ -6143,6 +6145,124 @@ EOF
     assert_not_contains "pam" "$(cat "$s/body.log")" "G3 udev fail: PAM NEVER invoked"
 }
 
+test_install_fp_body_seed_absent_recorded_before_udev() {
+    # R73-02: with no seed on disk, the install-time record
+    # (was_existing=false + added_by_project=true) must already exist when
+    # configure_udev_and_sleep_hook runs — before any driver/device use.
+    setup_case_sandbox "body-seed-absent"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() {
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")]; sys.exit(0 if len(r) == 1 and r[0].get("was_existing") is False and r[0].get("added_by_project") is True else 1)' "$SANDBOX/manifest/install-manifest.json" 2> /dev/null; then
+        printf 'seed-before-udev\n' >> "$SANDBOX/body.log"
+    else
+        printf 'seed-MISSING-at-udev\n' >> "$SANDBOX/body.log"
+    fi
+    return 0
+}
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-absent: body rc0"
+    assert_contains "seed-before-udev" "$(cat "$s/body.log")" "R73-02 seed-absent: seed record present BEFORE udev hook ran"
+    assert_not_contains "seed-MISSING-at-udev" "$(cat "$s/body.log")" "R73-02 seed-absent: record not missing at udev time"
+    assert_contains "source" "$(cat "$s/body.log")" "R73-02 seed-absent: source stage ran after seed record"
+    assert_eq "False True" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-absent: record is was_existing=False + added_by_project=True"
+    if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 seed-absent: installer itself never creates the seed"; fi
+}
+
+test_install_fp_body_seed_preexisting_backed_up() {
+    # R73-02: a pre-existing seed is backed up manifest-aware at install
+    # time (was_existing=true + bound backup + flag); a reinstall keeps the
+    # original record and backup byte-identical (first-wins).
+    setup_case_sandbox "body-seed-existing"
+    local s="$CASE_SANDBOX"
+    mkdir -p "$s/fp"
+    printf 'SEED-ORIGINAL\n' > "$s/fp/crfpmoc.key"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; return 0; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+try_install_prebuilt_package() { printf 'prebuilt\n' >> "$SANDBOX/body.log"; return 0; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0; _install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn1.rc"
+cp "$SANDBOX/manifest/install-manifest.json" "$SANDBOX/manifest.after1.json"
+find "$SANDBOX/backups" -name crfpmoc.key 2> /dev/null | wc -l > "$SANDBOX/backups.after1.count"
+rc=0; _install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn2.rc"
+find "$SANDBOX/backups" -name crfpmoc.key 2> /dev/null | wc -l > "$SANDBOX/backups.after2.count"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn1.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-existing: first body rc0"
+    assert_eq "0" "$(cat "$s/fn2.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-existing: reinstall body rc0"
+    local backup_path
+    backup_path="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("backup") or "")' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    assert_eq "True True" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: record is was_existing=True + added_by_project=True"
+    assert_eq "SEED-ORIGINAL" "$(cat "$backup_path" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: bound backup holds the original seed bytes"
+    if cmp -s "$s/manifest.after1.json" "$s/manifest/install-manifest.json"; then ok; else fail "R73-02 seed-existing: reinstall left manifest byte-identical (first-wins)"; fi
+    assert_eq "1" "$(cat "$s/backups.after1.count" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: exactly one seed backup after first install"
+    assert_eq "1" "$(cat "$s/backups.after2.count" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: reinstall created no second backup"
+    assert_eq "SEED-ORIGINAL" "$(cat "$s/fp/crfpmoc.key")" \
+        "R73-02 seed-existing: live seed untouched by install recording"
+}
+
+test_install_fp_body_seed_record_failure_blocks_driver_use() {
+    # R73-02: if the seed record cannot be written, install refuses rc1
+    # BEFORE udev/source/prebuilt/PAM stages, leaves the seed intact, and
+    # leaves no orphan backup or claimed record behind.
+    setup_case_sandbox "body-seed-writefail"
+    local s="$CASE_SANDBOX"
+    mkdir -p "$s/fp"
+    printf 'SEED-ORIGINAL\n' > "$s/fp/crfpmoc.key"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+manifest_add_entry() { printf 'stub: manifest write refused\n' >&2; return 1; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; return 0; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+try_install_prebuilt_package() { printf 'prebuilt\n' >> "$SANDBOX/body.log"; return 0; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-writefail: body rc1"
+    assert_eq "" "$(cat "$s/body.log" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-writefail: NO udev/source/prebuilt/PAM stage ran (no driver/device use)"
+    assert_contains "seed ownership" "$(run_log "$s")" "R73-02 seed-writefail: refusal reason logged"
+    assert_eq "SEED-ORIGINAL" "$(cat "$s/fp/crfpmoc.key")" \
+        "R73-02 seed-writefail: pre-existing seed intact"
+    assert_eq "0" "$(find "$s/backups" -name crfpmoc.key 2> /dev/null | wc -l)" \
+        "R73-02 seed-writefail: orphan seed backup removed (none claimed)"
+    assert_not_contains "crfpmoc.key" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo "")" \
+        "R73-02 seed-writefail: no seed record claimed in manifest"
+}
+
 test_source_parent_symlink_external_pkgconfig_refuses() {
     # G4: the pkgconfig parent dir is a symlink to an external dir;
     # canonical parent containment must refuse (rc 1, external intact).
@@ -8187,6 +8307,9 @@ test_cli_surface
 test_source_conflict_appearing_during_build_late_refusal
 test_source_toctou_parent_swap_aborts
 test_install_fp_body_udev_failure_blocks_all
+test_install_fp_body_seed_absent_recorded_before_udev
+test_install_fp_body_seed_preexisting_backed_up
+test_install_fp_body_seed_record_failure_blocks_driver_use
 test_source_parent_symlink_external_pkgconfig_refuses
 test_source_parent_symlink_external_typelib_refuses
 test_source_guard_mixed_other_component_refuses

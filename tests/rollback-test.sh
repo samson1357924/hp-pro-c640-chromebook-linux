@@ -2401,9 +2401,12 @@ test_meson_plan_fail_closed() {
 #     binds the then-current file as the original.
 # ---------------------------------------------------------------------------
 meson_records_count() {
-    # $1=sandbox; 0 when no manifest file exists yet.
+    # $1=sandbox; 0 when no manifest file exists yet. Counts MESON-plan
+    # records only: the R73-02 install-time crfpmoc.key seed record (written
+    # by _install_fp_body before source staging) is orthogonal to every
+    # meson-plan assertion using this helper and must not shift counts.
     if [ -f "$1/manifest/install-manifest.json" ]; then
-        manifest_count "$1/manifest/install-manifest.json" records
+        python3 -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])).get("records", []) if not str(r.get("target", "")).endswith("/crfpmoc.key")))' "$1/manifest/install-manifest.json" 2> /dev/null || printf '0\n'
     else
         printf '0\n'
     fi
@@ -7117,8 +7120,6 @@ json.dump({"version": "2.0", "records": [{
     "target": target, "component": "fingerprint", "was_existing": True,
     "backup": backup}], "services": [], "groups": []}, open(mp, "w"), indent=2)
 PY
-    local seeded_hex
-    seeded_hex="$(file_hex "$sandbox/manifest/install-manifest.json")"
     run_fp_source_call "$sandbox" 0 "$dest"
     assert_neq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "fp-guard(b) bound-missing record: install rc != 0"
@@ -7132,9 +7133,16 @@ PY
         "fp-guard(b): dest still ORIGINAL"
     if [ ! -e "$sandbox/service-marker.txt" ]; then ok; else fail "fp-guard(b): service marker must be absent"; fi
     assert_eq "1" "$(meson_records_count "$sandbox")" \
-        "fp-guard(b): only the seeded record remains (no new records)"
-    assert_eq "$seeded_hex" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
-        "fp-guard(b): seeded manifest bytes unchanged (zero writes on staging abort)"
+        "fp-guard(b): only the seeded record remains (no new meson records)"
+    # R73-02: _install_fp_body legitimately writes the seed-ownership
+    # record before source staging, so whole-file byte equality no longer
+    # holds. Pin the exact seeded record instead: was_existing, the exact
+    # bound backup path, component, and NO added_by_project flag (the
+    # fixture predates it and must not gain one) — plus exactly one seed
+    # record as the only other write (zero staging writes).
+    assert_eq "True $sandbox/backups/20260101_000000000000000$dest None fingerprint 1" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); seeded=[r for r in d.get("records", []) if r.get("target")==sys.argv[2]]; seeds=[r for r in d.get("records", []) if str(r.get("target","")).endswith("/crfpmoc.key")]; r=seeded[0] if seeded else {}; print(r.get("was_existing", "MISSING"), r.get("backup", "MISSING"), r.get("added_by_project"), r.get("component", "MISSING"), len(seeds))' "$sandbox/manifest/install-manifest.json" "$dest" 2> /dev/null || echo MISSING)" \
+        "fp-guard(b): seeded record fields exact (was_existing+backup path+no flag); only other write is the R73-02 seed record"
 
     # (c) Parent-symlink escape plan: cand outside the narrow allowlist ->
     #     staging aborts before any privileged step, outside file intact.
@@ -16766,8 +16774,9 @@ PY
 }
 
 # Fingerprint cleanup order on the SUCCESS path is unchanged (rollback,
-# group removal, package, udev, PAM disable in that order — #55 gates the
-# destructive steps on rollback success, it does not reorder them): no
+# group removal, package, udev, PAM restore phase, ldconfig, PAM finalize
+# consume last — R73-05b splits disable into restore+finalize without
+# reordering the destructive steps): no
 # early return may be introduced AFTER the rollback call, and the
 # pam_rc/group_rc folding order/strings must stay. (Probe-gate returns
 # before the rollback line are the #55 ownership gate and are exempt;
@@ -16782,8 +16791,10 @@ wanted = [
     'rollback_component "fingerprint" || rollback_rc=$?',
     'remove_group_membership "plugdev" "$(get_real_user)" "fingerprint" || group_rc=$?',
     '[ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"',
-    'disable_pam_fingerprint || pam_rc=$?',
+    'disable_pam_fingerprint_restore || pam_rc=$?',
     '[ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"',
+    'disable_pam_fingerprint_finalize || pam_fin_rc=$?',
+    '[ "$pam_fin_rc" -eq 0 ] || rollback_rc="$pam_fin_rc"',
 ]
 pos = []
 for needle in wanted:
@@ -17733,24 +17744,30 @@ test_uninstall_ownership_fingerprint_rollback_failure() {
     # above) while the overall rc stays 1 from the rollback failure.
     assert_contains "Disabling PAM fingerprint authentication" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 FP rollback-fail: hoisted PAM restore attempted (A-m4)"
-    # Records retained for retry: seed record + package ownership survive.
+    # Records retained for retry: package ownership survives. The seed has
+    # NO record in this fixture and uninstall must NEVER mint one (R73-02):
+    # existence alone is not ownership evidence, so no seed record may
+    # appear and the seed file is kept.
     assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP rollback-fail: package ownership retained"
     if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if any(r.get("target","").endswith("crfpmoc.key") for r in d.get("records", [])) else 1)' "$sandbox/manifest/install-manifest.json"; then
-        ok
+        fail "#55 FP rollback-fail: seed record minted at uninstall (must never mint)"
     else
-        fail "#55 FP rollback-fail: seed record retained"
+        ok
     fi
 }
 
 test_uninstall_ownership_fingerprint_rollback_failure_pam_restore_runs() {
     # A-m4 positive: rollback fails on a NON-PAM fingerprint record (the
     # forced rollback failure retains every record here), but no PAM
-    # manifest record survives, so the hoisted PAM restore's inner gate
-    # (_pam_rollback_complete) passes vacuously and the Fedora baseline
-    # is consumed — while group/package/udev/ldconfig stay gated. Pre-fix
-    # code skipped PAM entirely on rollback failure (baseline retained,
-    # authselect never called), so this discriminates the hoist.
+    # manifest record survives, so the hoisted PAM restore phase's inner
+    # gate (_pam_rollback_complete) passes vacuously and the Fedora
+    # baseline is REPLAYED into live state — while consumption is deferred
+    # (R73-05b: finalize runs only after a fully successful uninstall, so
+    # the baseline is RETAINED here for the retry) and
+    # group/package/udev/ldconfig stay gated. Pre-fix code skipped PAM
+    # entirely on rollback failure (baseline retained, authselect never
+    # called), so this discriminates the hoist.
     local sandbox="/tmp/rollback-test-own-fp-hoist"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc" "$sandbox/pam.d"
@@ -17769,7 +17786,9 @@ test_uninstall_ownership_fingerprint_rollback_failure_pam_restore_runs() {
         "#55 FP A-m4 positive: hoisted PAM restore attempted"
     assert_contains "authselect" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 FP A-m4 positive: authselect restore ran despite rollback failure"
-    if [ ! -e "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 FP A-m4 positive: baseline consumed"; fi
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 FP A-m4 positive: baseline retained for deferred consume (R73-05b)"; fi
+    assert_contains "retained for deferred consume" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP A-m4 positive: deferred consume logged (finalize gated on overall success)"
     assert_eq "with-mkhomedir with-fingerprint" "$(cat "$sandbox/authselect-features" 2> /dev/null || echo MISSING)" \
         "#55 FP A-m4 positive: baseline features restored"
     local tool
@@ -17838,7 +17857,13 @@ test_uninstall_ownership_fingerprint_tracked_owned_package() {
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#55 FP owned: rc 0"
-    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP owned: tracked seed deleted by rollback"; fi
+    # R73-02: this fixture has NO install-time seed record, so the seed is
+    # untracked evidence-wise and must be KEPT (never delete on existence
+    # alone). Deletion coverage lives in seed_created_record_deleted.
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 FP owned: untracked seed kept (no install-time record)"
+    assert_contains "has no install-time ownership record; keeping it on disk" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP owned: no-evidence keep warning logged"
     if [ ! -e "$sandbox/pkg.status" ]; then ok; else fail "#55 FP owned: owned package removed"; fi
     assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 FP owned: apt-get remove ran"
@@ -17869,7 +17894,8 @@ test_uninstall_ownership_fingerprint_legacy_package_left() {
     assert_contains "leaving package; remove manually via apt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 FP legacy: manual-removal warning logged"
-    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "#55 FP legacy: tracked seed still deleted by rollback"; fi
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 FP legacy: untracked seed kept (R73-02 no-evidence policy)"
 }
 
 test_uninstall_ownership_fingerprint_package_removal_failure() {
@@ -18996,9 +19022,10 @@ test_uninstall_ownership_fingerprint_dryrun_preview_unknown_family() {
     # nixos + owned + PAM pending seeded: package-UNKNOWN in the real
     # path (_fp_remove_owned_package has no nixos branch -> owned rc1),
     # so the preview must Leave-in-place with the unknown wording for
-    # family 'nixos' and NO plain Remove line. But nixos is PAM-KNOWN
-    # (lib/pam.sh explicit nixos branch, rc0), so even with a snapshot
-    # pending there must be NO PAM-unknown fail-closed note.
+    # family 'nixos' and NO plain Remove line. R73-10 changed the PAM
+    # half: nixos has NO actionable snapshot kind, so a pending Fedora
+    # baseline is a kind mismatch and the preview must NOW carry the
+    # fail-closed note (dry-run itself stays rc0).
     sandbox="/tmp/rollback-test-own-fp-dry-nixos-owned"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc"
@@ -19026,7 +19053,10 @@ test_uninstall_ownership_fingerprint_dryrun_preview_unknown_family() {
         "#55 FP dry preview (nixos+owned+PAM pending): plain owned-remove preview gone"
     assert_not_contains "PAM restore would fail closed rc1 on unknown distro family" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP dry preview (nixos+owned+PAM pending): no PAM-unknown note (nixos is PAM-known, pam.sh nixos branch rc0) despite pending snapshot"
+        "#55 FP dry preview (nixos+owned+PAM pending): no unknown-family wording (mismatch wording instead)"
+    assert_contains "PAM restore would fail closed rc1: a PAM restore snapshot pending does not match distro family 'nixos'" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#55 FP dry preview (nixos+owned+PAM pending): R73-10 kind-mismatch fail-closed note expected"
     if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then
         ok
     else
@@ -19116,11 +19146,17 @@ PY
     if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "#55 strand run1: baseline retained for retry"; fi
     assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records", [])) + len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 strand run1: manifest records drained"
-    if [ ! -e "$sandbox/fp/crfpmoc.key" ] && [ ! -e "$sandbox/etc/fingerprint.conf" ]; then
+    if [ ! -e "$sandbox/etc/fingerprint.conf" ]; then
         ok
     else
-        fail "#55 strand run1: tracked files rolled back"
+        fail "#55 strand run1: tracked fingerprint.conf rolled back"
     fi
+    # R73-02: the seed has no install-time record in this fixture, so run 1
+    # must KEEP it (the old code minted a was_existing=false record and
+    # rollback deleted it). Run 2 below is PAM-only and must not touch it
+    # either (asserted there via the new-seed strand test as well).
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 strand run1: untracked seed kept (no mint, no delete)"
     assert_contains "apply-changes failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 strand run1: apply-changes failure logged"
 
@@ -19138,6 +19174,15 @@ PY
         "#55 strand run2: authselect restore actually invoked in run 2 (apply-changes ran)"
     assert_not_contains "leaving package" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 strand run2: no misleading legacy-package warning for the absent package"
+    # R73-02 PAM-only scoping: run 2 must not re-run group/package/udev/
+    # ldconfig cleanup (caller.log was cleared before run 2).
+    local _tool
+    for _tool in dnf gpasswd udevadm ldconfig; do
+        assert_not_contains "$_tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#55 strand run2: PAM-only retry makes no $_tool call"
+    done
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "#55 strand run2: seed still kept under PAM-only retry"
 }
 
 # A-m6: an unknown distro family must not report success while stranding
@@ -19226,6 +19271,539 @@ test_uninstall_ownership_fingerprint_unknown_family_pam_pending() {
         "A-m6 unknown+PAM pending: pending snapshot path named"
     assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
         "A-m6 unknown+PAM pending: unowned package untouched"
+}
+
+# R73-02 seed fixture helper: $1=sandbox $2=none|created|existing|legacy
+# $3=owned|tracked. Writes a fingerprint manifest with the conf record and
+# group, packages[] only when owned, and the seed record per variant. The
+# "existing" variant also creates the bound backup holding ORIGINAL-SEED.
+_write_fp_seed_manifest() {
+    local sandbox="$1" variant="$2" owned="$3"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local seed="$sandbox/fp/crfpmoc.key"
+    local backup="$sandbox/backups/20260101_000000000$seed"
+    if [ "$variant" = "existing" ]; then
+        mkdir -p "$(dirname "$backup")"
+        printf 'ORIGINAL-SEED\n' > "$backup"
+    fi
+    python3 - "$mp" "$sandbox" "$variant" "$owned" "$seed" "$backup" << 'PY'
+import json, sys
+mp, sandbox, variant, owned, seed, backup = sys.argv[1:7]
+data = {"version": "2.0", "services": [], "groups": [], "packages": [],
+        "records": [{"target": sandbox + "/etc/fingerprint.conf",
+                     "component": "fingerprint", "was_existing": False}]}
+if variant == "created":
+    data["records"].append({"target": seed, "component": "fingerprint",
+                            "was_existing": False, "added_by_project": True})
+elif variant == "existing":
+    data["records"].append({"target": seed, "component": "fingerprint",
+                            "was_existing": True, "added_by_project": True,
+                            "backup": backup})
+elif variant == "legacy":
+    data["records"].append({"target": seed, "component": "fingerprint",
+                            "was_existing": False})
+data["groups"].append({"group": "plugdev", "user": "testuser",
+                       "component": "fingerprint", "was_member": False})
+if owned == "owned":
+    data["packages"].append({"name": "libfprint-crfpmoc", "component": "fingerprint"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+# R73-02: partial install (only generic fingerprint records, no install-time
+# seed record): the seed must be KEPT and no record minted.
+test_uninstall_ownership_fingerprint_seed_preexisting_partial_install() {
+    local sandbox="/tmp/rollback-test-own-fp-seed-partial"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" none tracked
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 partial: rc0"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 partial: pre-existing/external seed kept"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records", []) if r.get("target","").endswith("crfpmoc.key")))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 partial: no seed record minted at uninstall"
+    assert_contains "has no install-time ownership record; keeping it on disk" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 partial: no-evidence keep warning logged"
+    if [ ! -e "$sandbox/etc/fingerprint.conf" ]; then ok; else fail "R73-02 partial: tracked conf rolled back"; fi
+}
+
+# R73-02: install-time pre-existing seed record (was_existing=true+backup):
+# uninstall restores the ORIGINAL backup bytes, seed effectively kept.
+test_uninstall_ownership_fingerprint_seed_preexisting_recorded_restored() {
+    local sandbox="/tmp/rollback-test-own-fp-seed-existing"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'DRIVER-ERA-SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" existing tracked
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 existing: rc0"
+    assert_eq "ORIGINAL-SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 existing: install-time backup restored byte-exact"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records", []) if r.get("target","").endswith("crfpmoc.key")))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 existing: seed record consumed by rollback"
+}
+
+# R73-02: legacy was_existing=false record with NO added_by_project flag is
+# no-evidence: strip the record BEFORE rollback, keep the seed.
+test_uninstall_ownership_fingerprint_seed_legacy_record_kept() {
+    local sandbox="/tmp/rollback-test-own-fp-seed-legacy"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" legacy tracked
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 legacy: rc0"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 legacy: seed kept (record stripped, rollback never saw it)"
+    assert_contains "legacy record consumed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 legacy: strip logged"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records", []) if r.get("target","").endswith("crfpmoc.key")))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 legacy: seed record stripped"
+    if [ ! -e "$sandbox/etc/fingerprint.conf" ]; then ok; else fail "R73-02 legacy: tracked conf rolled back"; fi
+}
+
+# R73-02: created record (was_existing=false + added_by_project=true) is the
+# deletion evidence: rollback deletes the driver-created seed.
+test_uninstall_ownership_fingerprint_seed_created_record_deleted() {
+    local sandbox="/tmp/rollback-test-own-fp-seed-created"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" created tracked
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 created: rc0"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "R73-02 created: driver-created seed deleted by rollback"; fi
+    assert_contains "Will remove" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 created: removal warning logged"
+}
+
+# R73-02 dry-run contract: seed-gate failure tokens (duplicate,
+# unrestorable existing) must NEVER leak rc1 into a dry run — dry stays
+# rc0 with fail-closed preview wording and zero mutation — while the real
+# path on the same fixtures still fails closed rc1 with rollback skipped.
+# Also pins the strip re-probe: a legacy record under a DIFFERENT component
+# strips zero rows (component-scoped consume) and must fail closed.
+test_uninstall_ownership_fingerprint_seed_dry_failure_tokens() {
+    local sandbox mp before backup_path
+    # --- duplicate seed records ---
+    sandbox="/tmp/rollback-test-own-fp-seed-dry-dup"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" created tracked
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'PY'
+import json, sys
+mp, sandbox = sys.argv[1:3]
+data = json.load(open(mp))
+data["records"].append({"target": sandbox + "/fp/crfpmoc.key",
+                        "component": "fingerprint", "was_existing": False,
+                        "added_by_project": True})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    mp="$sandbox/manifest/install-manifest.json"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" debian
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 dry-dup: rc0 (seed gate must not leak rc1 into dry-run)"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "R73-02 dry-dup: manifest bytes unchanged"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 dry-dup: seed untouched"
+    assert_contains "Cannot preview fingerprint seed ownership" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 dry-dup: fail-closed preview wording"
+    assert_contains "a real uninstall would fail closed and retain all records" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 dry-dup: real-path consequence previewed"
+    # Real counterpart on the same fixture: rc1, everything retained.
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 dup real: rc1 (provenance duplicate fails closed)"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 dup real: seed intact"
+    assert_eq "3" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$mp")" \
+        "R73-02 dup real: conf + both seed records retained (rollback skipped)"
+    if [ -e "$sandbox/etc/fingerprint.conf" ]; then ok; else fail "R73-02 dup real: conf untouched (rollback skipped)"; fi
+
+    # --- existing seed record with unrestorable (missing) bound backup ---
+    sandbox="/tmp/rollback-test-own-fp-seed-dry-unrestorable"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" existing tracked
+    mp="$sandbox/manifest/install-manifest.json"
+    backup_path="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([r.get("backup") for r in d["records"] if r.get("target","").endswith("crfpmoc.key")][0])' "$mp")"
+    rm -f "$backup_path"
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" debian
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 dry-unrestorable: rc0"
+    assert_contains "Would NOT restore pre-existing fingerprint seed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 dry-unrestorable: accurate unrestorable preview (not restore)"
+    assert_contains "skip rollback, keep the seed and retain all records, rc1" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 dry-unrestorable: real-path consequence previewed"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "R73-02 dry-unrestorable: manifest bytes unchanged"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 dry-unrestorable: seed untouched"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 unrestorable real: rc1"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 unrestorable real: seed intact"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$mp")" \
+        "R73-02 unrestorable real: records retained (rollback skipped)"
+
+    # --- legacy record under a DIFFERENT component: provenance reads
+    # legacy (any component), the fingerprint-scoped strip removes zero
+    # rows, and the re-probe must catch it and fail closed. ---
+    sandbox="/tmp/rollback-test-own-fp-seed-reprobe"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_fp_seed_manifest "$sandbox" none tracked
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'PY'
+import json, sys
+mp, sandbox = sys.argv[1:3]
+data = json.load(open(mp))
+data["records"].append({"target": sandbox + "/fp/crfpmoc.key",
+                        "component": "other", "was_existing": False})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    mp="$sandbox/manifest/install-manifest.json"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 reprobe: rc1 (zero-row strip caught by re-probe)"
+    assert_contains "still present after consume attempt" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 reprobe: re-probe failure logged"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 reprobe: seed intact"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$mp")" \
+        "R73-02 reprobe: conf + other-component seed records retained"
+    if [ -e "$sandbox/etc/fingerprint.conf" ]; then ok; else fail "R73-02 reprobe: conf untouched (rollback skipped)"; fi
+}
+
+# R73-02 retry retention: legacy-strip writer failure -> rc1 with EVERY
+# record retained and no package/rollback mutation; retry then succeeds.
+test_uninstall_ownership_fingerprint_seed_strip_failure_then_retry() {
+    local sandbox="/tmp/rollback-test-own-fp-seed-stripfail"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    # Fault-inject ONLY the manifest_remove_record writer (marker-gated by
+    # a fail-flag file in the stub dir; keep the rollback-py injection).
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && printf '%s' "${2:-}" | grep -q 'MANIFEST_REMOVE_RECORD' && [ -e "$(dirname "$0")/fail-remove-record" ]; then
+    printf 'stub: remove-record writer refused\n' >&2
+    exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    _write_fp_seed_manifest "$sandbox" legacy owned
+    : > "$sandbox/stub/fail-remove-record"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 strip-fail run1: rc1"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 strip-fail run1: seed intact"
+    assert_eq "2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 strip-fail run1: seed+conf records retained (rollback skipped)"
+    assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 strip-fail run1: package ownership retained"
+    if [ -e "$sandbox/etc/fingerprint.conf" ]; then ok; else fail "R73-02 strip-fail run1: conf untouched (no rollback)"; fi
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-02 strip-fail run1: no package removal attempted"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-02 strip-fail run1: package untouched"
+
+    rm -f "$sandbox/stub/fail-remove-record"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 strip-fail run2: rc0 after writer recovers"
+    assert_eq "SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 strip-fail run2: legacy seed still kept"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records", [])) + len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 strip-fail run2: records drained, package consumed"
+    if [ ! -e "$sandbox/pkg.status" ]; then ok; else fail "R73-02 strip-fail run2: owned package removed"; fi
+}
+
+# R73-02 PAM-only retry: manifest already drained for fingerprint, a NEW
+# seed appeared after run 1, baseline pending. The retry must be scoped to
+# PAM only: seed untouched+unrecorded, no group/package/udev/ldconfig.
+test_uninstall_ownership_fingerprint_pam_only_retry_new_seed() {
+    local sandbox="/tmp/rollback-test-own-fp-pamonly-newseed"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'NEWSEED\n' > "$sandbox/fp/crfpmoc.key"
+    _setup_debian_pkg_stubs "$sandbox"
+    _setup_fedora_authselect_stub_and_baseline "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint absent
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 pam-only: rc0"
+    assert_contains "PAM-only mode" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 pam-only: PAM-only retry logged"
+    assert_eq "NEWSEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 pam-only: new seed untouched"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records", []) if r.get("target","").endswith("crfpmoc.key")))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-02 pam-only: no seed record minted"
+    if [ ! -e "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-02 pam-only: baseline consumed via restore+finalize"; fi
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$sandbox/authselect-features" 2> /dev/null || echo MISSING)" \
+        "R73-02 pam-only: baseline restored"
+    local tool
+    for tool in dnf gpasswd udevadm ldconfig; do
+        assert_not_contains "$tool" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "R73-02 pam-only: no $tool call"
+    done
+}
+
+# R73-02 pam-only DRY preview: rc0, scoped lines, nothing consumed.
+test_uninstall_ownership_fingerprint_pam_only_dryrun_preview() {
+    local sandbox="/tmp/rollback-test-own-fp-pamonly-dry"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'NEWSEED\n' > "$sandbox/fp/crfpmoc.key"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint absent
+    printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+        'profile=sssd' 'features=with-mkhomedir' > "$sandbox/manifest/pam-fedora-baseline"
+    chmod 0600 "$sandbox/manifest/pam-fedora-baseline"
+    local mp="$sandbox/manifest/install-manifest.json" before
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+    run_ownership_uninstall_dryrun "$sandbox" fedora
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 pam-only dry: rc0"
+    assert_contains "PAM-only retry: would restore then finalize" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 pam-only dry: scoped preview line"
+    assert_not_contains "does not match distro family" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 pam-only dry: no mismatch note for matched kind"
+    assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+        "R73-02 pam-only dry: manifest bytes unchanged"
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-02 pam-only dry: baseline retained"; fi
+    assert_eq "NEWSEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 pam-only dry: seed untouched"
+}
+
+# R73-05b two-stage: dnf remove fails run 1 -> PAM live state restored but
+# baseline NOT consumed; tamper live state; run 2 remove succeeds ->
+# restore re-applies baseline and finalize consumes. Pre-fix run 2 had no
+# snapshot left to repair the tampered state with.
+test_uninstall_ownership_fingerprint_package_fail_pam_not_consumed_two_stage() {
+    local sandbox="/tmp/rollback-test-own-fp-two-stage"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc" "$sandbox/pam.d"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _setup_fedora_authselect_stub_and_baseline "$sandbox"
+    _write_fp_seed_manifest "$sandbox" created owned
+
+    export STUB_DNF_REMOVE_RC=1 STUB_DNF_REMOVE_EFFECT=unchanged
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    unset STUB_DNF_REMOVE_RC STUB_DNF_REMOVE_EFFECT
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05b two-stage run1: rc1 (package removal failed)"
+    if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-05b two-stage run1: baseline NOT consumed (deferred)"; fi
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$sandbox/authselect-features" 2> /dev/null || echo MISSING)" \
+        "R73-05b two-stage run1: live PAM state restored despite package failure"
+    assert_contains "retained for deferred consume" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05b two-stage run1: deferred consume logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05b two-stage run1: package ownership retained"
+    if [ -e "$sandbox/pkg-present" ]; then ok; else fail "R73-05b two-stage run1: package still present"; fi
+
+    # Simulate the retry's package operation re-mutating PAM/authselect.
+    printf 'with-mkhomedir\n' > "$sandbox/authselect-features"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05b two-stage run2: rc0"
+    assert_eq "with-mkhomedir with-fingerprint" "$(cat "$sandbox/authselect-features" 2> /dev/null || echo MISSING)" \
+        "R73-05b two-stage run2: baseline re-restored over tampered state"
+    if [ ! -e "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-05b two-stage run2: baseline consumed by finalize"; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05b two-stage run2: package ownership consumed"
+}
+
+# R73-10 installer wiring: a Fedora baseline pending under a non-Fedora
+# family must fail closed rc1 (real) with guidance and retention, and the
+# dry preview must carry the mismatch note while staying rc0.
+test_uninstall_ownership_fingerprint_cross_family_baseline() {
+    local fam sandbox mp before
+    for fam in debian arch nixos suse; do
+        sandbox="/tmp/rollback-test-own-fp-xfamily-$fam"
+        setup_caller_uninstall_sandbox "$sandbox" fingerprint
+        mkdir -p "$sandbox/fp" "$sandbox/etc"
+        printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+        printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+        _setup_debian_pkg_stubs "$sandbox"
+        _write_ownership_manifest "$sandbox" fingerprint tracked
+        printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
+            'profile=sssd' 'features=with-mkhomedir' > "$sandbox/manifest/pam-fedora-baseline"
+        chmod 0600 "$sandbox/manifest/pam-fedora-baseline"
+        mp="$sandbox/manifest/install-manifest.json"
+        before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")"
+
+        run_ownership_uninstall_dryrun "$sandbox" "$fam"
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-10 xfamily/$fam dry: rc0 preview"
+        assert_contains "PAM restore would fail closed rc1: a PAM restore snapshot pending does not match distro family '$fam'" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-10 xfamily/$fam dry: mismatch fail-closed note"
+        assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
+            "R73-10 xfamily/$fam dry: manifest unchanged"
+
+        : > "$sandbox/caller.log"
+        run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 "$fam" 0 removed 0
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-10 xfamily/$fam real: rc1 (fedora baseline cannot strand behind success)"
+        if [ -f "$sandbox/manifest/pam-fedora-baseline" ]; then ok; else fail "R73-10 xfamily/$fam real: baseline retained"; fi
+        assert_contains "manual recovery required" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-10 xfamily/$fam real: manual recovery guidance"
+        assert_contains "pam-fedora-baseline" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-10 xfamily/$fam real: pending path named"
+        assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+            "R73-10 xfamily/$fam real: unowned package untouched"
+    done
+}
+
+# R73-02 backup primitives: flagged records are first-wins + provenance,
+# unflagged records carry no evidence, validator rejects a non-bool flag,
+# manifest_remove_record consumes exactly one target+component.
+test_manifest_seed_provenance_and_flagged_first_wins() {
+    local sandbox="/tmp/rollback-test-seed-prov"
+    local mp="$sandbox/manifest/install-manifest.json"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+    mkdir -p "$sandbox/backups/20260101_000000000/tmp"
+    printf 'ORIG\n' > "$sandbox/backups/20260101_000000000/tmp/seedfile"
+    printf 'ORIG\n' > "$sandbox/backups/20260101_000000000/tmp/createdfile"
+    printf 'ORIG\n' > "$sandbox/backups/20260101_000000000/tmp/legacyfile"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_entry "/tmp/seedfile" "demo" 1 "$2/backups/20260101_000000000/tmp/seedfile" "1" || rc=$?
+        printf "%s\n" "$rc" > "$2/add-existing.rc"
+        rc=0; manifest_add_entry "/tmp/seedfile" "demo" 0 "" "1" || rc=$?
+        printf "%s\n" "$rc" > "$2/add-existing-again.rc"
+        rc=0; manifest_add_entry "/tmp/createdfile" "demo" 0 "" "1" || rc=$?
+        printf "%s\n" "$rc" > "$2/add-created.rc"
+        rc=0; manifest_add_entry "/tmp/legacyfile" "demo" 0 "" || rc=$?
+        printf "%s\n" "$rc" > "$2/add-legacy.rc"
+        tok="$(manifest_record_provenance "/tmp/seedfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-existing.txt"
+        tok="$(manifest_record_provenance "/tmp/createdfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-created.txt"
+        tok="$(manifest_record_provenance "/tmp/legacyfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-legacy.txt"
+        tok="$(manifest_record_provenance "/tmp/absentfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-untracked.txt"
+        DRY_RUN=1 manifest_remove_record "/tmp/legacyfile" "demo" > /dev/null; rc=$?
+        printf "%s\n" "$rc" > "$2/remove-dry.rc"
+        tok="$(manifest_record_provenance "/tmp/legacyfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-legacy-after-dry.txt"
+        rc=0; manifest_remove_record "/tmp/legacyfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/remove.rc"
+        tok="$(manifest_record_provenance "/tmp/legacyfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-after-remove.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/add-existing.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: flagged add existing rc0"
+    assert_eq "0" "$(cat "$sandbox/add-existing-again.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: flagged re-add rc0 (first-wins no-op)"
+    assert_eq "existing 0" "$(cat "$sandbox/prov-existing.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: existing token preserved after flagged re-add"
+    assert_eq "created 0" "$(cat "$sandbox/prov-created.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: created token for flagged was_existing=false"
+    assert_eq "legacy 0" "$(cat "$sandbox/prov-legacy.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: legacy token for unflagged record"
+    assert_eq "untracked 1" "$(cat "$sandbox/prov-untracked.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: untracked rc1"
+    assert_eq "0" "$(cat "$sandbox/remove-dry.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: dry remove rc0 logger"
+    assert_eq "legacy 0" "$(cat "$sandbox/prov-legacy-after-dry.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: dry remove consumed nothing"
+    assert_eq "0" "$(cat "$sandbox/remove.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: remove rc0"
+    assert_eq "untracked 1" "$(cat "$sandbox/prov-after-remove.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: record gone after remove"
+    # First-wins byte check: the surviving seedfile record still binds the
+    # original backup and was_existing=true despite the flagged re-add.
+    assert_eq "True $sandbox/backups/20260101_000000000/tmp/seedfile True" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d["records"] if x.get("target")=="/tmp/seedfile"][0]; print(r.get("was_existing"), r.get("backup"), r.get("added_by_project"))' "$mp" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: original record (was_existing+backup+flag) never overwritten"
+
+    # Duplicate records -> duplicate token rc3.
+    python3 - "$mp" << 'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["records"].append({"target": "/tmp/seedfile", "component": "demo", "was_existing": True})
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        tok="$(manifest_record_provenance "/tmp/seedfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-duplicate.txt"
+    '
+    assert_eq "duplicate 3" "$(cat "$sandbox/prov-duplicate.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: duplicate token rc3"
+
+    # Non-bool added_by_project -> validator invalid -> corrupt rc2.
+    python3 - "$mp" << 'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["records"] = [{"target": "/tmp/seedfile", "component": "demo",
+                 "was_existing": False, "added_by_project": "yes"}]
+json.dump(d, open(sys.argv[1], "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        tok="$(manifest_record_provenance "/tmp/seedfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-corrupt.txt"
+        rc=0; manifest_load || rc=$?
+        printf "%s\n" "$rc" > "$2/load.rc"
+    '
+    assert_eq "corrupt 2" "$(cat "$sandbox/prov-corrupt.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: non-bool flag reads corrupt (validator fail-closed)"
+    assert_eq "1" "$(cat "$sandbox/load.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 prov: manifest_load rejects non-bool added_by_project"
 }
 
 # A-m6 pam.sh-direct (PAM-47 pattern): lib/pam.sh sourced standalone must
@@ -21429,6 +22007,17 @@ test_uninstall_ownership_fingerprint_pam_strand_retry
 test_uninstall_ownership_fingerprint_unknown_family_owned
 test_uninstall_ownership_fingerprint_unknown_family_unowned
 test_uninstall_ownership_fingerprint_unknown_family_pam_pending
+test_uninstall_ownership_fingerprint_seed_preexisting_partial_install
+test_uninstall_ownership_fingerprint_seed_preexisting_recorded_restored
+test_uninstall_ownership_fingerprint_seed_legacy_record_kept
+test_uninstall_ownership_fingerprint_seed_created_record_deleted
+test_uninstall_ownership_fingerprint_seed_dry_failure_tokens
+test_uninstall_ownership_fingerprint_seed_strip_failure_then_retry
+test_uninstall_ownership_fingerprint_pam_only_retry_new_seed
+test_uninstall_ownership_fingerprint_pam_only_dryrun_preview
+test_uninstall_ownership_fingerprint_package_fail_pam_not_consumed_two_stage
+test_uninstall_ownership_fingerprint_cross_family_baseline
+test_manifest_seed_provenance_and_flagged_first_wins
 test_uninstall_ownership_audio_power_absent
 # Re-review #9 finding #1: cross-process manifest transaction lock
 test_lock_concurrent_writers_keep_both_records
