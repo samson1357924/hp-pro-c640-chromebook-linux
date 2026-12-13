@@ -128,59 +128,40 @@ _fingerprint_recovery_gate() {
     return 0
 }
 
-# Package-manager state probe for libfprint-crfpmoc:
+# Package-manager state probe for libfprint-crfpmoc (uninstall side):
 #   0 = present, 1 = strictly absent, 2 = query error / unknown family.
-# Absence must be STRICT, never inferred from a bare non-zero rc:
-#  - debian (tristate, round-2 m1): `dpkg -s` exits 0 for installed AND
-#    config-files remnants, so presence is the dpkg-query Status
-#    predicate (the same idiom the prebuilt postcondition uses):
-#    rc 0 + a *-config-files Status = strictly absent (binaries gone);
-#    rc 0 + any other non-empty Status (install ok installed,
-#    half-configured, unpacked, triggers-*, ...) = present, and the
-#    removal attempt resolves the state; rc 1 (no such package) =
-#    strictly absent; any other rc (db error, 127, ...) = query error.
-#  - fedora/suse (rpm -q) and arch (pacman -Q): absent ONLY on rc 1 with
-#    the not-installed/not-found wording; any other rc or output is a
-#    query error (2), never absent — a broken rpmdb must not let us
-#    consume the ownership record.
-# All queries run LC_ALL=C so the wording/status matching is locale-proof.
+# R73-06: this is a thin delegate to query_prebuilt_package_state (the
+# single strict allowlist parser shared with the install side), so the
+# uninstaller can never diverge from the installer's absence contract:
+# exact-stream equality for rpm/pacman absence lines, exact dpkg-query
+# "no packages found" stderr, structured Status triples, rc0 with any
+# stderr = unknown, and never a bare-rc or substring inference. Bash
+# resolves the delegate at call time (the whole file is sourced before
+# any uninstall entry runs), so its later definition is fine.
+# On a decidable present result, _FP_PKG_EVRA/_FP_PKG_ARCH expose the
+# queried identity (for the Stage-4b externally-replaced check); they
+# are cleared on every call otherwise.
+_FP_PKG_EVRA=""
+_FP_PKG_ARCH=""
 _fp_pkg_query_state() {
-    local out="" rc=0 status=""
+    local pkg_type="" qrc=0
+    _FP_PKG_EVRA=""
+    _FP_PKG_ARCH=""
     case "$DISTRO_FAMILY" in
-        debian)
-            status="$(LC_ALL=C dpkg-query -W -f='${Status}' libfprint-crfpmoc 2> /dev/null)" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-                case "$status" in
-                    *"config-files"*) return 1 ;;
-                    "") return 2 ;;
-                    *) return 0 ;;
-                esac
-            fi
-            if [ "$rc" -eq 1 ]; then
-                return 1
-            fi
-            return 2
+        debian) pkg_type="deb" ;;
+        fedora | suse) pkg_type="rpm" ;;
+        arch) pkg_type="arch" ;;
+        *) return 2 ;;
+    esac
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    [ "$qrc" -eq 2 ] && return 2
+    case "$PREBUILT_QUERY_CLASS" in
+        present-healthy | present-dirty)
+            _FP_PKG_EVRA="$PREBUILT_QUERY_EVRA"
+            _FP_PKG_ARCH="$PREBUILT_QUERY_ARCH"
+            return 0
             ;;
-        fedora | suse)
-            out="$(LC_ALL=C rpm -q libfprint-crfpmoc 2>&1)" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-                return 0
-            fi
-            if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q "not installed"; then
-                return 1
-            fi
-            return 2
-            ;;
-        arch)
-            out="$(LC_ALL=C pacman -Q libfprint-crfpmoc 2>&1)" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-                return 0
-            fi
-            if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -qF "package 'libfprint-crfpmoc' was not found"; then
-                return 1
-            fi
-            return 2
-            ;;
+        absent-clean | config-files-only) return 1 ;;
         *) return 2 ;;
     esac
 }
@@ -708,7 +689,10 @@ query_prebuilt_package_state() {
     # LC_ALL=C so the absent message matching is locale-independent:
     #   rc 0  decidable present; PREBUILT_QUERY_CLASS is present-healthy or
     #         present-dirty and PREBUILT_QUERY_EVRA/_ARCH hold its identity
-    #   rc 1  proven absent-clean (strict allowlist per family, below)
+    #   rc 1  proven absent: absent-clean, or (deb only) config-files-only
+    #         (exact */ok/config-files Status; binaries gone, remnant kept.
+    #         Classification rows keyed on "absent-clean" do NOT match it,
+    #         so a config-files-only state degrades to preserved/manual)
     #   rc 2  unknown/query-error (any other rc/stderr, empty or multi-line
     #         or malformed output); PREBUILT_QUERY_CLASS is "unknown"
     # A query error is never treated as absence (R72-04).
@@ -753,6 +737,11 @@ query_prebuilt_package_state() {
                     PREBUILT_QUERY_CLASS="absent-clean"
                     return 1
                 fi
+                return 2
+            fi
+            # R73-06: rc 0 with any stderr is unknown, never a guessed
+            # presence (a diagnostic alongside a plausible Status line).
+            if [ -n "$err" ]; then
                 return 2
             fi
             case "$out" in
@@ -805,13 +794,25 @@ query_prebuilt_package_state() {
                     PREBUILT_QUERY_CLASS="present-healthy"
                     return 0
                     ;;
-                deinstall/ok/not-installed | deinstall/ok/config-files | purge/ok/not-installed | purge/ok/config-files | unknown/ok/not-installed | unknown/ok/config-files)
+                deinstall/ok/not-installed | purge/ok/not-installed | unknown/ok/not-installed)
                     # Clear the identity: every absent-clean state compares
                     # equal (as rpm/arch already do), regardless of any
                     # version retained for config-file remnants.
                     PREBUILT_QUERY_EVRA=""
                     PREBUILT_QUERY_ARCH=""
                     PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                    ;;
+                deinstall/ok/config-files | purge/ok/config-files | unknown/ok/config-files)
+                    # R73-06: binaries are gone but a config remnant stays.
+                    # Still rc 1 (absent for removal/consume purposes),
+                    # but a distinct class so absent-clean-keyed install
+                    # classification and cleanup eligibility degrade to
+                    # preserved/manual instead of treating the remnant
+                    # as a proven-clean slate.
+                    PREBUILT_QUERY_EVRA=""
+                    PREBUILT_QUERY_ARCH=""
+                    PREBUILT_QUERY_CLASS="config-files-only"
                     return 1
                     ;;
             esac
@@ -836,6 +837,10 @@ query_prebuilt_package_state() {
                 return 2
             fi
             if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            # R73-06: rc 0 with any stderr is unknown (see deb branch).
+            if [ -n "$err" ]; then
                 return 2
             fi
             case "$out" in
@@ -911,6 +916,10 @@ query_prebuilt_package_state() {
                 return 2
             fi
             if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            # R73-06: rc 0 with any stderr is unknown (see deb branch).
+            if [ -n "$err" ]; then
                 return 2
             fi
             # pacman -Qi prints padded "Key : value" lines (R2-P3); require
@@ -1433,7 +1442,7 @@ verify_prebuilt_package_installed() {
     local expected_evra="$PREBUILT_EXPECTED_EVRA" expected_arch="$PREBUILT_EXPECTED_ARCH" qrc=0
     query_prebuilt_package_state "$pkg_type" || qrc=$?
     if [ "$qrc" -eq 1 ]; then
-        log_error "Prebuilt postcondition failed: libfprint-crfpmoc is absent-clean, expected version $expected_evra (candidate $base)"
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc is ${PREBUILT_QUERY_CLASS} (absent), expected version $expected_evra (candidate $base)"
         return 1
     fi
     if [ "$qrc" -ne 0 ]; then
@@ -1515,7 +1524,7 @@ cleanup_failed_prebuilt_package() {
         return 3
     fi
     if [ "$post_rc" -eq 1 ]; then
-        log_info "Cleanup skipped: libfprint-crfpmoc is already absent-clean; no removal necessary"
+        log_info "Cleanup skipped: libfprint-crfpmoc is already ${post_class} (absent); no removal necessary"
         return 2
     fi
     if [ "$post_rc" -eq 2 ]; then
@@ -1587,9 +1596,9 @@ report_failed_prebuilt_cleanup() {
             ;;
         2)
             if [ "${PREBUILT_SNAP_CLASS:-}" = "absent-clean" ]; then
-                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already absent-clean at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already ${PREBUILT_QUERY_CLASS:-absent-clean} (absent) at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
             else
-                log_error "Prebuilt install failed (rc=2); previous version ${PREBUILT_SNAP_EVRA:-unknown} preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
+                log_error "Prebuilt install failed (rc=2); previous libfprint-crfpmoc state (${PREBUILT_SNAP_CLASS:-unknown} ${PREBUILT_SNAP_EVRA:-unknown}) preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
             fi
             ;;
         1)
@@ -2134,6 +2143,10 @@ try_install_prebuilt_package() {
         #     F not absent-clean && F!=desired              -> rc 2 cleanup-eligible
         #  11 else                                           -> rc 3 manual
         # Classification NEVER returns rc 1 (see the contract above).
+        # R73-06: deb config-files-only is not absent-clean for any row;
+        # an unchanged config remnant lands in row 6/11 (rc 3 preserved/
+        # manual) and a post-attempt config remnant from a clean slate
+        # lands in row 10 (rc 2, cleanup then no-ops on the fresh query).
         if [ "$post_rc" -eq 2 ]; then
             log_error "Failed to install $pkg_type package $pkg_file: post-install libfprint-crfpmoc state query is unknown (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}); refusing to claim success (rc=3)"
             return 3
@@ -2182,7 +2195,7 @@ try_install_prebuilt_package() {
                     return 3
                     ;;
                 *)
-                    log_error "Failed to install $pkg_type package $pkg_file: package state unchanged from an unknown snapshot; refusing to claim success (rc=3)"
+                    log_error "Failed to install $pkg_type package $pkg_file: package state unchanged from snapshot ${PREBUILT_SNAP_CLASS}; refusing to claim success (rc=3)"
                     return 3
                     ;;
             esac

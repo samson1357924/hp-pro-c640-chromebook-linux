@@ -7325,7 +7325,9 @@ test_cleanup_direct_precand_and_identity_gates() {
     setup_case_sandbox "pkg-cleanup-direct-identity-gate"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
-    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    # No seed: snapshot is truly absent-clean (R73-06: a config-files
+    # remnant is config-files-only, which takes cleanup's preserved
+    # branch before these Layer-B gates).
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -7354,7 +7356,7 @@ EOF
     setup_case_sandbox "pkg-cleanup-direct-precand-gate"
     s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
-    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    # No seed: snapshot is truly absent-clean (see identity-gate note).
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
