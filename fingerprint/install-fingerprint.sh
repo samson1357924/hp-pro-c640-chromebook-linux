@@ -858,17 +858,66 @@ _fp_remove_owned_package() {
     return 0
 }
 
-# Record seed ownership BEFORE first driver/device use (R73-02): the seed
-# file is created by the driver at first device open, so install time is
-# the only point where "pre-existing" vs "project-created" is knowable.
-# Absent -> was_existing=false+added_by_project (rollback deletes the
-# driver-created seed); present -> manifest-aware backup + was_existing=true
-# (rollback restores the original seed). First-wins on reinstall. Failure
-# refuses the install before udev/package/fprintd mutation; retry is
-# idempotent. DRY_RUN is a read-only probe + logger via the aware helper.
+# Record seed ownership BEFORE first driver/device use (R73-02, Stage-4
+# two-phase): the seed file is created by the driver at first device open,
+# so install time is the only point where "pre-existing" vs "absent" is
+# knowable — but absence at install START is not proof this lifecycle
+# created a later seed (the deployment may fail before the driver ever
+# runs, and an external driver may create the seed afterwards). Phase 1
+# therefore records only an INTENT: the added_by_project flag argument is
+# deliberately dropped, so an absent seed yields {was_existing:false}
+# with NO flag key (provenance `legacy`), while a present seed yields
+# {was_existing:true, backup} (provenance `existing`, unchanged).
+# Phase 2 (_fp_complete_seed_ownership, after configure_service_and_pam
+# succeeds) upgrades the intent to `created` only when the seed was still
+# absent immediately before that restart. First-wins on reinstall.
+# Failure refuses the install before udev/package/fprintd mutation; retry
+# is idempotent. DRY_RUN is a read-only probe + logger via the aware
+# helper. Migration: was_existing=false+added_by_project=true records
+# minted by the pre-Stage-4 PR code are grandfathered as created
+# (indistinguishable from a genuinely completed install; that minting
+# only exists on unmerged PR #73, so the population is PR testers).
+# Downgrade-safe: pre-flag readers treat an intent record as legacy and
+# keep the seed.
 _fp_record_seed_ownership() {
-    if ! backup_file_manifest_aware "$_FP_SEED_PATH" "fingerprint" "1"; then
+    if ! backup_file_manifest_aware "$_FP_SEED_PATH" "fingerprint"; then
         log_error "Could not record fingerprint seed ownership for $_FP_SEED_PATH; refusing to install before any driver/device use (a seed created later without this record is treated conservatively and kept on uninstall)"
+        return 1
+    fi
+    return 0
+}
+
+# Phase-2 seed ownership completion (R73-02 Stage 4): called from
+# _install_fp_body AFTER configure_service_and_pam succeeds, with $1 =
+# seed_seen_before_pam (1 when the seed lexisted immediately BEFORE that
+# call — captured in _install_fp_body between the installed_ok check and
+# the configure call). Discriminator 0 (seed absent at first restart):
+# the deployed driver is the only plausible creator of a seed appearing
+# from now on, so upgrade the Phase-1 intent via manifest_mark_record_
+# added (the writer itself no-ops on was_existing=true records and
+# refuses missing/duplicate/corrupt shapes). Discriminator 1 (seed
+# appeared before the new driver ran): do NOT upgrade — it may be
+# external — and warn when its provenance is still legacy/intent.
+# DRY_RUN is a log-only no-op rc0 (no manifest mutation, no lock).
+_fp_complete_seed_ownership() {
+    local seed_seen_before_pam="${1:-1}"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Fingerprint seed ownership completion is a dry-run no-op (no manifest change): $_FP_SEED_PATH (seed_seen_before_pam=$seed_seen_before_pam)"
+        return 0
+    fi
+    if [ "$seed_seen_before_pam" = "1" ]; then
+        local seed_token=""
+        # Provenance tokens print on stdout even on rc!=0 (untracked/
+        # corrupt/duplicate), so only a legacy token matters here and a
+        # probe failure simply leaves seed_token empty (no upgrade).
+        seed_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || true
+        if [ "$seed_token" = "legacy" ]; then
+            log_warn "Fingerprint seed $_FP_SEED_PATH appeared before completed deployment; kept on uninstall — remove manually if desired (no ownership upgrade; intent record retained)"
+        fi
+        return 0
+    fi
+    if ! manifest_mark_record_added "$_FP_SEED_PATH" "fingerprint"; then
+        log_error "Could not complete fingerprint seed ownership for $_FP_SEED_PATH (manifest_mark_record_added failed; intent record retained unchanged)"
         return 1
     fi
     return 0
@@ -943,8 +992,10 @@ _uninstall_fp_body() {
     # time (before first driver use, see _fp_record_seed_ownership). NEVER
     # mint a record here — existence alone is not evidence. created ->
     # rollback deletes; existing -> rollback restores the install-time
-    # backup (seed kept); legacy (no-evidence record) -> strip the record
-    # first so rollback cannot delete, seed KEPT; untracked -> keep seed.
+    # backup (seed kept); legacy (no-evidence record — a pre-tracking
+    # record OR an incomplete-install intent record left by a failed
+    # Stage-4 Phase-1 install) -> strip the record first so rollback
+    # cannot delete, seed KEPT; untracked -> keep seed.
     # duplicate/corrupt/unrestorable/strip-failure fail closed: seed_rc=1,
     # rollback skipped entirely, every record retained for retry. In
     # DRY_RUN the gate is read-only (no strip) and failure tokens only
@@ -984,16 +1035,16 @@ _uninstall_fp_body() {
                         reprobe_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || reprobe_rc=$?
                         case "$reprobe_token" in
                             legacy | duplicate | corrupt)
-                                log_error "Legacy fingerprint seed record for $_FP_SEED_PATH still present after consume attempt (re-probe provenance=$reprobe_token rc=$reprobe_rc); keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
+                                log_error "Legacy or incomplete-install intent fingerprint seed record for $_FP_SEED_PATH still present after consume attempt (re-probe provenance=$reprobe_token rc=$reprobe_rc); keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
                                 seed_rc=1
                                 seed_skip_rollback=1
                                 ;;
                             *)
-                                log_warn "Fingerprint seed $_FP_SEED_PATH has no install-time ownership evidence (legacy record consumed); keeping it on disk — remove it manually if desired (enrolled prints must be re-enrolled after reinstall)"
+                                log_warn "Fingerprint seed $_FP_SEED_PATH has no install-time ownership evidence (legacy record consumed; an incomplete-install intent record reads the same way and is consumed identically); keeping it on disk — remove it manually if desired (enrolled prints must be re-enrolled after reinstall)"
                                 ;;
                         esac
                     else
-                        log_error "Could not consume the legacy fingerprint seed record for $_FP_SEED_PATH; keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
+                        log_error "Could not consume the legacy or incomplete-install intent fingerprint seed record for $_FP_SEED_PATH; keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
                         seed_rc=1
                         seed_skip_rollback=1
                     fi
@@ -1158,7 +1209,7 @@ _uninstall_fp_body() {
                         log_dryrun "Would NOT restore pre-existing fingerprint seed $_FP_SEED_PATH (no restorable install-time backup; a real uninstall would skip rollback, keep the seed and retain all records, rc1)"
                     fi
                     ;;
-                legacy) log_dryrun "Would keep fingerprint seed $_FP_SEED_PATH in place (legacy record without install-time ownership evidence; remove manually if desired)" ;;
+                legacy) log_dryrun "Would keep fingerprint seed $_FP_SEED_PATH in place (legacy or incomplete-install intent record without install-time ownership evidence; remove manually if desired)" ;;
                 untracked) log_dryrun "Leave fingerprint seed $_FP_SEED_PATH untouched (no install-time ownership record)" ;;
                 *) log_dryrun "Cannot preview fingerprint seed ownership for $_FP_SEED_PATH (provenance=${seed_token:-none}); a real uninstall would fail closed and retain all records" ;;
             esac
@@ -4546,11 +4597,32 @@ _install_fp_body() {
         return 1
     fi
 
+    # R73-02 Stage 4 discriminator: capture seed presence IMMEDIATELY
+    # BEFORE configure_service_and_pam (whose fprintd restart is the
+    # first post-deployment driver use). Absent here + a completed
+    # configure below upgrades the Phase-1 intent to created evidence;
+    # present here means the seed appeared before the new driver ran
+    # and must never be upgraded on this lifecycle's say-so.
+    local seed_seen_before_pam=0
+    if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
+        seed_seen_before_pam=1
+    fi
+
     # Configure PAM & restart fprintd service. Explicit rc capture
     # (tested context suppresses errexit): a daemon-reload or PAM
     # failure must not fall through to the success banner below.
     if ! configure_service_and_pam; then
         log_error "fprintd service/PAM configuration failed; refusing to claim a successful fingerprint setup"
+        return 1
+    fi
+
+    # Phase-2 seed completion (R73-02 Stage 4), between the PAM success
+    # above and the success/dry-run banner below: upgrade the intent
+    # only on discriminator 0 (see _fp_complete_seed_ownership). A write
+    # failure fails the install rc1 with the intent record retained, so
+    # uninstall keeps the seed meanwhile and a retry can complete it.
+    if ! _fp_complete_seed_ownership "$seed_seen_before_pam"; then
+        log_error "Fingerprint seed ownership completion failed; retry install to complete seed ownership; uninstall will keep the seed meanwhile"
         return 1
     fi
 

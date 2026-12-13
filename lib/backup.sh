@@ -1723,7 +1723,9 @@ _backup_file_manifest_aware_body() {
     # Gate -> backup -> record as ONE transaction. Called with the manifest
     # lock already held (or in DRY_RUN, where every helper is a no-op logger).
     # $3 = optional added_by_project flag threaded to manifest_add_entry
-    # (only the fingerprint seed record passes "1"; default "" omits it).
+    # (default "" omits it; the fingerprint seed Phase-1 intent omits it
+    # deliberately since Stage 4 — Phase-2 completion upgrades the flag
+    # via manifest_mark_record_added instead).
     local target="$1" component="$2" added_flag="${3:-}"
     # Reuse gate (R70-02): a tracked target is only "keep the original"
     # when its existing record is still restorable (was_existing=false, or
@@ -5511,6 +5513,87 @@ manifest_remove_record() {
     return "$rc"
 }
 
+_manifest_mark_record_added_body() {
+    # $1=target $2=component — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the record
+    # consumer above. The python re-reads the file under the lock and sets
+    # added_by_project=true ONLY on the single exact target+component
+    # record that carries the Stage-4 intent shape (was_existing is False
+    # and the flag is not already True). already-True is an idempotent rc0
+    # and was_existing=true is an rc0 no-op (pre-existing targets never
+    # gain creation evidence); missing/duplicate/non-bool/corrupt matches
+    # refuse rc1 with NO write at all. backup/installed_at are never
+    # touched (the only mutation is the flag key itself).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to mark record $1 as added_by_project"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_COMPLETE_SEED
+import json, sys, os
+mp, target, comp = sys.argv[1:4]
+try:
+    if not os.path.isfile(mp):
+        sys.exit(1)
+    d = json.load(open(mp))
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        sys.exit(1)
+    matches = [r for r in records
+               if isinstance(r, dict) and r.get("target") == target and r.get("component") == comp]
+    if len(matches) != 1:
+        sys.exit(1)
+    rec = matches[0]
+    was_existing = rec.get("was_existing")
+    if not isinstance(was_existing, bool):
+        sys.exit(1)
+    if "added_by_project" in rec and not isinstance(rec.get("added_by_project"), bool):
+        sys.exit(1)
+    if was_existing is True:
+        sys.exit(0)
+    if rec.get("added_by_project") is True:
+        sys.exit(0)
+    rec["added_by_project"] = True
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_mark_record_added() {
+    # $1=target $2=component — Stage-4 seed completion upgrade (R73-02
+    # two-phase): Phase 1 (install time, before first driver use) records
+    # only an intent {was_existing:false} with NO added_by_project flag;
+    # this writer promotes that exact intent to created evidence
+    # (added_by_project=true) after the deployment actually completed.
+    # Migration note: was_existing=false+added_by_project=true records
+    # minted by the pre-Stage-4 PR code are grandfathered as created
+    # (indistinguishable from a genuinely completed install; that minting
+    # only exists on unmerged PR #73, so the population is PR testers).
+    # Downgrade-safe: pre-flag readers treat an intent record as legacy
+    # and keep the seed. Validator + provenance need ZERO changes: the
+    # flag is already validated and already the created discriminator.
+    local target="${1:-}" component="${2:-}"
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "manifest_mark_record_added requires a non-empty target and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would mark record in manifest as added_by_project: [$component] $target"
+        return 0
+    fi
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        log_error "Manifest at $MANIFEST_FILE is missing; refusing to mark record $target as added_by_project (no record to upgrade)"
+        return 1
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_mark_record_added_body "$target" "$component" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
 rollback_component() {
     local target_comp="${1:-all}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
@@ -5978,6 +6061,29 @@ for rec in records:
         problem("RECORD_STATE_UNKNOWN",
                 "UNKNOWN ORIGINAL STATE target=%s field=was_existing; "
                 "no delete and no restore, record kept" % target)
+        remaining_records.append(rec)
+        continue
+
+    # R73-02 Stage 4 direct-rollback hardening: a fingerprint seed record
+    # in intent/legacy shape (was_existing is False but added_by_project
+    # is not True) is NOT deletion evidence — the deployment may never
+    # have completed, so a seed now on disk may belong to an external driver.
+    # Retain the record and keep the seed (no problem() entry: keeping
+    # it is the successful, intended outcome here); the fingerprint
+    # uninstall gate strips such records before rollback, so this guard
+    # only fires on direct rollback_component calls. Identification:
+    # lib/backup.sh is generic and has no _FP_SEED_PATH constant (that
+    # lives in the fingerprint installer), so the most specific check
+    # available here is component==fingerprint AND the canonical seed
+    # suffix "/crfpmoc.key" — exact-suffix, fingerprint-scoped, so the
+    # was_existing=false deletes of other components are untouched, and a
+    # created record (flag True) still deletes below.
+    if (comp == "fingerprint" and was_existing is False
+            and rec.get("added_by_project") is not True
+            and isinstance(target, str) and target.endswith("/crfpmoc.key")):
+        print("  [KEPT SEED] %s: no completed-install ownership evidence "
+              "(intent/legacy record); seed kept, record retained" % target,
+              file=sys.stderr)
         remaining_records.append(rec)
         continue
 

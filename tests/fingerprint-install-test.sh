@@ -6374,9 +6374,12 @@ EOF
 }
 
 test_install_fp_body_seed_absent_recorded_before_udev() {
-    # R73-02: with no seed on disk, the install-time record
-    # (was_existing=false + added_by_project=true) must already exist when
-    # configure_udev_and_sleep_hook runs — before any driver/device use.
+    # R73-02 Stage-4 two-phase: with no seed on disk, the install-time
+    # INTENT record (was_existing=false, added_by_project flag ABSENT)
+    # must already exist when configure_udev_and_sleep_hook runs —
+    # before any driver/device use. Only after the completed body
+    # (configure stub rc0, seed absent before it) is the intent upgraded
+    # to added_by_project=true.
     setup_case_sandbox "body-seed-absent"
     local s="$CASE_SANDBOX"
     write_runner_header "$s"
@@ -6384,7 +6387,7 @@ test_install_fp_body_seed_absent_recorded_before_udev() {
 check_dmi_board() { return 0; }
 check_cros_fp_device() { return 0; }
 configure_udev_and_sleep_hook() {
-    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")]; sys.exit(0 if len(r) == 1 and r[0].get("was_existing") is False and r[0].get("added_by_project") is True else 1)' "$SANDBOX/manifest/install-manifest.json" 2> /dev/null; then
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")]; sys.exit(0 if len(r) == 1 and r[0].get("was_existing") is False and "added_by_project" not in r[0] else 1)' "$SANDBOX/manifest/install-manifest.json" 2> /dev/null; then
         printf 'seed-before-udev\n' >> "$SANDBOX/body.log"
     else
         printf 'seed-MISSING-at-udev\n' >> "$SANDBOX/body.log"
@@ -6401,19 +6404,20 @@ EOF
     run_snippet "$s"
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-absent: body rc0"
-    assert_contains "seed-before-udev" "$(cat "$s/body.log")" "R73-02 seed-absent: seed record present BEFORE udev hook ran"
-    assert_not_contains "seed-MISSING-at-udev" "$(cat "$s/body.log")" "R73-02 seed-absent: record not missing at udev time"
-    assert_contains "source" "$(cat "$s/body.log")" "R73-02 seed-absent: source stage ran after seed record"
+    assert_contains "seed-before-udev" "$(cat "$s/body.log")" "R73-02 seed-absent Stage4: intent record (was_existing=False, flag absent) present BEFORE udev hook ran"
+    assert_not_contains "seed-MISSING-at-udev" "$(cat "$s/body.log")" "R73-02 seed-absent Stage4: intent record not missing at udev time"
+    assert_contains "source" "$(cat "$s/body.log")" "R73-02 seed-absent Stage4: source stage ran after intent record"
     assert_eq "False True" \
         "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
-        "R73-02 seed-absent: record is was_existing=False + added_by_project=True"
+        "R73-02 seed-absent Stage4: after completed body record upgraded to was_existing=False + added_by_project=True"
     if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 seed-absent: installer itself never creates the seed"; fi
 }
 
 test_install_fp_body_seed_preexisting_backed_up() {
-    # R73-02: a pre-existing seed is backed up manifest-aware at install
-    # time (was_existing=true + bound backup + flag); a reinstall keeps the
-    # original record and backup byte-identical (first-wins).
+    # R73-02 Stage 4: a pre-existing seed is backed up manifest-aware at
+    # install time (was_existing=true + bound backup, flag ABSENT —
+    # provenance `existing`); a reinstall keeps the original record and
+    # backup byte-identical (first-wins).
     setup_case_sandbox "body-seed-existing"
     local s="$CASE_SANDBOX"
     mkdir -p "$s/fp"
@@ -6441,9 +6445,9 @@ EOF
     assert_eq "0" "$(cat "$s/fn2.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-existing: reinstall body rc0"
     local backup_path
     backup_path="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("backup") or "")' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
-    assert_eq "True True" \
+    assert_eq "True None" \
         "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
-        "R73-02 seed-existing: record is was_existing=True + added_by_project=True"
+        "R73-02 seed-existing Stage4: record is was_existing=True + added_by_project absent (token existing)"
     assert_eq "SEED-ORIGINAL" "$(cat "$backup_path" 2> /dev/null || echo MISSING)" \
         "R73-02 seed-existing: bound backup holds the original seed bytes"
     if cmp -s "$s/manifest.after1.json" "$s/manifest/install-manifest.json"; then ok; else fail "R73-02 seed-existing: reinstall left manifest byte-identical (first-wins)"; fi

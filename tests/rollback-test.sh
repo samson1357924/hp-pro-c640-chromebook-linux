@@ -20549,6 +20549,232 @@ test_uninstall_ownership_fingerprint_pam_only_dryrun_preview() {
         "R73-02 pam-only dry: seed untouched"
 }
 
+# R73-02 Stage-4 two-phase seed lifecycle: stage 1 is the REAL
+# _install_fp_body with stubbed stages (mode selects the stub behaviour),
+# stage 2 is the REAL uninstall_fp in the same sandbox via
+# run_ownership_uninstall (TTY-ok + y by default, Stage-3 harness).
+# Modes: udev-fail | prebuilt-rc1 | prebuilt-rc3 | pam-fail |
+# success-absent (configure stub creates the seed, then rc0) |
+# success-appeared (install stub creates an external seed mid-deploy) |
+# retry-success (stubs succeed, pre-existing external seed untouched).
+_run_fp_seed_lifecycle_install_stage() {
+    local sandbox="$1" mode="$2"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0
+        SB="$2"
+        FP_SEED_MODE="$3"
+        export FP_SEED_MODE SB
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        check_dmi_board() { return 0; }
+        check_cros_fp_device() { return 0; }
+        preflight_local_libfprint_conflicts() { return 0; }
+        DISTRO_FAMILY=debian
+        configure_udev_and_sleep_hook() {
+            if [ "$FP_SEED_MODE" = "udev-fail" ]; then return 1; fi
+            return 0
+        }
+        install_fp_from_source() {
+            if [ "$FP_SEED_MODE" = "success-appeared" ]; then
+                mkdir -p "$SB/fp"
+                printf "EXTERNAL-SEED\n" > "$SB/fp/crfpmoc.key"
+            fi
+            return 0
+        }
+        try_install_prebuilt_package() {
+            case "$FP_SEED_MODE" in
+                prebuilt-rc1) return 1 ;;
+                prebuilt-rc3) return 3 ;;
+            esac
+            return 0
+        }
+        configure_service_and_pam() {
+            case "$FP_SEED_MODE" in
+                pam-fail)
+                    mkdir -p "$SB/fp"
+                    printf "DRIVER-SEED\n" > "$SB/fp/crfpmoc.key"
+                    return 1
+                    ;;
+                success-absent)
+                    mkdir -p "$SB/fp"
+                    printf "DRIVER-SEED\n" > "$SB/fp/crfpmoc.key"
+                    ;;
+            esac
+            return 0
+        }
+        case "$FP_SEED_MODE" in
+            prebuilt-rc1 | prebuilt-rc3) INSTALL_MODE=prebuilt ;;
+            *) INSTALL_MODE=source ;;
+        esac
+        rc=0
+        _install_fp_body || rc=$?
+        printf "%s\n" "$rc" > "$SB/install-rc.txt"
+    ' "$mode" > "$sandbox/install-stage.log" 2>&1
+}
+
+_fp_seed_record_shape() {
+    # $1=sandbox — prints "was_existing added_by_project fingerprint-seed-count".
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("component") == "fingerprint" and str(x.get("target", "")).endswith("/crfpmoc.key")]; print("%s %s %s" % (r[0].get("was_existing"), r[0].get("added_by_project"), len(r)) if r else "MISSING MISSING 0")' "$1/manifest/install-manifest.json" 2> /dev/null || echo MISSING
+}
+
+# T1: udev failure after the Phase-1 intent → an external seed created
+# later must survive uninstall byte-identical, intent record stripped.
+test_uninstall_ownership_fingerprint_seed2_udev_fail_keeps_external() {
+    local sandbox="/tmp/rollback-test-own-fp-seed2-udevfail"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" udev-fail
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T1: install rc1 (udev fail)"
+    assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T1: intent record only (was_existing=False, flag absent)"
+    printf 'EXTERNAL-SEED\n' > "$sandbox/fp/crfpmoc.key"
+    local before
+    before="$(sha256sum "$sandbox/fp/crfpmoc.key")"
+    _setup_debian_pkg_stubs "$sandbox"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T1: uninstall rc0"
+    assert_eq "$before" "$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T1: external seed bytes byte-identical after uninstall"
+    assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T1: intent record stripped by uninstall gate"
+    assert_contains "legacy record consumed; an incomplete-install intent" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 Stage4 T1: intent/legacy keep wording logged"
+}
+
+# T2: prebuilt unavailable (rc1, and the rc3 fail-closed variant) after
+# the intent → same keep-external-seed outcome as T1.
+test_uninstall_ownership_fingerprint_seed2_prebuilt_fail_keeps_external() {
+    local mode sandbox before
+    for mode in prebuilt-rc1 prebuilt-rc3; do
+        sandbox="/tmp/rollback-test-own-fp-seed2-$mode"
+        setup_caller_uninstall_sandbox "$sandbox" fingerprint
+        mkdir -p "$sandbox/fp" "$sandbox/etc"
+        _run_fp_seed_lifecycle_install_stage "$sandbox" "$mode"
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-02 Stage4 T2 ($mode): install rc1"
+        assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+            "R73-02 Stage4 T2 ($mode): intent record only (no flag)"
+        printf 'EXTERNAL-SEED\n' > "$sandbox/fp/crfpmoc.key"
+        before="$(sha256sum "$sandbox/fp/crfpmoc.key")"
+        _setup_debian_pkg_stubs "$sandbox"
+        run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-02 Stage4 T2 ($mode): uninstall rc0"
+        assert_eq "$before" "$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+            "R73-02 Stage4 T2 ($mode): external seed bytes kept byte-identical"
+        assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+            "R73-02 Stage4 T2 ($mode): intent record stripped"
+    done
+}
+
+# T3: PAM/configure failure — the stub creates the seed at the simulated
+# restart and then fails, so completion never runs: intent retained and
+# uninstall keeps the seed.
+test_uninstall_ownership_fingerprint_seed2_pam_fail_keeps_seed() {
+    local sandbox="/tmp/rollback-test-own-fp-seed2-pamfail"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" pam-fail
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T3: install rc1 (PAM fail)"
+    assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T3: intent retained without flag after PAM fail"
+    assert_eq "DRIVER-SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T3: restart-created seed present pre-uninstall"
+    local before
+    before="$(sha256sum "$sandbox/fp/crfpmoc.key")"
+    _setup_debian_pkg_stubs "$sandbox"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T3: uninstall rc0"
+    assert_eq "$before" "$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T3: seed kept byte-identical (no completion evidence)"
+    assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T3: intent record stripped"
+}
+
+# T4: completed install, seed absent before the restart and created by
+# the configure stub → intent upgraded to created → uninstall deletes.
+test_uninstall_ownership_fingerprint_seed2_success_created_deleted() {
+    local sandbox="/tmp/rollback-test-own-fp-seed2-success"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" success-absent
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T4: install rc0"
+    assert_eq "False True 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T4: intent upgraded to added_by_project=True"
+    assert_eq "DRIVER-SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T4: seed created at restart"
+    _setup_debian_pkg_stubs "$sandbox"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T4: uninstall rc0"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "R73-02 Stage4 T4: created seed deleted by uninstall"; fi
+    assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T4: seed record consumed"
+}
+
+# T5: seed appears before the restart (install stub creates an external
+# seed mid-deploy) → discriminator 1 → no upgrade → uninstall keeps it.
+test_uninstall_ownership_fingerprint_seed2_appeared_before_pam_kept() {
+    local sandbox="/tmp/rollback-test-own-fp-seed2-appeared"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" success-appeared
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T5: install rc0"
+    assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T5: seed appeared before restart — NOT upgraded"
+    assert_contains "appeared before completed deployment; kept on uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 Stage4 T5: appeared-before-completion warning logged"
+    assert_eq "EXTERNAL-SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T5: external seed present pre-uninstall"
+    local before
+    before="$(sha256sum "$sandbox/fp/crfpmoc.key")"
+    _setup_debian_pkg_stubs "$sandbox"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T5: uninstall rc0"
+    assert_eq "$before" "$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T5: external seed kept byte-identical"
+    assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T5: intent record stripped"
+}
+
+# T6: retry after a T1-style failure with an external seed already on
+# disk: the successful retry still sees the seed before its restart, so
+# it must NOT upgrade the original intent — uninstall keeps the seed.
+test_uninstall_ownership_fingerprint_seed2_retry_after_failure_kept() {
+    local sandbox="/tmp/rollback-test-own-fp-seed2-retry"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" udev-fail
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T6: first install rc1 (udev fail)"
+    assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T6: intent recorded by failed install"
+    printf 'EXTERNAL-SEED\n' > "$sandbox/fp/crfpmoc.key"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" retry-success
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T6: retry install rc0"
+    assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T6: retry did NOT upgrade intent (seed pre-existed retry restart)"
+    local before
+    before="$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)"
+    _setup_debian_pkg_stubs "$sandbox"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T6: uninstall rc0"
+    assert_eq "$before" "$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T6: external seed kept byte-identical after retry+uninstall"
+    assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T6: intent record stripped"
+}
+
 # R73-05b two-stage: dnf remove fails run 1 -> PAM live state restored but
 # baseline NOT consumed; tamper live state; run 2 remove succeeds ->
 # restore re-applies baseline and finalize consumes. Pre-fix run 2 had no
@@ -20775,6 +21001,247 @@ PY
     '
     assert_eq "duplicate 3" "$(cat "$sandbox/prov-alias-duplicate.txt" 2> /dev/null || echo MISSING)" \
         "#73 final-fix prov: canonical+alias records read duplicate"
+}
+
+# R73-02 Stage-4 T9: manifest_mark_record_added writer unit. Fixture
+# writer: $1=sandbox $2=intent|created|wastrue|duplicate|corrupt|absent-record
+_write_mark_manifest() {
+    python3 - "$1/manifest/install-manifest.json" "$2" << 'PY'
+import json, sys
+mp, variant = sys.argv[1:3]
+base = {"target": "/tmp/seedfile", "component": "demo",
+        "was_existing": False, "installed_at": "2026-01-01 00:00:00"}
+if variant == "intent":
+    records = [dict(base)]
+elif variant == "created":
+    r = dict(base); r["added_by_project"] = True; records = [r]
+elif variant == "wastrue":
+    r = dict(base); r["was_existing"] = True; r["backup"] = "/tmp/orig-seedfile"; records = [r]
+elif variant == "duplicate":
+    records = [dict(base), dict(base)]
+elif variant == "corrupt":
+    r = dict(base); r["added_by_project"] = "yes"; records = [r]
+else:
+    records = [{"target": "/tmp/otherfile", "component": "demo",
+                "was_existing": False, "installed_at": "2026-01-01 00:00:00"}]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": [], "packages": [], "actions": []}, open(mp, "w"), indent=2)
+PY
+}
+
+_mark_record_line() {
+    # $1=sandbox — "was_existing added_by_project backup installed_at count"
+    # for the exact /tmp/seedfile+demo record(s), MISSING when absent.
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target") == "/tmp/seedfile" and x.get("component") == "demo"]; print("%s %s %s %s %s" % (r[0].get("was_existing"), r[0].get("added_by_project"), r[0].get("backup"), r[0].get("installed_at"), len(r)) if r else "MISSING MISSING MISSING MISSING 0")' "$1/manifest/install-manifest.json" 2> /dev/null || echo MISSING
+}
+
+test_manifest_mark_record_added_seed_upgrade() {
+    local sandbox="/tmp/rollback-test-mark-added"
+    local mp="$sandbox/manifest/install-manifest.json" before
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+
+    # Intent -> created; backup/installed_at untouched (no backup key appears).
+    _write_mark_manifest "$sandbox" intent
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: intent upgrade rc0"
+    assert_eq "False True None 2026-01-01 00:00:00 1" "$(_mark_record_line "$sandbox")" \
+        "R73-02 Stage4 T9: intent upgraded (flag True, installed_at untouched, no backup invented)"
+
+    # Idempotent: a second mark on the created record is rc0 and byte-stable.
+    before="$(sha256sum "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: already-True mark idempotent rc0"
+    assert_eq "False True None 2026-01-01 00:00:00 1" "$(_mark_record_line "$sandbox")" \
+        "R73-02 Stage4 T9: record still created after idempotent mark"
+
+    # was_existing=true: rc0 no-op, manifest bytes unchanged.
+    _write_mark_manifest "$sandbox" wastrue
+    before="$(sha256sum "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: wastrue mark rc0 no-op"
+    assert_eq "$before" "$(sha256sum "$mp" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: wastrue manifest bytes unchanged"
+    assert_eq "True None /tmp/orig-seedfile 2026-01-01 00:00:00 1" "$(_mark_record_line "$sandbox")" \
+        "R73-02 Stage4 T9: wastrue record gained no flag"
+
+    # Missing exact record (absent target, and wrong component): rc1, no write.
+    _write_mark_manifest "$sandbox" absent-record
+    before="$(sha256sum "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+        rc=0; manifest_mark_record_added "/tmp/otherfile" "other" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark-wrongcomp.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: missing record rc1"
+    assert_eq "1" "$(cat "$sandbox/mark-wrongcomp.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: wrong-component rc1"
+    assert_eq "$before" "$(sha256sum "$mp" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: missing/wrong-component wrote nothing"
+
+    # Missing manifest file entirely: rc1, still absent afterwards.
+    _write_mark_manifest "$sandbox" intent
+    rm -f "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: missing manifest rc1"
+    if [ ! -e "$mp" ]; then ok; else fail "R73-02 Stage4 T9: missing manifest not created by refused mark"; fi
+
+    # Duplicate records: rc1, no write.
+    _write_mark_manifest "$sandbox" duplicate
+    before="$(sha256sum "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: duplicate records rc1"
+    assert_eq "$before" "$(sha256sum "$mp" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: duplicate refused with no write"
+
+    # Corrupt (non-bool flag): manifest_load gate rc1, no write.
+    _write_mark_manifest "$sandbox" corrupt
+    before="$(sha256sum "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: corrupt record rc1"
+    assert_eq "$before" "$(sha256sum "$mp" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: corrupt refused with no write"
+
+    # DRY_RUN: logger rc0, no mutation (intent still flag-absent).
+    _write_mark_manifest "$sandbox" intent
+    before="$(sha256sum "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_mark_record_added "/tmp/seedfile" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/mark.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/mark.rc" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: DRY_RUN mark rc0"
+    assert_eq "$before" "$(sha256sum "$mp" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T9: DRY_RUN wrote nothing"
+    assert_eq "False None None 2026-01-01 00:00:00 1" "$(_mark_record_line "$sandbox")" \
+        "R73-02 Stage4 T9: DRY_RUN left intent unflagged"
+}
+
+# R73-02 Stage-4 T10: direct rollback_component hardening. A fingerprint
+# seed intent record is KEPT (seed + record retained, other fingerprint
+# files still rolled back, rc0 with no problem entry); a created record
+# still deletes. The demo-component /crfpmoc.key suffix file proves the
+# guard is fingerprint-scoped: a later rollback of "all" deletes it.
+test_rollback_component_fingerprint_seed_intent_kept() {
+    local sandbox="/tmp/rollback-test-fp-seed-direct"
+    local mp="$sandbox/manifest/install-manifest.json"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/fp" "$sandbox/etc" "$sandbox/other"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+    printf 'EXTERNAL-SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    printf 'DEMO-SEED-SUFFIX\n' > "$sandbox/other/crfpmoc.key"
+    python3 - "$mp" "$sandbox" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "services": [], "groups": [], "packages": [],
+           "records": [
+               {"target": sb + "/fp/crfpmoc.key", "component": "fingerprint",
+                "was_existing": False},
+               {"target": sb + "/etc/fingerprint.conf", "component": "fingerprint",
+                "was_existing": False},
+               {"target": sb + "/other/crfpmoc.key", "component": "demo",
+                "was_existing": False}]}, open(mp, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "fingerprint" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T10 intent: direct rollback rc0 (kept seed is not a problem)"
+    assert_eq "EXTERNAL-SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T10 intent: seed KEPT by direct rollback"
+    assert_contains "[KEPT SEED]" "$(cat "$sandbox/rollback.log" 2> /dev/null || echo "")" \
+        "R73-02 Stage4 T10 intent: [KEPT SEED] logged"
+    assert_not_contains "ROLLBACK_INCOMPLETE" "$(cat "$sandbox/rollback.log" 2> /dev/null || echo "")" \
+        "R73-02 Stage4 T10 intent: no problem entry for kept seed"
+    if [ ! -e "$sandbox/etc/fingerprint.conf" ]; then ok; else fail "R73-02 Stage4 T10 intent: other fingerprint file still rolled back"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records", []) if r.get("component") == "fingerprint" and str(r.get("target", "")).endswith("/crfpmoc.key")))' "$mp")" \
+        "R73-02 Stage4 T10 intent: seed record retained"
+    if [ -e "$sandbox/other/crfpmoc.key" ]; then ok; else fail "R73-02 Stage4 T10 intent: demo-component file untouched by fingerprint rollback"; fi
+
+    # Scope proof: rollback "all" deletes the demo-component suffix file
+    # (guard is fingerprint-scoped) but still keeps the fingerprint seed.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "all" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-all-rc.txt"
+    ' > "$sandbox/rollback-all.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-all-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T10 scope: rollback all rc0"
+    if [ ! -e "$sandbox/other/crfpmoc.key" ]; then ok; else fail "R73-02 Stage4 T10 scope: demo-component crfpmoc.key deleted by rollback all (guard fingerprint-scoped)"; fi
+    assert_eq "EXTERNAL-SEED" "$(cat "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T10 scope: fingerprint intent seed still kept under rollback all"
+
+    # Created variant: flag True still deletes seed + record.
+    sandbox="/tmp/rollback-test-fp-seed-direct-created"
+    mp="$sandbox/manifest/install-manifest.json"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/fp" "$sandbox/etc"
+    : > "$sandbox/manifest/.install-manifest.lock"
+    chmod 0600 "$sandbox/manifest/.install-manifest.lock"
+    printf 'DRIVER-SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    python3 - "$mp" "$sandbox" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "services": [], "groups": [], "packages": [],
+           "records": [
+               {"target": sb + "/fp/crfpmoc.key", "component": "fingerprint",
+                "was_existing": False, "added_by_project": True},
+               {"target": sb + "/etc/fingerprint.conf", "component": "fingerprint",
+                "was_existing": False}]}, open(mp, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "fingerprint" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T10 created: direct rollback rc0"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "R73-02 Stage4 T10 created: created seed deleted by direct rollback"; fi
+    assert_not_contains "[KEPT SEED]" "$(cat "$sandbox/rollback.log" 2> /dev/null || echo "")" \
+        "R73-02 Stage4 T10 created: no [KEPT SEED] for created record"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records", [])))' "$mp")" \
+        "R73-02 Stage4 T10 created: seed+conf records consumed"
 }
 
 # A-m6 pam.sh-direct (PAM-47 pattern): lib/pam.sh sourced standalone must
@@ -23864,9 +24331,17 @@ test_uninstall_ownership_fingerprint_seed_dry_failure_tokens
 test_uninstall_ownership_fingerprint_seed_strip_failure_then_retry
 test_uninstall_ownership_fingerprint_pam_only_retry_new_seed
 test_uninstall_ownership_fingerprint_pam_only_dryrun_preview
+test_uninstall_ownership_fingerprint_seed2_udev_fail_keeps_external
+test_uninstall_ownership_fingerprint_seed2_prebuilt_fail_keeps_external
+test_uninstall_ownership_fingerprint_seed2_pam_fail_keeps_seed
+test_uninstall_ownership_fingerprint_seed2_success_created_deleted
+test_uninstall_ownership_fingerprint_seed2_appeared_before_pam_kept
+test_uninstall_ownership_fingerprint_seed2_retry_after_failure_kept
 test_uninstall_ownership_fingerprint_package_fail_pam_not_consumed_two_stage
 test_uninstall_ownership_fingerprint_cross_family_baseline
 test_manifest_seed_provenance_and_flagged_first_wins
+test_manifest_mark_record_added_seed_upgrade
+test_rollback_component_fingerprint_seed_intent_kept
 test_uninstall_ownership_audio_power_absent
 # Re-review #9 finding #1: cross-process manifest transaction lock
 test_lock_concurrent_writers_keep_both_records
