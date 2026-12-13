@@ -17313,6 +17313,47 @@ PY
     assert_eq "1" "$(cat "$sandbox/pkg-has2.rc" 2> /dev/null || echo MISSING)" "#55 packages: consumed"
     assert_eq "0" "$(cat "$sandbox/pkg-rm2.rc" 2> /dev/null || echo MISSING)" "#55 packages: remove-absent is a no-op rc 0"
 
+    # R73-01 identity round-trip: legacy add (no evra) reads back empty
+    # fields; an evra-carrying add records the identity; a no-evra
+    # re-add must not clobber it; an evra re-add refreshes it in place.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/id-absent.rc"
+        rc=0; manifest_add_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/id-addlegacy.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > "$2/id-legacy.out" || rc=$?; printf "%s\n" "$rc" > "$2/id-legacy.rc"
+        rc=0; manifest_add_package "libfprint-crfpmoc" "fingerprint" "1.94.10-2" "amd64" || rc=$?; printf "%s\n" "$rc" > "$2/id-add.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > "$2/id-evra.out" || rc=$?; printf "%s\n" "$rc" > "$2/id-evra.rc"
+        rc=0; manifest_add_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/id-addlegacy2.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > "$2/id-afterlegacy.out" || rc=$?; printf "%s\n" "$rc" > "$2/id-afterlegacy.rc"
+        rc=0; manifest_add_package "libfprint-crfpmoc" "fingerprint" "1.94.10-9" "amd64" || rc=$?; printf "%s\n" "$rc" > "$2/id-refresh.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > "$2/id-refreshed.out" || rc=$?; printf "%s\n" "$rc" > "$2/id-refreshed.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "ec" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/id-wrongcomp.rc"
+        rc=0; manifest_package_identity "other-pkg" "fingerprint" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/id-wrongname.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/id-absent.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: absent entry rc 1"
+    assert_eq "0" "$(cat "$sandbox/id-addlegacy.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: legacy add rc 0"
+    assert_eq "0" "$(cat "$sandbox/id-legacy.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: legacy entry reads rc 0 (empty fields)"
+    assert_eq "2" "$(wc -c < "$sandbox/id-legacy.out" 2> /dev/null || echo MISSING)" "R73-01 identity: legacy fields are empty (tab + newline only)"
+    assert_eq "0" "$(cat "$sandbox/id-add.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: evra add rc 0"
+    assert_eq "0" "$(cat "$sandbox/id-evra.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: evra read rc 0"
+    assert_eq "$(printf '1.94.10-2\tamd64')" "$(cat "$sandbox/id-evra.out" 2> /dev/null || echo MISSING)" "R73-01 identity: recorded evra/arch read back"
+    assert_eq "0" "$(cat "$sandbox/id-addlegacy2.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: no-evra re-add rc 0"
+    assert_eq "$(printf '1.94.10-2\tamd64')" "$(cat "$sandbox/id-afterlegacy.out" 2> /dev/null || echo MISSING)" "R73-01 identity: no-evra re-add does not clobber recorded identity"
+    assert_eq "0" "$(cat "$sandbox/id-refresh.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: evra refresh rc 0"
+    assert_eq "$(printf '1.94.10-9\tamd64')" "$(cat "$sandbox/id-refreshed.out" 2> /dev/null || echo MISSING)" "R73-01 identity: evra re-add refreshes recorded identity"
+    assert_eq "1" "$(cat "$sandbox/id-wrongcomp.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: wrong component rc 1"
+    assert_eq "1" "$(cat "$sandbox/id-wrongname.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: wrong name rc 1"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$mp")" \
+        "R73-01 identity: refresh keeps exactly one packages[] entry"
+    assert_eq "1.94.10-9" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$mp")" \
+        "R73-01 identity: manifest evra field refreshed on disk"
+    # Consume the identity entry so later segments start clean.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_remove_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/id-rm.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/id-rm.rc" 2> /dev/null || echo MISSING)" "R73-01 identity: cleanup remove rc 0"
+
     # Service probe: owned (0), wrong component (1), wrong name (1).
     python3 - "$mp" << 'PY'
 import json, sys
@@ -17471,6 +17512,7 @@ EOF
         rc=0; manifest_component_state "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-comp.rc"
         rc=0; manifest_has_target "/tmp/r73-probe/demo.conf" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-target.rc"
         rc=0; manifest_component_state "audio" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-absent.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > "$2/ctl-identity.out" || rc=$?; printf "%s\n" "$rc" > "$2/ctl-identity.rc"
     '
     assert_eq "0" "$(cat "$sandbox/ctl-comp.rc" 2> /dev/null || echo MISSING)" \
         "R73-09 control: tracked component rc 0 with real python3"
@@ -17478,6 +17520,8 @@ EOF
         "R73-09 control: tracked target rc 0 with real python3"
     assert_eq "1" "$(cat "$sandbox/ctl-absent.rc" 2> /dev/null || echo MISSING)" \
         "R73-09 control: absent component rc 1 with real python3"
+    assert_eq "0" "$(cat "$sandbox/ctl-identity.rc" 2> /dev/null || echo MISSING)" \
+        "R73-01/R73-09 control: package_identity legacy entry rc 0 with real python3"
     run_sandboxed "$sandbox" '
         export PATH="$2/stub:/usr/bin:/bin"
         source "$1/lib/backup.sh"
@@ -17485,6 +17529,7 @@ EOF
         rc=0; manifest_has_target "/tmp/r73-probe/demo.conf" || rc=$?; printf "%s\n" "$rc" > "$2/target.rc"
         rc=0; manifest_has_group "plugdev" "alice" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/group.rc"
         rc=0; manifest_has_package "libfprint-crfpmoc" "fingerprint" || rc=$?; printf "%s\n" "$rc" > "$2/pkg.rc"
+        rc=0; manifest_package_identity "libfprint-crfpmoc" "fingerprint" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/identity.rc"
         rc=0; manifest_has_service "demo.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/svc.rc"
         rc=0; manifest_resolve_backup_path "/tmp/r73-probe/demo.conf" "fingerprint" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/resolve.rc"
     '
@@ -17496,6 +17541,8 @@ EOF
         "R73-09 crash: has_group corrupt (2), never absent"
     assert_eq "2" "$(cat "$sandbox/pkg.rc" 2> /dev/null || echo MISSING)" \
         "R73-09 crash: has_package corrupt (2), never absent"
+    assert_eq "2" "$(cat "$sandbox/identity.rc" 2> /dev/null || echo MISSING)" \
+        "R73-01/R73-09 crash: package_identity corrupt (2), never absent"
     assert_eq "2" "$(cat "$sandbox/svc.rc" 2> /dev/null || echo MISSING)" \
         "R73-09 crash: has_service corrupt (2), never absent"
     assert_eq "2" "$(cat "$sandbox/resolve.rc" 2> /dev/null || echo MISSING)" \
@@ -18097,6 +18144,80 @@ test_uninstall_ownership_fingerprint_dpkg_empty_status_retained() {
         "#55 FP dpkg-empty: unverifiable absence logged"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP dpkg-empty: ownership entry NOT consumed on empty Status"
+}
+
+# R73-01: an owned package whose current identity differs from the
+# identity recorded at install time was externally replaced — the
+# uninstaller must refuse to remove it (retain + manual guidance),
+# while a matching identity proceeds through the normal removal.
+
+test_uninstall_ownership_fingerprint_externally_replaced_identity_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-extreplace"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for p in data["packages"]:
+    p["evra"] = "1.94.10-2"
+    p["arch"] = "amd64"
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    # External replacement: the installed identity is now -9, not the
+    # recorded -2 (dpkg-query stub TSV reads pkg.version).
+    printf '1.94.10-9' > "$sandbox/pkg.version"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 externally replaced: rc 1 (refuses to remove)"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 externally replaced: NO removal attempted"
+    assert_contains "externally replaced" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 externally replaced: externally-replaced refusal logged"
+    assert_contains "recorded identity is 1.94.10-2 (amd64)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 externally replaced: recorded identity logged"
+    assert_contains "current identity is 1.94.10-9 (amd64)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 externally replaced: current identity logged"
+    assert_contains "remove libfprint-crfpmoc manually" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 externally replaced: manual removal guidance logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-01 externally replaced: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 externally replaced: ownership entry RETAINED"
+
+    # Matching-identity control: recorded evra == stub version (-2
+    # default) => normal removal proceeds and consumes.
+    sandbox="/tmp/rollback-test-own-fp-identity-match"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for p in data["packages"]:
+    p["evra"] = "1.94.10-2"
+    p["arch"] = "amd64"
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 identity match: rc 0 (removal proceeds)"
+    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 identity match: removal attempted"
+    assert_not_contains "externally replaced" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 identity match: no externally-replaced refusal"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 identity match: ownership consumed after verified absence"
 }
 
 # R73-06: the uninstall package probe is now the shared strict parser
@@ -20907,6 +21028,7 @@ test_uninstall_ownership_fingerprint_dnf_remove_failure_retained
 test_uninstall_ownership_fingerprint_suse_owned_zypper_removed
 test_uninstall_ownership_fingerprint_suse_zypper_remove_failure_retained
 test_uninstall_ownership_fingerprint_dpkg_empty_status_retained
+test_uninstall_ownership_fingerprint_externally_replaced_identity_retained
 test_uninstall_ownership_fingerprint_rpm_other_package_not_installed_retained
 test_uninstall_ownership_fingerprint_rpm_embedded_not_installed_in_error_retained
 test_uninstall_ownership_fingerprint_rpm_mixed_stream_retained

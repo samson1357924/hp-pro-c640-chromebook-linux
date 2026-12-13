@@ -4131,6 +4131,9 @@ EOF
     else
         fail "#55 happy deb: packages[] must contain libfprint-crfpmoc/fingerprint"
     fi
+    # R73-01: the recorded identity is the verified post-install identity.
+    assert_eq "1.94.10-2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy deb: recorded evra is the candidate identity"
+    assert_eq "amd64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy deb: recorded arch is amd64"
 }
 
 test_prebuilt_deb_happy_add_package_failure_warn_only() {
@@ -4186,6 +4189,8 @@ EOF
     else
         fail "#55 happy rpm: packages[] must contain libfprint-crfpmoc/fingerprint"
     fi
+    assert_eq "1.94.10-2.fc42.x86_64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy rpm: recorded evra is the candidate identity"
+    assert_eq "x86_64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy rpm: recorded arch is x86_64"
 }
 
 test_prebuilt_rpm_not_installed_stops_no_fallback() {
@@ -4235,6 +4240,8 @@ EOF
     else
         fail "#55 happy arch: packages[] must contain libfprint-crfpmoc/fingerprint"
     fi
+    assert_eq "1.94.10-2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy arch: recorded evra is the candidate identity"
+    assert_eq "x86_64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy arch: recorded arch is x86_64"
 
     setup_case_sandbox "pkg-arch-missing"
     s="$CASE_SANDBOX"
@@ -4571,6 +4578,7 @@ test_prebuilt_arch_pacman_reinstall_same_version_rc0() {
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
     seed_arch_pkg "$s" "1.94.10-2"
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=arch
@@ -4597,6 +4605,11 @@ EOF
     assert_not_contains "source" "$(cat "$s/body.log")" "pacman reinstall same-version arch: source build NEVER invoked"
     assert_contains "pam" "$(cat "$s/body.log")" "pacman reinstall same-version arch: PAM configuration invoked"
     assert_contains "Prebuilt package installed successfully" "$(run_log "$s")" "pacman reinstall same-version arch: prebuilt success log"
+    # R73-01: a same-version reinstall of a pre-existing package the
+    # project never owned must NOT acquire uninstall delete rights.
+    assert_no_package_record "$s" "R73-01 pacman same-version reinstall: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 pacman same-version reinstall: no-ownership warn logged"
+    assert_contains "uninstall will leave this package in place" "$(run_log "$s")" "R73-01 pacman same-version reinstall: leave-in-place consequence logged"
 }
 
 test_prebuilt_hold_accepted() {
@@ -4607,6 +4620,7 @@ test_prebuilt_hold_accepted() {
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
     seed_deb_pkg "$s" "hold ok installed" "1.94.10-2" "amd64"
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -4621,6 +4635,224 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "hold ok installed + dpkg rc0: rc 0"
     assert_eq "hold ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "hold ok installed: seed status still hold"
     assert_contains "Status" "$(calls_log "$s")" "hold ok installed: dpkg-query Status postcondition ran"
+    # R73-01: reinstalling a held pre-existing package grants no ownership.
+    assert_no_package_record "$s" "R73-01 hold reinstall: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 hold reinstall: no-ownership warn logged"
+}
+
+# R73-01: row-2 ownership acquisition requires proof this project
+# introduced the package (already owned, or I+P both absent-clean).
+# A pre-existing package that is reinstalled/upgraded, or one the
+# dependency transaction introduced, installs successfully (rc 0,
+# PAM proceeds) but must never gain packages[] delete rights.
+
+test_prebuilt_deb_same_version_reinstall_not_owned() {
+    setup_case_sandbox "pkg-deb-same-version-reinstall"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 deb same-version reinstall: rc 0 (install itself succeeds)"
+    assert_no_package_record "$s" "R73-01 deb same-version reinstall: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 deb same-version reinstall: no-ownership warn logged"
+    assert_contains "uninstall will leave this package in place" "$(run_log "$s")" "R73-01 deb same-version reinstall: leave-in-place consequence logged"
+}
+
+test_prebuilt_deb_preexisting_upgrade_not_owned() {
+    setup_case_sandbox "pkg-deb-preexisting-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 deb pre-existing upgrade: rc 0"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 deb pre-existing upgrade: candidate version recorded installed"
+    assert_no_package_record "$s" "R73-01 deb pre-existing upgrade: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 deb pre-existing upgrade: no-ownership warn logged"
+}
+
+test_prebuilt_rpm_upgrade_not_owned() {
+    setup_case_sandbox "pkg-rpm-preexisting-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=installed
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: rc 0"
+    assert_eq "libfprint-crfpmoc-1.94.10-2.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 rpm pre-existing upgrade: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 rpm pre-existing upgrade: no-ownership warn logged"
+}
+
+test_prebuilt_arch_upgrade_not_owned() {
+    setup_case_sandbox "pkg-arch-preexisting-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    seed_arch_pkg "$s" "1.94.10-1"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=installed
+export STUB_PACMAN_VERSION=1.94.10-2
+export STUB_PACMAN_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 arch pre-existing upgrade: rc 0"
+    assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "R73-01 arch pre-existing upgrade: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 arch pre-existing upgrade: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 arch pre-existing upgrade: no-ownership warn logged"
+}
+
+test_prebuilt_dep_introduced_package_not_owned() {
+    # deb subcase: I absent-clean, the dependency transaction itself
+    # supplies the desired version (P present-healthy), dpkg rc0
+    # leaves it unchanged => row 2 succeeds on applied evidence but
+    # the candidate did not introduce the package.
+    setup_case_sandbox "pkg-deb-dep-introduced"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-2
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=unchanged
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 dep-introduced deb: rc 0"
+    assert_no_package_record "$s" "R73-01 dep-introduced deb: no ownership record added"
+    assert_contains "already present before the candidate transaction" "$(run_log "$s")" "R73-01 dep-introduced deb: no-ownership warn logged"
+
+    # rpm subcase: deps introduce -1 (P present), dnf upgrades to the
+    # -2 candidate (F != P, applied) => row 2, still not eligible.
+    setup_case_sandbox "pkg-rpm-dep-introduced"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DEP_EFFECT_RPM_Q="libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+export STUB_DNF_EFFECT=installed
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 dep-introduced rpm: rc 0"
+    assert_eq "libfprint-crfpmoc-1.94.10-2.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R73-01 dep-introduced rpm: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 dep-introduced rpm: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 dep-introduced rpm: no-ownership warn logged"
+}
+
+test_prebuilt_configfiles_only_not_owned() {
+    # R73-06 split: a deb config-files remnant is NOT absent-clean, so
+    # installing over it grants no ownership (conservative).
+    setup_case_sandbox "pkg-deb-configfiles-not-owned"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 config-files-only install: rc 0"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 config-files-only install: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 config-files-only install: no ownership record added"
+    assert_contains "config-files-only" "$(run_log "$s")" "R73-01 config-files-only install: snapshot class in warn logged"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 config-files-only install: no-ownership warn logged"
+}
+
+test_prebuilt_already_owned_preexisting_keeps_ownership() {
+    # Legacy owned entry (no recorded identity) + pre-existing older
+    # package upgraded by the candidate: the pre-transaction probe
+    # proves ownership, so the record is kept and its identity is
+    # refreshed to the verified candidate identity (still one entry).
+    setup_case_sandbox "pkg-deb-already-owned-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    python3 - "$s/manifest/install-manifest.json" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
+           "packages": [{"name": "libfprint-crfpmoc", "component": "fingerprint"}]},
+          open(sys.argv[1], "w"))
+PY
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 already-owned upgrade: rc 0"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "R73-01 already-owned upgrade: ownership record kept"
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$s/manifest/install-manifest.json")" \
+        "R73-01 already-owned upgrade: still exactly one packages[] entry"
+    assert_eq "1.94.10-2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 already-owned upgrade: identity refreshed to candidate evra"
+    assert_eq "amd64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 already-owned upgrade: identity refreshed to candidate arch"
+    assert_not_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 already-owned upgrade: eligible path taken (no no-ownership warn)"
 }
 
 test_auto_dep_failure_preserved_rc3() {
@@ -7106,10 +7338,14 @@ test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0() {
     # (P), dpkg partially unpacks the candidate then fails (post-dpkg D
     # half-configured -2 != P), apt -f genuinely repairs to installed
     # -2 rc 0 => applied evidence (apt rc 0 && D!=P && F==desired) =>
-    # try rc 0 with a manifest package record.
+    # try rc 0. R73-01: NO ownership record — the package was not
+    # candidate-introduced from absent-clean (P is present-healthy
+    # -1, introduced by the dependency transaction), so row 2 succeeds
+    # install-wise but the eligibility gate denies delete rights.
     setup_case_sandbox "pkg-deb-apt-repair-positive"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -7128,16 +7364,12 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb apt repair positive: try rc 0 (genuine repair applied)"
     assert_contains "install_packages" "$(calls_log "$s")" "deb apt repair positive: dependency transaction ran"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb apt repair positive: apt repair attempted"
-    # Row 2 is the ONLY classification row that records package
-    # ownership; since #55 that is a real packages[] entry via
-    # manifest_add_package (the old non-absolute pseudo-record that
-    # manifest_add_entry silently skipped is gone), so the entry
-    # itself is the observable proof the row-2 call happened.
-    if manifest_package_record_ok "$s"; then
-        ok
-    else
-        fail "deb apt repair positive: packages[] must contain libfprint-crfpmoc/fingerprint (row 2 only)"
-    fi
+    # Authorship proof for the row-2 branch is now the rc0 + repair
+    # evidence above plus the R73-01 no-ownership warn (row 2 reached,
+    # eligibility denied because P was present): previously this
+    # asserted an unconditional packages[] entry, which R73-01 removed.
+    assert_no_package_record "$s" "deb apt repair positive (R73-01): dep-introduced package gains no ownership record"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "deb apt repair positive (R73-01): no-ownership warn logged"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb apt repair positive: repaired status installed"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb apt repair positive: candidate version recorded"
 }
@@ -7816,6 +8048,13 @@ test_prebuilt_deb_apt_noop_same_version_rc3
 test_prebuilt_rpm_dnf_noop_same_version_rc3
 test_prebuilt_arch_pacman_reinstall_same_version_rc0
 test_prebuilt_hold_accepted
+test_prebuilt_deb_same_version_reinstall_not_owned
+test_prebuilt_deb_preexisting_upgrade_not_owned
+test_prebuilt_rpm_upgrade_not_owned
+test_prebuilt_arch_upgrade_not_owned
+test_prebuilt_dep_introduced_package_not_owned
+test_prebuilt_configfiles_only_not_owned
+test_prebuilt_already_owned_preexisting_keeps_ownership
 test_auto_dep_failure_preserved_rc3
 test_prebuilt_real_distro_apt_update_failure_rc3
 test_prebuilt_only_rc2_cleanup_guidance

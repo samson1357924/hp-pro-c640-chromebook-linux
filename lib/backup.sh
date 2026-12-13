@@ -1018,6 +1018,8 @@ for i, pkg in enumerate(data.get("packages", [])):
     check(pkg, "name",      "str", where, required=True)
     check(pkg, "component", "str", where, required=True)
     check(pkg, "installed_at", "str", where)   # optional: no safety impact
+    check(pkg, "evra",     "str", where)   # optional: R73-01 recorded identity (legacy entries omit)
+    check(pkg, "arch",     "str", where)   # optional: R73-01 recorded identity
     if not pkg.get("name"):
         invalid("%s.name must be a non-empty string" % where)
     if not pkg.get("component"):
@@ -4856,9 +4858,12 @@ manifest_add_entry() {
 }
 
 # --- packages[]: real package-manager ownership (#55) -----------------------
-# manifest_add_package <name> <component> records that THIS project
-# installed the named package for <component> (first-wins per name+component,
-# mirroring manifest_add_service). Only such an entry may authorise a
+# manifest_add_package <name> <component> [evra [arch]] records that
+# THIS project installed the named package for <component> (one entry
+# per name+component, mirroring manifest_add_service; R73-01: a re-add
+# carrying a verified evra refreshes evra/arch/installed_at on that
+# single entry, a legacy no-identity re-add is first-wins). Only such
+# an entry may authorise a
 # package removal on uninstall; a package that merely exists on the system
 # (pre-existing, or installed before this tracking existed) is never
 # removed. manifest_has_package mirrors manifest_has_target's tristate
@@ -4868,7 +4873,8 @@ manifest_add_entry() {
 # the removal succeeded and the package-manager query confirms absence
 # (#55); on failure the entry is retained for a later retry.
 _manifest_add_package_body() {
-    # $1=name $2=component — called with the manifest lock held.
+    # $1=name $2=component $3=evra $4=arch (R73-01; empty $3 = legacy
+    # record without identity) — called with the manifest lock held.
     if ! manifest_load; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to record package $1"
         return 1
@@ -4881,24 +4887,41 @@ _manifest_add_package_body() {
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
     local write_rc=0
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
-mp, name, comp, ts = sys.argv[1:5]
+mp, name, comp, ts, evra, arch = sys.argv[1:7]
 data = json.load(sys.stdin)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
 data.setdefault("packages", [])
-if not any(p.get("name") == name and p.get("component") == comp for p in data["packages"]):
-    data["packages"].append({"name": name, "component": comp, "installed_at": ts})
+matched = False
+for p in data["packages"]:
+    if p.get("name") == name and p.get("component") == comp:
+        matched = True
+        # R73-01: a re-add with a verified identity refreshes evra/arch
+        # (+ installed_at) on the single existing entry; a legacy
+        # no-identity re-add leaves the entry untouched (first-wins).
+        if evra:
+            p["evra"] = evra
+            p["arch"] = arch
+            p["installed_at"] = ts
+        break
+if not matched:
+    entry = {"name": name, "component": comp, "installed_at": ts}
+    if evra:
+        entry["evra"] = evra
+        entry["arch"] = arch
+    data["packages"].append(entry)
 atomic_write_json(mp, data)
-' "$MANIFEST_FILE" "$1" "$2" "$timestamp" || write_rc=$?
+' "$MANIFEST_FILE" "$1" "$2" "$timestamp" "${3:-}" "${4:-}" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
 }
 
 manifest_add_package() {
-    # $1=name $2=component
-    local name="${1:-}" component="${2:-}"
+    # $1=name $2=component [$3=evra [$4=arch]] (R73-01: optional recorded
+    # identity; legacy 2-arg callers write the pre-identity shape).
+    local name="${1:-}" component="${2:-}" evra="${3:-}" arch="${4:-}"
     if [ -z "$name" ] || [ -z "$component" ]; then
         log_error "manifest_add_package requires a non-empty package name and component"
         return 1
@@ -4909,7 +4932,7 @@ manifest_add_package() {
     fi
     manifest_lock || return 1
     local rc=0
-    _manifest_add_package_body "$name" "$component" || rc=$?
+    _manifest_add_package_body "$name" "$component" "$evra" "$arch" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -4939,6 +4962,47 @@ except Exception:
 ' "$1" "$2" 2> /dev/null || rc=$?
     case "$rc" in
         0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# manifest_package_identity <name> <component> (R73-01): prints the
+# recorded "evra<TAB>arch" identity for the packages[] entry (either
+# field empty for legacy entries written before identity recording).
+# Tristate like manifest_has_package: 0=owned (identity printed, possibly
+# empty fields), 1=not owned, 2=manifest corrupt/unreadable. Callers
+# fail closed on 2; a crash of the python probe reads as corrupt (2)
+# via the R73-09 sentinel, never as absent.
+manifest_package_identity() {
+    # $1=name $2=component
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=owned, 10=absent, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_PACKAGE_IDENTITY
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp = sys.argv[1:3]
+    for p in data.get("packages", []) or []:
+        if isinstance(p, dict) and p.get("name") == name and p.get("component") == comp:
+            print("%s\t%s" % (p.get("evra") or "", p.get("arch") or ""))
+            sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "$2" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
         10) return 1 ;;
         *) return 2 ;;
     esac
