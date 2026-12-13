@@ -11,8 +11,10 @@ on:
       - 'setup.sh'
       - 'tests/**'
       - '.github/workflows/install-smoke.yml'
+  # No branches filter on pull_request (R73 CI evidence gap): stacked PRs
+  # targeting a non-main base must still run this suite. Push stays
+  # main/master-only above; the paths filter below still gates both.
   pull_request:
-    branches: [ main, master ]
     paths:
       - 'ec/**'
       - 'keyboard/**'
@@ -36,6 +38,7 @@ jobs:
   ec-install-smoke:
     name: EC Install / Runtime / Uninstall Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
       options: --user root
@@ -141,6 +144,7 @@ jobs:
   keyboard-install-smoke:
     name: Keyboard Install / Backlight Sync Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
       options: --user root
@@ -456,6 +460,9 @@ jobs:
   rollback-tests:
     name: Backup / Rollback Sandbox Tests
     runs-on: ubuntu-latest
+    # Full local runs take ~30-40 min; bound generously so a hang fails the
+    # job instead of burning the 6h default.
+    timeout-minutes: 60
     container:
       image: ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
       options: --user root
@@ -488,6 +495,7 @@ jobs:
   pam-profile-reversibility-e2e:
     name: lib/pam.sh helper round-trip with real pam-auth-update
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

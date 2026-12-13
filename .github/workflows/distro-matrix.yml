@@ -78,6 +78,7 @@ jobs:
   distro-matrix-test:
     name: Distro Matrix (${{ matrix.distro.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container:
       image: ${{ matrix.distro.image }}
       options: --user root
@@ -102,6 +103,19 @@ jobs:
             family: "arch"
             init_cmd: "pacman -Syu --noconfirm --needed bash coreutils sudo git"
             check_pkgs_cmd: "pacman -Sp --needed"
+
+          # R73-08 real-tool SUSE coverage. Tag-pinned only for now
+          # (digest pinning deferred until the first CI run validates the
+          # image; the entries above pin by digest). `opensuse/leap:15.6`
+          # verified present on Docker Hub under the `opensuse` org.
+          # `pam-config` is a standalone Leap 15.6 package (verified via
+          # SUSE package listings); DISTRO_ID=opensuse-leap classifies as
+          # family `suse` in lib/distro.sh.
+          - name: "openSUSE Leap 15.6"
+            image: "opensuse/leap:15.6"
+            family: "suse"
+            init_cmd: "zypper --non-interactive refresh && zypper --non-interactive install -y --no-recommends bash coreutils sudo git python3 pam-config"
+            check_pkgs_cmd: "zypper --non-interactive install -y --dry-run"
 
     steps:
       - name: Prepare Minimal Container Environment
@@ -136,35 +150,169 @@ jobs:
           ./setup.sh --check --dry-run
           ./setup.sh --uninstall --dry-run
 
-      # #55 round-1: exercise the Fedora baseline capture against the REAL
-      # authselect output format (the unit stubs model it; this proves the
-      # parser against upstream). SUSE/pam-config intentionally has no
-      # equivalent job — the stub there is upstream-faithful instead.
-      - name: Verify Fedora authselect baseline capture (real tool)
+      # R73-07/R73-08: prove the Fedora baseline capture parser against the
+      # REAL `authselect current` output format (Phase A, isolated manifest
+      # dir in a subshell so its capture cannot be mistaken for the
+      # round-trip's own), then run the full configure -> rollback ->
+      # disable round-trip with the real tool (Phase B). The container has
+      # no systemd; authselect select/enable/disable/apply are plain file
+      # writes and work without it. The /etc/pam.d/sudo fixture mirrors
+      # tests/rollback-test.sh (the anchor lib/pam.sh configures); the
+      # container is throwaway. Rollback-complete gate: configure's sudo
+      # step records /etc/pam.d/sudo in the manifest via
+      # backup_file_manifest_aware, rollback_component consumes that
+      # record, and only then does disable_pam_fingerprint replay+consume
+      # the authselect baseline.
+      - name: Verify Fedora authselect configure/restore round-trip (real tool)
         if: matrix.distro.family == 'fedora'
         run: |
           set -euo pipefail
-          if ! command -v authselect > /dev/null 2>&1; then
-            dnf install -y authselect
+          if ! command -v authselect > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1; then
+            dnf install -y authselect python3
           fi
           authselect select sssd
           tmpdir="$(mktemp -d)"
+
+          # Phase A: capture parser vs the real format.
+          (
+            export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/parser-manifest"
+            export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/parser-backups"
+            mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+            source ./lib/pam.sh
+            _pam_capture_fedora_baseline
+            baseline="$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline"
+            test -f "$baseline"
+            profile_expected="$(authselect current | awk '/^Profile ID:/ {print $3}')"
+            grep -qx "profile=$profile_expected" "$baseline"
+            if grep -q 'with-fingerprint' "$baseline"; then
+              echo "::error::baseline must not list with-fingerprint before it is enabled"
+              exit 1
+            fi
+            authselect enable-feature with-fingerprint
+            authselect apply-changes
+            rm -f "$baseline"
+            _pam_capture_fedora_baseline
+            grep -q 'with-fingerprint' "$baseline"
+          )
+          echo "real authselect baseline capture OK"
+
+          # Phase B: configure -> rollback -> disable round-trip. The
+          # baseline file must be captured by configure itself (fresh dir).
+          authselect current > "$tmpdir/expected-current.txt"
+          if ! grep -q 'with-fingerprint' "$tmpdir/expected-current.txt"; then
+            echo "::error::setup: with-fingerprint not enabled before configure"
+            exit 1
+          fi
+          printf '%s\n' '# sudo PAM - Fedora style' 'auth include system-auth' > /etc/pam.d/sudo
+          cp -a /etc/pam.d/sudo "$tmpdir/sudo.orig"
           export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/manifest"
           export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/backups"
           mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
           source ./lib/pam.sh
-          _pam_capture_fedora_baseline
-          baseline="$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline"
-          test -f "$baseline"
-          profile_expected="$(authselect current | awk '/^Profile ID:/ {print $3}')"
-          grep -qx "profile=$profile_expected" "$baseline"
-          if grep -q 'with-fingerprint' "$baseline"; then
-            echo "baseline must not list with-fingerprint before it is enabled"
+
+          configure_pam_fingerprint
+          authselect current > "$tmpdir/after-configure-current.txt"
+          if grep -q 'with-fingerprint' "$tmpdir/after-configure-current.txt"; then
+            echo "::error::configure did not disable with-fingerprint:"
+            cat "$tmpdir/after-configure-current.txt"
             exit 1
           fi
-          authselect enable-feature with-fingerprint
-          authselect apply-changes
-          rm -f "$baseline"
-          _pam_capture_fedora_baseline
-          grep -q 'with-fingerprint' "$baseline"
-          echo "real authselect baseline capture OK"
+          if ! grep -Fx -- "$_PAM_FP_SUDO_LINE" /etc/pam.d/sudo > /dev/null; then
+            echo "::error::canonical fingerprint line missing from /etc/pam.d/sudo after configure"
+            exit 1
+          fi
+          if [ ! -f "$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline" ]; then
+            echo "::error::Fedora baseline was not captured by configure"
+            exit 1
+          fi
+
+          rollback_component "fingerprint"
+          disable_pam_fingerprint
+
+          authselect current > "$tmpdir/final-current.txt"
+          if ! diff -u "$tmpdir/expected-current.txt" "$tmpdir/final-current.txt"; then
+            echo "::error::authselect current after disable differs from the pre-configure baseline (see diff above)"
+            exit 1
+          fi
+          if [ -e "$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline" ] || [ -L "$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline" ]; then
+            echo "::error::Fedora baseline was not consumed by disable_pam_fingerprint"
+            exit 1
+          fi
+          if ! cmp -s "$tmpdir/sudo.orig" /etc/pam.d/sudo; then
+            echo "::error::/etc/pam.d/sudo was not restored to the fixture bytes"
+            exit 1
+          fi
+          echo "real authselect configure/restore round-trip OK"
+
+      # R73-08: real-tool openSUSE pam-config round-trip. Package names were
+      # verified from Leap 15.6 listings (`pam-config` standalone package;
+      # `fprintd-pam` is the product's own declared SUSE dep in
+      # lib/distro.sh), but the gated step hard-fails if pam-config is
+      # absent after init, so the first CI run validates the init line
+      # end-to-end. `pam-config -a --fprintd --fprintd-debug` also
+      # empirically confirms the flag form lib/pam.sh replays. The sudo
+      # fixture mirrors tests/rollback-test.sh (stock Leap sudo includes
+      # common-auth, not the system-auth anchor the SUSE branch
+      # configures); the container is throwaway. Rollback-complete gate is
+      # satisfied exactly as in the Fedora step (sudo record created by
+      # configure, consumed by rollback_component, then disable replays
+      # and finalize consumes the pam-config baseline).
+      - name: Verify SUSE pam-config configure/restore round-trip (real tool)
+        if: matrix.distro.family == 'suse'
+        run: |
+          set -euo pipefail
+          if ! command -v pam-config > /dev/null 2>&1; then
+            echo "::error::pam-config not found after init (check the zypper init_cmd package names for Leap 15.6)"
+            exit 1
+          fi
+          if ! command -v python3 > /dev/null 2>&1; then
+            zypper --non-interactive install -y --no-recommends python3
+          fi
+          zypper --non-interactive install -y --no-recommends fprintd-pam || \
+            echo "::warning::fprintd-pam install failed; continuing (the pam-config module definition is built in)"
+          pam-config -a --fprintd --fprintd-debug
+          pre_state="$(pam-config -q --fprintd)"
+          if [ "$pre_state" != "auth: debug" ]; then
+            echo "::error::expected 'auth: debug' from pam-config -q --fprintd after -a --fprintd --fprintd-debug, got: $pre_state"
+            exit 1
+          fi
+          tmpdir="$(mktemp -d)"
+          printf '%s\n' '# sudo PAM - SUSE style' 'auth include system-auth' > /etc/pam.d/sudo
+          cp -a /etc/pam.d/sudo "$tmpdir/sudo.orig"
+          export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/manifest"
+          export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/backups"
+          mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+          source ./lib/pam.sh
+
+          configure_pam_fingerprint
+          post_state="$(pam-config -q --fprintd)"
+          if [ -n "$post_state" ]; then
+            echo "::error::pam-config -q --fprintd must be empty after configure, got: $post_state"
+            exit 1
+          fi
+          if ! grep -Fx -- "$_PAM_FP_SUDO_LINE" /etc/pam.d/sudo > /dev/null; then
+            echo "::error::canonical fingerprint line missing from /etc/pam.d/sudo after configure"
+            exit 1
+          fi
+          if [ ! -f "$CROS_ENABLEMENT_MANIFEST_DIR/pam-suse-baseline" ]; then
+            echo "::error::SUSE baseline was not captured by configure"
+            exit 1
+          fi
+
+          rollback_component "fingerprint"
+          disable_pam_fingerprint
+
+          final_state="$(pam-config -q --fprintd)"
+          if [ "$final_state" != "auth: debug" ]; then
+            echo "::error::expected exactly 'auth: debug' after disable, got: $final_state"
+            exit 1
+          fi
+          if [ -e "$CROS_ENABLEMENT_MANIFEST_DIR/pam-suse-baseline" ] || [ -L "$CROS_ENABLEMENT_MANIFEST_DIR/pam-suse-baseline" ]; then
+            echo "::error::SUSE baseline was not consumed by disable_pam_fingerprint"
+            exit 1
+          fi
+          if ! cmp -s "$tmpdir/sudo.orig" /etc/pam.d/sudo; then
+            echo "::error::/etc/pam.d/sudo was not restored to the fixture bytes"
+            exit 1
+          fi
+          echo "real pam-config configure/restore round-trip OK"
