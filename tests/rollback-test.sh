@@ -17217,6 +17217,8 @@ run_ownership_uninstall() {
             STUB_EC_BATTERY_RC="${STUB_EC_BATTERY_RC:-}" \
             CROS_ENABLEMENT_EC_CONTROL_SRC="${CROS_ENABLEMENT_EC_CONTROL_SRC:-}" \
             CROS_ENABLEMENT_EC_LIB_DIR="${CROS_ENABLEMENT_EC_LIB_DIR:-}" \
+            CROS_ENABLEMENT_EC_UNIT_DST="${CROS_ENABLEMENT_EC_UNIT_DST:-}" \
+            CROS_ENABLEMENT_EC_UNIT_SRC="${CROS_ENABLEMENT_EC_UNIT_SRC:-}" \
             STUB_AUTHSELECT_FAIL_CMD="${10:-}" \
             STUB_PACMAN_Q_NOTFOUND_STDERR="${STUB_PACMAN_Q_NOTFOUND_STDERR:-}" \
             STUB_RPM_Q_NOTINSTALLED_STDERR="${STUB_RPM_Q_NOTINSTALLED_STDERR:-}" \
@@ -19999,6 +20001,47 @@ PY
         "R73-02 prov: non-bool flag reads corrupt (validator fail-closed)"
     assert_eq "1" "$(cat "$sandbox/load.rc" 2> /dev/null || echo MISSING)" \
         "R73-02 prov: manifest_load rejects non-bool added_by_project"
+
+    # Final-fix Fix 3: scope_key grouping — a single legacy record
+    # under a parent-symlink ALIAS spelling reads legacy for the
+    # canonical path (not untracked); canonical+alias reads duplicate.
+    mkdir -p "$sandbox/realdir"
+    ln -s "$sandbox/realdir" "$sandbox/linkdir"
+    python3 - "$mp" "$sandbox" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": sb + "/linkdir/seedfile", "component": "demo",
+                        "was_existing": False}],
+           "services": [], "groups": [], "packages": []},
+          open(mp, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        tok="$(manifest_record_provenance "$2/realdir/seedfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-alias-legacy.txt"
+        tok="$(manifest_record_provenance "$2/linkdir/seedfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-alias-legacy2.txt"
+    '
+    assert_eq "legacy 0" "$(cat "$sandbox/prov-alias-legacy.txt" 2> /dev/null || echo MISSING)" \
+        "#73 final-fix prov: alias-spelled single legacy record reads legacy (canonical query)"
+    assert_eq "legacy 0" "$(cat "$sandbox/prov-alias-legacy2.txt" 2> /dev/null || echo MISSING)" \
+        "#73 final-fix prov: alias query reads legacy too"
+    python3 - "$mp" "$sandbox" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+d["records"].append({"target": sb + "/realdir/seedfile", "component": "demo",
+                     "was_existing": True})
+json.dump(d, open(mp, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        tok="$(manifest_record_provenance "$2/realdir/seedfile")"; rc=$?
+        printf "%s %s\n" "$tok" "$rc" > "$2/prov-alias-duplicate.txt"
+    '
+    assert_eq "duplicate 3" "$(cat "$sandbox/prov-alias-duplicate.txt" 2> /dev/null || echo MISSING)" \
+        "#73 final-fix prov: canonical+alias records read duplicate"
 }
 
 # A-m6 pam.sh-direct (PAM-47 pattern): lib/pam.sh sourced standalone must
@@ -20609,6 +20652,13 @@ EOF
     cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
     cp "$REPO_ROOT/lib/logger.sh" "$sandbox/ec-lib/logger.sh"
     cp "$REPO_ROOT/lib/syscheck.sh" "$sandbox/ec-lib/syscheck.sh"
+    # Final-fix (Fix 1): trusted installed-unit copy + checkout source
+    # copy for the pre-disable ExecStop trust gate (svc_owned path).
+    mkdir -p "$sandbox/etc/systemd/system"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" \
+        "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" \
+        "$sandbox/ec/c640-battery-limit.service.src"
 }
 
 # Point the uninstaller's artifact-compare seams at the trusted fixture
@@ -20618,10 +20668,13 @@ _ec_trust_seams() {
     # $1=sandbox
     export CROS_ENABLEMENT_EC_CONTROL_SRC="$1/ec/c640-ec-control.src"
     export CROS_ENABLEMENT_EC_LIB_DIR="$1/ec-lib"
+    export CROS_ENABLEMENT_EC_UNIT_DST="$1/etc/systemd/system/c640-battery-limit.service"
+    export CROS_ENABLEMENT_EC_UNIT_SRC="$1/ec/c640-battery-limit.service.src"
 }
 
 _ec_trust_seams_clear() {
-    unset CROS_ENABLEMENT_EC_CONTROL_SRC CROS_ENABLEMENT_EC_LIB_DIR STUB_EC_BATTERY_RC
+    unset CROS_ENABLEMENT_EC_CONTROL_SRC CROS_ENABLEMENT_EC_LIB_DIR \
+        CROS_ENABLEMENT_EC_UNIT_DST CROS_ENABLEMENT_EC_UNIT_SRC STUB_EC_BATTERY_RC
 }
 
 test_uninstall_ownership_ec_absent_and_corrupt() {
@@ -21083,8 +21136,10 @@ test_uninstall_ownership_ec_cross_component_binary_untrusted() {
     if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC cross-component: foreign-component binary must NEVER execute"; fi
     assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#73 6b EC cross-component: no battery-full call"
-    assert_contains "not a verified project artifact" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+    assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC cross-component: untrusted-binary refusal logged"
+    assert_not_contains "systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC cross-component: NO disable before trust (ExecStop ordering proof)"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC cross-component: incomplete uninstall logged explicitly"
     if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC cross-component: tracked file RETAINED"; fi
@@ -21095,10 +21150,14 @@ test_uninstall_ownership_ec_cross_component_binary_untrusted() {
 
 test_uninstall_ownership_ec_external_replacement_untrusted() {
     # Stage 6b (R73-04): externally replaced deployed artifacts must
-    # never be executed. Two variants: the binary itself mutated after
-    # install, and a runtime lib mutated (binary still matches).
+    # never be executed. Three variants: the binary itself mutated
+    # after install, a runtime lib mutated (binary still matches), and
+    # the installed unit file mutated (binary still matches — a tampered
+    # ExecStop must be caught BEFORE the pre-disable that fires it).
+    # Final-fix ordering proof: NO `systemctl disable` execution at all
+    # in the caller log for any variant (trust precedes ExecStop).
     local sandbox variant
-    for variant in binary lib; do
+    for variant in binary lib unit; do
         sandbox="/tmp/rollback-test-own-ec-extrepl-$variant"
         setup_caller_uninstall_sandbox "$sandbox" ec
         mkdir -p "$sandbox/etc"
@@ -21110,6 +21169,7 @@ test_uninstall_ownership_ec_external_replacement_untrusted() {
         case "$variant" in
             binary) printf '# replaced after install\n' >> "$sandbox/ec/c640-ec-control" ;;
             lib) printf '# replaced after install\n' >> "$sandbox/ec-lib/logger.sh" ;;
+            unit) printf '# replaced after install\n' >> "$sandbox/etc/systemd/system/c640-battery-limit.service" ;;
         esac
         rm -f "$sandbox/ec-marker"
         : > "$sandbox/caller.log"
@@ -21118,7 +21178,11 @@ test_uninstall_ownership_ec_external_replacement_untrusted() {
         assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
             "#73 6b EC external-replacement($variant): rc 1"
         if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC external-replacement($variant): replaced artifact must NEVER execute"; fi
-        assert_contains "not a verified project artifact" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        assert_not_contains "systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#73 6b EC external-replacement($variant): NO disable before trust (ExecStop ordering proof)"
+        assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#73 6b EC external-replacement($variant): pre-disable never attempted"
+        assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
             "#73 6b EC external-replacement($variant): refusal logged"
         if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC external-replacement($variant): tracked file RETAINED"; fi
         assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
@@ -21273,8 +21337,9 @@ _setup_kbd_backlight_uninstall_sandbox() {
     # $1=sandbox $2=variant (see _write_kbd_backlight_manifest)
     local sandbox="$1" variant="$2"
     setup_keyboard_caller_uninstall_sandbox "$sandbox"
-    # gpasswd must NEVER reach the host group database: log-only stub.
-    printf '#!/usr/bin/env bash\nprintf "gpasswd %%s\\n" "$*" >> "${STUB_CALL_LOG:?}"\nexit 0\n' > "$sandbox/stub/gpasswd"
+    # gpasswd must NEVER reach the host group database: log-only stub,
+    # rc programmable via STUB_GPASSWD_RC (final-fix Fix 2 injection).
+    printf '#!/usr/bin/env bash\nprintf "gpasswd %%s\\n" "$*" >> "${STUB_CALL_LOG:?}"\nexit "${STUB_GPASSWD_RC:-0}"\n' > "$sandbox/stub/gpasswd"
     # rm/rmdir/tee passthroughs, GUARDED (Stage 6c fixer, MAJOR):
     # unguarded `exec /usr/bin/rm "$@"` stubs previously let the
     # literal /tmp/c640-kbd-0 cleanup path (now sed-rewritten below)
@@ -21353,17 +21418,24 @@ EOF
 
 _run_kbd_backlight_uninstall() {
     # $1=sandbox $2=1 to force rollback failure $3=1 for DRY_RUN
+    # $4=gpasswd stub rc (default 0; final-fix Fix 2 group-failure injection)
     local sandbox="$1" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_DIR="$2/stub" \
-            STUB_FAIL_ROLLBACK_PY="$3" TMPDIR="$2/tmp" DRY_RUN="$4"
+            STUB_FAIL_ROLLBACK_PY="$3" TMPDIR="$2/tmp" DRY_RUN="$4" \
+            STUB_GPASSWD_RC="${5:-0}"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo "testuser"; }
+        # Deterministic group path: the helper otherwise greps the HOST
+        # /etc/udev/rules.d for GROUP="plugdev" (present on dev hosts),
+        # which would keep membership + records regardless of the
+        # gpasswd stub rc. Sandbox has no udev rule files: no reference.
+        _group_udev_rule_references() { return 1; }
         rc=0
         _uninstall_keyboard_body || rc=$?
         exit "$rc"
-    ' "$2" "$3"; then
+    ' "$2" "$3" "${4:-0}"; then
         rc=0
     else
         rc=$?
@@ -21545,6 +21617,35 @@ test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state() {
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 6c KBD rb-fail run2: brightness restored to saved value on retry"
     if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD rb-fail run2: state cleaned on retry"; fi
+}
+
+test_uninstall_ownership_keyboard_group_failure_still_cleans_brightness_state() {
+    # Final-fix Fix 2: the brightness/state gate keys on RECORD
+    # rollback (records_rc), not the folded final rc. A group-removal
+    # failure alone (gpasswd rc 1, group record retained) must still
+    # restore brightness + clean state in the same run, while the
+    # final rc stays 1; the retry then only re-runs group removal.
+    local sandbox="/tmp/rollback-test-own-kbd-group-fail-bright"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 1
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 final-fix KBD group-fail run1: rc 1 (group failure folded)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 final-fix KBD group-fail run1: brightness restored despite group failure"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 final-fix KBD group-fail run1: state cleaned despite group failure"; fi
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" groups 2> /dev/null || echo MISSING)" \
+        "#73 final-fix KBD group-fail run1: group record retained for retry"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 final-fix KBD group-fail run1: incomplete logged"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 final-fix KBD group-fail run2: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 final-fix KBD group-fail run2: brightness still saved value"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" groups 2> /dev/null || echo MISSING)" \
+        "#73 final-fix KBD group-fail run2: group record consumed"
 }
 
 test_uninstall_ownership_keyboard_backlight_dry_run_preview() {
@@ -22968,6 +23069,7 @@ test_uninstall_ownership_keyboard_owned_brightness_restored_and_cleaned
 test_uninstall_ownership_keyboard_saved_overflow_falls_back_to_heuristic
 test_uninstall_ownership_keyboard_invalid_user_state_uses_root_state
 test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state
+test_uninstall_ownership_keyboard_group_failure_still_cleans_brightness_state
 test_uninstall_ownership_keyboard_backlight_dry_run_preview
 test_uninstall_ownership_fingerprint_configfiles_consumed
 test_uninstall_ownership_fingerprint_dpkg_query_error
@@ -32095,6 +32197,8 @@ test_pam_suse_options_roundtrip_and_unstorable() {
     assert_not_contains "--fprintd-debug" "$(cat "$s/tool.log" 2> /dev/null || echo '')" \
         "R73-08/legacy-restore: no debug flag for a v1 baseline"
     if [ ! -e "$s/manifest/pam-suse-baseline" ]; then ok; else fail "R73-08/legacy-restore: v1 baseline consumed"; fi
+    assert_contains "Legacy SUSE pam-config v1 baseline" "$(cat "$s/log.txt" 2> /dev/null || echo '')" \
+        "R73-08/legacy-restore: v1 replay warns recorded options cannot be recovered"
 
     s="$(setup_pam_sandbox suse-opts-legacy-keep)"
     printf '%s\n' "enabled" > "$s/pamconfig-fprintd"

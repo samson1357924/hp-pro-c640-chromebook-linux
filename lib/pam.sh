@@ -8632,6 +8632,19 @@ _pam_restore_suse_baseline() { # $1=consume (default 1; 0 = retain snapshot for 
         log_error "SUSE pam-config baseline $dest is malformed; refusing to touch pam-config and keeping it for manual recovery."
         return 1
     fi
+    # Final-fix (Fix 4): a v1 baseline (no options= line, written before
+    # options recording existed) replays as bare enabled/disabled with
+    # empty options — warn so the loss is visible: a pre-upgrade debug
+    # option cannot be recovered from such a file. Restore path only
+    # (the shared baseline parser and txn replay stay silent).
+    local _baseline_content=""
+    _baseline_content="$(_pam_read_baseline_file "$dest" 2> /dev/null || true)"
+    case "$_baseline_content" in
+        *$'\noptions='* | options=*) ;;
+        *)
+            log_warn "Legacy SUSE pam-config v1 baseline at $dest has no options= line; replaying without recorded options (a pre-upgrade debug option cannot be recovered)."
+            ;;
+    esac
     if ! command -v pam-config > /dev/null 2>&1; then
         log_error "pam-config is unavailable; cannot restore the SUSE baseline, keeping $dest for retry."
         return 1

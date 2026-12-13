@@ -1460,12 +1460,18 @@ _uninstall_keyboard_body() {
     # unguarded call would abort here and SKIP the group removal and the
     # udev/brightness/state cleanup below. Capture the rc, finish every
     # cleanup step, and propagate it at the very end of the function.
-    local rollback_rc=0
-    rollback_component "keyboard" || rollback_rc=$?
+    # records_rc (file/service record rollback) gates the
+    # brightness/state cleanup below; group_rc folds only into the
+    # final rc. Final-fix (Fix 2): a group-membership failure alone
+    # must NOT strand brightness/state cleanup — rollback already
+    # consumed the ownership evidence, so gating on the folded rc
+    # would make the retry probe owned=0 forever.
+    local records_rc=0 group_rc=0 rollback_rc=0
+    rollback_component "keyboard" || records_rc=$?
     # gpasswd -d failure is reported by the helper as rc 1; capture it here so
     # `set -e` does not skip the udev/brightness cleanup below, then fold it in.
-    local group_rc=0
     remove_group_membership "plugdev" "$(get_real_user)" "keyboard" || group_rc=$?
+    [ "$records_rc" -eq 0 ] || rollback_rc="$records_rc"
     [ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
@@ -1488,13 +1494,15 @@ _uninstall_keyboard_body() {
         # Brightness/state cleanup (Stage 6c, R73-04): gated on BOTH
         # the ownership evidence captured before rollback (daemon +
         # service-file records + user-scope service record) AND a
-        # successful rollback — a failed rollback retains the records
-        # for retry, and destroying the saved brightness/state here
-        # would lose exactly what the retry needs. The hwdb/udev/
-        # daemon-reload refresh above stays ungated best-effort.
+        # successful RECORD rollback (records_rc — a group-membership
+        # failure alone does not gate, see the split above) — a failed
+        # record rollback retains the records for retry, and
+        # destroying the saved brightness/state here would lose
+        # exactly what the retry needs. The hwdb/udev/daemon-reload
+        # refresh above stays ungated best-effort.
         if [ "$backlight_owned" -ne 1 ]; then
             log_info "Skipping kbd backlight brightness/state cleanup: backlight daemon/service is not owned by this project (missing daemon/service file or user-scope service record); brightness and state files untouched."
-        elif [ "$rollback_rc" -ne 0 ]; then
+        elif [ "$records_rc" -ne 0 ]; then
             log_info "Skipping kbd backlight brightness/state cleanup because keyboard rollback failed; brightness and state retained for retry."
         else
             # Restore kbd backlight if left at 0 (avoid dark after uninstall)

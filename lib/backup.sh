@@ -1130,9 +1130,21 @@ manifest_record_provenance() {
     #   legacy      rc 0 (record exists but carries no install-time
     #               provenance: was_existing=false without the flag —
     #               deletion evidence is absent, treat conservatively)
-    #   duplicate   rc 3 (more than one exact-target record)
+    #   duplicate   rc 3 (more than one record in the target's
+    #               scope_key group — see below)
     #   corrupt     rc 2 (manifest_load failed, was_existing/added flag not
     #               a bool, or python3 unavailable/crashed)
+    # Final-fix (Fix 3): records are grouped by scope_key(target)
+    # equality (normpath lex with parent realpath resolved — the same
+    # grouping manifest_target_state and rollback use), NOT exact
+    # spelling: a single legacy record under an alias spelling (e.g.
+    # through a parent symlink) reads legacy for the canonical seed
+    # path instead of untracked, and canonical+alias records read
+    # duplicate. Token semantics on a single-record group are
+    # unchanged. (The fingerprint legacy-strip path removes by exact
+    # target, so an alias legacy record strips zero rows and the
+    # re-probe here keeps returning legacy — seed_rc1, rollback
+    # skipped, seed kept: fail-closed as intended.)
     # Validator-backed via manifest_load exactly like manifest_has_target;
     # the python uses the R73-09 sentinel pattern (0=token, 10=untracked,
     # 20=corrupt) so an interpreter exception can never read as a token.
@@ -1146,14 +1158,19 @@ manifest_record_provenance() {
         printf '%s\n' "untracked"
         return 1
     fi
-    state="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+    state="$(printf '%s' "$MANIFEST_JSON" | python3 -c "$_BACKUP_RESOLVER_PY"'
 # R73_PROBE_PROVENANCE
 import json, sys
 try:
     data = json.load(sys.stdin)
     target = sys.argv[1]
-    matches = [r for r in data.get("records", [])
-               if isinstance(r, dict) and r.get("target") == target]
+    query_key = scope_key(target)
+    if query_key is None:
+        matches = [r for r in data.get("records", [])
+                   if isinstance(r, dict) and r.get("target") == target]
+    else:
+        matches = [r for r in data.get("records", [])
+                   if isinstance(r, dict) and scope_key(r.get("target")) == query_key]
     if not matches:
         print("untracked")
         sys.exit(10)

@@ -173,8 +173,10 @@ _uninstall_ec_tools_body() {
     #     install path ever changed fan state, so there is no fan
     #     reset at all);
     #   * the binary is executed only when its ec-component manifest
-    #     record exists AND it (and its runtime libs) byte-match the
-    #     project artifacts of this checkout;
+    #     record exists AND it (and its runtime libs, plus the installed
+    #     unit file when the service is owned) byte-match the project
+    #     artifacts of this checkout — proven BEFORE the pre-disable,
+    #     whose ExecStop would otherwise run it as root;
     #   * the battery service is disabled only with its own ec,
     #     system-scope service record;
     #   * required failures (pre-disable, reset, marker writes) abort
@@ -210,62 +212,29 @@ _uninstall_ec_tools_body() {
     if [ "$svc_probe_rc" -eq 0 ]; then svc_owned=1; fi
     if [ "$pending_probe_rc" -eq 0 ]; then pending_retry=1; fi
 
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        if [ "$svc_owned" -eq 1 ]; then
-            log_dryrun "Would disable --now c640-battery-limit.service (project ec system-scope service record)"
-        else
-            log_dryrun "Would skip c640-battery-limit.service pre-disable (no project service record)"
-        fi
-        if [ "$reset_auth" -eq 1 ]; then
-            log_dryrun "Would verify $ec_binary is the project artifact (ec record + byte-compare with this checkout) and run: $ec_binary battery-full"
-        else
-            log_dryrun "Would skip EC hardware reset (no battery-full authorization recorded)"
-        fi
-        if [ "$pending_retry" -eq 1 ]; then
-            log_dryrun "Would retry the pending EC daemon-reload from a previous incomplete uninstall"
-        fi
-        log_dryrun "Would record the ec uninstall-daemon-reload retry marker, roll back ec records, remove plugdev membership, run systemctl daemon-reload, and consume the marker"
-        return 0
+    # Final-fix (Fix 1): binary/unit trust is computed BEFORE any
+    # execution path — in particular before the pre-disable below,
+    # whose ExecStop runs the installed binary as root. Trust is
+    # required whenever either path may execute the binary:
+    # svc_owned==1 (disable --now fires ExecStop) or reset_auth==1
+    # (explicit battery-full). The installed unit file is byte-compared
+    # too when svc_owned, so a tampered unit cannot smuggle a foreign
+    # ExecStop past the binary check. Read-only probes (safe in
+    # DRY_RUN): manifest record + -x + byte-compare of binary, runtime
+    # libs, and (svc_owned) the installed unit against this checkout.
+    local ec_unit_dst="${CROS_ENABLEMENT_EC_UNIT_DST:-/etc/systemd/system/c640-battery-limit.service}"
+    local ec_unit_src="${CROS_ENABLEMENT_EC_UNIT_SRC:-$SCRIPT_DIR/systemd/c640-battery-limit.service}"
+    local ec_src="${CROS_ENABLEMENT_EC_CONTROL_SRC:-$ROOT_DIR/scripts/c640-ec-control.sh}"
+    local ec_lib_dir="${CROS_ENABLEMENT_EC_LIB_DIR:-/usr/local/lib/c640-ec}"
+    local need_trust=0 trusted=1 trust_reason=""
+    if [ "$svc_owned" -eq 1 ] || [ "$reset_auth" -eq 1 ]; then
+        need_trust=1
     fi
-    if [ "$pending_retry" -eq 1 ]; then
-        log_info "Previous EC uninstall left a pending daemon-reload; retrying the post-rollback steps (already-completed resets and consumed records are not repeated)."
-    fi
-
-    # Step 1 (REQUIRED when owned): stop the battery daemon first, so
-    # its loop cannot re-apply charge limits after the explicit reset
-    # below (its ExecStop also runs battery-full as a first pass).
-    if [ "$svc_owned" -eq 1 ]; then
-        local disable_rc=0 disable_err=""
-        # LC_ALL=C must reach systemctl itself: `sudo env LC_ALL=C …`
-        # (a prefix on sudo would be stripped by env_reset). The
-        # unit-absent exemption is the anchored full-line matcher from
-        # lib/backup.sh, scoped to exactly this pre-disable step.
-        disable_err="$(sudo env LC_ALL=C systemctl disable --now c640-battery-limit.service 2>&1 > /dev/null)" || disable_rc=$?
-        if [ "$disable_rc" -ne 0 ]; then
-            if [ "$disable_rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-battery-limit.service" "$disable_err" "disable"; then
-                log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (rollback service restore applies the same goal-achieved rule for a disabled+inactive unit)."
-            else
-                log_error "Failed to disable c640-battery-limit.service (rc=$disable_rc)."
-                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-                return 1
-            fi
-        fi
-    else
-        log_info "c640-battery-limit.service was never deployed by this project (battery-limit opt-in not enabled); skipping service disable."
-    fi
-
-    # Step 2 (REQUIRED when authorized): prove the charging reset with
-    # the verified project binary BEFORE any record is consumed. Only
-    # c640-ec-control's DONE rc (0) counts — FAIL (1) and UNSUPPORTED
-    # (2) both abort with everything retained for a retry.
-    if [ "$reset_auth" -eq 1 ]; then
-        local ec_src="${CROS_ENABLEMENT_EC_CONTROL_SRC:-$ROOT_DIR/scripts/c640-ec-control.sh}"
-        local ec_lib_dir="${CROS_ENABLEMENT_EC_LIB_DIR:-/usr/local/lib/c640-ec}"
-        local bin_rc=0 trusted=1 trust_reason=""
+    if [ "$need_trust" -eq 1 ]; then
+        local bin_rc=0
         manifest_has_target "$ec_binary" "ec" || bin_rc=$?
         if [ "$bin_rc" -gt 1 ]; then
-            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute $ec_binary."
-            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute $ec_binary or disable c640-battery-limit.service (no side effects performed)."
             return 1
         fi
         if [ "$bin_rc" -ne 0 ]; then
@@ -288,11 +257,82 @@ _uninstall_ec_tools_body() {
             trusted=0
             trust_reason="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) differs from the project artifact"
         fi
-        if [ "$trusted" -eq 0 ]; then
-            log_error "Refusing to execute $ec_binary for the EC hardware reset: not a verified project artifact (${trust_reason}). EC battery state may not have been reset."
-            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-            return 1
+        if [ "$trusted" -eq 1 ] && [ "$svc_owned" -eq 1 ] && ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
+            trusted=0
+            trust_reason="installed unit file $ec_unit_dst differs from the project artifact $ec_unit_src"
         fi
+    fi
+
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
+            log_dryrun "Would REFUSE to disable c640-battery-limit.service or execute $ec_binary (untrusted artifacts: ${trust_reason}); nothing would execute"
+        elif [ "$svc_owned" -eq 1 ]; then
+            log_dryrun "Would disable --now c640-battery-limit.service (project ec system-scope service record; verified binary/unit, ExecStop runs battery-full as first pass)"
+        else
+            log_dryrun "Would skip c640-battery-limit.service pre-disable (no project service record)"
+        fi
+        if [ "$reset_auth" -eq 1 ]; then
+            if [ "$trusted" -eq 0 ]; then
+                log_dryrun "Would refuse EC hardware reset (untrusted artifacts: ${trust_reason})"
+            else
+                log_dryrun "Would run: $ec_binary battery-full (verified project artifact: ec record + byte-compare with this checkout)"
+            fi
+        else
+            log_dryrun "Would skip EC hardware reset (no battery-full authorization recorded)"
+        fi
+        if [ "$pending_retry" -eq 1 ]; then
+            log_dryrun "Would retry the pending EC daemon-reload from a previous incomplete uninstall"
+        fi
+        log_dryrun "Would record the ec uninstall-daemon-reload retry marker, roll back ec records, remove plugdev membership, run systemctl daemon-reload, and consume the marker"
+        return 0
+    fi
+    if [ "$pending_retry" -eq 1 ]; then
+        log_info "Previous EC uninstall left a pending daemon-reload; retrying the post-rollback steps (already-completed resets and consumed records are not repeated)."
+    fi
+
+    # Untrusted artifacts: abort BEFORE any disable/execute — the
+    # pre-disable's ExecStop would otherwise run the untrusted binary
+    # (or a tampered unit's ExecStop) as root. Nothing is consumed.
+    if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
+        log_error "Refusing to disable c640-battery-limit.service or execute $ec_binary: not verified project artifacts (${trust_reason}). Nothing was executed; EC battery state may not have been reset."
+        log_error "Recovery: redeploy the matching binary and unit from this checkout via ./ec/install-ec.sh (with --enable-battery-limit for the unit), then retry the uninstall. To reset charging state only, run scripts/c640-ec-control.sh battery-full directly from a trusted checkout."
+        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+        return 1
+    fi
+
+    # Step 1 (REQUIRED when owned): stop the battery daemon first, so
+    # its loop cannot re-apply charge limits after the explicit reset
+    # below (its ExecStop also runs battery-full as a first pass).
+    # Reaching this point with svc_owned==1 implies trust was proven
+    # above, so the ExecStop binary/unit are verified project files.
+    if [ "$svc_owned" -eq 1 ]; then
+        local disable_rc=0 disable_err=""
+        # LC_ALL=C must reach systemctl itself: `sudo env LC_ALL=C …`
+        # (a prefix on sudo would be stripped by env_reset). The
+        # unit-absent exemption is the anchored full-line matcher from
+        # lib/backup.sh, scoped to exactly this pre-disable step.
+        disable_err="$(sudo env LC_ALL=C systemctl disable --now c640-battery-limit.service 2>&1 > /dev/null)" || disable_rc=$?
+        if [ "$disable_rc" -ne 0 ]; then
+            if [ "$disable_rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-battery-limit.service" "$disable_err" "disable"; then
+                log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (rollback service restore applies the same goal-achieved rule for a disabled+inactive unit)."
+            else
+                log_error "Failed to disable c640-battery-limit.service (rc=$disable_rc)."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
+        fi
+    else
+        log_info "c640-battery-limit.service was never deployed by this project (battery-limit opt-in not enabled); skipping service disable."
+    fi
+
+    # Step 2 (REQUIRED when authorized): prove the charging reset with
+    # the verified project binary BEFORE any record is consumed (trust
+    # was proven above, before the pre-disable). Only c640-ec-control's
+    # DONE rc (0) counts — FAIL (1) and UNSUPPORTED (2) both abort with
+    # everything retained for a retry. Legacy svc_owned without an
+    # authorization skips this step: the pre-disable's ExecStop already
+    # ran battery-full as its first pass.
+    if [ "$reset_auth" -eq 1 ]; then
         local battery_rc=0
         "$ec_binary" battery-full 2> /dev/null || battery_rc=$?
         if [ "$battery_rc" -ne 0 ]; then

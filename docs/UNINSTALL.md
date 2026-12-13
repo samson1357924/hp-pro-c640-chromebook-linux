@@ -26,7 +26,8 @@ This command automatically:
    only with its own scoped manifest service record),
    `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`, and — only
    when daemon/service-file/user-service ownership records prove the
-   backlight sync is project-owned — restores brightness and cleans
+   backlight sync is project-owned — restores brightness when it was
+   left at 0 and cleans
    `/run/c640-kbd-backlight/state`.
 3. Removes `/etc/udev/rules.d/60-cros-fp.rules`.
 4. Removes the power management tweaks (logind config and suspend helpers).
@@ -216,7 +217,10 @@ above).` instead:
   (`pam-fedora-baseline` records the authselect profile plus its full
   enabled-feature list, parsed from the real `authselect current` output;
   `pam-suse-baseline` records whether `pam-config -q --fprintd` reported fprintd
-  enabled). On uninstall the baseline is restored only when that file exists and
+  enabled, plus the exact fprintd module options (empty when disabled); a
+  pre-upgrade v1 baseline without an `options=` line replays as bare
+  enabled/disabled with empty options and logs a warning that a pre-upgrade
+  debug option cannot be recovered from it). On uninstall the baseline is restored only when that file exists and
   rollback is complete — for authselect by diff-replaying the feature list and
   verifying by re-reading the live state — and consumed only on success; with no
   baseline the distro tool is never called. Restoring replays the captured
@@ -231,13 +235,19 @@ above).` instead:
 * **Uninstall only touches components this project installed.** Every component
   uninstaller probes the manifest first (`manifest_component_state` in
   `lib/backup.sh`): a missing manifest, or a valid manifest with no entries for
-  that component in `records`, `services`, `groups` or `packages[]`, is a
+  that component in `records`, `services`, `groups`, `packages[]` or
+  `actions[]`, is a
   **no-op returning 0** — no service is disabled, no file or seed is touched, no
   package is removed. For keyboard this probe runs after the fail-closed
   manifest-load gate and the legacy keyd-link component backfill
   (`_normalize_keyd_link_manifest_component`), which may rewrite that one
   manifest record — a manifest-only write — before the probe decides; no
-  service, group or file side effect precedes the probe. (This includes the EC binary and the
+  service, group or file side effect precedes the probe. For fingerprint
+  this probe likewise runs after its operation-entry recovery gate, which
+  may commit or clear a pending meson install-plan journal (a
+  manifest/journal-only write) before the probe decides; a journal that
+  cannot be recovered fails the whole operation closed rc 1 with the
+  journal and backups retained. (This includes the EC binary and the
   keyboard backlight service, which are only ever executed or disabled for a
   tracked component — for EC that gate is per-target; see the EC reset
   bullet below. Keyboard backlight disables are likewise scope-exact; see
@@ -267,8 +277,12 @@ above).` instead:
   `pacman -R` without `-s`/`-u` refuses to break dependencies and cannot
   cascade, so the exact-target guarantee holds by construction. If the
   installed package's identity
-  no longer matches the recorded evra/arch (externally replaced), removal
-  is likewise refused and the record retained for manual handling. The
+  no longer matches the recorded evra/arch (externally replaced) —
+  decidable only when the current package-manager query succeeds —
+  removal is likewise refused and the record retained for manual
+  handling. (When that query itself fails the current state is not
+  decidable: removal is still attempted and absence is re-verified
+  strictly afterwards, with the record retained on any doubt.) The
   record is consumed only after the removal and a package-manager absence
   check succeed.
   On an **unknown distro family** the uninstall instead fails closed with
@@ -302,7 +316,10 @@ above).` instead:
   authorization recorded (`actions[]`, written after the service was
   successfully enabled); only then does uninstall reset charging, and
   only via the installed `c640-ec-control` proven byte-identical (binary
-  and runtime libs) to the uninstalling checkout, under its own ec record.
+  and runtime libs — and, when the service is owned, its installed unit
+  file too) to the uninstalling checkout, under its own ec record; that
+  proof runs before the service pre-disable, whose `ExecStop` would
+  otherwise execute the binary as root.
   For legacy opt-ins without that new record the explicit reset is
   skipped, but stopping the still-owned `c640-battery-limit.service`
   fires its `ExecStop`, which also runs `battery-full` as a first pass.
@@ -321,8 +338,9 @@ above).` instead:
   require their own scoped manifest service record; a foreign same-name
   unit in any scope is left untouched. Brightness restore and state
   cleanup likewise require daemon + service-file + user-service evidence,
-  restore the daemon-saved value when valid, and are retained (not
-  repeated destructively) when keyboard rollback fails, for retry.
+  restore the daemon-saved value when current brightness is left at 0 and
+  the saved value is valid, and are retained (not repeated destructively)
+  when keyboard record rollback fails, for retry.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through
@@ -422,10 +440,11 @@ above).` instead:
   > service globally and the system unit only with their own scoped manifest
   > service records (foreign same-name units untouched), and — only with
   > daemon + service-file + user-service ownership evidence — restores
-  > brightness (the daemon-saved value when valid, otherwise the 50%
-  > heuristic if left at 0) and cleans `/run/c640-kbd-backlight/state`
+  > brightness when left at 0 (the daemon-saved value when valid,
+  > otherwise the 50% heuristic) and cleans
+  > `/run/c640-kbd-backlight/state`
   > and `/run/user/$UID/c640-kbd-backlight.state`; these cleanups are
-  > retained for retry when rollback fails. It also drops installer-added
+  > retained for retry when record rollback fails. It also drops installer-added
   > `plugdev` membership (ownership decided across all components;
   > pre-existing memberships kept; a `gpasswd -d` failure returns rc 1).
   >
