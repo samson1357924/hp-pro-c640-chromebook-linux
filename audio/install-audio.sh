@@ -26,7 +26,9 @@ UCM_FILES=(
     "codecs/hda/hdmi234.conf"
 )
 UCM_SRC="$SCRIPT_DIR/ucm/ucm2"
-UCM_DST="/usr/share/alsa/ucm2"
+UCM_DST="${CROS_ENABLEMENT_UCM_DST:-/usr/share/alsa/ucm2}"
+# User-session runtime dir; production default /run/user (env seam for tests).
+RUN_USER_DIR="${CROS_ENABLEMENT_RUN_USER_DIR:-/run/user}"
 
 show_help() {
     echo "Usage: $0 [OPTIONS]"
@@ -151,15 +153,45 @@ _install_audio_body() {
             log_dryrun "Install -D -m 0644 $src_file -> $dst_file"
         else
             sudo install -D -m 0644 "$src_file" "$dst_file"
+            log_success "Installed $rel"
         fi
-        log_success "Installed $rel"
     done
+
+    # Honest result tracking (#67), mirroring _uninstall_audio_body: capture
+    # each rc, report success only on rc0, propagate at the end. Matrix:
+    #   restarted + routing verified  -> success banner, rc0
+    #   no session (deferred)          -> qualified success banner, rc0 (unless alsactl failed)
+    #   restart / alsactl / verify fail -> FAIL banner, rc1 (no success line)
+    #   dry-run                        -> dry-run lines only, rc0
+    local result_rc=0
 
     log_step 2 4 "Initializing ALSA controls..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "sudo alsactl init"
     else
-        sudo alsactl init || true
+        # Probe alsactl in sudo's secure_path context (the caller's PATH can
+        # differ from sudo's), capturing the rc explicitly. `sh -c` because
+        # sudo cannot exec the `command` builtin directly.
+        local alsactl_probe_rc=0
+        sudo sh -c 'command -v alsactl' > /dev/null 2>&1 || alsactl_probe_rc=$?
+        if [ "$alsactl_probe_rc" -ne 0 ]; then
+            # Missing alsa-utils is an environment gap, not an install
+            # failure: the UCM profiles are deployed and PipeWire needs no
+            # alsactl state.
+            log_warn "alsactl not found; skipping ALSA control initialization (install alsa-utils to enable it)."
+        else
+            # alsactl stderr stays visible; a present-but-failing alsactl
+            # init means ALSA hardware controls were not initialized, so it
+            # fails the install even if the session restart below succeeds.
+            local alsactl_rc=0
+            sudo alsactl init || alsactl_rc=$?
+            if [ "$alsactl_rc" -ne 0 ]; then
+                log_error "alsactl init failed (rc=$alsactl_rc); ALSA hardware controls were NOT initialized (see alsactl output above)."
+                result_rc=1
+            else
+                log_success "ALSA controls initialized via alsactl init."
+            fi
+        fi
     fi
 
     log_step 3 4 "Restarting PipeWire and WirePlumber user session..."
@@ -167,30 +199,99 @@ _install_audio_body() {
     real_user="$(get_real_user)"
     real_uid="$(get_real_user_uid)"
 
+    # restart_state: restarted | deferred | failed | dry-run
+    local restart_state="deferred"
+    # Set only when the primary user-session branch below is taken, so the
+    # wpctl verification can run in that same session (F1).
+    local session_user="" session_uid=""
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        restart_state="dry-run"
         log_dryrun "Restart PipeWire & WirePlumber for user $real_user (UID: $real_uid)"
-    else
-        if [ -n "$real_user" ] && [ -d "/run/user/$real_uid" ]; then
-            sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" systemctl --user restart pipewire wireplumber 2> /dev/null || true
+    elif [ -n "$real_user" ] && [ -d "$RUN_USER_DIR/$real_uid" ]; then
+        session_user="$real_user"
+        session_uid="$real_uid"
+        # systemctl stderr stays visible so a failed restart is diagnosable.
+        local restart_rc=0
+        sudo -u "$real_user" XDG_RUNTIME_DIR="$RUN_USER_DIR/$real_uid" systemctl --user restart pipewire wireplumber || restart_rc=$?
+        if [ "$restart_rc" -eq 0 ]; then
+            restart_state="restarted"
             log_success "PipeWire & WirePlumber restarted for session user '$real_user'."
-        elif systemctl --user restart wireplumber 2> /dev/null; then
+        else
+            restart_state="failed"
+            result_rc=1
+            log_error "Audio UCM profiles installed but PipeWire/WirePlumber NOT restarted for session user '$real_user' (systemctl rc=$restart_rc). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
+        fi
+    else
+        local fallback_rc=0
+        systemctl --user restart wireplumber || fallback_rc=$?
+        if [ "$fallback_rc" -eq 0 ]; then
+            restart_state="restarted"
             log_success "WirePlumber restarted."
         else
+            restart_state="deferred"
             log_info "No active user audio session found; changes will take effect after next login or reboot."
         fi
     fi
 
     log_step 4 4 "Verifying Audio Routing..."
-    if [ "${DRY_RUN:-0}" != "1" ]; then
-        if LC_ALL=C aplay -l 2> /dev/null | grep -q "sofrt5682"; then
-            log_success "ALSA card 'sofrt5682' is active."
-        fi
-        if command -v wpctl > /dev/null 2>&1 && wpctl status 2> /dev/null | grep -q "Speaker"; then
-            log_success "PipeWire Speaker sink verified!"
-        fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Verification skipped in dry-run."
+        log_dryrun "Dry-run complete: no system changes were made."
+        return 0
     fi
 
-    log_success "Audio UCM configuration completed successfully! 🔊"
+    # Both routing positives are required to call a restarted install
+    # verified. When no session was (re)started (deferred, or restart
+    # already failed) a missing card/sink is a warning only: there is no
+    # restarted session to verify against, and deferred stays rc0 (unless
+    # alsactl init already failed the install above).
+    local verify_failed=0
+    if LC_ALL=C aplay -l 2> /dev/null | grep -q "sofrt5682"; then
+        log_success "ALSA card 'sofrt5682' is active."
+    else
+        verify_failed=1
+        if [ "$restart_state" = "restarted" ]; then
+            log_error "Verification failed: ALSA card 'sofrt5682' not found in 'aplay -l' output; verify manually: wpctl status; aplay -l."
+        else
+            log_warn "ALSA card 'sofrt5682' not found in 'aplay -l' output (not separately fatal: no restarted session to verify against)."
+        fi
+    fi
+    # wpctl talks to the user session's PipeWire: run it as the session user
+    # (same -u/env shape as the restart) when the primary session branch was
+    # taken; the fallback/deferred path keeps caller-context wpctl. LC_ALL
+    # goes through env(1): it is not in sudo's compiled-in env_check list
+    # (XDG_RUNTIME_DIR is) and Ubuntu's %sudo has no SETENV, so a bare
+    # `LC_ALL=C` sudo assignment aborts with "command not permitted".
+    local wpctl_status=""
+    if [ -n "$session_user" ]; then
+        wpctl_status="$(sudo -u "$session_user" XDG_RUNTIME_DIR="$RUN_USER_DIR/$session_uid" env LC_ALL=C wpctl status 2> /dev/null || true)"
+    elif command -v wpctl > /dev/null 2>&1; then
+        wpctl_status="$(LC_ALL=C wpctl status 2> /dev/null || true)"
+    fi
+    if printf '%s' "$wpctl_status" | grep -q "Speaker"; then
+        log_success "PipeWire Speaker sink verified!"
+    else
+        verify_failed=1
+        if [ "$restart_state" = "restarted" ]; then
+            log_error "Verification failed: PipeWire Speaker sink not found in 'wpctl status' output; verify manually: wpctl status; aplay -l."
+        else
+            log_warn "PipeWire Speaker sink not found in 'wpctl status' output (not separately fatal: no restarted session to verify against)."
+        fi
+    fi
+    if [ "$verify_failed" -ne 0 ] && [ "$restart_state" = "restarted" ]; then
+        result_rc=1
+    fi
+
+    if [ "$result_rc" -ne 0 ]; then
+        log_error "Audio UCM configuration FAILED; profiles may be installed but audio is NOT fully active (see FAIL lines above)."
+        return 1
+    fi
+    if [ "$restart_state" = "deferred" ]; then
+        log_success "Audio UCM configuration completed successfully (deferred activation): profiles installed; PipeWire/WirePlumber will activate on next login or reboot."
+    else
+        log_success "Audio UCM configuration completed successfully! 🔊 Audio profiles installed and restarted; routing verified."
+    fi
+    return 0
 }
 
 # All UCM backups/records + `sudo install -D` deployments are one transaction.
