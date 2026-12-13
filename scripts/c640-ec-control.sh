@@ -3,6 +3,26 @@
 # scripts/c640-ec-control.sh - ChromeOS EC Control Utility for HP Pro c640 (Dratini)
 set -e
 
+# Reset-command result contract (battery-full/battery-idle/fan-auto and,
+# symmetrically, fan-silent/fan-speed):
+#   rc 0 DONE        provably reached: every applicable interface succeeded
+#                    (sysfs charge_behaviour read-back == want, incl. the
+#                    already-set case; ectool rc 0 when ectool is present.
+#                    Fan has no EC read-back, so rc 0 means ectool accepted).
+#   rc 1 FAIL        an applicable interface existed but failed; a
+#                    "RESULT: failed action=<name> detail=..." line is
+#                    printed to stderr and no success line is printed.
+#                    (Usage errors also exit 1 — documented overlap.)
+#   rc 2 UNSUPPORTED no applicable interface (battery: no sysfs
+#                    charge_behaviour and no ectool; fan: no ectool); a
+#                    "RESULT: unsupported action=<name> ..." line is
+#                    printed to stderr and no success line is printed.
+# Test seams (production defaults unchanged): C640_EC_BAT0_DIR overrides
+# the BAT0 sysfs dir; C640_EC_ECTOOL_LOCAL_BIN overrides the absolute
+# /usr/local/bin/ectool fallback path consulted by check_ectool.
+BAT0_DIR="${C640_EC_BAT0_DIR:-/sys/class/power_supply/BAT0}"
+ECTOOL_LOCAL_BIN="${C640_EC_ECTOOL_LOCAL_BIN:-/usr/local/bin/ectool}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -47,8 +67,8 @@ show_help() {
 
 check_ectool() {
     if ! command -v ectool > /dev/null 2>&1; then
-        if [ -x "/usr/local/bin/ectool" ]; then
-            ECTOOL_BIN="/usr/local/bin/ectool"
+        if [ -x "$ECTOOL_LOCAL_BIN" ]; then
+            ECTOOL_BIN="$ECTOOL_LOCAL_BIN"
         elif [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then
             ECTOOL_BIN="$ROOT_DIR/ec/bin/ectool"
         else
@@ -115,22 +135,89 @@ show_status() {
     fi
 }
 
+# Print the active (bracketed, else first-field) charge_behaviour token
+# from a raw charge_behaviour value; empty when unparseable.
+_charge_behaviour_active() {
+    local cur="$1" active
+    active=$(printf '%s\n' "$cur" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+    if [ -z "$active" ]; then
+        active=$(printf '%s\n' "$cur" | awk '{print $1}')
+    fi
+    printf '%s' "$active"
+}
+
+# Drive sysfs charge_behaviour to "$1" and PROVE it by read-back.
+# rc 0 = verified (already set, or written and re-read == want);
+# rc 1 = applicable but failed (write error or read-back mismatch);
+# rc 2 = unsupported (no charge_behaviour file under BAT0_DIR).
 set_sysfs_charge_behaviour() {
     local want="$1"
-    local bat="/sys/class/power_supply/BAT0"
-    if [ -f "$bat/charge_behaviour" ]; then
-        local cur active
-        cur=$(cat "$bat/charge_behaviour" 2> /dev/null || echo "")
-        active=$(echo "$cur" | sed -n 's/.*\[\(.*\)\].*/\1/p')
-        [ -z "$active" ] && active=$(echo "$cur" | awk '{print $1}')
-        if [ "$active" != "$want" ]; then
-            if [ -w "$bat/charge_behaviour" ]; then
-                echo "$want" > "$bat/charge_behaviour" 2> /dev/null || true
+    local bat="$BAT0_DIR"
+    if [ ! -f "$bat/charge_behaviour" ]; then
+        return 2
+    fi
+    local cur active
+    cur=$(cat "$bat/charge_behaviour" 2> /dev/null || echo "")
+    active="$(_charge_behaviour_active "$cur")"
+    if [ "$active" = "$want" ]; then
+        return 0
+    fi
+    local write_ok=1
+    if [ -w "$bat/charge_behaviour" ]; then
+        echo "$want" > "$bat/charge_behaviour" 2> /dev/null || write_ok=0
+    else
+        echo "$want" | sudo tee "$bat/charge_behaviour" > /dev/null 2>&1 || write_ok=0
+    fi
+    if [ "$write_ok" -eq 0 ]; then
+        return 1
+    fi
+    cur=$(cat "$bat/charge_behaviour" 2> /dev/null || echo "")
+    active="$(_charge_behaviour_active "$cur")"
+    if [ "$active" = "$want" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Aggregate one battery mode across both interfaces (sysfs + ectool) for
+# action "$3": DONE (rc 0) iff at least one interface is applicable and
+# none failed; any applicable failure is FAIL (rc 1, conservative
+# dual-track: sysfs-ok + ectool-fail still fails); no applicable
+# interface is UNSUPPORTED (rc 2). Prints the RESULT line on rc 1/2.
+_apply_battery_mode() {
+    local want="$1" ec_arg="$2" action="$3"
+    local applicable=0 failed=0 sysfs_rc=0 ectool_rc=0 detail=""
+    set_sysfs_charge_behaviour "$want" || sysfs_rc=$?
+    case "$sysfs_rc" in
+        0) applicable=1 ;;
+        2) ;;
+        *)
+            applicable=1
+            failed=1
+            detail="sysfs-failed"
+            ;;
+    esac
+    if check_ectool 2> /dev/null; then
+        applicable=1
+        run_ec chargecontrol "$ec_arg" > /dev/null 2>&1 || ectool_rc=$?
+        if [ "$ectool_rc" -ne 0 ]; then
+            failed=1
+            if [ -n "$detail" ]; then
+                detail="${detail}+ectool-failed"
             else
-                echo "$want" | sudo tee "$bat/charge_behaviour" > /dev/null 2>&1 || true
+                detail="ectool-failed"
             fi
         fi
     fi
+    if [ "$failed" -eq 1 ]; then
+        echo "RESULT: failed action=${action} detail=${detail} (want=${want} ectool=${ec_arg})" >&2
+        return 1
+    fi
+    if [ "$applicable" -eq 0 ]; then
+        echo "RESULT: unsupported action=${action} detail=no-sysfs-no-ectool (want=${want} ectool=${ec_arg})" >&2
+        return 2
+    fi
+    return 0
 }
 
 eval_battery_limit() {
@@ -149,31 +236,47 @@ eval_battery_limit() {
     done
 
     local cap
-    cap=$(cat /sys/class/power_supply/BAT0/capacity 2> /dev/null || echo "0")
+    cap=$(cat "$BAT0_DIR/capacity" 2> /dev/null || echo "0")
     [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
     [[ "$online" =~ ^[0-9]+$ ]] || online=0
 
-    if [ "$online" = "1" ]; then
-        if [ "$cap" -ge "$pct" ]; then
-            # Target reached/exceeded: switch to AC bypass (stop charging)
-            set_sysfs_charge_behaviour "inhibit-charge"
-            if check_ectool 2> /dev/null; then
-                run_ec chargecontrol idle > /dev/null 2>&1 || true
-            fi
-        else
-            # Below target: charge normally
-            set_sysfs_charge_behaviour "auto"
-            if check_ectool 2> /dev/null; then
-                run_ec chargecontrol normal > /dev/null 2>&1 || true
-            fi
-        fi
+    # Pick the mode, then apply it on both interfaces. Returns the
+    # tristate (0 applied+verified / 1 an applicable interface failed /
+    # 2 no applicable interface); tolerant callers (daemon loop, sleep
+    # hook) wrap this with || true and ignore it, one-shot callers
+    # (set_battery_limit) propagate it.
+    local want ec_arg
+    if [ "$online" = "1" ] && [ "$cap" -ge "$pct" ]; then
+        # Target reached/exceeded: switch to AC bypass (stop charging)
+        want="inhibit-charge"
+        ec_arg="idle"
     else
-        # Unplugged: reset to auto/normal so it's ready when AC is reconnected
-        set_sysfs_charge_behaviour "auto"
-        if check_ectool 2> /dev/null; then
-            run_ec chargecontrol normal > /dev/null 2>&1 || true
-        fi
+        # Below target, or unplugged: charge normally / reset to auto.
+        want="auto"
+        ec_arg="normal"
     fi
+    local applicable=0 failed=0 sysfs_rc=0 ectool_rc=0
+    set_sysfs_charge_behaviour "$want" || sysfs_rc=$?
+    case "$sysfs_rc" in
+        0) applicable=1 ;;
+        2) ;;
+        *)
+            applicable=1
+            failed=1
+            ;;
+    esac
+    if check_ectool 2> /dev/null; then
+        applicable=1
+        run_ec chargecontrol "$ec_arg" > /dev/null 2>&1 || ectool_rc=$?
+        [ "$ectool_rc" -eq 0 ] || failed=1
+    fi
+    if [ "$failed" -eq 1 ]; then
+        return 1
+    fi
+    if [ "$applicable" -eq 0 ]; then
+        return 2
+    fi
+    return 0
 }
 
 daemon_battery_limit() {
@@ -185,7 +288,14 @@ daemon_battery_limit() {
 
     cleanup_daemon() {
         log_info "Stopping battery daemon; restoring normal charging..."
-        set_battery_full
+        # Best-effort on stop: a failed/unsupported reset is reported
+        # (RESULT line from set_battery_full) but never changes the
+        # daemon's own exit status.
+        local stop_rc=0
+        set_battery_full || stop_rc=$?
+        if [ "$stop_rc" -ne 0 ]; then
+            log_warn "battery-full during daemon stop returned rc=${stop_rc} (see RESULT line above); continuing daemon stop."
+        fi
         exit 0
     }
     trap cleanup_daemon SIGTERM SIGINT
@@ -205,42 +315,81 @@ set_battery_limit() {
     fi
 
     log_info "Evaluating and applying battery limit ($pct%)..."
-    eval_battery_limit "$pct"
+    # One-shot: propagate the eval tristate instead of claiming success.
+    # (Captured explicitly; a bare call under set -e would also abort,
+    # but the RESULT line + exact rc are clearer here.)
+    local eval_rc=0
+    eval_battery_limit "$pct" || eval_rc=$?
+    if [ "$eval_rc" -eq 2 ]; then
+        echo "RESULT: unsupported action=battery-limit detail=no-sysfs-no-ectool pct=${pct}" >&2
+        return 2
+    fi
+    if [ "$eval_rc" -ne 0 ]; then
+        echo "RESULT: failed action=battery-limit detail=eval-failed pct=${pct}" >&2
+        return 1
+    fi
     log_success "Battery limit set to $pct%. AC Bypass active when capacity >= $pct%."
+    return 0
 }
 
 set_battery_full() {
     log_info "Restoring standard 100% full charging mode..."
-    set_sysfs_charge_behaviour "auto"
-    if check_ectool 2> /dev/null; then
-        run_ec chargecontrol normal 2> /dev/null || true
+    local rc=0
+    _apply_battery_mode "auto" "normal" "battery-full" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return "$rc"
     fi
     log_success "Battery charge control restored to 100% standard mode."
+    return 0
 }
 
 set_battery_idle() {
     log_info "Switching to pure AC Bypass mode (battery idle)..."
-    set_sysfs_charge_behaviour "inhibit-charge"
-    if check_ectool 2> /dev/null; then
-        run_ec chargecontrol idle 2> /dev/null || true
+    local rc=0
+    _apply_battery_mode "inhibit-charge" "idle" "battery-idle" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return "$rc"
     fi
     log_success "Battery charging paused; running strictly on AC power."
+    return 0
+}
+
+# Fan commands have a single applicable interface (ectool; there is no
+# EC read-back for fan mode, so rc 0 means ectool ACCEPTED the command).
+# Shared tristate: missing ectool -> RESULT unsupported + rc 2 (never a
+# silent rc 0 no-op); ectool rc != 0 -> RESULT failed + rc 1; ectool
+# rc 0 -> success line + rc 0.
+# _apply_fan_mode <action> <success-msg> <ectool args...>
+_apply_fan_mode() {
+    local action="$1"
+    local success_msg="$2"
+    shift 2
+    if ! check_ectool 2> /dev/null; then
+        echo "RESULT: unsupported action=${action} detail=no-ectool" >&2
+        return 2
+    fi
+    local rc=0
+    run_ec "$@" > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "RESULT: failed action=${action} detail=ectool-failed rc=${rc} args=$*" >&2
+        return 1
+    fi
+    log_success "$success_msg"
+    return 0
 }
 
 set_fan_silent() {
     log_info "Setting fan to zero-RPM silent mode..."
-    if check_ectool; then
-        run_ec fanduty 0
-        log_success "Fan set to 0% duty (Silent Mode). EC thermal safeguards remain active."
-    fi
+    _apply_fan_mode "fan-silent" \
+        "Fan set to 0% duty (Silent Mode, ectool accepted fanduty 0). EC thermal safeguards remain active." \
+        fanduty 0
 }
 
 set_fan_auto() {
     log_info "Restoring automatic EC thermal fan control..."
-    if check_ectool; then
-        run_ec autofanctrl
-        log_success "Automatic EC fan control restored."
-    fi
+    _apply_fan_mode "fan-auto" \
+        "Automatic EC fan control restored (ectool accepted autofanctrl)." \
+        autofanctrl
 }
 
 set_fan_speed() {
@@ -250,10 +399,9 @@ set_fan_speed() {
         exit 1
     fi
     log_info "Setting fan target speed to $rpm RPM..."
-    if check_ectool; then
-        run_ec pwmsetfanrpm "$rpm"
-        log_success "Fan target speed set to $rpm RPM."
-    fi
+    _apply_fan_mode "fan-speed" \
+        "Fan target speed set to $rpm RPM (ectool accepted pwmsetfanrpm ${rpm})." \
+        pwmsetfanrpm "$rpm"
 }
 
 set_kblight() {

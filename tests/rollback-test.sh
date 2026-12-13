@@ -20186,6 +20186,210 @@ test_uninstall_ownership_audio_power_absent() {
     done
 }
 
+# ---------------------------------------------------------------------------
+# Stage 6a (R73-03 tool side): scripts/c640-ec-control.sh provable-result
+# contract — reset commands return 0 DONE (verified/accepted) / 1 FAIL
+# (applicable interface failed) / 2 UNSUPPORTED (no applicable interface),
+# with a RESULT line on stderr and no success line on rc 1/2. The REAL
+# script is copied into a sandbox layout (so ROOT_DIR/lib and the bundled
+# ectool fallback resolve inside the sandbox) and driven with a fake BAT0
+# dir (C640_EC_BAT0_DIR), a PATH ectool stub, the C640_EC_ECTOOL_LOCAL_BIN
+# seam pointing at a nonexistent path, and a sandboxed LOG_FILE. Host
+# /sys and host /usr/local/bin/ectool are never consulted. NEVER run the
+# real script without these seams (it would touch real EC hardware).
+# ---------------------------------------------------------------------------
+_setup_ec_control_unit_sandbox() {
+    # $1=sandbox
+    local sandbox="$1"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/scripts" "$sandbox/bat0" "$sandbox/stub" "$sandbox/ec/bin"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/scripts/c640-ec-control.sh"
+    ln -s "$REPO_ROOT/lib" "$sandbox/lib"
+    # sudo stub execs its arguments verbatim (only ever the sandbox ectool
+    # stub or tee against the fake BAT0 file).
+    printf '#!/usr/bin/env bash\nexec "$@"\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/sudo"
+    : > "$sandbox/ectool.log"
+    : > "$sandbox/log.txt"
+    : > "$sandbox/out.txt"
+    : > "$sandbox/err.txt"
+    printf '0\n' > "$sandbox/rc.txt"
+}
+
+_ec_unit_set_ectool() {
+    # $1=sandbox $2=1 to install the PATH ectool stub, 0 to remove it
+    local sandbox="$1"
+    if [ "$2" = "1" ]; then
+        cat > "$sandbox/stub/ectool" << 'EOF'
+#!/usr/bin/env bash
+printf 'ectool %s\n' "$*" >> "${ECTOOL_STUB_LOG:?}"
+exit "${ECTOOL_STUB_RC:-0}"
+EOF
+        chmod +x "$sandbox/stub/ectool"
+    else
+        rm -f "$sandbox/stub/ectool"
+    fi
+}
+
+_ec_unit_set_behaviour() {
+    # $1=sandbox $2=raw charge_behaviour content | absent
+    local sandbox="$1"
+    rm -rf "$sandbox/bat0"
+    mkdir -p "$sandbox/bat0"
+    case "$2" in
+        absent) ;;
+        *) printf '%s\n' "$2" > "$sandbox/bat0/charge_behaviour" ;;
+    esac
+}
+
+_run_ec_control_unit() {
+    # $1=sandbox $2=ectool stub rc, rest = script args. Records the
+    # script rc in $sandbox/rc.txt; stdout/stderr in out.txt/err.txt.
+    local sandbox="$1" ectool_rc="$2"
+    shift 2
+    local rc=0
+    (
+        export PATH="$sandbox/stub:/usr/bin:/bin"
+        export C640_EC_BAT0_DIR="$sandbox/bat0"
+        export C640_EC_ECTOOL_LOCAL_BIN="$sandbox/no-such-ectool"
+        export LOG_FILE="$sandbox/log.txt"
+        export ECTOOL_STUB_LOG="$sandbox/ectool.log"
+        export ECTOOL_STUB_RC="$ectool_rc"
+        bash "$sandbox/scripts/c640-ec-control.sh" "$@" > "$sandbox/out.txt" 2> "$sandbox/err.txt"
+    ) || rc=$?
+    printf '%s\n' "$rc" > "$sandbox/rc.txt"
+}
+
+test_ec_control_provably_reports_results() {
+    local sandbox="/tmp/rollback-test-ec-control-unit"
+    local err
+    _setup_ec_control_unit_sandbox "$sandbox"
+
+    # 1. sysfs already at want: DONE by read-back alone (no ectool).
+    _ec_unit_set_behaviour "$sandbox" '[auto] inhibit-charge'
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 battery-full
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control already-set: rc 0"
+    assert_contains "restored to 100% standard mode" "$err" "#73 6a ec-control already-set: success line"
+    assert_not_contains "RESULT:" "$err" "#73 6a ec-control already-set: no RESULT failure line"
+
+    # 2. sysfs write + read-back verify: DONE, file actually driven.
+    _ec_unit_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 battery-full
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control write+readback: rc 0"
+    assert_contains "restored to 100% standard mode" "$err" "#73 6a ec-control write+readback: success line"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour")" \
+        "#73 6a ec-control write+readback: fake sysfs driven to auto"
+
+    # 3. write-then-mismatch: FAIL rc 1, RESULT line, no success. A cat
+    # stub replays the stale value for charge_behaviour (kernel accepted
+    # the write syscall but the state never took effect); all other cat
+    # calls delegate to the real cat.
+    _ec_unit_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _ec_unit_set_ectool "$sandbox" 0
+    cat > "$sandbox/stub/cat" << 'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+    case "$a" in
+        *charge_behaviour) printf '[inhibit-charge] auto\n'; exit 0 ;;
+    esac
+done
+exec /usr/bin/cat "$@"
+EOF
+    chmod +x "$sandbox/stub/cat"
+    _run_ec_control_unit "$sandbox" 0 battery-full
+    rm -f "$sandbox/stub/cat"
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "1" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control mismatch: rc 1"
+    assert_contains "RESULT: failed action=battery-full detail=sysfs-failed" "$err" \
+        "#73 6a ec-control mismatch: RESULT failed line"
+    assert_not_contains "restored to 100% standard mode" "$err" "#73 6a ec-control mismatch: no success line"
+
+    # 4. sysfs absent + ectool ok: DONE via ectool only.
+    _ec_unit_set_behaviour "$sandbox" absent
+    _ec_unit_set_ectool "$sandbox" 1
+    : > "$sandbox/ectool.log"
+    _run_ec_control_unit "$sandbox" 0 battery-full
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control ectool-only: rc 0"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log")" \
+        "#73 6a ec-control ectool-only: ectool chargecontrol called"
+    assert_contains "restored to 100% standard mode" "$err" "#73 6a ec-control ectool-only: success line"
+
+    # 5. sysfs absent + no ectool: UNSUPPORTED rc 2, no success.
+    _ec_unit_set_behaviour "$sandbox" absent
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 battery-full
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "2" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control no-interface: rc 2"
+    assert_contains "RESULT: unsupported action=battery-full" "$err" \
+        "#73 6a ec-control no-interface: RESULT unsupported line"
+    assert_not_contains "restored to 100% standard mode" "$err" "#73 6a ec-control no-interface: no success line"
+
+    # 6. sysfs ok + ectool fails: conservative dual-track FAIL rc 1.
+    _ec_unit_set_behaviour "$sandbox" '[auto] inhibit-charge'
+    _ec_unit_set_ectool "$sandbox" 1
+    _run_ec_control_unit "$sandbox" 1 battery-full
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "1" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control sysfs-ok+ectool-fail: rc 1"
+    assert_contains "RESULT: failed action=battery-full detail=ectool-failed" "$err" \
+        "#73 6a ec-control sysfs-ok+ectool-fail: RESULT failed line"
+    assert_not_contains "restored to 100% standard mode" "$err" \
+        "#73 6a ec-control sysfs-ok+ectool-fail: no success line"
+
+    # 7. fan-auto with no ectool: UNSUPPORTED rc 2 (was a silent rc 0).
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 fan-auto
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "2" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control fan-auto no-ectool: rc 2"
+    assert_contains "RESULT: unsupported action=fan-auto" "$err" \
+        "#73 6a ec-control fan-auto no-ectool: RESULT unsupported line"
+    assert_not_contains "Automatic EC fan control restored" "$err" \
+        "#73 6a ec-control fan-auto no-ectool: no success line"
+
+    # 8. fan-auto ectool failure: FAIL rc 1, no success.
+    _ec_unit_set_ectool "$sandbox" 1
+    _run_ec_control_unit "$sandbox" 1 fan-auto
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "1" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control fan-auto ectool-fail: rc 1"
+    assert_contains "RESULT: failed action=fan-auto detail=ectool-failed" "$err" \
+        "#73 6a ec-control fan-auto ectool-fail: RESULT failed line"
+    assert_not_contains "Automatic EC fan control restored" "$err" \
+        "#73 6a ec-control fan-auto ectool-fail: no success line"
+
+    # 9. fan-auto ectool ok: DONE rc 0, "accepted" (no read-back exists).
+    _ec_unit_set_ectool "$sandbox" 1
+    : > "$sandbox/ectool.log"
+    _run_ec_control_unit "$sandbox" 0 fan-auto
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control fan-auto ectool-ok: rc 0"
+    assert_contains "autofanctrl" "$(cat "$sandbox/ectool.log")" \
+        "#73 6a ec-control fan-auto ectool-ok: autofanctrl called"
+    assert_contains "Automatic EC fan control restored (ectool accepted autofanctrl)" "$err" \
+        "#73 6a ec-control fan-auto ectool-ok: accepted success line"
+    assert_not_contains "RESULT:" "$err" "#73 6a ec-control fan-auto ectool-ok: no RESULT failure line"
+
+    # 10. battery-idle symmetric already-set: DONE by read-back alone.
+    _ec_unit_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 battery-idle
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control battery-idle already-set: rc 0"
+    assert_contains "Battery charging paused" "$err" "#73 6a ec-control battery-idle already-set: success line"
+
+    # 11. fan-silent symmetric no-ectool: UNSUPPORTED rc 2.
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 fan-silent
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "2" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control fan-silent no-ectool: rc 2"
+    assert_contains "RESULT: unsupported action=fan-silent" "$err" \
+        "#73 6a ec-control fan-silent no-ectool: RESULT unsupported line"
+    assert_not_contains "Fan set to 0% duty" "$err" "#73 6a ec-control fan-silent no-ectool: no success line"
+}
+
 _setup_ec_control_stub() {
     # $1=sandbox. Foreign-looking EC binary at the rewritten sandbox path;
     # records execution in STUB_EC_MARKER and logs to STUB_CALL_LOG.
@@ -21957,6 +22161,7 @@ test_uninstall_ownership_fingerprint_rollback_failure_pam_record_blocks_restore
 test_uninstall_ownership_fingerprint_tracked_owned_package
 test_uninstall_ownership_fingerprint_legacy_package_left
 test_uninstall_ownership_fingerprint_package_removal_failure
+test_ec_control_provably_reports_results
 test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_tracked_reset_failure_folds
 test_uninstall_ownership_ec_no_service_record_skips_disable
