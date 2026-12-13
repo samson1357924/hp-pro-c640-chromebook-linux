@@ -1705,7 +1705,12 @@ _meson_plan_journal_write() {
     # re-confirms it later. Entries carry the per-dest pre-install snapshot
     # computed at append time; a missing pre is snapshotted now (snapshot()
     # copies are mirrored in append/journal-write/classify-record; keep in
-    # sync).
+    # sync). Entry coherence (R72-17B; mirrored in append + validate-staged):
+    # pre.exists must be the exact bool was_existing, false entries carry no
+    # backup and the exact absent snapshot, true entries carry an absolute
+    # backup and a file/link pre type. No backup-identity check here
+    # (preseeded entries may carry dummy backup paths); violations rc1 before
+    # anything is published.
     local journal_path=""
     journal_path="$(_meson_plan_journal_path)"
     python3 -c "$_MESON_TXN_DURABILITY_PY"'
@@ -1807,13 +1812,29 @@ for entry in staged:
     pre = entry.get("pre")
     if not isinstance(pre, dict):
         pre = snapshot(target)
-    entries.append({
+    assembled = {
         "target": target,
         "was_existing": was_existing,
         "backup": entry.get("backup"),
         "pre": pre,
         "outcome": None,
-    })
+    }
+    # R72-17B entry coherence (mirror: stage-append + validate-staged).
+    if (not isinstance(pre, dict)
+            or type(pre.get("exists")) is not bool
+            or pre["exists"] is not was_existing):
+        print("meson journal write: incoherent stage entry for %s: %r" % (target, assembled), file=sys.stderr)
+        sys.exit(1)
+    if was_existing:
+        if (not isinstance(assembled["backup"], str) or not assembled["backup"]
+                or not os.path.isabs(assembled["backup"])
+                or pre.get("type") not in ("file", "link")):
+            print("meson journal write: incoherent stage entry for %s: %r" % (target, assembled), file=sys.stderr)
+            sys.exit(1)
+    elif assembled["backup"] is not None or pre != {"exists": False}:
+        print("meson journal write: incoherent stage entry for %s: %r" % (target, assembled), file=sys.stderr)
+        sys.exit(1)
+    entries.append(assembled)
 data = {"version": 2, "txn": None, "component": comp, "state": "staged", "entries": entries}
 strict_write_json(journal_path, data, 0o600, ".meson-plan-journal.", newline=True)
 ' "$1" "$journal_path" "$2"
@@ -1823,10 +1844,19 @@ _meson_plan_stage_append() {
     # $1 = stage file, $2 = target, $3 = was_existing (0/1), $4 = backup or ""
     # Appends one staged record to the JSON stage file (load-or-empty), so
     # targets containing spaces survive staging intact.
+    # R72-17B entry coherence (mirrored in journal-write + validate-staged):
+    # the pre snapshot is hoisted and checked against was_existing/backup
+    # BEFORE any stage write; incoherence exits 2 and leaves the stage file
+    # untouched (the staging caller aborts on any nonzero append rc).
+    # require_backup is derived here (wrapper signature stays 4 args): a
+    # real staging run must carry a backup whose content identity matches
+    # the pre snapshot; a dry run stages no backup, so it is not required.
+    local require_backup=0
+    [ "${DRY_RUN:-0}" = "1" ] || require_backup=1
     python3 -c '
 # R70_PHASE2_STAGE_APPEND
 import hashlib, json, os, stat, sys, tempfile
-path, target, was_existing, backup = sys.argv[1:5]
+path, target, was_existing, backup, require_backup = sys.argv[1:6]
 
 def snapshot(path):
     # Mirror of the other snapshot() copies (append/journal-write/classify-record;
@@ -1906,6 +1936,41 @@ def snapshot(path):
     base["mode"] = oct(st.st_mode)
     return base
 
+# R72-17B entry coherence (mirror: journal-write + validate-staged).
+# Hoisted before any stage write: was_existing domain, the fresh pre
+# snapshot exists must be the exact bool flag, false entries carry no
+# backup, true entries are file/link with (unless dry-run) an absolute
+# backup whose content identity matches the pre snapshot.
+if was_existing not in ("0", "1"):
+    print("meson stage append: was_existing domain invalid for %s: %r" % (target, was_existing), file=sys.stderr)
+    sys.exit(2)
+flag = was_existing == "1"
+pre = snapshot(target)
+if type(pre.get("exists")) is not bool or pre["exists"] is not flag:
+    print("meson stage append: incoherent pre snapshot for %s: %r" % (target, pre), file=sys.stderr)
+    sys.exit(2)
+if not flag:
+    if backup:
+        print("meson stage append: absent target %s carries a backup: %r" % (target, backup), file=sys.stderr)
+        sys.exit(2)
+else:
+    if pre.get("type") not in ("file", "link"):
+        print("meson stage append: present target %s has incoherent pre type: %r" % (target, pre), file=sys.stderr)
+        sys.exit(2)
+    if require_backup == "1":
+        if not backup or not os.path.isabs(backup):
+            print("meson stage append: present target %s lacks an absolute backup: %r" % (target, backup), file=sys.stderr)
+            sys.exit(2)
+        try:
+            backup_snap = snapshot(backup)
+        except OSError as e:
+            print("meson stage append: staged backup unreadable for %s: %s" % (target, e), file=sys.stderr)
+            sys.exit(2)
+        for field in ("type", "sha256", "link", "size"):
+            if backup_snap.get(field) != pre.get(field):
+                print("meson stage append: staged backup content differs for %s: %s" % (target, backup), file=sys.stderr)
+                sys.exit(2)
+
 data = []
 if os.path.exists(path) and os.path.getsize(path) > 0:
     with open(path, "r") as f:
@@ -1914,9 +1979,9 @@ if not isinstance(data, list):
     sys.exit(1)
 data.append({
     "target": target,
-    "was_existing": was_existing == "1",
+    "was_existing": flag,
     "backup": backup if backup else None,
-    "pre": snapshot(target),
+    "pre": pre,
 })
 # Atomic same-directory replace (mirror of _MANIFEST_ATOMIC_WRITE_PY): a
 # crash mid-append can never leave a torn stage file for the commit/abort
@@ -1944,7 +2009,7 @@ except BaseException:
     except OSError:
         pass
     raise
-' "$1" "$2" "$3" "$4"
+' "$1" "$2" "$3" "$4" "$require_backup"
 }
 
 _meson_plan_print_staged_backups() {
@@ -2601,7 +2666,11 @@ backup_meson_install_plan_validate_staged() {
     # The caller MUST call this immediately before mark_attempted.
     # rc contract: 0 = every staged entry still matches its pre
     # snapshot (and, for was_existing entries, its staged backup's
-    # content identity); 1 = mismatch (or no journal: caller must not
+    # content identity); 1 = mismatch or incoherent entry (R72-17B:
+    # pre.exists is not the exact bool was_existing, a false entry
+    # carrying a backup or a non-absent pre, or a true entry lacking
+    # an absolute backup or a file/link pre type; mirrored in
+    # stage-append + journal-write) or no journal (caller must not
     # install); 2 = journal unreadable/malformed (could not
     # validate). Empty entries -> rc0. Read-only: never writes.
     # Locking mirrors mark_attempted: a pre-lock lexists check is
@@ -2729,11 +2798,32 @@ for entry in data["entries"]:
     if (not isinstance(target, str) or not target or not os.path.isabs(target)
             or not isinstance(was_existing, bool)
             or not isinstance(pre, dict)
+            or type(pre.get("exists")) is not bool
             or not (backup is None
                     or (isinstance(backup, str) and backup
                         and os.path.isabs(backup)))):
         print("meson journal validate-staged: entry shape invalid for %r" % (target,), file=sys.stderr)
         sys.exit(2)
+    # R72-17B entry coherence (mirror: stage-append + journal-write):
+    # shape (above, rc2) precedes coherence (rc1), which precedes the
+    # canonical/snapshot/backup-identity checks below.
+    if pre["exists"] is not was_existing:
+        print("meson journal validate-staged: incoherent staged entry for %s (pre.exists is not was_existing)" % target, file=sys.stderr)
+        sys.exit(1)
+    if was_existing:
+        if backup is None:
+            print("meson journal validate-staged: incoherent staged entry for %s (was_existing without backup)" % target, file=sys.stderr)
+            sys.exit(1)
+        if pre.get("type") not in ("file", "link"):
+            print("meson journal validate-staged: incoherent staged entry for %s (bad pre type)" % target, file=sys.stderr)
+            sys.exit(1)
+    else:
+        if backup is not None:
+            print("meson journal validate-staged: incoherent staged entry for %s (absent entry with backup)" % target, file=sys.stderr)
+            sys.exit(1)
+        if pre != {"exists": False}:
+            print("meson journal validate-staged: incoherent staged entry for %s (absent pre is not the exact absent snapshot)" % target, file=sys.stderr)
+            sys.exit(1)
     canonical = os.path.join(
         os.path.realpath(os.path.dirname(target) or "/"),
         os.path.basename(target))

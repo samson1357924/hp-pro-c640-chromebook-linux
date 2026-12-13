@@ -4882,6 +4882,313 @@ test_r72_journal_validate_staged() {
         "validate-staged malformed: stage rc0"
     assert_eq "2" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
         "validate-staged malformed: validate rc2 (could not validate)"
+
+    # (5) R72-17B contradictory entry: stage a PRESENT dest coherently,
+    #     then flip the journal entry to was_existing=false/backup=None.
+    #     The snapshot still equals pre; only entry coherence rejects -> rc1.
+    sandbox="/tmp/rollback-test-journal-validate-contradictory"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf 'ORIGINAL\n' > "$dest"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged contradictory: stage rc0"
+    python3 - "$journal" << 'PY'
+import json, sys
+journal = sys.argv[1]
+data = json.load(open(journal))
+data["entries"][0]["was_existing"] = False
+data["entries"][0]["backup"] = None
+json.dump(data, open(journal, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged contradictory: validate rc1 (incoherent entry, snapshot==pre)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged contradictory: journal still staged"
+    assert_eq "ORIGINAL" "$(cat "$dest")" \
+        "validate-staged contradictory: dest bytes intact"
+
+    # (6) R72-17B absent-with-backup: stage an ABSENT dest, then give the
+    #     entry an absolute backup -> rc1 (false entry carries a backup).
+    sandbox="/tmp/rollback-test-journal-validate-absent-backup"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged absent-with-backup: stage rc0"
+    python3 - "$journal" << 'PY'
+import json, sys
+journal = sys.argv[1]
+data = json.load(open(journal))
+data["entries"][0]["backup"] = "/abs/path"
+json.dump(data, open(journal, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged absent-with-backup: validate rc1 (incoherent entry)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged absent-with-backup: journal still staged"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "validate-staged absent-with-backup: dest still absent"; fi
+
+    # (7) R72-17B int-exists: stage an absent dest, then set pre.exists to
+    #     the int 0 (JSON number). The bool-type shape clause fires rc2
+    #     BEFORE coherence rc1 (pins shape-before-coherence ordering; in
+    #     Python {"exists":0} == {"exists":False} would launder coherence).
+    sandbox="/tmp/rollback-test-journal-validate-int-exists"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged int-exists: stage rc0"
+    python3 - "$journal" << 'PY'
+import json, sys
+journal = sys.argv[1]
+data = json.load(open(journal))
+data["entries"][0]["pre"]["exists"] = 0
+json.dump(data, open(journal, "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged int-exists: validate rc2 (shape before coherence)"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "validate-staged int-exists: dest still absent"; fi
+
+    # (8) R72-17B valid absent control: stage an ABSENT dest coherently
+    #     and leave it untouched -> validate rc0.
+    sandbox="/tmp/rollback-test-journal-validate-absent-valid"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib"
+    dest="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest" > "$sandbox/build/meson-info/intro-installed.json"
+    run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        vrc=0; backup_meson_install_plan_validate_staged || vrc=$?
+        printf "%s\n" "$vrc" > "$2/validate-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged absent-valid: stage rc0"
+    assert_eq "0" "$(cat "$sandbox/validate-rc.txt" 2> /dev/null || echo MISSING)" \
+        "validate-staged absent-valid: validate rc0 (coherent absent entry)"
+    assert_eq "staged" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$journal" 2> /dev/null || echo MISSING)" \
+        "validate-staged absent-valid: journal still staged"
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "validate-staged absent-valid: dest still absent"; fi
+}
+
+test_r72_stage_append_coherence() {
+    # R72-17B: direct _meson_plan_stage_append entry coherence. The
+    # append must snapshot the target, compare it with the was_existing
+    # flag/backup BEFORE writing the stage file, and exit 2 (stage file
+    # byte-identical) on any incoherence. DRY_RUN is explicitly unset so
+    # require_backup=1 (run_sandboxed does not set DRY_RUN itself).
+    local sandbox="" dest_present="" dest_absent="" dest_e2e="" journal=""
+    local good_backup="" wrong_backup=""
+    sandbox="/tmp/rollback-test-r72-append-coherence"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    dest_present="$sandbox/root/usr/lib/present.so"
+    dest_absent="$sandbox/root/usr/lib/absent.so"
+    good_backup="$sandbox/backups/good-backup"
+    wrong_backup="$sandbox/backups/wrong-backup"
+    printf 'ORIGINAL\n' > "$dest_present"
+    cp -a "$dest_present" "$good_backup"
+    printf 'DIFFERENT\n' > "$wrong_backup"
+    run_sandboxed "$sandbox" '
+        unset DRY_RUN
+        source "$1/lib/backup.sh"
+        SB="$2"
+        stage="$SB/stage.json"
+        present="$SB/root/usr/lib/present.so"
+        absent="$SB/root/usr/lib/absent.so"
+        dummy_abs="$SB/backups/dummy-backup"
+        reset_stage() {
+            printf "[]\n" > "$stage"
+            cp -- "$stage" "$SB/stage.before"
+        }
+        record_identical() {
+            if cmp -s "$stage" "$SB/stage.before"; then
+                printf "identical\n" > "$SB/$1-stage.txt"
+            else
+                printf "changed\n" > "$SB/$1-stage.txt"
+            fi
+        }
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$present" 0 "" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case1-rc.txt"
+        record_identical case1
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$present" 1 "" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case2-rc.txt"
+        record_identical case2
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$absent" 0 "$dummy_abs" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case3-rc.txt"
+        record_identical case3
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$absent" 1 "$dummy_abs" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case4-rc.txt"
+        record_identical case4
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$present" 1 "$SB/backups/wrong-backup" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case5-rc.txt"
+        record_identical case5
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$absent" 0 "" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case6-rc.txt"
+        cp -- "$stage" "$SB/case6-stage.json"
+        reset_stage
+        rc=0; _meson_plan_stage_append "$stage" "$present" 1 "$SB/backups/good-backup" || rc=$?
+        printf "%s\n" "$rc" > "$SB/case7-rc.txt"
+        cp -- "$stage" "$SB/case7-stage.json"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox/case1-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case1 existing+0: rc2"
+    assert_eq "identical" "$(cat "$sandbox/case1-stage.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case1 existing+0: stage byte-identical"
+    assert_eq "2" "$(cat "$sandbox/case2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case2 existing+1-no-backup: rc2"
+    assert_eq "identical" "$(cat "$sandbox/case2-stage.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case2 existing+1-no-backup: stage byte-identical"
+    assert_eq "2" "$(cat "$sandbox/case3-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case3 absent+0-with-backup: rc2"
+    assert_eq "identical" "$(cat "$sandbox/case3-stage.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case3 absent+0-with-backup: stage byte-identical"
+    assert_eq "2" "$(cat "$sandbox/case4-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case4 absent+1: rc2"
+    assert_eq "identical" "$(cat "$sandbox/case4-stage.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case4 absent+1: stage byte-identical"
+    assert_eq "2" "$(cat "$sandbox/case5-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case5 wrong-content-backup: rc2 (backup-identity in append)"
+    assert_eq "identical" "$(cat "$sandbox/case5-stage.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case5 wrong-content-backup: stage byte-identical"
+    assert_eq "0" "$(cat "$sandbox/case6-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case6 control absent+0: rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$sandbox/case6-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case6 control absent+0: one entry appended"
+    assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["was_existing"])' "$sandbox/case6-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case6: entry was_existing=false"
+    assert_eq "None" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["backup"])' "$sandbox/case6-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case6: entry backup=None"
+    assert_eq "{'exists': False}" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["pre"])' "$sandbox/case6-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case6: entry pre is the exact absent snapshot"
+    assert_eq "0" "$(cat "$sandbox/case7-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-coherence case7 control present+1-real-backup: rc0"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$sandbox/case7-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case7 control present+1-real-backup: one entry appended"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["was_existing"])' "$sandbox/case7-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case7: entry was_existing=true"
+    assert_eq "$good_backup" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["backup"])' "$sandbox/case7-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case7: entry backup is the real backup path"
+    assert_eq "True file" "$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))[0]["pre"]; print(p["exists"], p["type"])' "$sandbox/case7-stage.json" 2> /dev/null || echo MISSING)" \
+        "append-coherence case7: entry pre exists=true type=file"
+    assert_eq "ORIGINAL" "$(cat "$dest_present")" \
+        "append-coherence: present dest bytes untouched"
+    if [ ! -e "$dest_absent" ] && [ ! -L "$dest_absent" ]; then ok; else fail "append-coherence: absent dest still absent"; fi
+
+    # (C) E2E staging injection through a PATH-stubbed python3 (passthrough
+    #     precedent in make_manifest_lock_sandbox): the stub creates
+    #     EXTERNAL at the absent target only for the stage-append payload
+    #     (script $2 contains R70_PHASE2_STAGE_APPEND; shell argv $3=stage
+    #     $4=target $5=was_existing $6=backup $7=require_backup) and only
+    #     when was_existing is 0. The real append then snapshots an existing
+    #     file against flag 0, exits 2, and the staging loop must abort:
+    #     plan rc nonzero, NO journal published, EXTERNAL retained, and a
+    #     later rollback (clean PATH) rc0 leaving EXTERNAL intact (no
+    #     was_false record was ever committed for it).
+    sandbox="/tmp/rollback-test-r72-append-e2e-inject"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/stub"
+    dest_e2e="$sandbox/root/usr/lib/foo.so"
+    journal="$sandbox/backups/.meson-plan-journal.json"
+    printf '{"a.c":"%s"}' "$dest_e2e" > "$sandbox/build/meson-info/intro-installed.json"
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+case "${2:-}" in
+    *R70_PHASE2_STAGE_APPEND*)
+        if [ "${5:-}" = "0" ]; then
+            printf 'EXTERNAL\n' > "$4"
+        fi
+        ;;
+esac
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    run_sandboxed "$sandbox" '
+        unset DRY_RUN
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/root/usr/lib/"
+        source "$1/lib/backup.sh"
+        rc=0; backup_meson_install_plan "$2/build" "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/plan-rc.txt"
+        exit 0
+    '
+    assert_neq "0" "$(cat "$sandbox/plan-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-e2e injection: staging aborts rc!=0 (incoherent append)"
+    if [ ! -e "$journal" ] && [ ! -L "$journal" ]; then ok; else fail "append-e2e injection: NO journal published on staging abort"; fi
+    assert_eq "EXTERNAL" "$(cat "$dest_e2e" 2> /dev/null || echo MISSING)" \
+        "append-e2e injection: external dest bytes retained after abort"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "append-e2e injection: rollback_component rc0 (nothing committed)"
+    assert_eq "EXTERNAL" "$(cat "$dest_e2e" 2> /dev/null || echo MISSING)" \
+        "append-e2e injection: dest still EXTERNAL intact after rollback"
 }
 
 test_r70_journal_recovery_lock_race() {
@@ -16210,6 +16517,7 @@ test_meson_plan_batch_backup_failure
 test_meson_plan_parent_symlink_cases
 test_r70_journal_recovery
 test_r72_journal_validate_staged
+test_r72_stage_append_coherence
 test_r70_journal_recovery_lock_race
 test_r70_r4_durability
 test_r70_r4_fp_operation_gate
