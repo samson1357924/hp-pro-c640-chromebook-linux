@@ -46,12 +46,18 @@ character device interface.
 
 The included installation script automatically detects your distribution
 (Ubuntu/Debian, Fedora, Arch, openSUSE), checks for fast prebuilt packages from
-GitHub Releases, and seamlessly falls back to building from source (Plan A) if
-offline or unsupported:
+GitHub Releases, and falls back to building from source (Plan A) only when no
+candidate is available **and** the package is proven absent **and** no
+candidate/dependency transaction was attempted (e.g. offline or unsupported
+with a proven-absent package). If a prebuilt package already exists
+(healthy/dirty/unknown) with no candidate available, or a candidate/dependency
+transaction was attempted and failed, installation stops with recovery
+guidance — no source overlay, no PAM. PAM is only configured after a verified
+install:
 
 ```bash
 chmod +x install-fingerprint.sh
-# Default Hybrid mode (checks prebuilt package first, falls back to source build):
+# Default Hybrid mode (checks prebuilt package first, falls back to source build — see fallback conditions above):
 ./install-fingerprint.sh
 
 # Force building from source (Plan A: pinned commit + audited driver overlay):
@@ -62,7 +68,20 @@ chmod +x install-fingerprint.sh
 
 * `./install-fingerprint.sh --install` (or `-i`): Default hybrid installation.
 * `./install-fingerprint.sh --source` (or `--build`): Force building from source.
-* `./install-fingerprint.sh --prebuilt` (or `--pkg`): Force prebuilt package only.
+* `./install-fingerprint.sh --clean-local-libfprint`: Applies when a source
+  install runs — with `--source`, or when the hybrid install falls back to
+  source (directly, or via `setup.sh --fingerprint`/`--all`): clean
+  pre-existing `/usr/local` libfprint artifacts. A source install refuses to
+  delete them unless this flag is given; with it, each conflict is backed up
+  (rollback-restorable) and removed before install, while invalid or
+  unrestorable conflicts are refused untouched (nothing is deleted). A conflict
+  appearing during the build is refused before any install-plan records are
+  created (late refusal leaves no plan records). The flag is CLI-only (a
+  `CLEAN_LOCAL_LIBFPRINT` environment variable is ignored), and the direct
+  installer warns and ignores it with `--check`, `--uninstall`, or
+  `--prebuilt`.
+* `./install-fingerprint.sh --prebuilt` (or `--pkg`): Force prebuilt package only
+  (failed or attempted prebuilt transactions do not auto-fallback to source; see above).
 * `./install-fingerprint.sh --release-tag <TAG>`: Specify release tag to fetch from.
 * `./install-fingerprint.sh --check` (or `-c`): Inspect fingerprint device status and list registered prints.
 * `./install-fingerprint.sh --dry-run` (or `-n`): Preview installation steps without making system changes.

@@ -105,7 +105,16 @@ install_packages() {
 
     case "$DISTRO_FAMILY" in
         debian)
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get update -y
+            # Capture the update rc explicitly and stop before install on
+            # failure: callers often run in an errexit-suppressed tested
+            # context, so a bare `apt-get update` whose failure is hidden by
+            # a later successful install would report a false success
+            # (R72-06).
+            local apt_update_rc=0
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get update -y || apt_update_rc=$?
+            if [ "$apt_update_rc" -ne 0 ]; then
+                return "$apt_update_rc"
+            fi
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}"
             ;;
         fedora)

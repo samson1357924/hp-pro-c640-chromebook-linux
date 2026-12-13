@@ -5,11 +5,15 @@ on:
     branches: [ main, master ]
     paths:
       - 'fingerprint/**'
+      - 'setup.sh'
+      - 'tests/fingerprint-install-test.sh'
       - '.github/workflows/fingerprint-ci.yml'
   pull_request:
     branches: [ main, master ]
     paths:
       - 'fingerprint/**'
+      - 'setup.sh'
+      - 'tests/fingerprint-install-test.sh'
       - '.github/workflows/fingerprint-ci.yml'
   workflow_dispatch:
 
@@ -167,3 +171,4 @@ jobs:
           bash -n fingerprint/packaging/build-deb.sh
           bash -n fingerprint/packaging/create-source-tarball.sh
           bash -n fingerprint/packaging/update-overlay-tarball.sh
+

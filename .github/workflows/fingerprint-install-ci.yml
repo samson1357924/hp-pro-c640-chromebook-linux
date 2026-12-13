@@ -1,0 +1,45 @@
+name: Fingerprint Installer Sandbox Tests
+
+on:
+  pull_request:
+    paths:
+      - 'fingerprint/install-fingerprint.sh'
+      - 'tests/fingerprint-install-test.sh'
+      - 'lib/**'
+      - 'setup.sh'
+      - '.github/workflows/fingerprint-install-ci.yml'
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'fingerprint/install-fingerprint.sh'
+      - 'tests/fingerprint-install-test.sh'
+      - 'lib/**'
+      - 'setup.sh'
+      - '.github/workflows/fingerprint-install-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fingerprint-install-sandbox-tests:
+    name: Fingerprint Installer Sandbox Tests (#56/#60)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Stubbed, sandboxed installer tests (source /usr/local conflict
+      # refusal/opt-in + rollback restore; prebuilt postconditions and the
+      # rc1/rc2/rc3 contract: rc1 fallback only for no-mutation
+      # proven-absent cases, attempted-candidate and dependency failures
+      # stop at rc3, rc2 partial is cleanup-eligible). Root is required by
+      # lib/backup.sh's manifest lock; the harness stubs every privileged
+      # tool on PATH and redirects all host paths into a mktemp sandbox.
+      - name: Run fingerprint installer sandbox tests
+        run: |
+          sudo bash tests/fingerprint-install-test.sh
