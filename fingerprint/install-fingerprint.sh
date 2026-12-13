@@ -574,7 +574,23 @@ _fp_remove_owned_package() {
             return 0
             ;;
     esac
-    # probe_rc 0: this project installed the package.
+    # probe_rc 0: this project installed the package. Read the recorded
+    # identity BEFORE any removal decision (R73-01 continuity): removal
+    # is authorised only when the live package is PROVEN to still carry
+    # the recorded identity — a full (evra AND arch) recorded identity
+    # plus a successful live query that matches it. An unreadable or
+    # corrupt identity record (rc!=0) fails closed: retain, no removal.
+    # Identity match proves only that the same EVRA/arch is installed,
+    # NOT provenance: an external reinstall of the identical EVRA/arch
+    # is indistinguishable via the package databases. (Install-date
+    # alternatives were rejected: unreliable and clock-dependent.)
+    identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || identity_rc=$?
+    if [ "$identity_rc" -ne 0 ]; then
+        log_error "Cannot read the recorded libfprint-crfpmoc package identity (manifest_package_identity rc=$identity_rc); refusing to remove the package and keeping its ownership record for retry."
+        return 1
+    fi
+    recorded_evra="${identity_out%%$'\t'*}"
+    recorded_arch="${identity_out#*$'\t'}"
     if [ "$state_rc" -eq 1 ]; then
         # Strictly absent (verified by the query): consume the stale
         # ownership record without a removal attempt.
@@ -585,33 +601,40 @@ _fp_remove_owned_package() {
         fi
         return 0
     fi
-    # R73-01 externally-replaced guard (owned, not strictly absent):
-    # if the manifest recorded the installed identity (evra/arch) and
-    # the package now present carries a different one, someone else
-    # replaced our install — refuse to remove it, retain the record,
-    # and guide manual removal. Legacy entries without a recorded
-    # evra skip the comparison (nothing was recorded to compare).
-    # An unreadable/corrupt identity record fails closed (retain,
-    # no removal). The Stage-4c transaction-plan check
-    # (_fp_guarded_remove_package) runs after this guard, immediately
-    # before the real remove; a plan rejection retains the record
-    # (Stage 5 defers PAM finalize while it is retained).
-    identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || identity_rc=$?
-    if [ "$identity_rc" -ne 0 ]; then
-        log_error "Cannot read the recorded libfprint-crfpmoc package identity (manifest_package_identity rc=$identity_rc); refusing to remove the package and keeping its ownership record for retry."
-        return 1
-    fi
-    recorded_evra="${identity_out%%$'\t'*}"
-    recorded_arch="${identity_out#*$'\t'}"
-    if [ "$state_rc" -eq 0 ] && [ -n "$recorded_evra" ] \
-        && { [ "$_FP_PKG_EVRA" != "$recorded_evra" ] || [ "$_FP_PKG_ARCH" != "$recorded_arch" ]; }; then
-        log_error "libfprint-crfpmoc was externally replaced: recorded identity is ${recorded_evra} (${recorded_arch}), current identity is ${_FP_PKG_EVRA} (${_FP_PKG_ARCH}); refusing to remove a package this project did not install in its recorded form — remove libfprint-crfpmoc manually via $manager if desired; its ownership record is retained for retry."
+    # From here the package is present (state_rc 0) or its state is
+    # unverified (state_rc 2, query error). Either way a removal needs
+    # proven identity continuity with the record:
+    #   - legacy (both fields empty) or partial (one field empty)
+    #     recorded identity: untrusted — evra/arch recording was
+    #     introduced in this PR stack, the writer (lib/backup.sh)
+    #     writes both-or-neither, so a partial record is hand-corrupted
+    #     and an empty-evidence record proves nothing about what was
+    #     installed. Fail closed (retain, zero removal); manual
+    #     removal followed by a rerun unblocks via the strict-absent
+    #     consume above.
+    #   - full recorded identity but the live query failed (rc2): the
+    #     current package cannot be proven to still be the recorded
+    #     one (it may have been externally replaced while the query
+    #     was erroring). Fail closed (retain, zero removal).
+    #   - full recorded identity, live query ok, identity differs:
+    #     externally replaced — refuse, retain, manual guidance.
+    #   - full recorded identity, live query ok, identity matches:
+    #     proceed to the transaction-plan gate below.
+    # The Stage-4c transaction-plan check (_fp_guarded_remove_package)
+    # runs after this guard, immediately before the real remove; a
+    # plan rejection retains the record (Stage 5 defers PAM finalize
+    # while it is retained).
+    if [ -z "$recorded_evra" ] || [ -z "$recorded_arch" ]; then
+        log_error "libfprint-crfpmoc package-ownership record has no complete recorded identity (evra='${recorded_evra:-}' arch='${recorded_arch:-}'; legacy or partial record), so it cannot prove the installed package is the one this project installed; refusing to remove it and retaining its ownership record for retry — remove libfprint-crfpmoc manually via $manager if desired, then rerun uninstall (the strict-absence query will then consume the stale record)."
         return 1
     fi
     if [ "$state_rc" -eq 2 ]; then
-        # Query error is never absence: attempt the removal anyway, then
-        # re-verify strictly below; the record is retained on any doubt.
-        log_error "Package-manager query for libfprint-crfpmoc failed (state unverified); attempting removal anyway and re-verifying strictly."
+        log_error "Package-manager query for libfprint-crfpmoc failed (state unverified); cannot prove the installed package still carries the recorded identity (${recorded_evra} (${recorded_arch})), so refusing to remove it and retaining its ownership record for retry — remove libfprint-crfpmoc manually via $manager if desired, then rerun uninstall."
+        return 1
+    fi
+    if [ "$_FP_PKG_EVRA" != "$recorded_evra" ] || [ "$_FP_PKG_ARCH" != "$recorded_arch" ]; then
+        log_error "libfprint-crfpmoc was externally replaced: recorded identity is ${recorded_evra} (${recorded_arch}), current identity is ${_FP_PKG_EVRA} (${_FP_PKG_ARCH}); refusing to remove a package this project did not install in its recorded form — remove libfprint-crfpmoc manually via $manager if desired; its ownership record is retained for retry."
+        return 1
     fi
     # Stage-4c transaction-plan gate: simulate first, remove only an
     # exactly-target plan. rc1 (rejected/unknown, helper logged) and
@@ -2390,15 +2413,28 @@ try_install_prebuilt_package() {
     fi
     log_info "Prebuilt package snapshot before installation: ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA} ${PREBUILT_SNAP_ARCH}"
     # R73-01: capture pre-transaction packages[] ownership now (read-only
-    # probe, DRY_RUN-safe), beside the initial snapshot I and before any
-    # mutation (runtime deps below). Row 2 uses it: an already-owned
-    # package may refresh its recorded identity on a verified candidate
-    # install, while a not-owned pre-existing package must never gain
-    # ownership merely by being reinstalled/upgraded. Corrupt (2) is
-    # not ownership and stays fail-safe (the eligible add below will
-    # fail warn-only on the same corrupt manifest).
-    local pkg_owned_rc=0
+    # probes, DRY_RUN-safe), beside the initial snapshot I and before any
+    # mutation (runtime deps below). Row 2 uses them for identity
+    # CONTINUITY (see the row-2 comment): an already-owned package may
+    # refresh its recorded identity on a verified candidate install only
+    # when the live package at I and at P still equals the recorded
+    # identity; a not-owned pre-existing package must never gain
+    # ownership merely by being reinstalled/upgraded, and a stale record
+    # whose continuity cannot be proven is removed outright (it would
+    # otherwise block the uninstall finalize forever while granting no
+    # delete right). Corrupt (2) is not ownership and stays fail-safe:
+    # record nothing, delete nothing (warn-only in row 2).
+    local pkg_owned_rc=0 old_identity_out="" old_identity_rc=0
+    local old_recorded_evra="" old_recorded_arch="" old_identity_full=0
     manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_owned_rc=$?
+    old_identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || old_identity_rc=$?
+    if [ "$old_identity_rc" -eq 0 ]; then
+        old_recorded_evra="${old_identity_out%%$'\t'*}"
+        old_recorded_arch="${old_identity_out#*$'\t'}"
+        if [ -n "$old_recorded_evra" ] && [ -n "$old_recorded_arch" ]; then
+            old_identity_full=1
+        fi
+    fi
 
     # 3. Install runtime dependencies. Explicit rc capture: this function
     # runs in an errexit-suppressed context at the call site, so a bare
@@ -2648,30 +2684,70 @@ try_install_prebuilt_package() {
             # Real packages[] ownership (#55), replacing the old
             # "package:libfprint-crfpmoc" pseudo-record that
             # manifest_add_entry used to silently discard.
-            # R73-01 acquisition gate: record ownership ONLY when this
-            # project demonstrably installed the package — either the
-            # pre-transaction probe (pkg_owned_rc, captured beside
-            # snapshot I) already proved ownership, or BOTH snapshots
-            # prove absence before the candidate transaction (I
-            # absent-clean before deps AND P absent-clean taken after
-            # deps), so the candidate introduced it. A pre-existing
-            # package (same-version reinstall, held package, upgrade of
-            # an unowned install), a dependency-introduced package, or
-            # a config-files-only remnant therefore gains NO delete
-            # right: it stays installed, no record is added, warn-only
-            # (classification success and PAM still proceed). Recording
-            # failure on the eligible path is likewise warn-only: the
-            # classification already proved the candidate bytes were
-            # applied, so PAM must not be denied over a manifest write;
-            # the uninstaller will then leave the package in place.
-            if [ "$pkg_owned_rc" -eq 0 ] \
-                || { [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] \
-                    && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] \
-                    && [ "${PREBUILT_PRECAND_TAKEN:-0}" = "1" ]; }; then
+            # R73-01 acquisition + continuity gate (F==desired is the
+            # row precondition; I = initial snapshot beside which the
+            # old record probe was taken, P = pre-candidate snapshot):
+            #   A New acquisition: I AND P both absent-clean (P taken)
+            #     => the candidate introduced the package; record it
+            #     via manifest_add_package(F), regardless of any stale
+            #     record (the writer refreshes a matched entry).
+            #   B Continuity refresh: the old record carries a FULL
+            #     identity and I present with evra/arch == old AND P
+            #     present == old => ownership continuity is proven;
+            #     refresh the record to F via the same writer.
+            #   C Continuity unproven: an old record exists but A/B do
+            #     not hold (legacy/partial old identity, I!=old, P!=old)
+            #     => REMOVE the record entirely (manifest_remove_package;
+            #     a DRY_RUN call would only log a preview, and this
+            #     branch is unreachable in DRY_RUN anyway): a retained
+            #     stale record would block the uninstall/PAM finalize
+            #     forever while granting no delete right, whereas
+            #     removal reaches the stable no-record fixed point.
+            #     The candidate stays installed with no delete right;
+            #     warn-only, install and PAM still succeed (rc 0).
+            #   D No old record and I/P present => the pre-existing
+            #     package gains NO delete right: warn-only, as before.
+            #   Corrupt old identity (probe rc2): warn-only — record
+            #     nothing, delete nothing (a corrupt manifest is left
+            #     exactly as found for manual recovery).
+            # Recording/removal failures on the A/B/C paths are likewise
+            # warn-only: the classification already proved the candidate
+            # bytes were applied, so PAM must not be denied over a
+            # manifest write.
+            local live_is_old=0
+            case "$PREBUILT_SNAP_CLASS" in present-healthy | present-dirty) ;; *) live_is_old=-1 ;; esac
+            if [ "$live_is_old" -eq 0 ] && { [ "$PREBUILT_SNAP_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_SNAP_ARCH" != "$old_recorded_arch" ]; }; then
+                live_is_old=-1
+            fi
+            case "$PREBUILT_PRECAND_CLASS" in present-healthy | present-dirty) ;; *) live_is_old=-1 ;; esac
+            if [ "$live_is_old" -eq 0 ] && { [ "$PREBUILT_PRECAND_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_PRECAND_ARCH" != "$old_recorded_arch" ]; }; then
+                live_is_old=-1
+            fi
+            if [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] \
+                && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] \
+                && [ "${PREBUILT_PRECAND_TAKEN:-0}" = "1" ]; then
+                # A: new acquisition (candidate introduced the package).
                 if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
                     log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
                 fi
+            elif [ "$old_identity_rc" -eq 2 ] || [ "$pkg_owned_rc" -eq 2 ]; then
+                log_warn "Prebuilt package installed and verified, but the existing libfprint-crfpmoc package-ownership record could not be read (corrupt manifest?); no ownership record was added or removed, so uninstall will leave this package in place (inspect/repair the manifest manually if desired)."
+            elif [ "$old_identity_rc" -eq 0 ]; then
+                if [ "$old_identity_full" -eq 1 ] && [ "$live_is_old" -eq 0 ]; then
+                    # B: proven continuity — refresh the record to F.
+                    if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
+                        log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                    fi
+                else
+                    # C: continuity unproven — drop the stale record.
+                    if manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+                        log_warn "Prebuilt package installed and verified, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); the stale package-ownership record was removed and the package stays installed with no automatic-removal right (remove it manually via your package manager if desired)."
+                    else
+                        log_warn "Prebuilt package installed and verified, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}) and its stale package-ownership record could not be removed; the package stays installed and uninstall will leave it in place (remove it and the stale record manually if desired)."
+                    fi
+                fi
             else
+                # D: no record, package pre-existed — no delete right.
                 log_warn "Prebuilt package installed and verified, but libfprint-crfpmoc was already present before the candidate transaction (initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); no package-ownership record was added, so uninstall will leave this package in place (remove it manually via your package manager if desired)."
             fi
         elif [ "$post_is_desired" -eq 1 ] && { [ "$manager_final_ok" -ne 1 ] || [ "$manager_applied" -ne 1 ]; }; then

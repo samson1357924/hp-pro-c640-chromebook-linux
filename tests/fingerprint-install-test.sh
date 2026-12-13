@@ -1435,6 +1435,41 @@ seed_empty_manifest() {
         > "$1/manifest/install-manifest.json"
 }
 
+seed_fingerprint_package_record() {
+    # $1 = sandbox, $2 = recorded evra, $3 = recorded arch (either may
+    # be empty to seed a legacy (both empty) or partial (one empty)
+    # packages[] record for libfprint-crfpmoc/fingerprint).
+    python3 - "$1/manifest/install-manifest.json" "$2" "$3" << 'PY'
+import json, sys
+mp, evra, arch = sys.argv[1:4]
+entry = {"name": "libfprint-crfpmoc", "component": "fingerprint"}
+if evra:
+    entry["evra"] = evra
+if arch:
+    entry["arch"] = arch
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
+           "packages": [entry]}, open(mp, "w"))
+PY
+}
+
+package_record_field() {
+    # $1 = sandbox, $2 = field (evra|arch). Prints the recorded field
+    # for libfprint-crfpmoc/fingerprint (empty when absent).
+    python3 - "$1/manifest/install-manifest.json" "$2" << 'PY'
+import json, sys
+mp, field = sys.argv[1:3]
+try:
+    data = json.load(open(mp))
+except Exception:
+    sys.exit(1)
+for p in data.get("packages", []) or []:
+    if isinstance(p, dict) and p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
+        print(p.get(field) or "")
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 assert_conflicts_backed_up() {
     # $1 = sandbox
     local sandbox="$1" base="$1/usrlocal"
@@ -4921,20 +4956,17 @@ EOF
 }
 
 test_prebuilt_already_owned_preexisting_keeps_ownership() {
-    # Legacy owned entry (no recorded identity) + pre-existing older
-    # package upgraded by the candidate: the pre-transaction probe
-    # proves ownership, so the record is kept and its identity is
-    # refreshed to the verified candidate identity (still one entry).
+    # R73-01 continuity (inverted from the earlier refresh expectation):
+    # a LEGACY owned entry (no recorded identity) + pre-existing older
+    # package upgraded by the candidate proves NO continuity — the
+    # empty-evidence record must NOT be refreshed into a delete right.
+    # The record is removed entirely (stable no-record fixed point),
+    # the candidate stays installed, and install still succeeds rc 0.
     setup_case_sandbox "pkg-deb-already-owned-upgrade"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
     seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
-    python3 - "$s/manifest/install-manifest.json" << 'PY'
-import json, sys
-json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
-           "packages": [{"name": "libfprint-crfpmoc", "component": "fingerprint"}]},
-          open(sys.argv[1], "w"))
-PY
+    seed_fingerprint_package_record "$s" "" ""
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -4947,17 +4979,169 @@ printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
 
-    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 already-owned upgrade: rc 0"
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 legacy-owned upgrade: legacy record NOT refreshed (removed outright)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 legacy-owned upgrade: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was removed" "$(run_log "$s")" "R73-01 legacy-owned upgrade: record removal logged"
+    assert_not_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 legacy-owned upgrade: not the no-record warn"
+}
+
+test_prebuilt_full_identity_continuity_refreshes() {
+    # R73-01 case B: old FULL identity (V1) == I == P, candidate V2 =>
+    # the record is refreshed to the verified candidate identity
+    # (still exactly one entry), rc 0.
+    setup_case_sandbox "pkg-deb-continuity-refresh"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity refresh: rc 0"
     if manifest_package_record_ok "$s"; then
         ok
     else
-        fail "R73-01 already-owned upgrade: ownership record kept"
+        fail "R73-01 continuity refresh: ownership record kept"
     fi
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$s/manifest/install-manifest.json")" \
-        "R73-01 already-owned upgrade: still exactly one packages[] entry"
-    assert_eq "1.94.10-2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 already-owned upgrade: identity refreshed to candidate evra"
-    assert_eq "amd64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 already-owned upgrade: identity refreshed to candidate arch"
-    assert_not_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 already-owned upgrade: eligible path taken (no no-ownership warn)"
+        "R73-01 continuity refresh: still exactly one packages[] entry"
+    assert_eq "1.94.10-2" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 continuity refresh: identity refreshed to candidate evra"
+    assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 continuity refresh: identity refreshed to candidate arch"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 continuity refresh: no continuity-unproven warn"
+}
+
+test_prebuilt_identity_i_mismatch_removes_record() {
+    # R73-01 case C (I mismatch): old record V1, but the live package
+    # at I is already an external V9 — continuity is broken before the
+    # candidate even runs. Installing the fixture candidate (-2) must
+    # NOT wash the dead ownership back to valid: the record is
+    # removed, install still rc 0.
+    setup_case_sandbox "pkg-deb-i-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 I-mismatch: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 I-mismatch: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 I-mismatch: stale record removed (ownership NOT refreshed)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 I-mismatch: continuity-unproven warn logged"
+}
+
+test_prebuilt_identity_p_mismatch_removes_record() {
+    # R73-01 case C (P mismatch): old record V1 == I, but the runtime
+    # dependency transaction bumps the live package to V9 between I
+    # and P (STUB_DEP_EFFECT_DEB_VERSION deps seam), so P != old and
+    # continuity is broken. The candidate install must not refresh
+    # the record: it is removed, install still rc 0.
+    setup_case_sandbox "pkg-deb-p-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-9
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 P-mismatch: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 P-mismatch: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 P-mismatch: stale record removed (ownership NOT refreshed)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 P-mismatch: continuity-unproven warn logged"
+    assert_contains "pre-candidate present-healthy 1.94.10-9" "$(run_log "$s")" "R73-01 P-mismatch: P identity in warn is the deps-bumped version"
+}
+
+test_prebuilt_partial_identity_removes_record() {
+    # R73-01 case C (partial old identity): evra recorded but arch
+    # missing. The writer writes both-or-neither, so a partial record
+    # is hand-corrupted/untrusted: even with I==P==evra, continuity is
+    # unproven and the record is removed (not refreshed), rc 0.
+    setup_case_sandbox "pkg-deb-partial-identity"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" ""
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 partial identity: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 partial identity: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 partial identity: partial record removed (ownership NOT refreshed)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 partial identity: continuity-unproven warn logged"
+}
+
+test_prebuilt_stale_record_absent_acquires() {
+    # R73-01 case A with a stale record: old record V1 exists but the
+    # package is absent-clean at both I and P, so the candidate
+    # demonstrably introduces it: record ownership via the writer
+    # (the single stale entry is refreshed to the candidate identity),
+    # rc 0.
+    setup_case_sandbox "pkg-deb-stale-record-absent"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: rc 0"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "R73-01 stale-record absent: ownership record acquired"
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$s/manifest/install-manifest.json")" \
+        "R73-01 stale-record absent: still exactly one packages[] entry"
+    assert_eq "1.94.10-2" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: record carries candidate evra"
+    assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: record carries candidate arch"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 stale-record absent: no continuity-unproven warn"
 }
 
 test_auto_dep_failure_preserved_rc3() {
@@ -8279,6 +8463,11 @@ test_prebuilt_arch_upgrade_not_owned
 test_prebuilt_dep_introduced_package_not_owned
 test_prebuilt_configfiles_only_not_owned
 test_prebuilt_already_owned_preexisting_keeps_ownership
+test_prebuilt_full_identity_continuity_refreshes
+test_prebuilt_identity_i_mismatch_removes_record
+test_prebuilt_identity_p_mismatch_removes_record
+test_prebuilt_partial_identity_removes_record
+test_prebuilt_stale_record_absent_acquires
 test_auto_dep_failure_preserved_rc3
 test_prebuilt_real_distro_apt_update_failure_rc3
 test_prebuilt_only_rc2_cleanup_guidance

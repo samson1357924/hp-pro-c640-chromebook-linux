@@ -7752,6 +7752,7 @@ mp = sys.argv[1]
 data = json.load(open(mp))
 data.setdefault("packages", []).append(
     {"name": "libfprint-crfpmoc", "component": "fingerprint",
+     "evra": "1.94.10-2", "arch": "amd64",
      "installed_at": "2026-01-01 00:00:00"})
 json.dump(data, open(mp, "w"), indent=2)
 PY
@@ -16913,8 +16914,40 @@ else:
                             "component": comp, "was_existing": False})
     data["groups"].append({"group": "plugdev", "user": "testuser",
                            "component": comp, "was_member": False})
-    if variant == "owned":
-        data["packages"].append({"name": "libfprint-crfpmoc", "component": "fingerprint"})
+    if variant in ("owned", "ownedlegacy"):
+        entry = {"name": "libfprint-crfpmoc", "component": "fingerprint"}
+        if variant == "owned":
+            # R73-01: a modern owned record carries the full recorded
+            # identity matching the debian stub defaults
+            # (pkg.version/pkg.arch in _setup_debian_pkg_stubs);
+            # non-debian tests restamp via _stamp_owned_identity.
+            entry["evra"] = "1.94.10-2"
+            entry["arch"] = "amd64"
+        data["packages"].append(entry)
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_stamp_owned_identity() {
+    # $1=sandbox $2=evra $3=arch: set (non-empty) or remove (empty) the
+    # recorded identity fields on the fingerprint packages[] entry, so
+    # a test can model full/legacy/partial records and per-distro stub
+    # identities (deb 1.94.10-2/amd64, rpm 1.94.10-2.x86_64/x86_64,
+    # arch 1.94.10-2/x86_64).
+    python3 - "$1/manifest/install-manifest.json" "$2" "$3" << 'PY'
+import json, sys
+mp, evra, arch = sys.argv[1:4]
+data = json.load(open(mp))
+for p in data.get("packages", []):
+    if p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
+        if evra:
+            p["evra"] = evra
+        else:
+            p.pop("evra", None)
+        if arch:
+            p["arch"] = arch
+        else:
+            p.pop("arch", None)
 json.dump(data, open(mp, "w"), indent=2)
 PY
 }
@@ -17087,6 +17120,13 @@ case "$*" in
         # Installed-info form (R73-06 delegate query): padded
         # Name/Version/Architecture lines, mirroring the fingerprint
         # suite stub. Must precede the bare -Q branch below.
+        # Forced seam (R73-01 query-error tests): STUB_PACMAN_QUERY_RC
+        # set wins over the present file (after the -R branch above).
+        if [ -n "${STUB_PACMAN_QUERY_RC:-}" ]; then
+            if [ -n "${STUB_PACMAN_QUERY_ERR:-}" ]; then printf '%s\n' "$STUB_PACMAN_QUERY_ERR" >&2; fi
+            if [ -n "${STUB_PACMAN_QUERY_OUT:-}" ]; then printf '%s\n' "$STUB_PACMAN_QUERY_OUT"; fi
+            exit "$STUB_PACMAN_QUERY_RC"
+        fi
         if [ -f "${STUB_PKG_PRESENT_FILE:?}" ]; then
             printf 'Name            : libfprint-crfpmoc\n'
             printf 'Version         : 1.94.10-2\n'
@@ -17221,6 +17261,9 @@ run_ownership_uninstall() {
             CROS_ENABLEMENT_EC_UNIT_SRC="${CROS_ENABLEMENT_EC_UNIT_SRC:-}" \
             STUB_AUTHSELECT_FAIL_CMD="${10:-}" \
             STUB_PACMAN_Q_NOTFOUND_STDERR="${STUB_PACMAN_Q_NOTFOUND_STDERR:-}" \
+            STUB_PACMAN_QUERY_RC="${STUB_PACMAN_QUERY_RC:-}" \
+            STUB_PACMAN_QUERY_OUT="${STUB_PACMAN_QUERY_OUT:-}" \
+            STUB_PACMAN_QUERY_ERR="${STUB_PACMAN_QUERY_ERR:-}" \
             STUB_RPM_Q_NOTINSTALLED_STDERR="${STUB_RPM_Q_NOTINSTALLED_STDERR:-}" \
             STUB_DPKG_QUERY_RC="${STUB_DPKG_QUERY_RC:-}" \
             STUB_DPKG_QUERY_OUT="${STUB_DPKG_QUERY_OUT:-}" \
@@ -18138,8 +18181,9 @@ test_uninstall_ownership_fingerprint_configfiles_consumed() {
 
 test_uninstall_ownership_fingerprint_dpkg_query_error() {
     # Round-2 m1: dpkg-query rc 2 (db error) is a query ERROR, never
-    # absence: removal is attempted, strict re-verification also errors,
-    # rc 1, ownership entry RETAINED (mirrors the rpm rc99 flow).
+    # absence. R73-01: with a full recorded identity the live package
+    # cannot be proven to still carry it, so the guard refuses BEFORE
+    # any simulate/removal: ZERO removal, rc 1, entry RETAINED.
     local sandbox="/tmp/rollback-test-own-fp-dpkgerr"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc"
@@ -18152,11 +18196,16 @@ test_uninstall_ownership_fingerprint_dpkg_query_error() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#55 FP dpkg-error: rc 1 (query error is not absence)"
-    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 FP dpkg-error: removal attempted despite query error"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP dpkg-error: ZERO removal despite query error (R73-01 guard)"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP dpkg-error: ZERO removal despite query error (R73-01 guard) (no simulate either)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP dpkg-error: unverifiable absence logged"
+        "#55 FP dpkg-error: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP dpkg-error: ownership entry NOT consumed on error"
 }
@@ -18208,9 +18257,9 @@ test_uninstall_ownership_fingerprint_owned_already_absent() {
 }
 
 test_uninstall_ownership_fingerprint_rpm_query_error() {
-    # F6: rpm -q db error (rc 99) is a query error, NEVER absence: the
-    # removal is attempted, re-verification also errors, rc 1, and the
-    # ownership entry is RETAINED (never consumed on error).
+    # F6: rpm -q db error (rc 99) is a query error, NEVER absence.
+    # R73-01: full recorded identity + query error => the guard refuses
+    # before any simulate/removal: ZERO removal, rc 1, entry RETAINED.
     local sandbox="/tmp/rollback-test-own-fp-rpmerr"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc"
@@ -18219,18 +18268,22 @@ test_uninstall_ownership_fingerprint_rpm_query_error() {
     _setup_debian_pkg_stubs "$sandbox"
     : > "$sandbox/rpm-error"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#55 FP rpm-error: rc 1 (query error is not absence)"
-    assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 FP rpm-error: removal attempted despite query error"
+    assert_not_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP rpm-error: ZERO removal despite query error (R73-01 guard)"
     assert_contains "Package-manager query for libfprint-crfpmoc failed" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP rpm-error: query-error entry logged"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+        "#55 FP rpm-error: query-error identity-refusal entry logged"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP rpm-error: unverifiable absence logged"
+        "#55 FP rpm-error: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP rpm-error: ownership entry NOT consumed on error"
 }
@@ -18245,6 +18298,7 @@ test_uninstall_ownership_fingerprint_arch_notfound_consumes() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" "x86_64"
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -18260,9 +18314,10 @@ test_uninstall_ownership_fingerprint_arch_notfound_consumes() {
 test_uninstall_ownership_fingerprint_arch_wrong_notfound_wording_retained() {
     # A-n1: pacman -Q rc 1 with the WRONG absent wording ("error:
     # database not found" still contains the old loose "not found"
-    # anchor) is a query ERROR, never strict absence: removal is
-    # attempted, the re-query also errors, rc 1, entry RETAINED.
-    # Pre-fix code matched the loose anchor and consumed with rc 0.
+    # anchor) is a query ERROR, never strict absence: the initial
+    # present+identity-matched removal runs, the re-query also errors,
+    # rc 1, entry RETAINED. Pre-fix code matched the loose anchor and
+    # consumed with rc 0.
     local sandbox="/tmp/rollback-test-own-fp-arch-wording"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc"
@@ -18270,6 +18325,7 @@ test_uninstall_ownership_fingerprint_arch_wrong_notfound_wording_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" "x86_64"
     export STUB_PACMAN_Q_NOTFOUND_STDERR='error: database not found'
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
     unset STUB_PACMAN_Q_NOTFOUND_STDERR
@@ -18287,11 +18343,12 @@ test_uninstall_ownership_fingerprint_arch_wrong_notfound_wording_retained() {
 
 test_uninstall_ownership_fingerprint_rpm_wrong_absent_wording_retained() {
     # 4b-c6: rpm -q rc 1 with wording LACKING "not installed" is a
-    # query ERROR at both reads (fp fedora|suse branch): initial
-    # state2 -> dnf remove attempted anyway -> requery state2 ->
-    # "Cannot verify" rc 1, entry RETAINED. Mirrors the A-n1 pacman
-    # seam via STUB_RPM_Q_NOTINSTALLED_STDERR. The present-file is
-    # removed first so the INITIAL read also takes the absent branch.
+    # query ERROR at both reads (fp fedora|suse branch). R73-01: full
+    # recorded identity + query error => the guard refuses before any
+    # simulate/removal: ZERO removal, rc 1, entry RETAINED. Mirrors
+    # the A-n1 pacman seam via STUB_RPM_Q_NOTINSTALLED_STDERR. The
+    # present-file is removed first so the INITIAL read also takes the
+    # absent branch.
     local sandbox="/tmp/rollback-test-own-fp-rpm-wording"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc"
@@ -18300,22 +18357,26 @@ test_uninstall_ownership_fingerprint_rpm_wrong_absent_wording_retained() {
     _setup_debian_pkg_stubs "$sandbox"
     rm -f "$sandbox/pkg-present"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_RPM_Q_NOTINSTALLED_STDERR='error: unrelated rpmdb failure'
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_RPM_Q_NOTINSTALLED_STDERR
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#55 FP rpm wording: rc 1 (wrong-wording query is not absence)"
-    assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 FP rpm wording: dnf remove attempted despite query error"
-    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-05 FP rpm wording: transaction-plan simulate ran before the real remove"
-    assert_contains "Package-manager query for libfprint-crfpmoc failed (state unverified); attempting removal anyway" \
+    assert_not_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP rpm wording: ZERO dnf remove despite query error (R73-01 guard)"
+    assert_not_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 FP rpm wording: simulate NEVER ran (guard precedes transaction gate)"
+    assert_contains "Package-manager query for libfprint-crfpmoc failed (state unverified); cannot prove the installed package still carries the recorded identity" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP rpm wording: initial query-error line logged"
-    assert_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
+        "#55 FP rpm wording: query-error identity refusal logged"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP rpm wording: unverifiable absence logged"
+        "#55 FP rpm wording: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP rpm wording: ownership entry NOT consumed on wrong wording"
 }
@@ -18333,6 +18394,7 @@ test_uninstall_ownership_fingerprint_arch_remove_rc_warns_consumes() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" "x86_64"
     export STUB_PACMAN_REMOVE_RC=1
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
     unset STUB_PACMAN_REMOVE_RC
@@ -18362,6 +18424,7 @@ test_uninstall_ownership_fingerprint_dnf_remove_failure_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_DNF_REMOVE_RC=1 STUB_DNF_REMOVE_EFFECT=unchanged
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_DNF_REMOVE_RC STUB_DNF_REMOVE_EFFECT
@@ -18390,6 +18453,7 @@ test_uninstall_ownership_fingerprint_suse_owned_zypper_removed() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -18414,6 +18478,7 @@ test_uninstall_ownership_fingerprint_suse_zypper_remove_failure_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_ZYPPER_REMOVE_RC=1 STUB_ZYPPER_REMOVE_EFFECT=unchanged
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
     unset STUB_ZYPPER_REMOVE_RC STUB_ZYPPER_REMOVE_EFFECT
@@ -18432,10 +18497,11 @@ test_uninstall_ownership_fingerprint_suse_zypper_remove_failure_retained() {
 
 test_uninstall_ownership_fingerprint_dpkg_empty_status_retained() {
     # 4b-c6: dpkg-query rc 0 with EMPTY Status output is a query
-    # ERROR (fp debian branch "" -> 2), never absence/presence:
-    # removal attempted anyway, requery still empty -> Cannot-verify
-    # rc 1 retained. Distinct from the rc2-error neighbour (different
-    # branch) and from treat-as-present (would log still-installed).
+    # ERROR (fp debian branch "" -> 2), never absence/presence.
+    # R73-01: full recorded identity + query error => ZERO removal
+    # (no simulate, no real remove), rc 1 retained. Distinct from the
+    # rc2-error neighbour (different branch) and from treat-as-present
+    # (would log still-installed).
     local sandbox="/tmp/rollback-test-own-fp-dpkg-empty"
     setup_caller_uninstall_sandbox "$sandbox" fingerprint
     mkdir -p "$sandbox/fp" "$sandbox/etc"
@@ -18448,16 +18514,19 @@ test_uninstall_ownership_fingerprint_dpkg_empty_status_retained() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#55 FP dpkg-empty: rc 1 (empty Status is a query error)"
-    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#55 FP dpkg-empty: removal attempted despite empty Status"
-    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-05 FP dpkg-empty: transaction-plan simulate ran before the real remove"
-    assert_contains "attempting removal anyway and re-verifying strictly" \
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#55 FP dpkg-empty: ZERO removal despite empty Status (R73-01 guard)"
+    assert_not_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 FP dpkg-empty: simulate NEVER ran (guard precedes transaction gate)"
+    assert_not_contains "attempting removal anyway" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP dpkg-empty: unverified-state removal line logged"
-    assert_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
+        "#55 FP dpkg-empty: no attempt-anyway line logged (guard refused)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#55 FP dpkg-empty: unverifiable absence logged"
+        "#55 FP dpkg-empty: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP dpkg-empty: ownership entry NOT consumed on empty Status"
 }
@@ -18466,6 +18535,12 @@ test_uninstall_ownership_fingerprint_dpkg_empty_status_retained() {
 # identity recorded at install time was externally replaced — the
 # uninstaller must refuse to remove it (retain + manual guidance),
 # while a matching identity proceeds through the normal removal.
+# Continuity is required in EVERY present/unverified case: a full
+# recorded identity with a failing live query (deb STUB_DPKG_QUERY_RC
+# seam, arch STUB_PACMAN_QUERY_RC seam), a legacy record (no identity),
+# a legacy record with a failing query, and a partial record (evra
+# only) must all refuse with ZERO removal calls (real or simulate),
+# the package untouched and the record retained.
 
 test_uninstall_ownership_fingerprint_externally_replaced_identity_retained() {
     local sandbox="/tmp/rollback-test-own-fp-extreplace"
@@ -18534,6 +18609,149 @@ PY
         "R73-01 identity match: no externally-replaced refusal"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "R73-01 identity match: ownership consumed after verified absence"
+
+    # Query-error full-identity (deb): recorded identity is complete
+    # but the live dpkg-query errors (STUB_DPKG_QUERY_RC seam). The
+    # current package may have been externally replaced while the
+    # query was failing, so the guard must refuse BEFORE any
+    # simulate/removal: zero removal argv, package present, retained.
+    sandbox="/tmp/rollback-test-own-fp-id-qerr-deb"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_DPKG_QUERY_RC=2
+    export STUB_DPKG_QUERY_ERR='dpkg-query: error reading package database (stub)'
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_DPKG_QUERY_RC STUB_DPKG_QUERY_ERR STUB_DPKG_QUERY_OUT
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 query-error full-id deb: rc 1 (refuses to remove)"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 query-error full-id deb: NO real removal attempted"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 query-error full-id deb: NO simulate ran either"
+    assert_contains "cannot prove the installed package still carries the recorded identity" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 query-error full-id deb: continuity refusal logged"
+    assert_contains "remove libfprint-crfpmoc manually" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 query-error full-id deb: manual removal guidance logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-01 query-error full-id deb: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 query-error full-id deb: ownership entry RETAINED"
+
+    # Query-error full-identity (arch): same guard via the forced
+    # pacman query-error seam (STUB_PACMAN_QUERY_RC) — the case where
+    # the old code ran pacman -R directly with no identity check.
+    sandbox="/tmp/rollback-test-own-fp-id-qerr-arch"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" "x86_64"
+    export STUB_PACMAN_QUERY_RC=2
+    export STUB_PACMAN_QUERY_ERR='error: failed to read database (stub)'
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
+    unset STUB_PACMAN_QUERY_RC STUB_PACMAN_QUERY_ERR STUB_PACMAN_QUERY_OUT
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 query-error full-id arch: rc 1 (refuses to remove)"
+    assert_not_contains "pacman -R" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 query-error full-id arch: NO pacman -R attempted"
+    assert_contains "cannot prove the installed package still carries the recorded identity" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 query-error full-id arch: continuity refusal logged"
+    if [ -e "$sandbox/pkg-present" ]; then ok; else fail "R73-01 query-error full-id arch: package still present"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 query-error full-id arch: ownership entry RETAINED"
+
+    # Legacy present: a record with NO recorded identity (both fields
+    # empty) + package present (live query ok) proves nothing about
+    # what was installed — fail closed, zero removal, retained.
+    sandbox="/tmp/rollback-test-own-fp-id-legacy-present"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint ownedlegacy
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 legacy present: rc 1 (refuses to remove)"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 legacy present: NO real removal attempted"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 legacy present: NO simulate ran either"
+    assert_contains "no complete recorded identity" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 legacy present: incomplete-identity refusal logged"
+    assert_contains "remove libfprint-crfpmoc manually" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 legacy present: manual-removal guidance logged"
+    assert_contains "then rerun uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 legacy present: rerun-unblocks guidance logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-01 legacy present: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 legacy present: ownership entry RETAINED"
+
+    # Legacy query-error: legacy record + live query error => also
+    # fail closed with zero removal (incomplete identity, checked
+    # before the query-error branch).
+    sandbox="/tmp/rollback-test-own-fp-id-legacy-qerr"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint ownedlegacy
+    export STUB_DPKG_QUERY_RC=2
+    export STUB_DPKG_QUERY_ERR='dpkg-query: error reading package database (stub)'
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_DPKG_QUERY_RC STUB_DPKG_QUERY_ERR STUB_DPKG_QUERY_OUT
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 legacy query-error: rc 1 (refuses to remove)"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 legacy query-error: NO real removal attempted"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 legacy query-error: NO simulate ran either"
+    assert_contains "no complete recorded identity" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 legacy query-error: incomplete-identity refusal logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-01 legacy query-error: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 legacy query-error: ownership entry RETAINED"
+
+    # Partial identity: evra recorded but arch missing (the writer
+    # writes both-or-neither, so this is hand-corrupted/untrusted) +
+    # package present => fail closed, zero removal, retained.
+    sandbox="/tmp/rollback-test-own-fp-id-partial"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" ""
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-01 partial identity: rc 1 (refuses to remove)"
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 partial identity: NO real removal attempted"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-01 partial identity: NO simulate ran either"
+    assert_contains "no complete recorded identity" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 partial identity: incomplete-identity refusal logged"
+    assert_contains "evra='1.94.10-2' arch=''" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 partial identity: recorded partial identity logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-01 partial identity: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-01 partial identity: ownership entry RETAINED"
 }
 
 # R73-05 transaction-plan gate: the guarded removal simulates first
@@ -18605,6 +18823,7 @@ test_uninstall_ownership_fingerprint_dnf_plan_only_target_removed() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -18629,6 +18848,7 @@ test_uninstall_ownership_fingerprint_dnf_plan_extra_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_DNF_PLAN_EFFECT=extra
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
@@ -18654,6 +18874,7 @@ test_uninstall_ownership_fingerprint_zypper_plan_extra_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_ZYPPER_PLAN_EFFECT=extra
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
     unset STUB_ZYPPER_PLAN_EFFECT STUB_ZYPPER_PLAN_RC
@@ -18707,6 +18928,7 @@ test_uninstall_ownership_fingerprint_dnf_unknown_plan_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_DNF_PLAN_EFFECT=unknown
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
@@ -18731,6 +18953,7 @@ test_uninstall_ownership_fingerprint_zypper_unknown_plan_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_ZYPPER_PLAN_EFFECT=unknown
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
     unset STUB_ZYPPER_PLAN_EFFECT STUB_ZYPPER_PLAN_RC
@@ -18755,6 +18978,7 @@ test_uninstall_ownership_fingerprint_dnf4_style_plan_removed() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_DNF_PLAN_EFFECT=dnf4
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
@@ -18777,6 +19001,7 @@ test_uninstall_ownership_fingerprint_dnf_installing_section_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_DNF_PLAN_EFFECT=extra-install
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
@@ -18801,6 +19026,7 @@ test_uninstall_ownership_fingerprint_zypper_installing_section_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_ZYPPER_PLAN_EFFECT=install
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
     unset STUB_ZYPPER_PLAN_EFFECT STUB_ZYPPER_PLAN_RC
@@ -18822,8 +19048,10 @@ test_uninstall_ownership_fingerprint_zypper_installing_section_retained() {
 # lookalike below — other-package wording, the exact absence string
 # embedded in a longer diagnostic, mixed streams, multi-line/malformed
 # dpkg Status, rc1 non-not-found, rc0+stderr — is UNKNOWN (2), never
-# absence: removal is still attempted this stage (4c gates it later),
-# the re-query also fails strict, rc 1, entry RETAINED, and the
+# absence. R73-01: every fixture below carries a FULL recorded identity
+# (stamped to its distro's stub identity), so an unknown live state
+# cannot prove continuity and the identity guard refuses BEFORE any
+# simulate/removal: ZERO removal calls, rc 1, entry RETAINED, and the
 # strict-absent consume line never appears.
 
 test_uninstall_ownership_fingerprint_rpm_other_package_not_installed_retained() {
@@ -18835,17 +19063,21 @@ test_uninstall_ownership_fingerprint_rpm_other_package_not_installed_retained() 
     _setup_debian_pkg_stubs "$sandbox"
     rm -f "$sandbox/pkg-present"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_RPM_Q_ERR='package libfprint-2 is not installed'
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_RPM_Q_ERR
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 rpm other-pkg: rc 1 (other package's absence line is unknown)"
-    assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 rpm other-pkg: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 rpm other-pkg: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 rpm other-pkg: unverifiable absence logged"
+        "R73-06 rpm other-pkg: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 rpm other-pkg: no strict-absent consume claim"
@@ -18862,17 +19094,21 @@ test_uninstall_ownership_fingerprint_rpm_embedded_not_installed_in_error_retaine
     _setup_debian_pkg_stubs "$sandbox"
     rm -f "$sandbox/pkg-present"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_RPM_Q_ERR='error: rpmdb failure while checking package libfprint-crfpmoc is not installed (stub detail)'
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
     unset STUB_RPM_Q_ERR
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 rpm embedded: rc 1 (substring in a longer error is unknown)"
-    assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 rpm embedded: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 rpm embedded: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 rpm embedded: unverifiable absence logged"
+        "R73-06 rpm embedded: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 rpm embedded: no strict-absent consume claim"
@@ -18889,6 +19125,7 @@ test_uninstall_ownership_fingerprint_rpm_mixed_stream_retained() {
     _setup_debian_pkg_stubs "$sandbox"
     rm -f "$sandbox/pkg-present"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
     export STUB_RPM_Q_OUT='package libfprint-crfpmoc is not installed'
     export STUB_RPM_Q_ERR='warning: rpmdb minor diagnostic (stub)'
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
@@ -18896,11 +19133,14 @@ test_uninstall_ownership_fingerprint_rpm_mixed_stream_retained() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 rpm mixed-stream: rc 1 (exact line + stderr diagnostic is unknown)"
-    assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 rpm mixed-stream: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 rpm mixed-stream: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 rpm mixed-stream: unverifiable absence logged"
+        "R73-06 rpm mixed-stream: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 rpm mixed-stream: no strict-absent consume claim"
@@ -18916,6 +19156,7 @@ test_uninstall_ownership_fingerprint_arch_embedded_notfound_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" "x86_64"
     export STUB_PACMAN_Q_NOTFOUND_STDERR="error: failed to read database: package 'libfprint-crfpmoc' was not found in local db (stub detail)"
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
     unset STUB_PACMAN_Q_NOTFOUND_STDERR
@@ -18942,6 +19183,7 @@ test_uninstall_ownership_fingerprint_arch_mixed_diagnostic_retained() {
     printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
     _setup_debian_pkg_stubs "$sandbox"
     _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2" "x86_64"
     export STUB_PACMAN_Q_NOTFOUND_STDERR=$'error: package \'libfprint-crfpmoc\' was not found\nwarning: database lock held (stub)'
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 arch 0 removed 0
     unset STUB_PACMAN_Q_NOTFOUND_STDERR
@@ -18975,11 +19217,16 @@ test_uninstall_ownership_fingerprint_dpkg_rc1_non_notfound_retained() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 dpkg rc1-non-notfound: rc 1 (bare rc1 is never absence)"
-    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 dpkg rc1-non-notfound: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg rc1-non-notfound: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg rc1-non-notfound: ZERO removal despite unknown state (R73-01 guard) (no simulate either)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 dpkg rc1-non-notfound: unverifiable absence logged"
+        "R73-06 dpkg rc1-non-notfound: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 dpkg rc1-non-notfound: no strict-absent consume claim"
@@ -19000,11 +19247,16 @@ test_uninstall_ownership_fingerprint_dpkg_malformed_status_retained() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 dpkg malformed: rc 1 (2-token Status is unknown)"
-    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 dpkg malformed: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg malformed: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg malformed: ZERO removal despite unknown state (R73-01 guard) (no simulate either)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 dpkg malformed: unverifiable absence logged"
+        "R73-06 dpkg malformed: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 dpkg malformed: no strict-absent consume claim"
@@ -19025,11 +19277,16 @@ test_uninstall_ownership_fingerprint_dpkg_multiline_status_retained() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 dpkg multiline: rc 1 (multi-line Status is unknown, never substring-absent)"
-    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 dpkg multiline: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg multiline: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg multiline: ZERO removal despite unknown state (R73-01 guard) (no simulate either)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 dpkg multiline: unverifiable absence logged"
+        "R73-06 dpkg multiline: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 dpkg multiline: no strict-absent consume claim"
@@ -19053,11 +19310,16 @@ test_uninstall_ownership_fingerprint_dpkg_rc0_stderr_retained() {
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-06 dpkg rc0+stderr: rc 1 (rc0 with any stderr is unknown)"
-    assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-06 dpkg rc0+stderr: removal attempted despite unknown state"
-    assert_contains "Cannot verify libfprint-crfpmoc absence" \
+    assert_not_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg rc0+stderr: ZERO removal despite unknown state (R73-01 guard)"
+    assert_not_contains "apt-get -s remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-06 dpkg rc0+stderr: ZERO removal despite unknown state (R73-01 guard) (no simulate either)"
+    assert_not_contains "Cannot verify libfprint-crfpmoc absence after the removal attempt" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-06 dpkg rc0+stderr: unverifiable absence logged"
+        "R73-06 dpkg rc0+stderr: no post-removal absence claim (guard refused first)"
+    assert_contains "cannot prove the installed package still carries the recorded identity" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-01 guard: query-error identity refusal logged"
     assert_not_contains "already absent (verified by package-manager query); consuming" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-06 dpkg rc0+stderr: no strict-absent consume claim"
@@ -19327,7 +19589,8 @@ mp, sandbox = sys.argv[1:3]
 json.dump({"version": "2.0",
            "records": [{"target": sandbox + "/etc/fingerprint.conf", "component": "fingerprint", "was_existing": False}],
            "services": [], "groups": [],
-           "packages": [{"name": "libfprint-crfpmoc", "component": "fingerprint"}]},
+           "packages": [{"name": "libfprint-crfpmoc", "component": "fingerprint",
+                       "evra": "1.94.10-2.x86_64", "arch": "x86_64"}]},
           open(mp, "w"), indent=2)
 PY
     printf '%s\n' '# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)' \
@@ -19502,7 +19765,8 @@ elif variant == "legacy":
 data["groups"].append({"group": "plugdev", "user": "testuser",
                        "component": "fingerprint", "was_member": False})
 if owned == "owned":
-    data["packages"].append({"name": "libfprint-crfpmoc", "component": "fingerprint"})
+    data["packages"].append({"name": "libfprint-crfpmoc", "component": "fingerprint",
+                             "evra": "1.94.10-2", "arch": "amd64"})
 json.dump(data, open(mp, "w"), indent=2)
 PY
 }
@@ -19830,6 +20094,7 @@ test_uninstall_ownership_fingerprint_package_fail_pam_not_consumed_two_stage() {
     _setup_debian_pkg_stubs "$sandbox"
     _setup_fedora_authselect_stub_and_baseline "$sandbox"
     _write_fp_seed_manifest "$sandbox" created owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
 
     export STUB_DNF_REMOVE_RC=1 STUB_DNF_REMOVE_EFFECT=unchanged
     run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
