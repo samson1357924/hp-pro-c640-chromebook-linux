@@ -21229,6 +21229,351 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# Stage 6c (R73-04 keyboard): backlight service scope gates + brightness/
+# state ownership evidence. Reuses the keyboard caller sandbox (restricted
+# sudo, rollback fault injection) plus: /run/user and /run/c640-kbd-backlight
+# sed-rewrites into the sandbox, a testuser id stub (uid 1000), gpasswd/rm/
+# rmdir/tee passthrough stubs (rm args are sandbox-confined after the
+# rewrites; TMPDIR is sandboxed so the tmp fallbacks stay inside), a fake
+# LED sysfs (brightness 0, max 100) and a daemon state file (saved 37).
+# get_real_user is overridden to testuser (run_keyd_uninstall's "" override
+# skips the --user branch entirely, so it cannot exercise these gates).
+# ---------------------------------------------------------------------------
+_write_kbd_backlight_manifest() {
+    # $1=sandbox $2=hwdb-only|user-only|system-only|owned
+    local sandbox="$1" variant="$2"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" "$variant" << 'PY'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+records, services = [], []
+def rec(target):
+    records.append({"target": sb + target, "component": "keyboard",
+                    "was_existing": False})
+def svc(scope):
+    services.append({"name": "c640-kbd-backlight-sync.service",
+                     "component": "keyboard", "was_enabled": False,
+                     "was_active": False, "scope": scope})
+if variant in ("hwdb-only", "owned"):
+    rec("/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb")
+if variant in ("user-only", "owned"):
+    svc("user")
+if variant == "system-only":
+    svc("system")
+if variant == "owned":
+    rec("/usr/local/bin/c640-kbd-backlight-sync")
+    rec("/etc/systemd/user/c640-kbd-backlight-sync.service")
+json.dump({"version": "2.0", "records": records, "services": services,
+           "groups": [{"group": "plugdev", "user": "testuser",
+                       "component": "keyboard", "was_member": False}],
+           "packages": []}, open(mp, "w"), indent=2)
+PY
+}
+
+_setup_kbd_backlight_uninstall_sandbox() {
+    # $1=sandbox $2=variant (see _write_kbd_backlight_manifest)
+    local sandbox="$1" variant="$2"
+    setup_keyboard_caller_uninstall_sandbox "$sandbox"
+    # gpasswd must NEVER reach the host group database: log-only stub.
+    printf '#!/usr/bin/env bash\nprintf "gpasswd %%s\\n" "$*" >> "${STUB_CALL_LOG:?}"\nexit 0\n' > "$sandbox/stub/gpasswd"
+    # rm/rmdir/tee passthroughs, GUARDED (Stage 6c fixer, MAJOR):
+    # unguarded `exec /usr/bin/rm "$@"` stubs previously let the
+    # literal /tmp/c640-kbd-0 cleanup path (now sed-rewritten below)
+    # reach the HOST filesystem. Defense in depth, fail-closed: the
+    # sandbox path is baked into each stub; any non-flag argument that
+    # is absolute outside the sandbox — or relative while $PWD is
+    # outside the sandbox — is refused with rc 99 + a marker, never
+    # executed. Flags (leading -) and the `--` separator are skipped.
+    local _tool
+    for _tool in rm rmdir tee; do
+        cat > "$sandbox/stub/$_tool" << 'GUARD_EOF'
+#!/usr/bin/env bash
+_CROS_SANDBOX="__CROS_SANDBOX__"
+_CROS_TOOL="__CROS_TOOL__"
+# Guarded passthrough: refuse (rc 99, never execute) any non-flag
+# argument that is absolute outside the baked-in sandbox, or relative
+# while $PWD is outside the sandbox. Flags (leading -) and the --
+# separator are skipped; arguments after -- are still path-checked.
+for _a in "$@"; do
+    case "$_a" in
+        --) ;;
+        -*) ;;
+        /*)
+            case "$_a" in
+                "$_CROS_SANDBOX" | "$_CROS_SANDBOX"/*) ;;
+                *) echo "GUARDED-STUB-REFUSAL tool=$_CROS_TOOL arg=$_a sandbox=$_CROS_SANDBOX" >&2; exit 99 ;;
+            esac
+            ;;
+        *)
+            case "$PWD" in
+                "$_CROS_SANDBOX" | "$_CROS_SANDBOX"/*) ;;
+                *) echo "GUARDED-STUB-REFUSAL tool=$_CROS_TOOL arg=$_a sandbox=$_CROS_SANDBOX" >&2; exit 99 ;;
+            esac
+            ;;
+    esac
+done
+exec "/usr/bin/$_CROS_TOOL" "$@"
+GUARD_EOF
+        sed -i \
+            -e "s|__CROS_SANDBOX__|$sandbox|g" \
+            -e "s|__CROS_TOOL__|$_tool|g" \
+            "$sandbox/stub/$_tool"
+    done
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    "-u testuser") echo 1000 ;;
+    "-u") echo 0 ;;
+    *) exec /usr/bin/id "$@" ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/gpasswd" "$sandbox/stub/rm" "$sandbox/stub/rmdir" \
+        "$sandbox/stub/tee" "$sandbox/stub/id"
+    # Rewrite EVERY host path the cleanup can touch into the sandbox:
+    # LED sysfs, /run/user, /run/c640-kbd-backlight, and the literal
+    # /tmp/c640-kbd- prefix (root_fallback="/tmp/c640-kbd-0" is the
+    # only literal /tmp path in the uninstall cleanup — audited; the
+    # ${TMPDIR:-/tmp} fallbacks are confined by the runner's TMPDIR).
+    sed -i \
+        -e "s|/sys/class/leds/chromeos::kbd_backlight|$sandbox/leds/chromeos::kbd_backlight|g" \
+        -e "s|/run/user|$sandbox/run/user|g" \
+        -e "s|/run/c640-kbd-backlight|$sandbox/run/c640-kbd-backlight|g" \
+        -e "s|/tmp/c640-kbd-|$sandbox/tmp/c640-kbd-|g" \
+        "$sandbox/install-keyboard-sandbox.sh"
+    mkdir -p "$sandbox/leds/chromeos::kbd_backlight" \
+        "$sandbox/run/user/1000" "$sandbox/run/c640-kbd-backlight" "$sandbox/tmp"
+    printf '0\n' > "$sandbox/leds/chromeos::kbd_backlight/brightness"
+    printf '100\n' > "$sandbox/leds/chromeos::kbd_backlight/max_brightness"
+    printf '37\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
+    printf '37\n' > "$sandbox/run/c640-kbd-backlight/state"
+    _write_kbd_backlight_manifest "$sandbox" "$variant"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/log.txt"
+}
+
+_run_kbd_backlight_uninstall() {
+    # $1=sandbox $2=1 to force rollback failure $3=1 for DRY_RUN
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_DIR="$2/stub" \
+            STUB_FAIL_ROLLBACK_PY="$3" TMPDIR="$2/tmp" DRY_RUN="$4"
+        source "$2/install-keyboard-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0
+        _uninstall_keyboard_body || rc=$?
+        exit "$rc"
+    ' "$2" "$3"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched() {
+    # Item 9: hwdb-only partial install — a foreign same-name backlight
+    # service and a dark keyboard must be left completely untouched:
+    # no disable in ANY scope, brightness stays 0, state files survive.
+    local sandbox="/tmp/rollback-test-own-kbd-hwdb-only"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" hwdb-only
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD hwdb-only: rc 0"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD hwdb-only: backlight service never disabled (systemctl log)"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD hwdb-only: backlight service never disabled (caller log)"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD hwdb-only: brightness unchanged at 0"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD hwdb-only: per-user state file untouched"
+    assert_eq "37" "$(cat "$sandbox/run/c640-kbd-backlight/state" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD hwdb-only: root state file untouched"
+    assert_contains "untouched in user/global scopes" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD hwdb-only: user/global skip logged"
+    assert_contains "untouched in system scope" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD hwdb-only: system skip logged"
+    assert_contains "Skipping kbd backlight brightness/state cleanup" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD hwdb-only: brightness/state skip logged"
+    assert_contains "Keyboard mapping uninstallation completed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD hwdb-only: hwdb uninstall still succeeds"
+}
+
+test_uninstall_ownership_keyboard_user_scope_gates_system_disable() {
+    # Item 11: a user-scope record gates --user + --global disable; the
+    # plain system-scope disable must be ABSENT from both logs.
+    local sandbox="/tmp/rollback-test-own-kbd-user-scope"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" user-only
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD user-scope: rc 0"
+    assert_contains "--user disable --now c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: --user disable attempted (caller log)"
+    assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: --global disable attempted"
+    assert_not_contains "systemctl disable c640-kbd-backlight-sync.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: system disable absent (caller log)"
+    assert_not_contains "systemctl disable c640-kbd-backlight-sync.service" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: system disable absent (systemctl log)"
+    assert_contains "untouched in system scope" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: system skip logged"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD user-scope: brightness untouched (not fully owned)"
+    if [ -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD user-scope: state file retained (not fully owned)"; fi
+}
+
+test_uninstall_ownership_keyboard_system_scope_gates_user_disable() {
+    # Item 12: a system-scope record gates the plain system disable;
+    # --user/--global disables must be ABSENT from both logs.
+    local sandbox="/tmp/rollback-test-own-kbd-system-scope"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" system-only
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD system-scope: rc 0"
+    assert_contains "disable c640-kbd-backlight-sync.service" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: system disable attempted"
+    assert_not_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: --global disable absent (systemctl log)"
+    assert_not_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: --global disable absent (caller log)"
+    assert_not_contains "--user disable c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: --user disable absent (caller log)"
+    assert_contains "untouched in user/global scopes" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: user/global skip logged"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD system-scope: brightness untouched (not fully owned)"
+}
+
+test_uninstall_ownership_keyboard_owned_brightness_restored_and_cleaned() {
+    # Item 13: fully owned backlight (daemon + service-file records +
+    # user-scope service record), brightness left at 0, valid saved
+    # state 37 -> brightness restored TO THE SAVED VALUE (not the
+    # half-max heuristic) and state files cleaned. Also proves the
+    # ownership probes ran BEFORE rollback consumed the records.
+    local sandbox="/tmp/rollback-test-own-kbd-owned-bright"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD owned: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD owned: brightness restored to daemon-saved value 37"
+    assert_contains "Restored kbd backlight to 37/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD owned: restore logged with saved value"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD owned: per-user state file cleaned"; fi
+    if [ ! -e "$sandbox/run/c640-kbd-backlight/state" ]; then ok; else fail "#73 6c KBD owned: root state file cleaned"; fi
+    assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD owned: owned service disabled (global)"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD owned: file records consumed by rollback"
+    # Stage 6c fixer (MAJOR): the sandbox copy must not retain the
+    # literal host /tmp/c640-kbd- path (sed-rewritten into the sandbox).
+    assert_not_contains '"/tmp/c640-kbd-' "$(cat "$sandbox/install-keyboard-sandbox.sh")" \
+        "#73 6c KBD owned: no literal host /tmp/c640-kbd- path remains in sandbox copy"
+    # (Guarded stubs refusing a legitimate path would surface above as
+    # state files surviving cleanup — the rm calls are 2>/dev/null'd by
+    # design in production code, so the cleaned-state asserts are the
+    # effective guard check.)
+}
+
+test_uninstall_ownership_keyboard_saved_overflow_falls_back_to_heuristic() {
+    # Stage 6c fixer MINOR 1: a 26-digit saved value would overflow
+    # bash arithmetic (wrap negative) if converted unchecked. Both
+    # state sources carry it here, so the half-max heuristic applies:
+    # brightness 50, rc 0, no negative/garbage write.
+    local sandbox="/tmp/rollback-test-own-kbd-overflow"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    printf '99999999999999999999999999\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
+    printf '99999999999999999999999999\n' > "$sandbox/run/c640-kbd-backlight/state"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c fixer KBD overflow: rc 0"
+    assert_eq "50" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c fixer KBD overflow: half-max heuristic (no overflow arithmetic)"
+    assert_contains "Restored kbd backlight to 50/100 after uninstall (half-max heuristic" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c fixer KBD overflow: heuristic source logged"
+}
+
+test_uninstall_ownership_keyboard_invalid_user_state_uses_root_state() {
+    # Stage 6c fixer MINOR 2: a present-but-INVALID per-user saved
+    # value falls through to a valid root state value (41), instead of
+    # skipping straight to the heuristic.
+    local sandbox="/tmp/rollback-test-own-kbd-root-fallback"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    printf 'not-a-number\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
+    printf '41\n' > "$sandbox/run/c640-kbd-backlight/state"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c fixer KBD root-fallback: rc 0"
+    assert_eq "41" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c fixer KBD root-fallback: root saved value 41 used"
+    assert_contains "Restored kbd backlight to 41/100 after uninstall (daemon saved brightness (root state)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c fixer KBD root-fallback: root-state source logged"
+}
+
+test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state() {
+    # Item 14: rollback failure retains brightness/state for retry
+    # (hwdb/udev/daemon-reload refresh still runs ungated); the retry
+    # with rollback fixed restores the saved value and cleans state.
+    local sandbox="/tmp/rollback-test-own-kbd-rb-fail-bright"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 1 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD rb-fail run1: rc 1"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD rb-fail run1: brightness RETAINED at 0 for retry"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD rb-fail run1: saved state RETAINED for retry"
+    assert_contains "Skipping kbd backlight brightness/state cleanup because keyboard rollback failed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD rb-fail run1: skip logged"
+    assert_contains "daemon-reload" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD rb-fail run1: hwdb/udev/daemon-reload refresh still ran (ungated)"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD rb-fail run2: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD rb-fail run2: brightness restored to saved value on retry"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD rb-fail run2: state cleaned on retry"; fi
+}
+
+test_uninstall_ownership_keyboard_backlight_dry_run_preview() {
+    # Item 2 preview contract: DRY_RUN gates use the same read-only
+    # probes — would-disable only with a record, would-skip lines
+    # otherwise; nothing executes and no state changes.
+    local sandbox="/tmp/rollback-test-own-kbd-dry"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" user-only
+    _run_kbd_backlight_uninstall "$sandbox" 0 1
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6c KBD dry: rc 0"
+    assert_contains "Would disable user service: c640-kbd-backlight-sync.service (global + user scopes" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD dry: user would-disable preview"
+    assert_contains "Would leave c640-kbd-backlight-sync.service untouched in system scope" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD dry: system would-skip preview"
+    assert_contains "Would skip kbd backlight brightness/state cleanup" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6c KBD dry: brightness/state would-skip preview (not fully owned)"
+    assert_not_contains "disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD dry: no systemctl disable executed"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 6c KBD dry: brightness unchanged"
+    if [ -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD dry: state file untouched"; fi
+}
+
+# ---------------------------------------------------------------------------
 # Re-review #11 finding #1 (P1 BLOCKER): plugdev ownership must be aggregated
 # across ALL components sharing a (group,user) pair. A full install records
 # keyboard=false then fingerprint=true; a full uninstall must still remove the
@@ -22616,6 +22961,14 @@ test_uninstall_ownership_ec_external_replacement_untrusted
 test_uninstall_ownership_ec_locale_pre_disable_exempt
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest
+test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched
+test_uninstall_ownership_keyboard_user_scope_gates_system_disable
+test_uninstall_ownership_keyboard_system_scope_gates_user_disable
+test_uninstall_ownership_keyboard_owned_brightness_restored_and_cleaned
+test_uninstall_ownership_keyboard_saved_overflow_falls_back_to_heuristic
+test_uninstall_ownership_keyboard_invalid_user_state_uses_root_state
+test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state
+test_uninstall_ownership_keyboard_backlight_dry_run_preview
 test_uninstall_ownership_fingerprint_configfiles_consumed
 test_uninstall_ownership_fingerprint_dpkg_query_error
 test_uninstall_ownership_fingerprint_half_configured

@@ -1258,6 +1258,23 @@ check_keyboard_status() {
     fi
 }
 
+# Print the daemon-saved brightness from state file $1 iff it is a VALID
+# value under the sync daemon's grammar (single-line bare non-negative
+# decimal integer) AND short enough to be a real LED value: >9 digits is
+# rejected outright, so the caller's arithmetic can never overflow/wrap
+# negative on a corrupt or hostile state file. rc 1 = absent/invalid.
+_kbd_saved_brightness_from_file() {
+    local path="$1" raw=""
+    [ -f "$path" ] || return 1
+    raw="$(cat "$path" 2> /dev/null || echo "")"
+    case "$raw" in
+        *$'\n'*) return 1 ;;
+    esac
+    [[ "$raw" =~ ^[0-9]+$ ]] || return 1
+    [ "${#raw}" -le 9 ] || return 1
+    printf '%s' "$raw"
+}
+
 _uninstall_keyboard_body() {
     log_section "Uninstalling Keyboard Top-Row hwdb Mapping & Backlight Sync"
 
@@ -1327,20 +1344,68 @@ _uninstall_keyboard_body() {
             ;;
     esac
 
-    # Disable user service before rollback (so manifest can capture state, but we also proactively disable)
+    # Stage 6c (R73-04) evidence probes — ALL read-only and ALL before
+    # rollback_component(): rollback consumes the very daemon/service
+    # file records and service records read here, so probing afterwards
+    # would flip owned->false on a successful rollback. The captured
+    # booleans gate the disables below and the brightness/state cleanup
+    # after rollback. A corrupt probe (rc 2) aborts before ANY disable.
+    local backlight_user_rc=0 backlight_system_rc=0 daemon_file_rc=0 service_file_rc=0
+    manifest_has_service "c640-kbd-backlight-sync.service" "keyboard" "user" || backlight_user_rc=$?
+    manifest_has_service "c640-kbd-backlight-sync.service" "keyboard" "system" || backlight_system_rc=$?
+    manifest_has_target "$DAEMON_DST" "keyboard" || daemon_file_rc=$?
+    manifest_has_target "$SERVICE_DST" "keyboard" || service_file_rc=$?
+    if [ "$backlight_user_rc" -gt 1 ] || [ "$backlight_system_rc" -gt 1 ] || [ "$daemon_file_rc" -gt 1 ] || [ "$service_file_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change backlight service state during uninstall (no side effects performed)."
+        return 1
+    fi
+    local backlight_owned=0
+    if [ "$backlight_user_rc" -eq 0 ] && [ "$daemon_file_rc" -eq 0 ] && [ "$service_file_rc" -eq 0 ]; then
+        backlight_owned=1
+    fi
+
+    # Disable the backlight service before rollback, per scope, ONLY
+    # with that scope's project service record (R73-04): the user-scope
+    # record gates both the --user disable (stops the running daemon
+    # for the real user) and the --global disable (prevents
+    # auto-start); a system-scope record gates the plain system
+    # disable. A foreign same-name unit in any scope has no record and
+    # is left untouched. Failures are warned, not folded: rollback
+    # re-attempts the recorded restore per record and folds its own
+    # result authoritatively.
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        local real_user
-        real_user="$(get_real_user)"
-        if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
-            local uid
-            uid="$(id -u "$real_user" 2> /dev/null || echo "")"
-            if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
-                sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user disable --now c640-kbd-backlight-sync.service 2> /dev/null || true
+        local disable_rc=0
+        if [ "$backlight_user_rc" -eq 0 ]; then
+            local real_user
+            real_user="$(get_real_user)"
+            if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
+                local uid
+                uid="$(id -u "$real_user" 2> /dev/null || echo "")"
+                if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
+                    disable_rc=0
+                    sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user disable --now c640-kbd-backlight-sync.service 2> /dev/null || disable_rc=$?
+                    if [ "$disable_rc" -ne 0 ]; then
+                        log_warn "Failed to disable c640-kbd-backlight-sync.service (--user scope, rc=$disable_rc); rollback will re-attempt the recorded state restore."
+                    fi
+                fi
             fi
+            disable_rc=0
+            sudo systemctl --global disable c640-kbd-backlight-sync.service 2> /dev/null || disable_rc=$?
+            if [ "$disable_rc" -ne 0 ]; then
+                log_warn "Failed to disable c640-kbd-backlight-sync.service (--global scope, rc=$disable_rc); rollback will re-attempt the recorded state restore."
+            fi
+        else
+            log_info "Leaving c640-kbd-backlight-sync.service untouched in user/global scopes (no keyboard user-scope service record in the manifest; not managed by this project)."
         fi
-        sudo systemctl --global disable c640-kbd-backlight-sync.service 2> /dev/null || true
-        # Also try system scope disable for backwards compat
-        sudo systemctl disable c640-kbd-backlight-sync.service 2> /dev/null || true
+        if [ "$backlight_system_rc" -eq 0 ]; then
+            disable_rc=0
+            sudo systemctl disable c640-kbd-backlight-sync.service 2> /dev/null || disable_rc=$?
+            if [ "$disable_rc" -ne 0 ]; then
+                log_warn "Failed to disable c640-kbd-backlight-sync.service (system scope, rc=$disable_rc); rollback will re-attempt the recorded state restore."
+            fi
+        else
+            log_info "Leaving c640-kbd-backlight-sync.service untouched in system scope (no keyboard system-scope service record in the manifest; not managed by this project)."
+        fi
         # Only disable keyd when the manifest explicitly records it as a
         # keyboard service installed by this project. File/symlink existence
         # is NOT ownership: a user-installed keyd with an identically named
@@ -1360,7 +1425,16 @@ _uninstall_keyboard_body() {
             fi
         fi
     else
-        log_dryrun "Would disable user service: c640-kbd-backlight-sync.service (global + user)"
+        if [ "$backlight_user_rc" -eq 0 ]; then
+            log_dryrun "Would disable user service: c640-kbd-backlight-sync.service (global + user scopes, project user-scope record present)"
+        else
+            log_dryrun "Would leave c640-kbd-backlight-sync.service untouched in user/global scopes (no project user-scope record)"
+        fi
+        if [ "$backlight_system_rc" -eq 0 ]; then
+            log_dryrun "Would disable system-scope service: c640-kbd-backlight-sync.service (project system-scope record present)"
+        else
+            log_dryrun "Would leave c640-kbd-backlight-sync.service untouched in system scope (no project system-scope record)"
+        fi
         # Keep DRY_RUN consistent with the real path without touching
         # systemctl: the manifest service record is the only ownership proof.
         local keyd_managed_dryrun
@@ -1411,57 +1485,106 @@ _uninstall_keyboard_body() {
         fi
         log_info "Updated systemd-hwdb, udev and daemon-reload."
 
-        # Restore kbd backlight if left at 0 (avoid dark after uninstall)
-        if [ -f "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
-            local curr max val
-            curr="$(cat /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || echo "?")"
-            if [ "$curr" = "0" ]; then
-                max="$(cat /sys/class/leds/chromeos::kbd_backlight/max_brightness 2> /dev/null || echo 100)"
-                if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "$max" -eq 0 ]; then
-                    max=100
+        # Brightness/state cleanup (Stage 6c, R73-04): gated on BOTH
+        # the ownership evidence captured before rollback (daemon +
+        # service-file records + user-scope service record) AND a
+        # successful rollback — a failed rollback retains the records
+        # for retry, and destroying the saved brightness/state here
+        # would lose exactly what the retry needs. The hwdb/udev/
+        # daemon-reload refresh above stays ungated best-effort.
+        if [ "$backlight_owned" -ne 1 ]; then
+            log_info "Skipping kbd backlight brightness/state cleanup: backlight daemon/service is not owned by this project (missing daemon/service file or user-scope service record); brightness and state files untouched."
+        elif [ "$rollback_rc" -ne 0 ]; then
+            log_info "Skipping kbd backlight brightness/state cleanup because keyboard rollback failed; brightness and state retained for retry."
+        else
+            # Restore kbd backlight if left at 0 (avoid dark after uninstall)
+            if [ -f "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
+                local curr max val
+                curr="$(cat /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || echo "?")"
+                if [ "$curr" = "0" ]; then
+                    max="$(cat /sys/class/leds/chromeos::kbd_backlight/max_brightness 2> /dev/null || echo 100)"
+                    if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "$max" -eq 0 ]; then
+                        max=100
+                    fi
+                    # The daemon's saved brightness wins over the
+                    # half-max heuristic; read it BEFORE cleanup below
+                    # deletes the state files. Sources are tried in
+                    # order — per-user state, then the root state — and
+                    # a source counts only when its value is VALID
+                    # (single-line bare integer, <=9 digits; see
+                    # _kbd_saved_brightness_from_file): an absent,
+                    # malformed, or overflowing per-user value falls
+                    # through to a valid root value, else heuristic.
+                    val=""
+                    local saved_val="" saved_source=""
+                    local saved_user saved_uid
+                    saved_user="$(get_real_user)"
+                    if [ -n "$saved_user" ] && [ "$saved_user" != "root" ]; then
+                        saved_uid="$(id -u "$saved_user" 2> /dev/null || echo "")"
+                    fi
+                    if [ -n "${saved_uid:-}" ] \
+                        && saved_val="$(_kbd_saved_brightness_from_file "/run/user/$saved_uid/c640-kbd-backlight.state")"; then
+                        saved_source="daemon saved brightness (per-user state)"
+                    elif saved_val="$(_kbd_saved_brightness_from_file "/run/c640-kbd-backlight/state")"; then
+                        saved_source="daemon saved brightness (root state)"
+                    else
+                        saved_val=""
+                    fi
+                    if [ -n "$saved_val" ]; then
+                        val=$((10#$saved_val))
+                        if [ "$val" -gt "$max" ]; then
+                            val="$max"
+                        fi
+                    else
+                        val=$((max / 2))
+                        saved_source="half-max heuristic (no valid saved brightness)"
+                    fi
+                    if [ -w "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
+                        echo "$val" > /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || true
+                    else
+                        echo "$val" | sudo tee /sys/class/leds/chromeos::kbd_backlight/brightness > /dev/null 2>&1 || true
+                    fi
+                    log_info "Restored kbd backlight to $val/$max after uninstall (${saved_source})."
                 fi
-                val=$((max / 2))
-                if [ -w "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
-                    echo "$val" > /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || true
-                else
-                    echo "$val" | sudo tee /sys/class/leds/chromeos::kbd_backlight/brightness > /dev/null 2>&1 || true
-                fi
-                log_info "Restored kbd backlight to $val/$max after uninstall."
             fi
-        fi
-        # Clean up state files
-        sudo rm -f /run/c640-kbd-backlight/state 2> /dev/null || true
-        sudo rmdir /run/c640-kbd-backlight 2> /dev/null || true
-        local ru
-        ru="$(get_real_user)"
-        if [ -n "$ru" ] && [ "$ru" != "root" ]; then
-            local ruid
-            ruid="$(id -u "$ru" 2> /dev/null || echo "")"
-            if [ -n "$ruid" ]; then
-                sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state" 2> /dev/null || true
-                sudo rm -f "/run/user/$ruid/c640-kbd-backlight.lock" 2> /dev/null || true
-                sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state.lock" 2> /dev/null || true
-                local kbd_tmpdir
-                kbd_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$ruid"
-                if [ -n "$kbd_tmpdir" ] && [ "$kbd_tmpdir" != "/" ] && [ "$kbd_tmpdir" != "/tmp" ]; then
-                    sudo rm -rf -- "$kbd_tmpdir" 2> /dev/null || true
+            # Clean up state files
+            sudo rm -f /run/c640-kbd-backlight/state 2> /dev/null || true
+            sudo rmdir /run/c640-kbd-backlight 2> /dev/null || true
+            local ru
+            ru="$(get_real_user)"
+            if [ -n "$ru" ] && [ "$ru" != "root" ]; then
+                local ruid
+                ruid="$(id -u "$ru" 2> /dev/null || echo "")"
+                if [ -n "$ruid" ]; then
+                    sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state" 2> /dev/null || true
+                    sudo rm -f "/run/user/$ruid/c640-kbd-backlight.lock" 2> /dev/null || true
+                    sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state.lock" 2> /dev/null || true
+                    local kbd_tmpdir
+                    kbd_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$ruid"
+                    if [ -n "$kbd_tmpdir" ] && [ "$kbd_tmpdir" != "/" ] && [ "$kbd_tmpdir" != "/tmp" ]; then
+                        sudo rm -rf -- "$kbd_tmpdir" 2> /dev/null || true
+                    fi
                 fi
             fi
-        fi
-        # Also clean fallback tmp for root
-        local root_fallback
-        root_fallback="/tmp/c640-kbd-0"
-        if [ -n "$root_fallback" ] && [ "$root_fallback" != "/" ] && [ "$root_fallback" != "/tmp" ]; then
-            sudo rm -rf -- "$root_fallback" 2> /dev/null || true
-        fi
-        local root_tmpdir
-        root_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$(id -u 2> /dev/null || echo 0)"
-        if [ -n "$root_tmpdir" ] && [ "$root_tmpdir" != "/" ] && [ "$root_tmpdir" != "/tmp" ]; then
-            sudo rm -rf -- "$root_tmpdir" 2> /dev/null || true
+            # Also clean fallback tmp for root
+            local root_fallback
+            root_fallback="/tmp/c640-kbd-0"
+            if [ -n "$root_fallback" ] && [ "$root_fallback" != "/" ] && [ "$root_fallback" != "/tmp" ]; then
+                sudo rm -rf -- "$root_fallback" 2> /dev/null || true
+            fi
+            local root_tmpdir
+            root_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$(id -u 2> /dev/null || echo 0)"
+            if [ -n "$root_tmpdir" ] && [ "$root_tmpdir" != "/" ] && [ "$root_tmpdir" != "/tmp" ]; then
+                sudo rm -rf -- "$root_tmpdir" 2> /dev/null || true
+            fi
         fi
     else
-        log_dryrun "Would run: systemd-hwdb update, udevadm trigger, daemon-reload, restore brightness, clean state"
-        log_dryrun "Would clean: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+        log_dryrun "Would run: systemd-hwdb update, udevadm trigger, daemon-reload"
+        if [ "$backlight_owned" -eq 1 ]; then
+            log_dryrun "Would restore brightness (daemon saved state value if valid, else half max) and clean: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+        else
+            log_dryrun "Would skip kbd backlight brightness/state cleanup (backlight daemon/service not owned by this project)"
+        fi
     fi
     # Only report success when rollback fully succeeded. A failed rollback
     # retains state for a later retry, so a SUCCESS line here
