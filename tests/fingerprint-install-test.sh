@@ -160,6 +160,10 @@ write_stubs() {
     #   apt-get: update rc (STUB_APT_UPDATE_RC), regular install rc
     #     (STUB_APT_INSTALL_RC), remove effects removed|unchanged|half|
     #     config-files (STUB_APT_REMOVE_EFFECT).
+    #   R73-05 simulate plans (apt -s / dnf --assumeno / zypper
+    #     --dry-run, matched BEFORE *remove* in each stub, never
+    #     mutating): STUB_<MGR>_PLAN_EFFECT=only-target|extra|unknown|
+    #     malformed (+STUB_<MGR>_PLAN_RC override), default only-target.
     #   R2-P2 dependency-transaction effects (install_packages override
     #     in write_runner_header; env-gated, applied BEFORE the forced
     #     STUB_INSTALL_PACKAGES_RC return so effect + rc 1 models a
@@ -686,6 +690,26 @@ EOF
 #!/usr/bin/env bash
 printf 'apt-get %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *"-s remove"* | *--simulate* | *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove* so the
+        # simulate argv never triggers a remove effect; never mutates.
+        case "${STUB_APT_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  fprintd libfprint-crfpmoc\n0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\nRemv fprintd [1.94.10]\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+                ;;
+            unknown)
+                printf 'E: stub apt simulate failure\n' >&2
+                exit "${STUB_APT_PLAN_RC:-100}"
+                ;;
+            malformed)
+                printf 'Reading package lists... Done\n'
+                ;;
+            *)
+                printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  libfprint-crfpmoc\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+                ;;
+        esac
+        exit "${STUB_APT_PLAN_RC:-0}"
+        ;;
     *"install -f"*)
         case "${STUB_APT_EFFECT:-unchanged}" in
             removed)
@@ -747,6 +771,26 @@ EOF
 #!/usr/bin/env bash
 printf 'dnf %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *--assumeno*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
+        # mutates. --assumeno aborts rc1 with the exact aborted line.
+        case "${STUB_DNF_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nRemoving dependent packages:\n fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB\n\nTransaction Summary:\n Removing: 2 packages\n\nOperation aborted by the user.\n'
+                ;;
+            unknown)
+                printf 'Error: stub solver failure\n' >&2
+                exit "${STUB_DNF_PLAN_RC:-1}"
+                ;;
+            malformed)
+                printf 'stub dnf plan garbage\n'
+                ;;
+            *)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                ;;
+        esac
+        exit "${STUB_DNF_PLAN_RC:-1}"
+        ;;
     *install*)
         if [ "${STUB_DNF_EFFECT:-installed}" = "installed" ]; then
             printf '%s' "${STUB_RPM_Q:-libfprint-crfpmoc-1.94.10-2.fc42.x86_64}" > "${STUB_RPM_Q_FILE:?}"
@@ -775,6 +819,26 @@ EOF
 #!/usr/bin/env bash
 printf 'zypper %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
+        # mutates.
+        case "${STUB_ZYPPER_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Loading repository data...\nReading installed packages...\nThe following packages will be REMOVED:\n  fprintd libfprint-crfpmoc\n'
+                ;;
+            unknown)
+                printf 'stub zypper solver failure\n' >&2
+                exit "${STUB_ZYPPER_PLAN_RC:-4}"
+                ;;
+            malformed)
+                printf 'Loading repository data...\n'
+                ;;
+            *)
+                printf 'Loading repository data...\nReading installed packages...\nThe following package will be REMOVED:\n  libfprint-crfpmoc\n'
+                ;;
+        esac
+        exit "${STUB_ZYPPER_PLAN_RC:-0}"
+        ;;
     *install*)
         if [ "${STUB_DNF_EFFECT:-installed}" = "installed" ]; then
             printf '%s' "${STUB_RPM_Q:-libfprint-crfpmoc-1.94.10-2.x86_64}" > "${STUB_RPM_Q_FILE:?}"
@@ -4367,6 +4431,45 @@ EOF
     assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup ok: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "absent+half cleanup ok: PAM configuration NEVER invoked"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "absent+half cleanup ok: no prebuilt success log"
+}
+
+test_prebuilt_cleanup_transaction_plan_extra_blocks_removal() {
+    # R73-05 (cleanup site): I/P absent-clean, candidate leaves a
+    # half-configured partial (rc 2); the snapshot-gated cleanup now
+    # simulates first — stub plan would also remove fprintd, so the
+    # real remove must NEVER run, the partial state stays intact,
+    # and cleanup lands rc 3 (manual guidance, no fallback/PAM).
+    setup_case_sandbox "pkg-auto-cleanup-plan-extra"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_PLAN_EFFECT=extra
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: simulate ran"
+    assert_not_contains "apt-get remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: real remove NEVER ran"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: half-configured state intact"
+    assert_contains "would also remove: fprintd" "$(run_log "$s")" "R73-05 cleanup plan-extra: extra package named in refusal"
+    assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 manual guidance logged"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R73-05 cleanup plan-extra: no verified-absence claim"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: PAM configuration NEVER invoked"
 }
 
 test_auto_absent_half_cleanup_remove_fails() {
@@ -8041,6 +8144,7 @@ test_prebuilt_arch_happy_and_missing_stops
 test_auto_preserved_healthy_old_rpm
 test_auto_preserved_healthy_old_arch
 test_auto_absent_half_cleanup_removes_verified
+test_prebuilt_cleanup_transaction_plan_extra_blocks_removal
 test_auto_absent_half_cleanup_remove_fails
 test_auto_absent_half_cleanup_query_error
 test_auto_same_version_manager_fail_rc3

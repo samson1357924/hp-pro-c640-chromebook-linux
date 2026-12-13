@@ -7788,6 +7788,12 @@ EOF
 #!/usr/bin/env bash
 printf 'pkg:%s %s\n' "${0##*/}" "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *"-s remove"* | *--simulate* | *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove* so the
+        # plan probe never deletes the status files it must preserve
+        # for the real remove + strict re-query below.
+        printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  libfprint-crfpmoc\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+        ;;
     *remove*) rm -f "${STUB_PKG_STATUS_FILE:?}" "${STUB_PKG_PRESENT_FILE:?}" ;;
 esac
 exit 0
@@ -8044,6 +8050,8 @@ test_r70_r4_fp_operation_gate() {
         "R70-09(g): dpkg-query TSV Status installed probe ran (R73-06 delegate)"
     assert_contains "pkg:apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "R70-09(g): apt-get remove ran (gate is the only difference)"
+    assert_contains "pkg:apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 R70-09(g): transaction-plan simulate ran before the real remove"
     assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" packages)" \
         "R70-09(g): packages[] ownership consumed after verified absence"
     if [ ! -e "$journal" ]; then ok; else fail "R70-09(g): no journal in the control"; fi
@@ -16920,6 +16928,11 @@ _setup_debian_pkg_stubs() {
     #    (defaults to the exact real pacman line) so the A-n1 wording-anchor
     #    regression can model a wrong-wording absent query. pacman -R
     #    clears the present file.
+    #  - R73-05 simulate branches (apt -s / dnf --assumeno / zypper
+    #    --dry-run, matched BEFORE remove, never mutating) via
+    #    STUB_<MGR>_PLAN_EFFECT=only-target|extra|unknown|malformed
+    #    (+STUB_<MGR>_PLAN_RC override), default only-target so every
+    #    pre-existing removal test keeps its exact flow.
     #  - apt-get remove effects via STUB_APT_REMOVE_EFFECT:
     #    removed | configfiles (dpkg status becomes deinstall ok
     #    config-files) | unchanged. dnf/zypper remove effects via
@@ -16984,6 +16997,26 @@ EOF
 #!/usr/bin/env bash
 printf 'apt-get %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *"-s remove"* | *--simulate* | *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove* so the
+        # simulate argv never triggers the mutating effect below.
+        case "${STUB_APT_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  fprintd libfprint-crfpmoc\n0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\nRemv fprintd [1.94.10]\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+                ;;
+            unknown)
+                printf 'E: stub apt simulate failure\n' >&2
+                exit "${STUB_APT_PLAN_RC:-100}"
+                ;;
+            malformed)
+                printf 'Reading package lists... Done\n'
+                ;;
+            *)
+                printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  libfprint-crfpmoc\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+                ;;
+        esac
+        exit "${STUB_APT_PLAN_RC:-0}"
+        ;;
     *remove*)
         case "${STUB_APT_REMOVE_EFFECT:-removed}" in
             removed)
@@ -17061,6 +17094,32 @@ EOF
 #!/usr/bin/env bash
 printf 'dnf %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *--assumeno*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
+        # mutates. --assumeno aborts rc1 with the exact aborted line.
+        case "${STUB_DNF_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nRemoving dependent packages:\n fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB\n\nTransaction Summary:\n Removing: 2 packages\n\nOperation aborted by the user.\n'
+                ;;
+            unknown)
+                printf 'Error: stub solver failure\n' >&2
+                exit "${STUB_DNF_PLAN_RC:-1}"
+                ;;
+            malformed)
+                printf 'stub dnf plan garbage\n'
+                ;;
+            dnf4)
+                printf 'Dependencies resolved.\nPackage Arch Version Repository Size\nRemoving:\n libfprint-crfpmoc x86_64 1.94.10-2.fc42 @System 1.0 MiB\n\nTransaction Summary\n================================================================================\nRemove  1 Package\n\nTotal download size: 0\nOperation aborted.\n'
+                ;;
+            extra-install)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nInstalling dependencies:\n evilpkg             x86_64    0:1.0-1.fc42          fedora               1.0 MiB\n\nTransaction Summary:\n Installing: 1 packages\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                ;;
+            *)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                ;;
+        esac
+        exit "${STUB_DNF_PLAN_RC:-1}"
+        ;;
     *remove*)
         case "${STUB_DNF_REMOVE_EFFECT:-removed}" in
             removed) rm -f "${STUB_PKG_PRESENT_FILE:?}" ;;
@@ -17075,6 +17134,29 @@ EOF
 #!/usr/bin/env bash
 printf 'zypper %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
+        # mutates.
+        case "${STUB_ZYPPER_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Loading repository data...\nReading installed packages...\nThe following packages will be REMOVED:\n  fprintd libfprint-crfpmoc\n'
+                ;;
+            unknown)
+                printf 'stub zypper solver failure\n' >&2
+                exit "${STUB_ZYPPER_PLAN_RC:-4}"
+                ;;
+            malformed)
+                printf 'Loading repository data...\n'
+                ;;
+            install)
+                printf 'Loading repository data...\nReading installed packages...\nThe following packages will be installed:\n  evilpkg\nThe following package will be REMOVED:\n  libfprint-crfpmoc\n'
+                ;;
+            *)
+                printf 'Loading repository data...\nReading installed packages...\nThe following package will be REMOVED:\n  libfprint-crfpmoc\n'
+                ;;
+        esac
+        exit "${STUB_ZYPPER_PLAN_RC:-0}"
+        ;;
     *remove*)
         case "${STUB_ZYPPER_REMOVE_EFFECT:-removed}" in
             removed) rm -f "${STUB_PKG_PRESENT_FILE:?}" ;;
@@ -17126,7 +17208,10 @@ run_ownership_uninstall() {
             STUB_RPM_Q_RC="${STUB_RPM_Q_RC:-}" \
             STUB_PACMAN_REMOVE_RC="${STUB_PACMAN_REMOVE_RC:-0}" \
             STUB_DNF_REMOVE_RC="${STUB_DNF_REMOVE_RC:-0}" STUB_DNF_REMOVE_EFFECT="${STUB_DNF_REMOVE_EFFECT:-removed}" \
-            STUB_ZYPPER_REMOVE_RC="${STUB_ZYPPER_REMOVE_RC:-0}" STUB_ZYPPER_REMOVE_EFFECT="${STUB_ZYPPER_REMOVE_EFFECT:-removed}"
+            STUB_ZYPPER_REMOVE_RC="${STUB_ZYPPER_REMOVE_RC:-0}" STUB_ZYPPER_REMOVE_EFFECT="${STUB_ZYPPER_REMOVE_EFFECT:-removed}" \
+            STUB_APT_PLAN_EFFECT="${STUB_APT_PLAN_EFFECT:-only-target}" STUB_APT_PLAN_RC="${STUB_APT_PLAN_RC:-}" \
+            STUB_DNF_PLAN_EFFECT="${STUB_DNF_PLAN_EFFECT:-only-target}" STUB_DNF_PLAN_RC="${STUB_DNF_PLAN_RC:-}" \
+            STUB_ZYPPER_PLAN_EFFECT="${STUB_ZYPPER_PLAN_EFFECT:-only-target}" STUB_ZYPPER_PLAN_RC="${STUB_ZYPPER_PLAN_RC:-}"
         source "$2/install-caller-sandbox.sh"
         get_real_user() { echo "testuser"; }
         DISTRO_FAMILY="$6"
@@ -17943,6 +18028,8 @@ test_uninstall_ownership_fingerprint_arch_notfound_consumes() {
         "#55 FP arch: rc 0"
     assert_contains "pacman -R" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 FP arch: pacman -R ran"
+    assert_not_contains "-Rs" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 FP arch: no recursive pacman -Rs cascade flag"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "#55 FP arch: entry consumed on strict not-found"
 }
@@ -17998,6 +18085,8 @@ test_uninstall_ownership_fingerprint_rpm_wrong_absent_wording_retained() {
         "#55 FP rpm wording: rc 1 (wrong-wording query is not absence)"
     assert_contains "dnf remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 FP rpm wording: dnf remove attempted despite query error"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 FP rpm wording: transaction-plan simulate ran before the real remove"
     assert_contains "Package-manager query for libfprint-crfpmoc failed (state unverified); attempting removal anyway" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 FP rpm wording: initial query-error line logged"
@@ -18029,6 +18118,8 @@ test_uninstall_ownership_fingerprint_arch_remove_rc_warns_consumes() {
         "#55 FP arch remove-rc: rc 0 (verified absence overrides remove rc)"
     assert_contains "pacman -R" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 FP arch remove-rc: pacman -R ran"
+    assert_not_contains "-Rs" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 FP arch remove-rc: no recursive pacman -Rs cascade flag"
     assert_contains "Removal command exited rc=1, but the package-manager query confirms libfprint-crfpmoc is no longer installed" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 FP arch remove-rc: warn-only removal-rc line logged"
@@ -18136,6 +18227,8 @@ test_uninstall_ownership_fingerprint_dpkg_empty_status_retained() {
         "#55 FP dpkg-empty: rc 1 (empty Status is a query error)"
     assert_contains "apt-get remove" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#55 FP dpkg-empty: removal attempted despite empty Status"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 FP dpkg-empty: transaction-plan simulate ran before the real remove"
     assert_contains "attempting removal anyway and re-verifying strictly" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#55 FP dpkg-empty: unverified-state removal line logged"
@@ -18218,6 +18311,287 @@ PY
         "R73-01 identity match: no externally-replaced refusal"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "R73-01 identity match: ownership consumed after verified absence"
+}
+
+# R73-05 transaction-plan gate: the guarded removal simulates first
+# (apt -s / dnf --assumeno / zypper --dry-run) and proceeds only when
+# the plan removes exactly libfprint-crfpmoc. An extra-package or
+# unknown plan removes NOTHING (real remove argv absent), retains the
+# ownership record, and rc-folds 1. Arch needs no simulate (pacman -R
+# without -s cannot cascade; asserted via -Rs absence above).
+
+test_uninstall_ownership_fingerprint_apt_plan_extra_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-apt-extra"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_APT_PLAN_EFFECT=extra
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_APT_PLAN_EFFECT STUB_APT_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 apt plan-extra: rc 1 (plan rejected, record retained)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-extra: simulate ran"
+    assert_not_contains "apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-extra: real remove NEVER ran"
+    assert_contains "would also remove: fprintd" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-extra: extra package named in refusal"
+    assert_contains "no packages were removed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-extra: nothing-removed refusal logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-05 apt plan-extra: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 apt plan-extra: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_apt_plan_unknown_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-apt-unknown"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_APT_PLAN_EFFECT=unknown
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_APT_PLAN_EFFECT STUB_APT_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 apt plan-unknown: rc 1 (plan rejected, record retained)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-unknown: simulate ran"
+    assert_not_contains "apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-unknown: real remove NEVER ran"
+    assert_contains "transaction plan is unknown or unparseable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 apt plan-unknown: unknown-plan refusal logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-05 apt plan-unknown: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 apt plan-unknown: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_dnf_plan_only_target_removed() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-dnf-only"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 dnf plan-only-target: rc 0"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 dnf plan-only-target: simulate ran"
+    assert_contains "dnf remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 dnf plan-only-target: real remove ran after clean plan"
+    local sim_line="" real_line=""
+    sim_line="$(grep -n 'dnf remove --assumeno libfprint-crfpmoc' "$sandbox/caller.log" 2> /dev/null | head -1 | cut -d: -f1)"
+    real_line="$(grep -n 'dnf remove -y libfprint-crfpmoc' "$sandbox/caller.log" 2> /dev/null | head -1 | cut -d: -f1)"
+    if [ -n "$sim_line" ] && [ -n "$real_line" ] && [ "$sim_line" -lt "$real_line" ]; then ok; else fail "R73-05 dnf plan-only-target: simulate precedes real remove (sim=$sim_line real=$real_line)"; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 dnf plan-only-target: ownership consumed after verified absence"
+}
+
+test_uninstall_ownership_fingerprint_dnf_plan_extra_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-dnf-extra"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_DNF_PLAN_EFFECT=extra
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 dnf plan-extra: rc 1 (plan rejected, record retained)"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 dnf plan-extra: simulate ran"
+    assert_not_contains "dnf remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 dnf plan-extra: real remove NEVER ran"
+    assert_contains "would also remove: fprintd" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 dnf plan-extra: dependent package named in refusal"
+    if [ -e "$sandbox/pkg-present" ]; then ok; else fail "R73-05 dnf plan-extra: package still present (simulate did not mutate)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 dnf plan-extra: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_zypper_plan_extra_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-zypper-extra"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_ZYPPER_PLAN_EFFECT=extra
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
+    unset STUB_ZYPPER_PLAN_EFFECT STUB_ZYPPER_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 zypper plan-extra: rc 1 (plan rejected, record retained)"
+    assert_contains "zypper --non-interactive remove --dry-run libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 zypper plan-extra: simulate ran"
+    assert_not_contains "zypper --non-interactive remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 zypper plan-extra: real remove NEVER ran"
+    assert_contains "would also remove: fprintd" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 zypper plan-extra: extra package named in refusal"
+    if [ -e "$sandbox/pkg-present" ]; then ok; else fail "R73-05 zypper plan-extra: package still present (simulate did not mutate)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 zypper plan-extra: ownership entry RETAINED"
+}
+
+# Fixer round 2: malformed/unknown plans reject; dnf4-style aborted
+# plans accept; non-removal action sections (dnf Installing*, zypper
+# will-be-installed) reject by name even when Removing is target-only.
+
+test_uninstall_ownership_fingerprint_apt_malformed_plan_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-apt-malformed"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_APT_PLAN_EFFECT=malformed
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_APT_PLAN_EFFECT STUB_APT_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05fix apt malformed plan: rc 1 (rejected, retained)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix apt malformed plan: simulate ran"
+    assert_not_contains "apt-get remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix apt malformed plan: real remove NEVER ran"
+    assert_contains "transaction plan is unknown or unparseable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05fix apt malformed plan: unknown-plan refusal logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05fix apt malformed plan: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_dnf_unknown_plan_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-dnf-unknown"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_DNF_PLAN_EFFECT=unknown
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05fix dnf unknown plan: rc 1 (rejected, retained)"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix dnf unknown plan: simulate ran"
+    assert_not_contains "dnf remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix dnf unknown plan: real remove NEVER ran"
+    assert_contains "transaction plan is unknown or unparseable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05fix dnf unknown plan: unknown-plan refusal logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05fix dnf unknown plan: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_zypper_unknown_plan_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-zypper-unknown"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_ZYPPER_PLAN_EFFECT=unknown
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
+    unset STUB_ZYPPER_PLAN_EFFECT STUB_ZYPPER_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05fix zypper unknown plan: rc 1 (rejected, retained)"
+    assert_contains "zypper --non-interactive remove --dry-run libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix zypper unknown plan: simulate ran"
+    assert_not_contains "zypper --non-interactive remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix zypper unknown plan: real remove NEVER ran"
+    assert_contains "transaction plan is unknown or unparseable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05fix zypper unknown plan: unknown-plan refusal logged"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05fix zypper unknown plan: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_dnf4_style_plan_removed() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-dnf4"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_DNF_PLAN_EFFECT=dnf4
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05fix dnf4 plan: rc 0 (dnf4 aborted. + Remove N summary accepted)"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix dnf4 plan: simulate ran"
+    assert_contains "dnf remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix dnf4 plan: real remove ran after clean plan"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05fix dnf4 plan: ownership consumed after verified absence"
+}
+
+test_uninstall_ownership_fingerprint_dnf_installing_section_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-dnf-install"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_DNF_PLAN_EFFECT=extra-install
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    unset STUB_DNF_PLAN_EFFECT STUB_DNF_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05fix dnf installing-section: rc 1 (probe case now rejects)"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix dnf installing-section: simulate ran"
+    assert_not_contains "dnf remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix dnf installing-section: real remove NEVER ran"
+    assert_contains "would also remove: evilpkg" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05fix dnf installing-section: installed package named in refusal"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05fix dnf installing-section: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_zypper_installing_section_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-zypper-install"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_ZYPPER_PLAN_EFFECT=install
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 suse 0 removed 0
+    unset STUB_ZYPPER_PLAN_EFFECT STUB_ZYPPER_PLAN_RC
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05fix zypper installing-section: rc 1 (probe case now rejects)"
+    assert_contains "zypper --non-interactive remove --dry-run libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix zypper installing-section: simulate ran"
+    assert_not_contains "zypper --non-interactive remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05fix zypper installing-section: real remove NEVER ran"
+    assert_contains "would also remove: evilpkg" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05fix zypper installing-section: installed package named in refusal"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05fix zypper installing-section: ownership entry RETAINED"
 }
 
 # R73-06: the uninstall package probe is now the shared strict parser
@@ -21029,6 +21403,17 @@ test_uninstall_ownership_fingerprint_suse_owned_zypper_removed
 test_uninstall_ownership_fingerprint_suse_zypper_remove_failure_retained
 test_uninstall_ownership_fingerprint_dpkg_empty_status_retained
 test_uninstall_ownership_fingerprint_externally_replaced_identity_retained
+test_uninstall_ownership_fingerprint_apt_plan_extra_retained
+test_uninstall_ownership_fingerprint_apt_plan_unknown_retained
+test_uninstall_ownership_fingerprint_dnf_plan_only_target_removed
+test_uninstall_ownership_fingerprint_dnf_plan_extra_retained
+test_uninstall_ownership_fingerprint_zypper_plan_extra_retained
+test_uninstall_ownership_fingerprint_apt_malformed_plan_retained
+test_uninstall_ownership_fingerprint_dnf_unknown_plan_retained
+test_uninstall_ownership_fingerprint_zypper_unknown_plan_retained
+test_uninstall_ownership_fingerprint_dnf4_style_plan_removed
+test_uninstall_ownership_fingerprint_dnf_installing_section_retained
+test_uninstall_ownership_fingerprint_zypper_installing_section_retained
 test_uninstall_ownership_fingerprint_rpm_other_package_not_installed_retained
 test_uninstall_ownership_fingerprint_rpm_embedded_not_installed_in_error_retained
 test_uninstall_ownership_fingerprint_rpm_mixed_stream_retained

@@ -176,6 +176,344 @@ _fp_pkg_manager_name() {
     esac
 }
 
+# --- R73-05 transaction-plan gate -------------------------------------------
+# apt/dnf/zypper removals can cascade to untracked reverse dependencies
+# (e.g. stock libfprint consumers such as fprintd conflict with the
+# custom package). _fp_guarded_remove_package therefore simulates the
+# removal first and proceeds ONLY when the plan removes exactly
+# libfprint-crfpmoc and nothing else — no other removal names, no
+# non-removal action sections (dnf Installing*/Upgrading* sections or
+# counts, zypper will-be-installed/upgraded/... sections), and no
+# unknown/unparseable plan; any violation rejects with NOTHING
+# removed, naming the extra packages where the plan named them.
+# Contract:
+#   rc 0  plan clean, real remove executed rc 0 (_FP_REMOVE_RC=0)
+#   rc 1  plan rejected/unknown, nothing removed
+#         (_FP_REMOVE_PLAN_REJECTED=1, _FP_REMOVE_PLAN_EXTRA=extra names)
+#   rc 2  plan clean, real remove executed rc != 0 (_FP_REMOVE_RC set)
+#   rc 3  unknown distro family (no removal command known)
+# Arch needs no simulation: `pacman -R` without -s/-n/-u refuses to
+# break dependencies and never cascades, so its plan is clean by
+# construction and the real remove runs directly.
+# Stage-5 interface: an rc1 rejection retains the caller's state (for
+# the owned caller, the packages[] record) — the uninstaller's PAM
+# finalize must stay deferred while that record is retained.
+_FP_REMOVE_PLAN_REJECTED=0
+_FP_REMOVE_PLAN_EXTRA=""
+_FP_REMOVE_RC=0
+
+_fp_plan_parse_apt() {
+    # $1 = `apt-get -s remove` stdout. Accept iff exactly one anchored
+    # Remv line for the target (optional :arch suffix), no other
+    # Remv/Purg line, and no Inst/Conf line at all.
+    local plan_out="$1" line="" rest="" tok="" name="" extra=""
+    local target_count=0
+    while IFS= read -r line; do
+        case "$line" in
+            Remv\ * | Purg\ *)
+                rest="${line#* }"
+                tok="${rest%% *}"
+                name="${tok%%:*}"
+                if [ "$name" = "libfprint-crfpmoc" ] && [ "${line%% *}" = "Remv" ]; then
+                    target_count=$((target_count + 1))
+                else
+                    extra="${extra}${tok} "
+                fi
+                ;;
+            Inst\ * | Conf\ *)
+                rest="${line#* }"
+                tok="${rest%% *}"
+                extra="${extra}${tok} "
+                ;;
+        esac
+    done <<< "$plan_out"
+    _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    [ "$target_count" -eq 1 ] && [ -z "$extra" ]
+}
+
+_fp_plan_parse_dnf() {
+    # $1 = `dnf remove --assumeno` stdout; $2 = aborted-line kind
+    # (dnf5: "Operation aborted by the user."; dnf4: "Operation
+    # aborted."). Collect first-token names under the Removing:/
+    # Removing dependent packages:/Removing unused dependencies:
+    # sections; tokens under ANY non-removal action section
+    # (Installing*, Reinstalling:, Upgrading:, Downgrading:,
+    # Replacing:) reject by name, as do non-zero Install*/Upgrade*
+    # summary counts. Summary contract differs by generation:
+    #   dnf5: "Removing: N packages" is REQUIRED, numeric, == the
+    #         collected count (absent/non-numeric/mismatch rejects).
+    #   dnf4: the dnf5 summary is not required (wording differs);
+    #         a present "Remove N Package" count must match the
+    #         collected names, and no contradictory count may appear.
+    local plan_out="$1" aborted_kind="${2:-}"
+    local line="" tok="" trimmed="" rest="" word1="" word2=""
+    local -a names=() bad_names=()
+    local in_section=0 summary_seen=0 collected=0 extra="" i=0
+    local summary_remove="" summary_bad=0 summary_ok=1
+    while IFS= read -r line; do
+        case "$line" in
+            "Transaction Summary" | "Transaction Summary:")
+                summary_seen=1
+                in_section=0
+                continue
+                ;;
+        esac
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        if [ "$summary_seen" -eq 1 ]; then
+            word1="${trimmed%%[[:space:]]*}"
+            rest="${trimmed#"$word1"}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+            word2="${rest%%[[:space:]]*}"
+            case "$word1" in
+                Removing: | Remove)
+                    summary_remove="$word2"
+                    ;;
+                Installing: | Upgrading: | Downgrading: | Reinstalling: | Replacing: | \
+                    Install | Upgrade | Downgrade | Reinstall | Replace)
+                    case "$word2" in
+                        "" | *[!0-9]* | [!0]*) summary_bad=1 ;;
+                    esac
+                    ;;
+            esac
+            continue
+        fi
+        case "$line" in
+            "Removing:" | "Removing dependent packages:" | "Removing unused dependencies:")
+                in_section=1
+                continue
+                ;;
+            "Installing:" | "Installing dependencies:" | "Installing weak dependencies:" | \
+                "Reinstalling:" | "Upgrading:" | "Downgrading:" | "Replacing:")
+                in_section=2
+                continue
+                ;;
+        esac
+        if [ "$in_section" -eq 1 ]; then
+            case "$line" in
+                [[:space:]]*)
+                    tok="${trimmed%%[[:space:]]*}"
+                    if [ -n "$tok" ]; then
+                        names+=("$tok")
+                    fi
+                    ;;
+                *) in_section=0 ;;
+            esac
+        elif [ "$in_section" -eq 2 ]; then
+            case "$line" in
+                [[:space:]]*)
+                    tok="${trimmed%%[[:space:]]*}"
+                    if [ -n "$tok" ]; then
+                        bad_names+=("$tok")
+                    fi
+                    ;;
+                *) in_section=0 ;;
+            esac
+        fi
+    done <<< "$plan_out"
+    collected="${#names[@]}"
+    i=0
+    while [ "$i" -lt "$collected" ]; do
+        tok="${names[$i]}"
+        case "$tok" in
+            *[!A-Za-z0-9._+-]*) extra="${extra}${tok} " ;;
+            libfprint-crfpmoc) ;;
+            *) extra="${extra}${tok} " ;;
+        esac
+        i=$((i + 1))
+    done
+    i=0
+    while [ "$i" -lt "${#bad_names[@]}" ]; do
+        extra="${extra}${bad_names[$i]} "
+        i=$((i + 1))
+    done
+    _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    if [ "$aborted_kind" = "dnf5" ] && [ -z "$summary_remove" ]; then
+        summary_ok=0
+    fi
+    if [ -n "$summary_remove" ]; then
+        case "$summary_remove" in
+            *[!0-9]*) summary_ok=0 ;;
+        esac
+        if [ "$summary_ok" -eq 1 ] && [ "$summary_remove" -ne "$collected" ]; then
+            summary_ok=0
+        fi
+    fi
+    [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] \
+        && [ -z "$extra" ] && [ "$summary_ok" -eq 1 ] && [ "$summary_bad" -eq 0 ]
+}
+
+_fp_plan_parse_zypper() {
+    # $1 = `zypper remove --dry-run` stdout. Collect every name token
+    # on the indented lines under "The following package(s) will be
+    # REMOVED:"; accept iff exactly the target once. Tokens under any
+    # non-removal action section ("... will be installed:", "... NEW
+    # packages ...", upgraded/downgraded/replaced variants) reject by
+    # name, mirroring the apt Inst/Conf and dnf Installing guards.
+    local plan_out="$1" line="" tok="" extra=""
+    local -a names=() toks=() bad_names=()
+    local in_section=0 collected=0 i=0 j=0
+    while IFS= read -r line; do
+        case "$line" in
+            "The following package will be REMOVED:" | "The following packages will be REMOVED:")
+                in_section=1
+                continue
+                ;;
+            "The following package will be installed:" | "The following packages will be installed:" | \
+                "The following NEW package will be installed:" | "The following NEW packages will be installed:" | \
+                "The following package is going to be installed:" | "The following packages are going to be installed:" | \
+                "The following NEW package is going to be installed:" | "The following NEW packages are going to be installed:" | \
+                "The following package will be upgraded:" | "The following packages will be upgraded:" | \
+                "The following package is going to be upgraded:" | "The following packages are going to be upgraded:" | \
+                "The following package will be downgraded:" | "The following packages will be downgraded:" | \
+                "The following package is going to be downgraded:" | "The following packages are going to be downgraded:" | \
+                "The following package will be replaced:" | "The following packages will be replaced:" | \
+                "The following package is going to be replaced:" | "The following packages are going to be replaced:")
+                in_section=2
+                continue
+                ;;
+        esac
+        if [ "$in_section" -eq 1 ] || [ "$in_section" -eq 2 ]; then
+            case "$line" in
+                [[:space:]]*)
+                    read -r -a toks <<< "$line" || true
+                    j=0
+                    while [ "$j" -lt "${#toks[@]}" ]; do
+                        if [ "$in_section" -eq 1 ]; then
+                            names+=("${toks[$j]}")
+                        else
+                            bad_names+=("${toks[$j]}")
+                        fi
+                        j=$((j + 1))
+                    done
+                    ;;
+                *) in_section=0 ;;
+            esac
+        fi
+    done <<< "$plan_out"
+    collected="${#names[@]}"
+    i=0
+    while [ "$i" -lt "$collected" ]; do
+        tok="${names[$i]}"
+        case "$tok" in
+            *[!A-Za-z0-9._+-]*) extra="${extra}${tok} " ;;
+            libfprint-crfpmoc) ;;
+            *) extra="${extra}${tok} " ;;
+        esac
+        i=$((i + 1))
+    done
+    i=0
+    while [ "$i" -lt "${#bad_names[@]}" ]; do
+        extra="${extra}${bad_names[$i]} "
+        i=$((i + 1))
+    done
+    _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ]
+}
+
+_fp_guarded_remove_package() {
+    # $1 = owned|cleanup (tunes only the retention clause of the
+    # rejection log). See the contract above.
+    local context="${1:-owned}" manager="" plan_rc=0 plan_out="" plan_err=""
+    local err_file="" plan_ok=0 aborted_kind="" reason="" retained_note=""
+    _FP_REMOVE_PLAN_REJECTED=0
+    _FP_REMOVE_PLAN_EXTRA=""
+    _FP_REMOVE_RC=0
+    manager="$(_fp_pkg_manager_name)"
+    case "$DISTRO_FAMILY" in
+        debian | fedora | suse)
+            err_file="$(mktemp -t crfpmoc-plan-XXXXXX 2> /dev/null)" || err_file=""
+            if [ -n "$err_file" ] && [ -f "$err_file" ]; then
+                case "$DISTRO_FAMILY" in
+                    debian)
+                        plan_out="$(sudo env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s remove -y libfprint-crfpmoc 2> "$err_file")" || plan_rc=$?
+                        ;;
+                    fedora)
+                        plan_out="$(sudo env LC_ALL=C dnf remove --assumeno libfprint-crfpmoc 2> "$err_file")" || plan_rc=$?
+                        ;;
+                    suse)
+                        plan_out="$(sudo env LC_ALL=C zypper --non-interactive remove --dry-run libfprint-crfpmoc 2> "$err_file")" || plan_rc=$?
+                        ;;
+                esac
+                plan_err="$(cat "$err_file" 2> /dev/null)" || plan_err=""
+                rm -f "$err_file"
+                # Any stderr (incl. a sudo prompt) makes the plan unknown.
+                if [ -z "$plan_err" ]; then
+                    case "$DISTRO_FAMILY" in
+                        debian)
+                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_apt "$plan_out"; then
+                                plan_ok=1
+                            fi
+                            ;;
+                        fedora)
+                            # dnf5 aborts with the exact anchored line
+                            # "Operation aborted by the user.", dnf4 with
+                            # "Operation aborted."; rc is 0 or 1 for both
+                            # (--assumeno). The parser's summary contract
+                            # differs per generation (see there).
+                            case $'\n'"$plan_out"$'\n' in
+                                *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
+                                *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
+                            esac
+                            if { [ "$plan_rc" -eq 0 ] || [ "$plan_rc" -eq 1 ]; } \
+                                && [ -n "$aborted_kind" ] \
+                                && _fp_plan_parse_dnf "$plan_out" "$aborted_kind"; then
+                                plan_ok=1
+                            fi
+                            ;;
+                        suse)
+                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_zypper "$plan_out"; then
+                                plan_ok=1
+                            fi
+                            ;;
+                    esac
+                fi
+            fi
+            ;;
+        arch)
+            # No cascade possible: pacman -R without -s/-n/-u only.
+            plan_ok=1
+            ;;
+        *)
+            log_error "Refusing to remove libfprint-crfpmoc: unknown distro family '${DISTRO_FAMILY:-}' (no removal command known); no packages were removed."
+            return 3
+            ;;
+    esac
+    if [ "$plan_ok" -ne 1 ]; then
+        _FP_REMOVE_PLAN_REJECTED=1
+        reason="unknown or unparseable"
+        if [ -n "$_FP_REMOVE_PLAN_EXTRA" ]; then
+            reason="would also remove: ${_FP_REMOVE_PLAN_EXTRA}"
+        fi
+        if [ "$context" = "cleanup" ]; then
+            retained_note="manual recovery is required"
+        else
+            retained_note="its ownership record is retained for retry"
+        fi
+        log_error "Refusing to remove libfprint-crfpmoc: package-manager transaction plan is ${reason}; no packages were removed and ${retained_note} — inspect reverse dependencies (e.g. stock libfprint consumers such as fprintd) and remove manually via ${manager} if desired."
+        return 1
+    fi
+    case "$DISTRO_FAMILY" in
+        debian)
+            log_info "Removing libfprint-crfpmoc package via apt..."
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+        fedora)
+            log_info "Removing libfprint-crfpmoc package via dnf..."
+            sudo dnf remove -y libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+        arch)
+            log_info "Removing libfprint-crfpmoc package via pacman..."
+            sudo pacman -R --noconfirm libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+        suse)
+            log_info "Removing libfprint-crfpmoc package via zypper..."
+            sudo zypper --non-interactive remove -y libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+    esac
+    [ "$_FP_REMOVE_RC" -eq 0 ] && return 0
+    return 2
+}
+
 # Remove libfprint-crfpmoc ONLY when the manifest's packages[] section
 # proves this project installed it (#55). The removal rc is captured and
 # absence is verified with the same manager query before the ownership
@@ -251,8 +589,10 @@ _fp_remove_owned_package() {
     # and guide manual removal. Legacy entries without a recorded
     # evra skip the comparison (nothing was recorded to compare).
     # An unreadable/corrupt identity record fails closed (retain,
-    # no removal). Stage 4c inserts its transaction-plan check after
-    # this guard, immediately before the real remove below.
+    # no removal). The Stage-4c transaction-plan check
+    # (_fp_guarded_remove_package) runs after this guard, immediately
+    # before the real remove; a plan rejection retains the record
+    # (Stage 5 defers PAM finalize while it is retained).
     identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || identity_rc=$?
     if [ "$identity_rc" -ne 0 ]; then
         log_error "Cannot read the recorded libfprint-crfpmoc package identity (manifest_package_identity rc=$identity_rc); refusing to remove the package and keeping its ownership record for retry."
@@ -270,23 +610,15 @@ _fp_remove_owned_package() {
         # re-verify strictly below; the record is retained on any doubt.
         log_error "Package-manager query for libfprint-crfpmoc failed (state unverified); attempting removal anyway and re-verifying strictly."
     fi
-    case "$DISTRO_FAMILY" in
-        debian)
-            log_info "Removing libfprint-crfpmoc package via apt..."
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        fedora)
-            log_info "Removing libfprint-crfpmoc package via dnf..."
-            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        arch)
-            log_info "Removing libfprint-crfpmoc package via pacman..."
-            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
-            ;;
-        suse)
-            log_info "Removing libfprint-crfpmoc package via zypper..."
-            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
+    # Stage-4c transaction-plan gate: simulate first, remove only an
+    # exactly-target plan. rc1 (rejected/unknown, helper logged) and
+    # the defensive rc3 retain the ownership record, no removal ran.
+    local guarded_rc=0
+    _fp_guarded_remove_package owned || guarded_rc=$?
+    case "$guarded_rc" in
+        0) remove_rc=0 ;;
+        2) remove_rc="$_FP_REMOVE_RC" ;;
+        *) return 1 ;;
     esac
     state_rc=0
     _fp_pkg_query_state || state_rc=$?
@@ -1567,24 +1899,17 @@ cleanup_failed_prebuilt_package() {
         log_error "Cleanup skipped: libfprint-crfpmoc state ${post_class} ${post_evra} ${post_arch} changed from the recorded failed-candidate state (${PREBUILT_POST_CLASS:-unknown} ${PREBUILT_POST_EVRA:-} ${PREBUILT_POST_ARCH:-}); no removal will be attempted — manual recovery required, no automatic removal"
         return 3
     fi
-    local remove_rc=0
-    case "${DISTRO_FAMILY:-}" in
-        debian)
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        fedora)
-            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        suse)
-            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        arch)
-            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
-            ;;
-        *)
-            log_error "Cleanup skipped: unknown distro family '${DISTRO_FAMILY:-}' (no removal command known)"
-            return 3
-            ;;
+    # Stage-4c transaction-plan gate (same helper as the owned
+    # uninstall path): a rejected/unknown plan removes nothing and
+    # maps to cleanup rc 3 (manual guidance via the reporter); a
+    # clean plan runs the real remove and the final-query mapping
+    # below decides, exactly as before.
+    local remove_rc=0 guarded_rc=0
+    _fp_guarded_remove_package cleanup || guarded_rc=$?
+    case "$guarded_rc" in
+        0) remove_rc=0 ;;
+        2) remove_rc="$_FP_REMOVE_RC" ;;
+        *) return 3 ;;
     esac
     PREBUILT_CLEANUP_REMOVE_RC="$remove_rc"
     local final_rc=0
@@ -1627,7 +1952,7 @@ report_failed_prebuilt_cleanup() {
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup removal was attempted but the package is still present/dirty; a clean package state could not be verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
             ;;
         3)
-            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager query error); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager operation failed); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
             ;;
         4)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
