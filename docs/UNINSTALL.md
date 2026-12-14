@@ -26,8 +26,9 @@ This command automatically:
    only with its own scoped manifest service record),
    `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`, and — only
    when daemon/service-file/user-service ownership records prove the
-   backlight sync is project-owned — restores brightness when it was
-   left at 0 and cleans
+   backlight sync is project-owned — restores brightness to the
+   daemon-saved value when valid (verified by read-back; otherwise
+   leaves it unchanged with manual guidance) and cleans
    `/run/c640-kbd-backlight/state`.
 3. Removes `/etc/udev/rules.d/60-cros-fp.rules`.
 4. Removes the power management tweaks (logind config and suspend helpers).
@@ -268,23 +269,36 @@ above).` instead:
   or upgraded — gets no removable ownership record and is left in place,
   as is a package installed **before ownership tracking** (or whose record
   write failed); the log warning tells you to remove it manually via your
-  package manager (for example `apt`) if desired. Except on Arch, before
-  any removal the transaction is simulated and its plan must be exactly
-  `libfprint-crfpmoc` (no other removals or installs); an unknown or larger
-  plan removes nothing, retains the record, and directs you to inspect
-  reverse dependencies (for example stock `fprintd` consumers) and remove
-  manually via your package manager if desired. Arch needs no simulation:
-  `pacman -R` without `-s`/`-u` refuses to break dependencies and cannot
-  cascade, so the exact-target guarantee holds by construction. If the
-  installed package's identity
-  no longer matches the recorded evra/arch (externally replaced) —
-  decidable only when the current package-manager query succeeds —
-  removal is likewise refused and the record retained for manual
-  handling. (When that query itself fails the current state is not
-  decidable: removal is still attempted and absence is re-verified
-  strictly afterwards, with the record retained on any doubt.) The
-  record is consumed only after the removal and a package-manager absence
-  check succeed.
+  package manager (for example `apt`) if desired. Removal also needs
+  proven identity continuity: only a complete recorded evra+arch identity
+  plus a successful live package-manager query matching it authorizes
+  removal — a query failure, an unreadable record, a legacy/partial
+  identity (missing evra or arch), or a mismatched identity (externally
+  replaced) removes nothing and retains the record. For a legacy/partial
+  record the recovery is manual: remove the package via your package
+  manager, then re-run uninstall so the strictly-absent query consumes
+  the stale record. This proves only that the same evra/arch is installed:
+  an external reinstall of the identical evra/arch is indistinguishable
+  via the package databases. On a reinstall over an already-owned
+  package, the recorded identity is refreshed only when the old full
+  identity matches both the initial and the pre-candidate live
+  identities; otherwise the stale record is removed and the package
+  stays installed with no automatic-removal right. Except on Arch, the
+  transaction is first simulated as an advisory pre-check whose plan
+  must be exactly `libfprint-crfpmoc` (no other removals or installs);
+  an unknown or larger plan removes nothing, retains the record, and
+  directs you to inspect reverse dependencies (for example stock
+  `fprintd` consumers) and remove manually via your package manager if
+  desired. The simulate does not prove the executing transaction: the
+  real apt/dnf/zypper removal runs interactively without `-y`/
+  `--assumeyes`, with stdin inherited, so the executing manager's own
+  prompt shows the executing plan and requires confirmation. A non-TTY
+  run refuses automated removal, retains the record, and prints the
+  exact manual removal command. Arch needs neither simulation nor a
+  TTY: `pacman -R --noconfirm` is a single automatic transaction and,
+  without `-s`/`-u`, refuses to break dependencies rather than cascade.
+  The record is consumed only after the removal and a package-manager
+  absence check succeed.
   On an **unknown distro family** the uninstall instead fails closed with
   rc 1 while owned state is pending — an owned `libfprint-crfpmoc` package
   record, or a PAM restore snapshot (`pam-selection*` / `pam-fedora-baseline` /
@@ -300,39 +314,67 @@ above).` instead:
   keyboard uninstall fails closed with rc 1 before any side effect, with
   the record retained for retry — fix the backfill failure, backfill
   `component=keyboard` manually, or remove the record (see the log).
-* **The fingerprint seed is ownership-tracked at install time.** Before first
-  driver use the installer records whether `/var/lib/fprint/crfpmoc.key`
-  already existed (a pre-existing seed is backed up, never overwritten).
-  Uninstall deletes the seed only for a project-created record, restores a
-  pre-existing seed from its install-time backup, and **keeps** a
-  legacy/untracked seed — including seeds from pre-fix installs, which keep
-  their seed on uninstall — stripping only the legacy record; remove such
-  a seed manually (`sudo rm /var/lib/fprint/crfpmoc.key`) and re-enroll
-  fingerprints if desired. Seed failures retain the records for retry.
-* **EC hardware resets run only for a recorded battery-limit opt-in, with a
-  verified binary.** A standard install never changed charging or fan
+* **The fingerprint seed's ownership is intent-recorded at install start
+  and completed only at a finished deployment.** Before first driver use
+  the installer records whether `/var/lib/fprint/crfpmoc.key` already
+  existed (a pre-existing seed is backed up, never overwritten). For an
+  absent seed that first record is only an intent (`was_existing=false`
+  with no `added_by_project` flag) — absence at install start is not
+  proof this lifecycle created a later seed. It becomes consumable
+  created-ownership only after the deployment completes (PAM/service
+  configure succeeds with the seed still absent just before it). An
+  incomplete install therefore keeps its seed on uninstall: the intent
+  record is stripped, the seed stays, and the log gives manual-removal
+  guidance (`sudo rm /var/lib/fprint/crfpmoc.key`, then re-enroll if
+  desired). Uninstall likewise deletes the seed only for a
+  completed-install created record, restores a pre-existing seed from
+  its install-time backup, and **keeps** a legacy/untracked seed.
+  Records minted by this PR's earlier (pre-fix) commits with
+  `was_existing=false` + `added_by_project=true` are grandfathered as
+  created; for an early-failed install from those commits, check the
+  seed (back it up if it may have been created externally) before
+  uninstalling. A direct `rollback_component` call likewise retains an
+  intent/legacy seed record and keeps the seed. Seed failures retain
+  the records for retry.
+* **EC hardware resets are staged, trust-gated, and run only with
+  reset evidence.** A standard install never changed charging or fan
   state, so its uninstall does **not** run `battery-full` or `fan-auto`.
-  Only when the battery-limit opt-in succeeded is a `battery-full`
-  authorization recorded (`actions[]`, written after the service was
-  successfully enabled); only then does uninstall reset charging, and
-  only via the installed `c640-ec-control` proven byte-identical (binary
-  and runtime libs — and, when the service is owned, its installed unit
-  file too) to the uninstalling checkout, under its own ec record; that
-  proof runs before the service pre-disable, whose `ExecStop` would
-  otherwise execute the binary as root.
-  For legacy opt-ins without that new record the explicit reset is
-  skipped, but stopping the still-owned `c640-battery-limit.service`
-  fires its `ExecStop`, which also runs `battery-full` as a first pass.
-  Any reset failure — including a version mismatch between the installed
-  binary and the uninstalling checkout, which fails closed — retains the
-  binary and its records for retry. Finishing the uninstall still requires
-  redeploying the matching binary (re-run that checkout's EC install step)
-  so the byte-compare passes on retry. Running
-  `scripts/c640-ec-control.sh battery-full` manually from a matching
-  checkout resets charging state only; by itself it does not redeploy the
-  binary, so the retry still fails the same byte-compare gate until the
-  redeploy happens. A reset never claimed successful without its proven
-  result is never reported as done.
+  Install writes a durable `battery-full-pending` intent *before*
+  enabling `c640-battery-limit.service` (if that write fails, the
+  service is never enabled), then records the `battery-full`
+  authorization (`actions[]`) after the service was successfully
+  enabled; either marker authorizes the uninstall reset. A recorded
+  battery service record alone also requires the explicit verified
+  reset (legacy svc_owned-only installs included): the daemon may
+  have changed charging state, and an already-inactive service's
+  `ExecStop` cannot be relied on to have run. Uninstall is staged —
+  quiesce (disable) → verified reset → artifact rollback (with the
+  battery service deferred) → daemon-reload → original enabled/active
+  state restored on the rolled-back unit — and a partial failure
+  retains the stage markers so a retry runs only the remaining
+  stages, including after the binary/unit have already been consumed
+  (an already-verified reset is never re-executed, and the original
+  active service is restarted only after the rollback and reload, on
+  the restored unit). Whenever a later stage would still execute the
+  installed binary or its unit's `ExecStop`, trust is proven first,
+  before the pre-disable: the installed `c640-ec-control` must be
+  under its ec record and byte-identical (binary and runtime libs) to
+  the uninstalling checkout, an installed copy resolves its runtime
+  libs only from the pinned `/usr/local/lib/c640-ec` (never same-named
+  files in `/usr/local/lib`), and — when the service is owned — the
+  effective systemd unit verified via `systemctl show`
+  (`FragmentPath`, `DropInPaths`, `ExecStart`, `ExecStop`) must match,
+  with the on-disk unit byte-compare retained. Drop-in overrides
+  refuse with recovery guidance (remove the drop-ins/redeploy, then
+  retry). Any reset or trust failure before the reset is verified
+  retains the binary and its records for retry; finishing the
+  uninstall then still requires redeploying the matching binary
+  (re-run that checkout's EC install step) so the checks pass on
+  retry. Running `scripts/c640-ec-control.sh battery-full` manually
+  from a matching checkout resets charging state only; by itself it
+  does not redeploy the binary, so the retry still fails the same
+  trust gate until the redeploy happens. A reset never claimed
+  successful without its proven result is never reported as done.
 * **Keyboard backlight cleanup is scope-exact and ownership-gated.** The
   user/global and system `c640-kbd-backlight-sync.service` disables each
   require their own scoped manifest service record; a foreign same-name
@@ -430,9 +472,9 @@ above).` instead:
   restores the snapshotted debconf profile selection and `/var/lib/pam` files with
   `debconf-set-selections` + `pam-auth-update --package` once rollback is confirmed.
   It removes the `fprintd-sleep.sh` system-sleep hook and handles
-  `/var/lib/fprint/crfpmoc.key` by its install-time record (project-created
-  seeds are deleted, pre-existing seeds restored from backup, and
-  legacy/untracked seeds — including pre-fix installs — kept; remove such
+  `/var/lib/fprint/crfpmoc.key` by its install-time record (completed-install
+  created seeds are deleted, pre-existing seeds restored from backup, and
+  legacy/untracked and incomplete-install intent seeds kept; remove such
   a seed manually and re-enroll if desired),
   drops the installer-added plugdev membership (ownership decided across all
   components, including per-install `added_by_project` evidence), and rolls the
@@ -449,11 +491,13 @@ above).` instead:
   > service globally and the system unit only with their own scoped manifest
   > service records (foreign same-name units untouched), and — only with
   > daemon + service-file + user-service ownership evidence — restores
-  > brightness when left at 0 (the daemon-saved value when valid,
-  > otherwise the 50% heuristic) and cleans
+  > brightness to the daemon-saved value when valid (verified by
+  > read-back; otherwise leaves brightness unchanged with manual
+  > guidance) and cleans
   > `/run/c640-kbd-backlight/state`
   > and `/run/user/$UID/c640-kbd-backlight.state`; these cleanups are
-  > retained for retry when record rollback fails. It also drops installer-added
+  > retained for retry via the cleanup marker persisted before rollback.
+  > It also drops installer-added
   > `plugdev` membership (ownership decided across all components;
   > pre-existing memberships kept; a `gpasswd -d` failure returns rc 1).
   >
@@ -512,11 +556,12 @@ prolong its lifespan. It is removed automatically by
 > **State left behind after uninstall**: a standard install changed no
 > charging or fan state, so its uninstall does **not** restore 100% full
 > charging (`battery-full`) or automatic fan control (`fan-auto`). Only a
-> recorded battery-limit opt-in resets charging on uninstall, via the
-> verified project binary (see the EC bullet under Rollback safety
-> guarantees); for legacy opt-ins without that record, stopping the owned
-> `c640-battery-limit.service` still fires its `ExecStop` `battery-full`
-> first pass. The `plugdev` group itself is not removed (other
+> recorded battery-limit opt-in (or a recorded battery service) resets
+> charging on uninstall, via the verified project binary in the staged
+> uninstall (see the EC bullet under Rollback safety guarantees);
+> legacy svc_owned-only opt-ins get the same explicit verified reset
+> rather than relying on `ExecStop`. The `plugdev` group itself is not
+> removed (other
 > components or system packages may rely on it), only installer-created
 > memberships are dropped. `/dev/cros_ec` keeps mode `0660` until the device
 > is re-plugged or the machine reboots.

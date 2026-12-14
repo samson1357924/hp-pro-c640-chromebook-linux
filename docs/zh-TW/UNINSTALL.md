@@ -27,7 +27,7 @@
    僅在有其自身 scope 的 manifest service 紀錄時才停用）、
    `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`，且僅當
    daemon／service 檔案／user-service 的歸屬紀錄證明背光同步為本專案所有時，
-   才在亮度停留在 0 時還原亮度並清除 `/run/c640-kbd-backlight/state`。
+   才在有效時以讀回驗證的方式還原至 daemon 所存亮度（無效時維持不變並提示手動設定），並清除 `/run/c640-kbd-backlight/state`。
 3. 移除 `/etc/udev/rules.d/60-cros-fp.rules`。
 4. 移除電源管理調校（logind 設定與休眠輔助）。
 5. 移除 EC 工具、90% 電池保護服務與休眠喚醒鉤子。
@@ -214,16 +214,23 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   才會建立（prebuilt 安裝在通過 postcondition 後記錄；source 安裝絕不記錄）。既有
   package——包含本專案後來覆蓋安裝或升級過者——不會取得可移除的歸屬紀錄，會原地保留；
   **所有權追蹤啟用前**（或紀錄寫入失敗時）已安裝的 package 亦同，日誌警告會告知可透過
-  package manager（例如 `apt`）手動移除。Arch 以外，任何移除前都會先模擬交易，
-  其計畫必須恰為 `libfprint-crfpmoc`（不得有其他移除或安裝）；計畫不明或較大時
-  不會移除任何套件，紀錄保留，並指引檢查 reverse dependencies（例如原廠
-  `fprintd` 的使用端）後再透過 package manager 手動移除。Arch 不需模擬：未加
-  `-s`／`-u` 的 `pacman -R` 會拒絕破壞相依且不會連鎖移除，因此「恰為目標套件」
-  的保證由建構本身成立。若已安裝 package 的身分（evra／arch）與記錄不符（遭外部
-  替換）——僅在目前 package-manager 查詢成功、身分可判定時才成立——同樣拒絕
-移除並保留紀錄供手動處理。（當查詢本身失敗、目前狀態無法判定時，仍會嘗試
-移除，並在之後嚴格複查其缺席；有任何疑問都保留紀錄。）且只有在移除與 package-manager absence
-  檢查都成功後才消耗該紀錄。在**未知發行版系列**下，
+  package manager（例如 `apt`）手動移除。移除亦需身分連續性證明：僅在紀錄有
+  完整 evra＋arch、且 package-manager 即時查詢成功並與紀錄相符時才授權移除——查詢
+  失敗、紀錄不可讀、legacy／部分身分（缺 evra 或 arch）、或身分不符（遭外部替換）
+  都不移除任何套件，紀錄保留。legacy／部分紀錄的復原方式為手動移除：請透過 package
+  manager 移除該 package，再重跑 uninstall，讓嚴格 absence 查詢消耗過期紀錄。這僅證明
+  目前安裝的是相同 evra／arch：package 資料庫無法區分身分相同的外部重裝。對已擁有
+  package 的重裝，僅當舊完整身分同時與初始及 pre-candidate 即時身分相符時才更新紀錄
+  身分；否則移除過期紀錄，package 保持安裝且無自動移除權。Arch 以外，移除前先模擬
+  交易作為 advisory pre-check，其計畫必須恰為 `libfprint-crfpmoc`（不得有其他移除或
+  安裝）；計畫不明或較大時不移除任何套件，紀錄保留，並指引檢查 reverse dependencies
+  （例如原廠 `fprintd` 的使用端）後再透過 package manager 手動移除。模擬不能證明實際
+  執行的交易：apt／dnf／zypper 的真實移除會以互動方式執行（不加 `-y`／
+  `--assumeyes`，stdin 保持繼承），因此實際執行的那次呼叫會以自身 prompt 顯示實際
+  計畫並要求確認。非 TTY 執行會拒絕自動移除，保留紀錄，並印出確切的手動移除指令。
+  Arch 不需模擬或 TTY：`pacman -R --noconfirm` 是單一自動交易，且未加 `-s`／`-u` 時
+  會拒絕破壞相依而非連鎖移除。只有移除與 package-manager absence 檢查都成功後才消耗
+  該紀錄。在**未知發行版系列**下，
   若仍有歸屬狀態 pending（本專案擁有 `libfprint-crfpmoc` 的 package 紀錄，或 manifest 旁仍有
   PAM restore 快照，如 `pam-selection*`／`pam-fedora-baseline`／`pam-suse-baseline`），
   uninstall 改為 fail closed 回 rc 1，記錄手動復原指引（以 package manager 移除該 package／
@@ -233,27 +240,42 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `component` 的舊版 `/etc/keyd/default.conf` manifest 紀錄的 `component=keyboard`
   回填失敗，鍵盤 uninstall 會在任何副作用之前 fail closed 回 rc 1，紀錄保留供重試——請排除
   回填失敗、手動回填 `component=keyboard`，或移除該紀錄（見日誌）。
-* **指紋種子在安裝時即記錄歸屬。** 第一次使用 driver 前，安裝器會記錄
-  `/var/lib/fprint/crfpmoc.key` 是否原本就存在（既有種子會被備份、絕不覆寫）。
-  Uninstall 只對本專案建立的紀錄刪除種子、從安裝時備份還原既有種子，並**保留**
-  legacy／未追蹤種子——含 fix 前安裝的種子，其 uninstall 也會保留該種子——僅剝除
-  legacy 紀錄；如需清除，請手動執行 `sudo rm /var/lib/fprint/crfpmoc.key` 並重新註冊
-  指紋。種子處理失敗會保留紀錄供重試。
-* **EC 硬體重置只對有紀錄的 battery-limit 選用、且使用已驗證的 binary。**
-  標準安裝從未改變充電或風扇狀態，因此其 uninstall **不會**執行 `battery-full` 或
-  `fan-auto`。只有 battery-limit 選用成功（service 成功啟用）後才會記錄 `battery-full`
-  授權（`actions[]`）；uninstall 也僅在該授權存在時才重置充電，且僅透過已證明與
-  uninstall 所用 checkout 位元組一致（binary 與 runtime libs 都比對，service 為
-  本專案所有時其已安裝 unit 檔亦比對）、且有其 ec
-  紀錄的已安裝 `c640-ec-control` 執行；該證明在 service pre-disable 之前完成，
-  因為其 `ExecStop` 否則會以 root 執行該 binary。沒有此新紀錄的 legacy 選用安裝，顯性重置會
-  略過，但停止仍由本專案所有的 `c640-battery-limit.service` 時，其 `ExecStop` 仍會
-  先行執行 `battery-full`。任何重置失敗——包含已安裝 binary 與 uninstall checkout
-  版本不符（fail closed）——都會保留 binary 與紀錄供重試。完成 uninstall 仍須部署
-  相符的 binary（重新執行該 checkout 的 EC 安裝步驟），讓 retry 時的 byte-compare
-  能通過。從相符的 checkout 手動執行 `scripts/c640-ec-control.sh battery-full`
-  只會重置充電狀態；它本身不會部署 binary，因此在完成部署前，retry 仍會被同一個
-  byte-compare gate 擋下。未經證明的重置絕不回報為已完成。
+* **指紋種子的歸屬在安裝開始時僅記錄 intent，完成部署後才完成。** 第一次使用
+  driver 前，安裝器會記錄 `/var/lib/fprint/crfpmoc.key` 是否原本就存在（既有種子會
+  被備份、絕不覆寫）。種子不存在時，該第一筆紀錄僅為 intent（`was_existing=false`
+  且無 `added_by_project` flag）——安裝開始時不存在並不能證明後續種子必由本次生命
+  週期建立。它只有在部署完成後（PAM／service configure 成功，且該步驟前種子仍不
+  存在）才成為可消耗的 created 歸屬。因此未完成的安裝在 uninstall 時會保留種子：
+  intent 紀錄被剝除、種子保留，日誌並給出手動清除指引（`sudo rm
+  /var/lib/fprint/crfpmoc.key`，如需再重新註冊）。Uninstall 同樣只對完成安裝的
+  created 紀錄刪除種子、從安裝時備份還原既有種子，並**保留** legacy／未追蹤種子。
+  本 PR 較早（pre-fix）commits 所寫、`was_existing=false`＋`added_by_project=true`
+  的紀錄會被 grandfather 為 created；對那些 commits 的早期失敗安裝，請在 uninstall
+  前先檢查種子（若可能為外部建立，請先備份）。直接呼叫 `rollback_component` 時亦
+  會保留 intent／legacy 種子紀錄並保留種子。種子處理失敗會保留紀錄供重試。
+* **EC 硬體重置分階段、經信任把關，且僅在有重置證據時執行。** 標準安裝從未改變
+  充電或風扇狀態，因此其 uninstall **不會**執行 `battery-full` 或 `fan-auto`。
+  安裝在啟用 `c640-battery-limit.service` *之前*先寫入 durable 的
+  `battery-full-pending` intent（寫入失敗即不啟用 service），service 已成功啟用後
+  再記錄 `battery-full` 授權（`actions[]`）；任一 marker 都授權 uninstall 重置。
+  僅有 battery service 紀錄亦要求顯性已驗證重置（legacy svc_owned-only 安裝亦同）：
+  daemon 可能已改變充電狀態，且已 inactive 的 service 不能假設其 `ExecStop` 已執行。
+  Uninstall 分階段執行——quiesce（disable）→已驗證重置→artifact rollback（battery
+  service 遞延）→daemon-reload→在 rollback 後的 unit 上還原原 enabled／active
+  狀態——部分失敗時保留 stage markers，重試只執行尚未完成的階段，包括 binary／unit
+  已經消耗之後（已驗證的重置絕不重跑，原 active service 僅在 rollback 與 reload
+  完成後於還原的 unit 上重啟）。只要後續階段仍會執行已安裝 binary 或其 unit 的
+  `ExecStop`，信任即在 pre-disable 之前證明：已安裝 `c640-ec-control` 必須有其 ec
+  紀錄且與 uninstall 所用 checkout 位元組一致（binary 與 runtime libs 都比對），已
+  安裝的副本僅能從釘住的 `/usr/local/lib/c640-ec` 解析 runtime libs（絕不使用
+  `/usr/local/lib` 的同名檔案）；service 為本專案所有時，另以 `systemctl show` 驗證
+  effective unit（`FragmentPath`、`DropInPaths`、`ExecStart`、`ExecStop`），且保留
+  磁碟上 unit 的 byte-compare。Drop-in override 會拒絕並給出復原指引（移除 drop-ins／
+  重新部署後再重試）。重置驗證前任何重置或信任失敗都會保留 binary 與紀錄供重試；
+  要完成 uninstall 仍須部署相符的 binary（重新執行該 checkout 的 EC 安裝步驟），讓
+  retry 時的檢查能通過。從相符的 checkout 手動執行
+  `scripts/c640-ec-control.sh battery-full` 只會重置充電狀態；它本身不會部署 binary，
+  因此在完成部署前，retry 仍會被同一個信任 gate 擋下。未經證明的重置絕不回報為已完成。
 * **鍵盤背光清理 scope 精確且需歸屬證據。** user／global 與 system 的
   `c640-kbd-backlight-sync.service` disable 各自需要其自身 scope 的 manifest service
   紀錄；任何 scope 的外部同名 unit 都不會被碰觸。亮度還原與 state 清除亦需
@@ -330,8 +352,8 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   安裝前已存在的 `pam_fprintd` 行會被保留。rollback 確認完成後，也會以
   `debconf-set-selections` + `pam-auth-update --package` 還原快照的 debconf profile
   selection 與 `/var/lib/pam` 檔案。並移除 `fprintd-sleep.sh` system-sleep hook，
-  依安裝時紀錄處理 `/var/lib/fprint/crfpmoc.key`（本專案建立的種子刪除、既有種子
-  從備份還原、legacy／未追蹤種子含 fix 前安裝者保留；如需清除請手動移除並重新註冊）、
+  依安裝時紀錄處理 `/var/lib/fprint/crfpmoc.key`（完成安裝的 created 種子刪除、既有種子
+  從備份還原、legacy／未追蹤及未完成安裝 intent 種子保留；如需清除請手動移除並重新註冊）、
   移除安裝器新增的 plugdev 成員資格（歸屬由所有
   元件共同判定，含逐次安裝的 `added_by_project` 證據），並還原服務狀態。僅本專案
   所有的 `libfprint-crfpmoc` package 才會被移除（見上文 package 段落）。）*
@@ -344,10 +366,11 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
 
   > 此操作會移除全部 5 項鍵盤相關檔案，僅在各自 scope 的 manifest service
   > 紀錄存在時才全域停用背光 user service 與 system unit（外部同名 unit 不碰觸），
-  > 且僅在有 daemon＋service 檔案＋user-service 歸屬證據時，才在亮度停留在 0 時還原亮度
-  > （有效時用 daemon 所存值，否則背光停留在 0 時恢復為 50%）、清除
+  > 且僅在有 daemon＋service 檔案＋user-service 歸屬證據時，才在有效時以讀回驗證的
+  > 方式還原至 daemon 所存亮度（無效時維持亮度不變並提示手動設定）、清除
   > `/run/c640-kbd-backlight/state` 與
-  > `/run/user/$UID/c640-kbd-backlight.state`；紀錄 rollback 失敗時這些清理保留供重試。
+  > `/run/user/$UID/c640-kbd-backlight.state`；rollback 前已持久化的清理 marker 會讓
+  > 這些清理在 rollback 失敗時仍可重試。
   > 並移除安裝器新增的 `plugdev`
   > 成員（歸屬由所有元件共同判定、保留原本已存在的成員；`gpasswd -d`
   > 失敗會回 rc 1）。
@@ -399,9 +422,9 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
 > [!NOTE]
 > **解除安裝後之狀態還原**：標準安裝從未改變充電或風扇狀態，因此其 uninstall
 > **不會**恢復為標準 100% 完整充電（`battery-full`）或自動風扇溫控（`fan-auto`）。
-> 只有有紀錄的 battery-limit 選用才會在 uninstall 時經已驗證的專案 binary 重置
-> 充電（見 Rollback 安全保證的 EC 項目）；沒有該紀錄的 legacy 選用，停止仍由本專案
-> 所有的 `c640-battery-limit.service` 時，其 `ExecStop` 仍會先執行 `battery-full`。
+> 只有有紀錄的 battery-limit 選用（或有紀錄的 battery service）才會在 uninstall 時
+> 經已驗證的專案 binary 於分階段 uninstall 中重置充電（見 Rollback 安全保證的 EC
+> 項目）；legacy svc_owned-only 選用亦取得相同顯性已驗證重置，不再依賴 `ExecStop`。
 > `plugdev`
 > 群組本身不會被移除（其他元件或系統套件可能仍依賴它），只會移除安裝器
 > 新增的成員資格。`/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。
