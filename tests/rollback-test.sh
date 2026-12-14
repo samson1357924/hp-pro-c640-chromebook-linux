@@ -6966,11 +6966,15 @@ setup_fp_source_guard_sandbox() {
 #!/usr/bin/env bash
 case "${1:-}" in
     python3) ;;
+    # `sudo env VAR=… python3 …` (the rollback skip-services channel)
+    # is python3-class: not logged, like a bare python3 call. Other
+    # env-wrapped commands (e.g. env LC_ALL=C systemctl) still log.
+    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 [ "${1:-}" = "-u" ] && shift 2
 cmd="${1:-}"
-if [ "$cmd" = bash ] || [ -x "${STUB_DIR:?}/$cmd" ]; then
+if [ "$cmd" = bash ] || [ "$cmd" = env ] || [ -x "${STUB_DIR:?}/$cmd" ]; then
     exec "$@"
 fi
 exit 0
@@ -6983,6 +6987,7 @@ if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] &&
 fi
 exec /usr/bin/python3 "$@"
 EOF
+    printf '#!/usr/bin/env bash\nexec /usr/bin/env "$@"\n' > "$sandbox/stub/env"
     cat > "$sandbox/stub/meson" << 'EOF'
 #!/usr/bin/env bash
 printf 'meson-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
@@ -14624,6 +14629,65 @@ test_rollback_all_success_consumes_services_and_records() {
     assert_contains "stop ok2.service" "$(cat "$sandbox/systemctl.log")" "all success: ok2.service stopped"
 }
 
+test_rollback_skip_services_deferred() {
+    # Stage 6A: rollback_component <comp> <skip-csv> defers the named
+    # services — record retained verbatim, NO systemctl verb for them,
+    # no problems[] entry, rc 0 — while sibling records roll back
+    # normally. The csv reaches the python via env (argv stays
+    # argc=6). A follow-up rollback WITHOUT the csv then restores the
+    # deferred service (the Stage 6B handoff shape).
+    local sandbox="/tmp/rollback-test-skip-services"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    mkdir -p "$sandbox/etc"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    printf 'NEW\n' > "$sandbox/etc/demo.conf"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"deferred.service","component":"demo","was_enabled":true,"was_active":true,"scope":"system"},{"name":"other.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]' \
+        "[{\"target\":\"$sandbox/etc/demo.conf\",\"component\":\"demo\",\"was_existing\":false}]"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" "deferred.service,absent.service" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.out" 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A skip: rollback with skip csv rc 0"
+    assert_eq "deferred.service" "$(manifest_names "$manifest" services name)" \
+        "Stage 6A skip: deferred record retained, sibling consumed"
+    assert_eq "0" "$(manifest_count "$manifest" records)" \
+        "Stage 6A skip: file records still processed and consumed"
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then ok; else fail "Stage 6A skip: file still rolled back"; fi
+    assert_not_contains "deferred.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 6A skip: NO systemctl verb for the deferred service"
+    assert_contains "disable other.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 6A skip: sibling service still restored (disable)"
+    assert_contains "stop other.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 6A skip: sibling service still restored (stop)"
+    assert_not_contains "SERVICE_RESTORE_FAILED" "$(cat "$sandbox/rollback.log")" \
+        "Stage 6A skip: no problem entry for the deferred service"
+    assert_contains "Skipping service restore (deferred by caller): deferred.service" \
+        "$(cat "$sandbox/rollback.out")" "Stage 6A skip: deferral is logged"
+
+    # Follow-up WITHOUT the csv arg: the deferred service is restored
+    # now (previous behavior) and its record consumed.
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback2-rc.txt"
+    ' > "$sandbox/rollback2.out" 2> "$sandbox/rollback2.log"
+    assert_eq "0" "$(cat "$sandbox/rollback2-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A skip: follow-up rollback without csv rc 0"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "Stage 6A skip: deferred record consumed by the follow-up rollback"
+    assert_contains "enable deferred.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 6A skip: follow-up restores the deferred service (enable)"
+    assert_contains "start deferred.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 6A skip: follow-up restores the deferred service (start)"
+}
+
 # ---------------------------------------------------------------------------
 # 45. Re-review #9 finding #1: the global manifest is a shared read-modify-write
 #     resource. T1/T2/T7/T8 use a FIFO barrier + delayed python writers so the
@@ -16470,6 +16534,10 @@ setup_caller_uninstall_sandbox() {
 #!/usr/bin/env bash
 case "${1:-}" in
     python3) ;;
+    # `sudo env VAR=… python3 …` (the rollback skip-services channel)
+    # is python3-class: not logged, like a bare python3 call. Other
+    # env-wrapped commands (e.g. env LC_ALL=C systemctl) still log.
+    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 [ "${1:-}" = "-u" ] && shift 2
@@ -16587,6 +16655,9 @@ setup_keyboard_caller_uninstall_sandbox() {
 #!/usr/bin/env bash
 case "${1:-}" in
     python3) ;;
+    # `sudo env VAR=… python3 …` (the rollback skip-services channel)
+    # is python3-class: not logged, like a bare python3 call.
+    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 [ "${1:-}" = "-u" ] && shift 2
@@ -16596,6 +16667,10 @@ if [ "$cmd" = bash ] || [ -x "${STUB_DIR:?}/$cmd" ]; then
 fi
 exit 0
 EOF
+    # env passthrough stub: rollback runs `sudo env VAR=… python3 …`,
+    # which this gate execs only when an env stub exists (real env then
+    # applies the assignment and resolves the python3 stub via PATH).
+    printf '#!/usr/bin/env bash\nexec /usr/bin/env "$@"\n' > "$sandbox/stub/env"
     cat > "$sandbox/stub/python3" << 'EOF'
 #!/usr/bin/env bash
 if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
@@ -16604,7 +16679,7 @@ if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] &&
 fi
 exec /usr/bin/python3 "$@"
 EOF
-    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/python3" "$sandbox/stub/env"
     python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
 import json, sys
 json.dump({"version": "2.0", "records": [], "services": [], "groups": [
@@ -17718,6 +17793,142 @@ PY
     assert_eq "0" "$(cat "$sandbox/scope-legacy-sys.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: missing scope reads as system"
     assert_eq "1" "$(cat "$sandbox/scope-legacy-user.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: missing scope does not match user probe"
     assert_eq "0" "$(cat "$sandbox/scope-legacy-any.rc" 2> /dev/null || echo MISSING)" "#73 6b has_service scope: 2-arg legacy any-scope rc 0"
+
+    # Stage 6A: manifest_service_state (tristate probe printing
+    # "was_enabled was_active") + manifest_remove_service (scoped
+    # consumer). Fresh services[] fixture so the was_* combos are
+    # exact; svc-d has no scope field (effective scope "system").
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "svc-a.service", "component": "ec", "was_enabled": True,
+     "was_active": False, "scope": "system"},
+    {"name": "svc-b.service", "component": "ec", "was_enabled": False,
+     "was_active": True, "scope": "system"},
+    {"name": "svc-c.service", "component": "ec", "was_enabled": True,
+     "was_active": True, "scope": "user"},
+    {"name": "svc-d.service", "component": "ec", "was_enabled": False,
+     "was_active": False},
+]
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state "svc-a.service" "ec" "system" > "$2/state-a.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-a.rc"
+        rc=0; manifest_service_state "svc-b.service" "ec" "system" > "$2/state-b.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-b.rc"
+        rc=0; manifest_service_state "svc-c.service" "ec" "user" > "$2/state-c.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-c.rc"
+        rc=0; manifest_service_state "svc-c.service" "ec" "system" > "$2/state-c-sys.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-c-sys.rc"
+        rc=0; manifest_service_state "svc-d.service" "ec" "system" > "$2/state-d.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-d.rc"
+        rc=0; manifest_service_state "svc-d.service" "ec" "user" > "$2/state-d-user.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-d-user.rc"
+        rc=0; manifest_service_state "absent.service" "ec" "system" > "$2/state-absent.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-absent.rc"
+        rc=0; manifest_service_state "svc-a.service" "keyboard" "system" > "$2/state-wrongcomp.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-wrongcomp.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/state-a.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: present system record rc 0"
+    assert_eq "1 0" "$(cat "$sandbox/state-a.out" 2> /dev/null || echo MISSING)" "Stage 6A service_state: enabled+inactive prints 1 0"
+    assert_eq "0" "$(cat "$sandbox/state-b.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: present system record (b) rc 0"
+    assert_eq "0 1" "$(cat "$sandbox/state-b.out" 2> /dev/null || echo MISSING)" "Stage 6A service_state: disabled+active prints 0 1"
+    assert_eq "0" "$(cat "$sandbox/state-c.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: user record matches user probe"
+    assert_eq "1 1" "$(cat "$sandbox/state-c.out" 2> /dev/null || echo MISSING)" "Stage 6A service_state: enabled+active prints 1 1"
+    assert_eq "1" "$(cat "$sandbox/state-c-sys.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: user record does not match system probe (rc 1)"
+    assert_eq "0" "$(cat "$sandbox/state-d.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: missing scope reads as system"
+    assert_eq "0 0" "$(cat "$sandbox/state-d.out" 2> /dev/null || echo MISSING)" "Stage 6A service_state: disabled+inactive prints 0 0"
+    assert_eq "1" "$(cat "$sandbox/state-d-user.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: missing-scope record does not match user probe (rc 1)"
+    assert_eq "1" "$(cat "$sandbox/state-absent.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: absent record rc 1"
+    assert_eq "" "$(cat "$sandbox/state-absent.out" 2> /dev/null || echo MISSING)" "Stage 6A service_state: absent record prints nothing"
+    assert_eq "1" "$(cat "$sandbox/state-wrongcomp.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: wrong component rc 1"
+    # Duplicate name+component+scope matches are corrupt (2), never a
+    # guessed first-wins state.
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "svc-a.service", "component": "ec",
+                         "was_enabled": False, "was_active": False,
+                         "scope": "system"})
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state "svc-a.service" "ec" "system" > "$2/state-dup.out" || rc=$?; printf "%s\n" "$rc" > "$2/state-dup.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/state-dup.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: duplicate matches rc 2 (corrupt)"
+    assert_eq "" "$(cat "$sandbox/state-dup.out" 2> /dev/null || echo MISSING)" "Stage 6A service_state: duplicate prints nothing"
+    # manifest_remove_service: removes exactly the scoped record; the
+    # same-named record in the other scope survives; absent is rc 0.
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "svc-a.service", "component": "ec", "was_enabled": True,
+     "was_active": False, "scope": "system"},
+    {"name": "svc-a.service", "component": "ec", "was_enabled": False,
+     "was_active": True, "scope": "user"},
+    {"name": "svc-b.service", "component": "ec", "was_enabled": False,
+     "was_active": False, "scope": "system"},
+]
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_remove_service "svc-a.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-a.rc"
+        rc=0; manifest_service_state "svc-a.service" "ec" "system" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-a-state.rc"
+        rc=0; manifest_service_state "svc-a.service" "ec" "user" > "$2/svcrm-a-user.out" || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-a-user.rc"
+        rc=0; manifest_remove_service "svc-a.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-a-again.rc"
+        rc=0; manifest_remove_service "svc-b.service" "ec" "user" || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-b-wrongscope.rc"
+        rc=0; manifest_service_state "svc-b.service" "ec" "system" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-b-state.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/svcrm-a.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: scoped remove rc 0"
+    assert_eq "1" "$(cat "$sandbox/svcrm-a-state.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: removed scope now absent (rc 1)"
+    assert_eq "0" "$(cat "$sandbox/svcrm-a-user.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: other-scope record survives"
+    assert_eq "0 1" "$(cat "$sandbox/svcrm-a-user.out" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: surviving user record state intact"
+    assert_eq "0" "$(cat "$sandbox/svcrm-a-again.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: re-remove is idempotent rc 0"
+    assert_eq "0" "$(cat "$sandbox/svcrm-b-wrongscope.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: wrong-scope remove is a no-op rc 0"
+    assert_eq "0" "$(cat "$sandbox/svcrm-b-state.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: wrong-scope record untouched"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage 6A remove_service: exactly the scoped record was removed"
+    # DRY_RUN: preview only, no mutation.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_remove_service "svc-b.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-dry.rc"
+        rc=0; manifest_service_state "svc-b.service" "ec" "system" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-dry-state.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/svcrm-dry.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: DRY_RUN rc 0"
+    assert_eq "0" "$(cat "$sandbox/svcrm-dry-state.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: DRY_RUN did not mutate"
+    # Corrupt (non-bool was_*): probe rc 2, remove rc 1 with no write.
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data["services"]:
+    if s.get("name") == "svc-b.service":
+        s["was_enabled"] = 1
+json.dump(data, open(mp, "w"))
+PY
+    local svc_before
+    svc_before="$(file_hex "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state "svc-b.service" "ec" "system" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/state-corrupt.rc"
+        rc=0; manifest_remove_service "svc-b.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svcrm-corrupt.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/state-corrupt.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: non-bool was_* is corrupt (rc 2)"
+    assert_eq "1" "$(cat "$sandbox/svcrm-corrupt.rc" 2> /dev/null || echo MISSING)" "Stage 6A remove_service: corrupt manifest rc 1"
+    assert_eq "$svc_before" "$(file_hex "$mp")" "Stage 6A remove_service: corrupt manifest left byte-identical (no write)"
+    printf '{not json' > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state "svc-b.service" "ec" "system" > /dev/null || rc=$?; printf "%s\n" "$rc" > "$2/state-badjson.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/state-badjson.rc" 2> /dev/null || echo MISSING)" "Stage 6A service_state: corrupt JSON rc 2, never absent"
+    # Restore a clean valid manifest for the actions segment below.
+    python3 - "$mp" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
+           "packages": []}, open(sys.argv[1], "w"))
+PY
 
     # Stage 6b (R73-03): actions[] writer round-trip (first-wins).
     run_sandboxed "$sandbox" '
@@ -22672,6 +22883,192 @@ test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
     _ec_trust_seams_clear
 }
 
+_setup_ec_enable_install_sandbox() {
+    # $1=sandbox. Caller sandbox + install-side stubs for
+    # _enable_battery_service_body: a systemd unit SOURCE under the
+    # sandbox SCRIPT_DIR (no sleep-hook source, so that branch skips),
+    # a silent systemctl stub modelling manifest_add_service's probes
+    # (--global cat fails, cat succeeds => system scope; is-enabled/
+    # is-active fail => was_enabled/was_active false) plus
+    # daemon-reload/enable --now (the sudo stub logs those lines), and
+    # a python3 stub that fails ONLY the writer argv selected by
+    # STUB_FAIL_ACTION ("add:<name>" / "remove:<name>":
+    # manifest_add_action is argc=6 with $5=action name;
+    # manifest_remove_action is argc=5 with $5=name and the
+    # MANIFEST_REMOVE_ACTION marker in $2).
+    local sandbox="$1"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/ec/systemd"
+    printf '[Unit]\nDescription=test battery limit\n[Service]\nExecStart=/bin/true\n' \
+        > "$sandbox/ec/systemd/c640-battery-limit.service"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"--global cat"*) exit 1 ;;
+    *cat*) exit 0 ;;
+    *is-enabled*) exit 1 ;;
+    *is-active*) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ -n "${STUB_FAIL_ACTION:-}" ] && [ "${5:-}" = "${STUB_FAIL_ACTION#*:}" ]; then
+    case "$2" in
+        *MANIFEST_REMOVE_ACTION*) _kind=remove ;;
+        *) _kind=add ;;
+    esac
+    if [ "$_kind" = "${STUB_FAIL_ACTION%%:*}" ]; then
+        printf 'stub: forced action writer failure: %s\n' "$STUB_FAIL_ACTION" >&2
+        exit 1
+    fi
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/systemctl" "$sandbox/stub/python3"
+}
+
+_run_ec_enable_install() {
+    # $1=sandbox $2=STUB_FAIL_ACTION spec (empty = happy path). Runs
+    # the REAL enable wrapper under the sandbox copy; rc lands in
+    # $sandbox/enable-rc.txt.
+    local sandbox="$1"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ACTION="$3"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; enable_battery_service || rc=$?
+        printf "%s\n" "$rc" > "$2/enable-rc.txt"
+    ' "$2"; then
+        :
+    else
+        :
+    fi
+}
+
+test_ec_enable_battery_install_intent() {
+    # Stage 6A (R73-03 install seam): the durable
+    # battery-full-pending intent is written BEFORE daemon-reload/
+    # enable --now (its failure refuses the enable entirely), then
+    # battery-full after a successful enable (its failure returns 1
+    # with pending retained), then pending is consumed (failure is
+    # warn-only rc 0, both markers present). Fault injection fails
+    # ONLY the selected action writer argv.
+    local sandbox="/tmp/rollback-test-ec-enable-intent"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count reload_at enable_at
+
+    # Happy path: pending -> reload -> enable -> battery-full ->
+    # pending consumed.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: happy path rc 0"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "Stage 6A EC install intent: enable --now called exactly once"
+    reload_at="$(grep -n "systemctl daemon-reload" "$sandbox/caller.log" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    enable_at="$(grep -n "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    if [ -n "$reload_at" ] && [ -n "$enable_at" ] && [ "$reload_at" -lt "$enable_at" ]; then
+        ok
+    else
+        fail "Stage 6A EC install intent: daemon-reload precedes enable --now (reload@$reload_at enable@$enable_at)"
+    fi
+    assert_eq "battery-full" "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: battery-full present, pending consumed"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: service record written"
+    assert_contains "90% Battery protection service and resume hook enabled!" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: success line logged"
+
+    # Pending-intent writer failure: rc 1 and enable --now NEVER
+    # called (fail-closed before any charging-state change); not even
+    # daemon-reload runs.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    _run_ec_enable_install "$sandbox" "add:battery-full-pending"
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: pending writer failure rc 1"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "Stage 6A EC install intent: enable --now NEVER called without the pending intent"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: daemon-reload also gated on the pending intent"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: no action markers after pending failure"
+    assert_contains "refusing to enable c640-battery-limit.service" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: pending failure refusal logged"
+
+    # battery-full writer failure (after a successful enable): rc 1
+    # with the pending intent retained as the reset authorization.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    _run_ec_enable_install "$sandbox" "add:battery-full"
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: battery-full writer failure rc 1"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "Stage 6A EC install intent: enable ran before the battery-full writer failed"
+    assert_eq "battery-full-pending" "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: pending retained when the battery-full write fails"
+    assert_contains "Failed to record the battery-full reset authorization" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: battery-full failure logged"
+
+    # Pending-consume failure: warn-only rc 0, both markers present
+    # (they authorize identically on uninstall).
+    _setup_ec_enable_install_sandbox "$sandbox"
+    _run_ec_enable_install "$sandbox" "remove:battery-full-pending"
+    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: pending-consume failure is warn-only rc 0"
+    assert_eq "battery-full-pending battery-full" "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC install intent: both markers present after consume failure"
+    assert_contains "Failed to consume the battery-full-pending intent" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: consume failure warned"
+    assert_contains "90% Battery protection service and resume hook enabled!" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: success still logged after consume failure"
+}
+
+test_uninstall_ownership_ec_pending_only_reset() {
+    # Stage 6A minimal wiring: a battery-full-pending-only install
+    # (crash on the enable/write seam: intent durable, battery-full
+    # never recorded) authorizes the SAME verified explicit reset on
+    # uninstall as battery-full — not merely the pre-disable ExecStop
+    # assumption — and both markers are consumed after the proven
+    # reset (the battery-full consume is an idempotent no-op here).
+    local sandbox="/tmp/rollback-test-own-ec-pending-only"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full-pending"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC pending-only: rc 0"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "Stage 6A EC pending-only: verified ec-control binary executed for the reset"; fi
+    assert_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage 6A EC pending-only: explicit battery-full reset ran"
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage 6A EC pending-only: service pre-disable ran"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage 6A EC pending-only: success line"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC pending-only: pending marker consumed after the verified reset"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC pending-only: service record consumed"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "Stage 6A EC pending-only: file records consumed"
+    _ec_trust_seams_clear
+}
+
 test_ec_control_installed_layout_lib_pinning() {
     # Stage 5 (R73-04 lib pinning): an INSTALLED c640-ec-control
     # ($sb/bin) must resolve ONLY $sb/lib/c640-ec (real:
@@ -24627,6 +25024,7 @@ test_rollback_user_scope_no_manager_keeps_record
 test_rollback_user_scope_start_failure_keeps_record
 test_rollback_systemctl_spawn_failure_keeps_record
 test_rollback_all_success_consumes_services_and_records
+test_rollback_skip_services_deferred
 # Non-keyboard uninstall callers: propagate rollback rc without skipping cleanup
 test_caller_uninstall_rollback_failure fingerprint uninstall_fp "udevadm control --reload-rules" caller.log "Fingerprint driver uninstallation finished."
 test_caller_uninstall_rollback_failure ec uninstall_ec_tools "systemctl daemon-reload" caller.log "EC utilities removed."
@@ -24669,6 +25067,8 @@ test_uninstall_ownership_ec_locale_pre_disable_exempt
 test_uninstall_ownership_ec_effective_unit_mismatch_refuses
 test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
+test_ec_enable_battery_install_intent
+test_uninstall_ownership_ec_pending_only_reset
 test_ec_control_installed_layout_lib_pinning
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest

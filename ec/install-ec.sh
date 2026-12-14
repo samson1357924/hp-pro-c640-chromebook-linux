@@ -142,15 +142,58 @@ _enable_battery_service_body() {
         else
             sudo install -D -m 0644 "$srv_src" "$srv_dst"
             manifest_add_service "c640-battery-limit.service" "ec"
-            sudo systemctl daemon-reload
-            sudo systemctl enable --now c640-battery-limit.service
-            # R73-03/R73-04: only NOW (daemon successfully enabled, so
-            # this project may actually have changed charging state)
-            # record the reset authorization. A bare binary/service
-            # record — or a standard install — must never authorize a
-            # forced hardware reset on uninstall. The standard
-            # _install_ec_tools_body path writes no action at all.
-            manifest_add_action "ec" "battery-full"
+            # R73-03 install seam (Stage 6A): record the durable
+            # battery-full-pending intent BEFORE the daemon is enabled
+            # — i.e. before anything may change charging state. If this
+            # write fails we return 1 and `enable --now` is NEVER
+            # called: without the intent a crash here would leave a
+            # running charging daemon with no reset evidence on
+            # uninstall. The standard _install_ec_tools_body path
+            # writes no action at all.
+            local pending_rc=0
+            manifest_add_action "ec" "battery-full-pending" || pending_rc=$?
+            if [ "$pending_rc" -ne 0 ]; then
+                log_error "Failed to record the battery-full-pending reset intent (rc=$pending_rc); refusing to enable c640-battery-limit.service (charging state unchanged)."
+                return 1
+            fi
+            local reload_rc=0 enable_rc=0
+            sudo systemctl daemon-reload || reload_rc=$?
+            if [ "$reload_rc" -ne 0 ]; then
+                log_error "systemctl daemon-reload failed (rc=$reload_rc); c640-battery-limit.service not enabled. The battery-full-pending intent is retained for the uninstall reset authorization."
+                return 1
+            fi
+            # An enable failure leaves the pending intent durable on
+            # purpose: the service may have partially started, so the
+            # uninstall treats battery-full-pending exactly like
+            # battery-full (conservative deliberate choice) until the
+            # staged uninstall (Stage 6B) consumes it.
+            sudo systemctl enable --now c640-battery-limit.service || enable_rc=$?
+            if [ "$enable_rc" -ne 0 ]; then
+                log_error "Failed to enable c640-battery-limit.service (rc=$enable_rc); the battery-full-pending intent is retained so an uninstall can still reset charging state."
+                return 1
+            fi
+            # Daemon successfully enabled, so this project may actually
+            # have changed charging state: record the reset
+            # authorization. A bare binary/service record must never
+            # authorize a forced hardware reset on uninstall. If this
+            # write fails, return 1 with the pending intent retained —
+            # the running service may already have changed charging
+            # state, and the pending marker still authorizes the reset.
+            local auth_rc=0
+            manifest_add_action "ec" "battery-full" || auth_rc=$?
+            if [ "$auth_rc" -ne 0 ]; then
+                log_error "Failed to record the battery-full reset authorization (rc=$auth_rc); the battery-full-pending intent is retained so an uninstall can still reset charging state."
+                return 1
+            fi
+            # Both markers authorize identically; consume the pending
+            # intent now that battery-full is durable. Warn-only on
+            # failure: the retained pending marker is harmless (a later
+            # uninstall consumes it after a verified reset).
+            local intent_consume_rc=0
+            manifest_remove_action "ec" "battery-full-pending" || intent_consume_rc=$?
+            if [ "$intent_consume_rc" -ne 0 ]; then
+                log_warn "Failed to consume the battery-full-pending intent after recording battery-full (rc=$intent_consume_rc); both markers authorize the same reset and will be consumed by the uninstall."
+            fi
             log_success "90% Battery protection service and resume hook enabled!"
         fi
     fi
@@ -260,7 +303,13 @@ _uninstall_ec_tools_body() {
     #     daemon was successfully enabled — never from a bare binary
     #     record (a standard install therefore resets nothing; no
     #     install path ever changed fan state, so there is no fan
-    #     reset at all);
+    #     reset at all). Stage 6A: the install-time
+    #     "battery-full-pending" intent (written BEFORE enable so a
+    #     crash on the enable/write seam still leaves reset evidence)
+    #     is treated IDENTICALLY to "battery-full" here — a
+    #     pending-only install gets the same verified reset instead of
+    #     relying on the pre-disable ExecStop assumption; Stage 6B's
+    #     staged uninstall owns the finer-grained consumption;
     #   * the binary is executed only when its ec-component manifest
     #     record exists AND it (and its runtime libs, plus the installed
     #     unit file when the service is owned) byte-match the project
@@ -288,16 +337,22 @@ _uninstall_ec_tools_body() {
             ;;
     esac
     local ec_binary="/usr/local/bin/c640-ec-control"
-    local reset_probe_rc=0 svc_probe_rc=0 pending_probe_rc=0
+    local reset_probe_rc=0 intent_probe_rc=0 svc_probe_rc=0 pending_probe_rc=0
     manifest_has_action "ec" "battery-full" || reset_probe_rc=$?
+    # Stage 6A: battery-full-pending is read with the same tristate
+    # and folded into reset_auth below, so a pending-only install
+    # (crash between enable and the battery-full write) authorizes
+    # the verified reset exactly like battery-full; rc 2 (corrupt)
+    # fails closed like every other probe here.
+    manifest_has_action "ec" "battery-full-pending" || intent_probe_rc=$?
     manifest_has_service "c640-battery-limit.service" "ec" "system" || svc_probe_rc=$?
     manifest_has_action "ec" "uninstall-daemon-reload" || pending_probe_rc=$?
-    if [ "$reset_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ]; then
+    if [ "$reset_probe_rc" -gt 1 ] || [ "$intent_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall EC utilities (no side effects performed)."
         return 1
     fi
     local reset_auth=0 svc_owned=0 pending_retry=0
-    if [ "$reset_probe_rc" -eq 0 ]; then reset_auth=1; fi
+    if [ "$reset_probe_rc" -eq 0 ] || [ "$intent_probe_rc" -eq 0 ]; then reset_auth=1; fi
     if [ "$svc_probe_rc" -eq 0 ]; then svc_owned=1; fi
     if [ "$pending_probe_rc" -eq 0 ]; then pending_retry=1; fi
 
@@ -414,7 +469,7 @@ _uninstall_ec_tools_body() {
                 log_dryrun "Would run: $ec_binary battery-full (verified project artifact: ec record + byte-compare with this checkout)"
             fi
         else
-            log_dryrun "Would skip EC hardware reset (no battery-full authorization recorded)"
+            log_dryrun "Would skip EC hardware reset (no battery-full/battery-full-pending authorization recorded)"
         fi
         if [ "$pending_retry" -eq 1 ]; then
             log_dryrun "Would retry the pending EC daemon-reload from a previous incomplete uninstall"
@@ -480,15 +535,28 @@ _uninstall_ec_tools_body() {
             return 1
         fi
         # Consume the authorization only now that the reset is proven.
-        local consume_rc=0
+        # Stage 6A: consume battery-full-pending too (both markers
+        # authorize identically; a remove of an absent marker is an
+        # idempotent rc 0). A failed consume aborts BEFORE rollback
+        # with everything retained — the reset is idempotent, so the
+        # retry simply re-runs it; leaving a marker behind past the
+        # rollback would strand an actions-only component the trust
+        # gate can never pass again.
+        local consume_rc=0 intent_consume_rc=0
         manifest_remove_action "ec" "battery-full" || consume_rc=$?
         if [ "$consume_rc" -ne 0 ]; then
             log_error "Failed to consume the battery-full reset authorization after a successful reset (rc=$consume_rc); records retained for retry."
             log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
             return 1
         fi
+        manifest_remove_action "ec" "battery-full-pending" || intent_consume_rc=$?
+        if [ "$intent_consume_rc" -ne 0 ]; then
+            log_error "Failed to consume the battery-full-pending reset intent after a successful reset (rc=$intent_consume_rc); records retained for retry."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
     else
-        log_info "Skipping EC hardware reset: no battery-full reset authorization pending (a standard install without the battery-limit opt-in never changed charging state)."
+        log_info "Skipping EC hardware reset: no battery-full/battery-full-pending reset authorization pending (a standard install without the battery-limit opt-in never changed charging state)."
     fi
 
     # Step 3 (REQUIRED write): the daemon-reload retry marker, durable

@@ -5201,6 +5201,68 @@ except Exception:
     esac
 }
 
+manifest_service_state() {
+    # $1=name $2=component [$3=scope]; prints the recorded
+    # "was_enabled was_active" pair as two space-separated 0/1 tokens
+    # (e.g. "1 0"). Tristate like manifest_package_identity: 0=exactly
+    # one matching service record (state printed), 1=no matching
+    # name+component+scope record, 2=corrupt (missing/unreadable
+    # manifest, duplicate matches, or a non-bool was_* field — the
+    # validator already rejects the last at load; the predicate is
+    # belt-and-braces mirroring manifest_has_service). Probe-class:
+    # read-only, no lock, DRY_RUN-safe. With $3 given the record's
+    # EFFECTIVE scope must equal it (a missing scope field reads as
+    # "system", exactly as manifest_has_service/rollback treat it);
+    # the 2-arg form keeps legacy any-scope semantics. Callers fail
+    # closed on 2; a crash of the python probe reads as corrupt (2)
+    # via the R73-09 sentinel, never as absent.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=one match, 10=absent, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_STATE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and (not scope or s.get("scope", "system") == scope):
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1:
+        s = matches[0]
+        print("%d %d" % (1 if s["was_enabled"] else 0,
+                         1 if s["was_active"] else 0))
+        sys.exit(0)
+    if not matches:
+        sys.exit(10)
+    sys.exit(20)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
 # systemctl_stderr_unit_absent <unit> <stderr-text> [verb] — shell-side
 # mirror of the rollback python's _systemctl_unit_absent (R73-11): rc 0
 # iff <text> is EXACTLY ONE non-empty line fully matching one of the
@@ -5464,6 +5526,60 @@ manifest_remove_package() {
     return "$rc"
 }
 
+_manifest_remove_service_body() {
+    # $1=name $2=component $3=scope — held under the reentrant manifest
+    # lock, with manifest_load() as the fail-closed gate exactly like
+    # the package consumer. The python re-reads the file under the lock
+    # (no rewrite at all when nothing matches). Removes ALL records
+    # matching name+component+effective-scope, mirroring
+    # manifest_remove_package's duplicate semantics (a record's missing
+    # scope field reads as "system"; empty $3 matches any scope, the
+    # legacy 2-arg form of manifest_has_service).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume service record $1"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_REMOVE_SERVICE
+import json, sys, os
+mp, name, comp, scope = sys.argv[1:5]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("services", [])
+before = len(d["services"])
+d["services"] = [s for s in d["services"]
+                if not (isinstance(s, dict) and s.get("name") == name
+                        and s.get("component") == comp
+                        and (not scope or s.get("scope", "system") == scope))]
+if len(d["services"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2" "${3:-}"
+}
+
+manifest_remove_service() {
+    # $1=name $2=component [$3=scope] — consume the service record(s).
+    # Call ONLY after the recorded service state was restored (or
+    # deliberately deferred past the restore, Stage 6B); on failure the
+    # record is retained for a later retry. Idempotent rc 0 when no
+    # record matches.
+    local name="${1:-}" component="${2:-}" scope="${3:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_remove_service requires a non-empty service name and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume service record: [$component] $name${scope:+ scope=$scope}"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_service_body "$name" "$component" "$scope" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
 _manifest_remove_record_body() {
     # $1=target $2=component — held under the reentrant manifest lock, with
     # manifest_load() as the fail-closed gate exactly like the package
@@ -5595,7 +5711,16 @@ manifest_mark_record_added() {
 }
 
 rollback_component() {
+    # $1=component $2=optional comma-separated service names to SKIP in
+    # this rollback (their records are retained untouched and no
+    # systemctl verb runs for them; Stage 6B EC staged uninstall uses
+    # this to defer the battery service restore behind its hardware
+    # reset). The csv travels to the python body via the
+    # CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES env var so the python
+    # argv stays argc=6 (see _rollback_component_body). Default (no
+    # $2) = empty skip set = every service record handled as before.
     local target_comp="${1:-all}"
+    local skip_services="${2:-}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
     # Pre-lock stage (R70-08): only the A4 regular-file check, the
@@ -5673,7 +5798,7 @@ rollback_component() {
         return 0
     fi
     local rc=0
-    _rollback_component_body "$target_comp" || rc=$?
+    _rollback_component_body "$target_comp" "$skip_services" || rc=$?
     manifest_unlock # even when python returns non-zero
     [ "$rc" -eq 0 ] && log_success "Rollback for component [$target_comp] finished!"
     return "$rc"
@@ -5681,6 +5806,7 @@ rollback_component() {
 
 _rollback_component_body() {
     local target_comp="$1"
+    local skip_services="${2:-}"
     # Re-read INSIDE the lock: this is the authoritative snapshot the python
     # below consumes, so a concurrent install's record can never be dropped.
     if ! manifest_load; then
@@ -5703,7 +5829,11 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
+        # The skip-service csv (rollback_component $2) is threaded via
+        # `sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES=…` (the env
+        # assignment must sit past sudo to survive its env_reset), NOT
+        # via a new argv entry.
+        if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -5714,6 +5844,13 @@ allowed_prefixes = tuple(sys.argv[4].split())
 # never authorize a destructive action (delete / disable / stop / gpasswd).
 UNKNOWN = object()
 problems = []   # single source of truth for the final rc
+
+# Deferred services (rollback_component $2, threaded via env so argv
+# stays argc=6): exact service-name matches are retained untouched —
+# no systemctl call, no problems[] entry (their restore is owned by a
+# later stage, Stage 6B). Empty/unset = empty set = legacy behavior.
+SKIP_SERVICES = {n for n in os.environ.get(
+    "CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES", "").split(",") if n}
 
 def prefix_match(cand, patterns):
     # Boundary-aware mirror of the meson parser prefix_match: literal
@@ -5840,6 +5977,15 @@ for svc in services:
     if not isinstance(name, str) or name == "":
         problem("SERVICE_NAME_INVALID",
                 "name=%r component=%s; record kept" % (name, svc.get("component")))
+        remaining_services.append(svc)
+        continue
+
+    # Deferred by the caller (after the component filter, before any
+    # was_* handling): retain the record verbatim, run no systemctl
+    # verb for it, and record no problem — the later stage that owns
+    # this service restore consumes it then.
+    if name in SKIP_SERVICES:
+        print("Skipping service restore (deferred by caller): %s" % name)
         remaining_services.append(svc)
         continue
 
