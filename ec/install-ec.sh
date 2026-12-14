@@ -32,7 +32,9 @@ show_help() {
 # resurrect the daemon/files while the retained stage markers still
 # claim quiesce/reset/files are done, and the next uninstall would
 # skip those stages against the newly deployed artifacts. Only the
-# four uninstall-stage markers gate; the install-time auth markers
+# five uninstall-stage markers gate (including the terminal
+# uninstall-service-restored stage, which is un-drained until the
+# final cleanup consumes it); the install-time auth markers
 # (battery-full / battery-full-pending) deliberately do NOT, so a
 # crashed-install retry stays intact. Read-only manifest probes
 # only; the bodies that call this run under run_manifest_operation
@@ -41,7 +43,7 @@ show_help() {
 # mirroring the corrupt-probe refusals in the uninstall body.
 _ec_uninstall_pending_gate() {
     local marker="" probe_rc=0 pending="" corrupt=0
-    for marker in uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back; do
+    for marker in uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored; do
         probe_rc=0
         manifest_has_action "ec" "$marker" || probe_rc=$?
         if [ "$probe_rc" -gt 1 ]; then
@@ -432,10 +434,15 @@ _ec_battery_daemon_state() {
     # proof the daemon STAYED quiesced when it was written, not that
     # it still is (reboot/restart/manual start). Runs UNPRIVILEGED
     # `systemctl is-active` (read-only, safe in DRY_RUN; never sudo)
-    # and captures stdout+stderr trimmed. Verdicts: rc 0 with output
-    # exactly "active" => active; rc 3 => inactive; any other rc with
-    # exactly "Unit c640-battery-limit.service could not be found."
-    # => inactive (absent); everything else => unknown (fail closed
+    # and captures stdout+stderr trimmed. STRICT verdicts
+    # (R73-03B): rc 0 with output exactly "active" => active;
+    # rc 3 with output exactly "inactive" => inactive; rc!=0 with
+    # trimmed output exactly "Unit c640-battery-limit.service could
+    # not be found." => inactive (absent); EVERYTHING else =>
+    # unknown — including rc 3 with transitional output
+    # (activating/deactivating/failed), rc 0 with non-"active"
+    # text, any other error text, and empty output. A transitional
+    # or error probe is never proof of a stable state (fail closed
     # at the caller). Always returns 0: the state travels in the
     # _EC_BATTERY_DAEMON_STATE out-param, like the effective-unit
     # helper's detail global.
@@ -446,12 +453,41 @@ _ec_battery_daemon_state() {
     probe_out="${probe_out%"${probe_out##*[![:space:]]}"}"
     if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = "active" ]; then
         _EC_BATTERY_DAEMON_STATE="active"
-    elif [ "$probe_rc" -eq 3 ]; then
+    elif [ "$probe_rc" -eq 3 ] && [ "$probe_out" = "inactive" ]; then
         _EC_BATTERY_DAEMON_STATE="inactive"
-    elif [ "$probe_out" = "Unit c640-battery-limit.service could not be found." ]; then
+    elif [ "$probe_rc" -ne 0 ] && [ "$probe_out" = "Unit c640-battery-limit.service could not be found." ]; then
         _EC_BATTERY_DAEMON_STATE="inactive"
     else
         _EC_BATTERY_DAEMON_STATE="unknown"
+    fi
+    return 0
+}
+
+# _EC_BATTERY_ENABLED_STATE: set by _ec_battery_enabled_state on
+# every call (enabled|disabled|unknown); mirrors
+# _EC_BATTERY_DAEMON_STATE.
+_EC_BATTERY_ENABLED_STATE=""
+
+_ec_battery_enabled_state() {
+    # STRICT enabled-state sibling of _ec_battery_daemon_state, used
+    # only by the R73-03B E' crash-window entry exemption and the
+    # Stage 7 already-restored goal check: rc 0 with trimmed output
+    # exactly "enabled" => enabled; rc 1 with trimmed output
+    # exactly "disabled" => disabled; everything else => unknown.
+    # Runs UNPRIVILEGED `systemctl is-enabled` (read-only, safe in
+    # DRY_RUN; never sudo). Always returns 0: the state travels in
+    # the _EC_BATTERY_ENABLED_STATE out-param.
+    local probe_out="" probe_rc=0
+    _EC_BATTERY_ENABLED_STATE="unknown"
+    probe_out="$(LC_ALL=C systemctl is-enabled c640-battery-limit.service 2>&1)" || probe_rc=$?
+    probe_out="${probe_out#"${probe_out%%[![:space:]]*}"}"
+    probe_out="${probe_out%"${probe_out##*[![:space:]]}"}"
+    if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = "enabled" ]; then
+        _EC_BATTERY_ENABLED_STATE="enabled"
+    elif [ "$probe_rc" -eq 1 ] && [ "$probe_out" = "disabled" ]; then
+        _EC_BATTERY_ENABLED_STATE="disabled"
+    else
+        _EC_BATTERY_ENABLED_STATE="unknown"
     fi
     return 0
 }
@@ -575,7 +611,10 @@ _uninstall_ec_tools_body() {
     #   * "uninstall-quiesced": the battery daemon was stopped
     #     (disable --now) or was never deployed, so it cannot re-apply
     #     charge limits after the reset. Written only after that step
-    #     succeeds or is exempt (unit already absent).
+    #     succeeds or is exempt (unit already absent) AND, when the
+    #     disable/exemption ran, a strict post-quiesce re-probe
+    #     verifies inactive (active/transitional/unknown refuses rc 1
+    #     with no marker, so the retry re-runs the disable).
     #   * "uninstall-reset-done": the explicit battery-full reset was
     #     verified (rc 0) after quiesce. From the next run on, no trust
     #     re-check, disable, or reset execution happens — the binary
@@ -588,6 +627,18 @@ _uninstall_ec_tools_body() {
     #     skip-service argument, so the generic rollback can never
     #     start the project unit mid-rollback). A retry at this stage
     #     re-runs only the reload and the original-service restore.
+    #   * "uninstall-service-restored" (terminal stage, R73-03B):
+    #     the post-restore verbs succeeded AND the live goal was
+    #     re-verified (is-active matches was_active; the unit-absent
+    #     0/0 branch re-probes inactive/absent). Written BEFORE the
+    #     service record is consumed, so a consume failure or crash
+    #     after a successful restore leaves durable proof that the
+    #     goal was reached: the next entry recognises the active
+    #     original service as restored (E) — or, in the crash window
+    #     between the verbs and this marker, verifies the live
+    #     enabled/active goal directly (E') — instead of refusing
+    #     it as a reactivated project daemon. Consumed only by the
+    #     final cleanup stage.
     # The original pre-install service state (was_enabled/was_active)
     # is restored LAST, after the rollback and daemon-reload, against
     # whatever unit file the rollback left (or restored): enable or
@@ -688,7 +739,7 @@ _uninstall_ec_tools_body() {
     fi
     local ec_binary="/usr/local/bin/c640-ec-control"
     local reset_probe_rc=0 intent_probe_rc=0 svc_probe_rc=0 pending_probe_rc=0
-    local quiesced_probe_rc=0 reset_done_probe_rc=0 files_done_probe_rc=0
+    local quiesced_probe_rc=0 reset_done_probe_rc=0 files_done_probe_rc=0 restored_probe_rc=0
     manifest_has_action "ec" "battery-full" || reset_probe_rc=$?
     # Stage 6A: battery-full-pending is read with the same tristate
     # and folded into reset_auth below, so a pending-only install
@@ -701,12 +752,13 @@ _uninstall_ec_tools_body() {
     manifest_has_action "ec" "uninstall-quiesced" || quiesced_probe_rc=$?
     manifest_has_action "ec" "uninstall-reset-done" || reset_done_probe_rc=$?
     manifest_has_action "ec" "uninstall-files-rolled-back" || files_done_probe_rc=$?
-    if [ "$user_svc_probe_rc" -gt 1 ] || [ "$reset_probe_rc" -gt 1 ] || [ "$intent_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ] || [ "$quiesced_probe_rc" -gt 1 ] || [ "$reset_done_probe_rc" -gt 1 ] || [ "$files_done_probe_rc" -gt 1 ]; then
+    manifest_has_action "ec" "uninstall-service-restored" || restored_probe_rc=$?
+    if [ "$user_svc_probe_rc" -gt 1 ] || [ "$reset_probe_rc" -gt 1 ] || [ "$intent_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ] || [ "$quiesced_probe_rc" -gt 1 ] || [ "$reset_done_probe_rc" -gt 1 ] || [ "$files_done_probe_rc" -gt 1 ] || [ "$restored_probe_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall EC utilities (no side effects performed)."
         return 1
     fi
     local reset_auth=0 svc_owned=0 pending_retry=0
-    local quiesced=0 reset_done=0 files_done=0
+    local quiesced=0 reset_done=0 files_done=0 restored=0
     if [ "$reset_probe_rc" -eq 0 ] || [ "$intent_probe_rc" -eq 0 ]; then reset_auth=1; fi
     if [ "$svc_probe_rc" -eq 0 ]; then svc_owned=1; fi
     # (No dry modelled-owned special case here: a dry would-flip sets
@@ -717,6 +769,7 @@ _uninstall_ec_tools_body() {
     if [ "$quiesced_probe_rc" -eq 0 ]; then quiesced=1; fi
     if [ "$reset_done_probe_rc" -eq 0 ]; then reset_done=1; fi
     if [ "$files_done_probe_rc" -eq 0 ]; then files_done=1; fi
+    if [ "$restored_probe_rc" -eq 0 ]; then restored=1; fi
     # The explicit verified reset is required when the install-time
     # authorizations exist OR when the battery service was deployed
     # by this project (svc_owned alone: the daemon may have changed
@@ -768,6 +821,7 @@ _uninstall_ec_tools_body() {
     # trust check can pass would destroy the very evidence a later
     # inactive retry needs to drain via the reset-done bypass.
     local daemon_state="" daemon_refuse=""
+    local restored_exempt=0
     _EC_TRUST_COMPUTED=0
     if [ "$svc_owned" -eq 1 ] && { [ "$quiesced" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$files_done" -eq 1 ]; }; then
         _EC_BATTERY_DAEMON_STATE=""
@@ -775,16 +829,67 @@ _uninstall_ec_tools_body() {
         daemon_state="$_EC_BATTERY_DAEMON_STATE"
         if [ "$daemon_state" = "active" ]; then
             if [ "$files_done" -eq 1 ]; then
-                # The trusted binary/unit are already rolled back, so
-                # this run can neither re-disable nor re-reset: refuse
-                # BEFORE any mutation (markers/records retained) and
-                # let the operator stop the service by hand. In
-                # DRY_RUN the dry block below previews the refusal.
-                daemon_refuse="files-active"
-                if [ "${DRY_RUN:-0}" != "1" ]; then
-                    log_error "Refusing to continue the EC uninstall: c640-battery-limit.service is active again after the verified reset and file rollback (uninstall-files-rolled-back retained), but the trusted battery binary/unit have already been rolled back, so the daemon cannot be trusted-quiesced or re-reset from here. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
-                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-                    return 1
+                # R73-03B restored-original exemption (E/E'), checked
+                # BEFORE the files-active refusal: an active service
+                # at a files-done entry is normally a reactivated
+                # project daemon, BUT it may instead be the ORIGINAL
+                # service legitimately restored by Stage 7 of a
+                # previous attempt whose service-record consume (or
+                # a crash between the restore verbs and the terminal
+                # marker) left the uninstall un-drained. Distinguish
+                # the two only under ALL of: files_done=1 (this
+                # branch; the restored marker only exists post-files,
+                # so a planted marker without files-done fails
+                # closed), orig_active=1, and the on-disk unit not
+                # being the project unit ([ ! -e dst ] || ! cmp dst
+                # src — a byte-identical project unit could be our
+                # own redeployed daemon, so it never exempts).
+                # E: the uninstall-service-restored marker is present
+                # (Stage 7 verified the goal before writing it).
+                # E': no marker (crash window verbs->marker), so
+                # additionally require the live enabled state to
+                # match orig_enabled. E/E' skips BOTH this refusal
+                # AND any pre-files invalidation (there is nothing
+                # pre-files to invalidate at files_done=1, and the
+                # markers are retained for Stage 7/8 to drain);
+                # Stage 7 re-verifies the live goal before deciding
+                # to skip its verbs. Downstream, trust/disable/reset
+                # stay skipped because reset_done=1 in this shape.
+                # Read-only probes only (cmp + is-enabled), safe in
+                # DRY_RUN; the dry block previews the exemption.
+                local unit_not_project=0
+                if [ ! -e "$ec_unit_dst" ] || ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
+                    unit_not_project=1
+                fi
+                if [ "$orig_active" -eq 1 ] && [ "$unit_not_project" -eq 1 ]; then
+                    if [ "$restored" -eq 1 ]; then
+                        restored_exempt=1
+                    else
+                        _EC_BATTERY_ENABLED_STATE=""
+                        _ec_battery_enabled_state
+                        if [ "$orig_enabled" -eq 1 ] && [ "$_EC_BATTERY_ENABLED_STATE" = "enabled" ]; then
+                            restored_exempt=1
+                        elif [ "$orig_enabled" -eq 0 ] && [ "$_EC_BATTERY_ENABLED_STATE" = "disabled" ]; then
+                            restored_exempt=1
+                        fi
+                    fi
+                fi
+                if [ "$restored_exempt" -eq 1 ]; then
+                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                        log_info "c640-battery-limit.service is active at a files-rolled-back entry, but the original pre-install service was active and the on-disk unit is not the project unit (the restored original service, verified by the uninstall-service-restored stage / live enabled-state goal); skipping the reactivation refusal and pre-files invalidation — Stage 7 will re-verify the live goal before consuming the service record."
+                    fi
+                else
+                    # The trusted binary/unit are already rolled back, so
+                    # this run can neither re-disable nor re-reset: refuse
+                    # BEFORE any mutation (markers/records retained) and
+                    # let the operator stop the service by hand. In
+                    # DRY_RUN the dry block below previews the refusal.
+                    daemon_refuse="files-active"
+                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                        log_error "Refusing to continue the EC uninstall: c640-battery-limit.service is active again after the verified reset and file rollback (uninstall-files-rolled-back retained), but the trusted battery binary/unit have already been rolled back, so the daemon cannot be trusted-quiesced or re-reset from here. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
+                        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                        return 1
+                    fi
                 fi
             else
                 # Pre-files reactivation: discard the stale
@@ -936,6 +1041,9 @@ _uninstall_ec_tools_body() {
             log_dryrun "Would REFUSE to continue the EC uninstall: could not verify that c640-battery-limit.service is still quiesced (systemctl is-active inconclusive); verify quiescence with systemctl status c640-battery-limit.service, stop the service if it is active (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
             return 0
         fi
+        if [ "$restored_exempt" -eq 1 ]; then
+            log_dryrun "Would skip the reactivation refusal for the active c640-battery-limit.service: it is the already-restored original service (uninstall-service-restored stage / live enabled-state goal verified, was_enabled=$orig_enabled was_active=$orig_active, on-disk unit is not the project unit); Stage 7 would re-verify the live goal and only then consume the service record, without stopping the original service"
+        fi
         if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
             log_dryrun "Would REFUSE to disable c640-battery-limit.service or execute $ec_binary (untrusted artifacts: ${trust_reason}); nothing would execute"
             if [ "$ec_eff_detail" = "dropin" ]; then
@@ -973,9 +1081,9 @@ _uninstall_ec_tools_body() {
             log_dryrun "Would retry the pending EC daemon-reload from a previous incomplete uninstall"
         fi
         if [ "$svc_owned" -eq 1 ]; then
-            log_dryrun "Would restore the original c640-battery-limit.service state after the file rollback (was_enabled=$orig_enabled was_active=$orig_active) and only then consume its service record"
+            log_dryrun "Would restore the original c640-battery-limit.service state after the file rollback (was_enabled=$orig_enabled was_active=$orig_active), re-verify the live goal (systemctl is-active matches was_active), record the uninstall-service-restored marker, and only then consume its service record"
         fi
-        log_dryrun "Would record the staged ec uninstall markers (uninstall-quiesced, uninstall-reset-done, uninstall-daemon-reload, uninstall-files-rolled-back as applicable), roll back ec records with the battery service restore deferred, remove plugdev membership, run systemctl daemon-reload, restore the original battery service state, and consume the markers"
+        log_dryrun "Would record the staged ec uninstall markers (uninstall-quiesced, uninstall-reset-done, uninstall-daemon-reload, uninstall-files-rolled-back, uninstall-service-restored as applicable), roll back ec records with the battery service restore deferred, remove plugdev membership, run systemctl daemon-reload, restore the original battery service state, and consume the markers"
         return 0
     fi
     if [ "$pending_retry" -eq 1 ]; then
@@ -1029,8 +1137,10 @@ _uninstall_ec_tools_body() {
     # the idempotent disable (the binary is still present because the
     # files have not been rolled back yet).
     if [ "$quiesced" -eq 0 ]; then
+        local quiesce_probe_needed=0
         if [ "$svc_owned" -eq 1 ] && [ "$reset_done" -eq 0 ] && [ "$files_done" -eq 0 ]; then
             local disable_rc=0 disable_err=""
+            quiesce_probe_needed=1
             # LC_ALL=C must reach systemctl itself: `sudo env LC_ALL=C …`
             # (a prefix on sudo would be stripped by env_reset). The
             # unit-absent exemption is the anchored full-line matcher from
@@ -1049,6 +1159,26 @@ _uninstall_ec_tools_body() {
             log_info "c640-battery-limit.service was never deployed by this project (battery-limit opt-in not enabled); skipping service disable."
         else
             log_info "Skipping service pre-disable: staged uninstall is already past the quiesce stage."
+        fi
+        # R73-03B post-quiesce re-verify: only when the disable above
+        # actually ran (rc 0) or its unit-absent exemption was claimed
+        # (svc_owned=1 && reset_done=0 && files_done=0 — the same
+        # branch that set quiesce_probe_needed; svc_owned=0 never
+        # probes: there is no project daemon to quiesce). Require the
+        # STRICT inactive verdict before the quiesced marker is
+        # written: a disable reported success (or exempted) while the
+        # daemon is in fact active, transitional, or unprobeable must
+        # not be staged as done — rc 1 with all records retained and
+        # NO marker, so the retry re-runs the disable. Read-only probe
+        # (unprivileged is-active, never sudo).
+        if [ "$quiesce_probe_needed" -eq 1 ]; then
+            _EC_BATTERY_DAEMON_STATE=""
+            _ec_battery_daemon_state
+            if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
+                log_error "c640-battery-limit.service is not verified quiesced after the pre-disable (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive); refusing to record the uninstall-quiesced marker. Records retained for retry (the retry re-runs the disable)."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
         fi
         local quiesce_marker_rc=0
         manifest_add_action "ec" "uninstall-quiesced" || quiesce_marker_rc=$?
@@ -1219,20 +1349,31 @@ _uninstall_ec_tools_body() {
         # Stage 7 (post-restore service): restore the ORIGINAL
         # pre-install enabled/active state against whatever unit file
         # the rollback left (or restored from backup), in
-        # enable/disable-then-start/stop order, and only then consume
-        # the service record. This runs strictly AFTER the files
-        # rollback and reload, so a `start` can only ever act on the
-        # restored original unit — never on the project unit
-        # mid-rollback. An absent record means a previous attempt
-        # already consumed it (goal achieved); a corrupt probe fails
-        # closed retained. With no unit file, a disabled+inactive
-        # original goal is already achieved (consume the record); an
-        # enabled/active original cannot be restored from nothing —
-        # retain everything with explicit recovery guidance. The
-        # unit-absent exemption applies per verb only when that verb's
-        # original target is the off state (was_enabled==0 for
-        # disable, was_active==0 for stop) and systemctl's exact
-        # unit-absent wording matches.
+        # enable/disable-then-start/stop order, live-re-verify the
+        # goal, record the durable uninstall-service-restored marker,
+        # and only then consume the service record. This runs
+        # strictly AFTER the files rollback and reload, so a `start`
+        # can only ever act on the restored original unit — never on
+        # the project unit mid-rollback. An absent record means a
+        # previous attempt already consumed it (goal achieved); a
+        # corrupt probe fails closed retained. With no unit file, a
+        # disabled+inactive original goal is already achieved once a
+        # strict re-probe verifies inactive/absent (then marker +
+        # consume); an enabled/active original cannot be restored
+        # from nothing — retain everything with explicit recovery
+        # guidance and never write the marker there. The unit-absent
+        # exemption applies per verb only when that verb's original
+        # target is the off state (was_enabled==0 for disable,
+        # was_active==0 for stop) and systemctl's exact unit-absent
+        # wording matches. E/E' entries (restored_exempt, see the
+        # live-quiescence gate) re-verify the full live goal
+        # (active AND enabled per the original): if it still matches
+        # the verbs are skipped entirely — the original service was
+        # already restored and must not be stopped or re-reset; if it
+        # no longer matches, the idempotent verb pair re-runs (for an
+        # originally-active service that is enable/start, which never
+        # stops the original) and the normal verify+marker+consume
+        # tail applies.
         local svc_state_rc=0 svc_state_out=""
         svc_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "system")" || svc_state_rc=$?
         if [ "$svc_state_rc" -eq 1 ]; then
@@ -1244,15 +1385,56 @@ _uninstall_ec_tools_body() {
         else
             local post_enabled=0 post_active=0
             read -r post_enabled post_active <<< "$svc_state_out"
-            if [ ! -e "$ec_unit_dst" ]; then
+            local post_goal_verified=0
+            if [ "$restored_exempt" -eq 1 ]; then
+                # E/E' already-restored verification: probe BOTH live
+                # dimensions against the recorded original goal. A
+                # full match skips the verbs (already restored; MUST
+                # NOT stop the original, and no reset runs from this
+                # stage in any case); any mismatch falls through to
+                # the idempotent verb pair below.
+                local exempt_daemon_state="" exempt_enabled_state="" exempt_goal_ok=1
+                _EC_BATTERY_DAEMON_STATE=""
+                _ec_battery_daemon_state
+                exempt_daemon_state="$_EC_BATTERY_DAEMON_STATE"
+                _EC_BATTERY_ENABLED_STATE=""
+                _ec_battery_enabled_state
+                exempt_enabled_state="$_EC_BATTERY_ENABLED_STATE"
+                if [ "$post_active" -eq 1 ]; then
+                    [ "$exempt_daemon_state" = "active" ] || exempt_goal_ok=0
+                else
+                    [ "$exempt_daemon_state" = "inactive" ] || exempt_goal_ok=0
+                fi
+                if [ "$post_enabled" -eq 1 ]; then
+                    [ "$exempt_enabled_state" = "enabled" ] || exempt_goal_ok=0
+                else
+                    [ "$exempt_enabled_state" = "disabled" ] || exempt_goal_ok=0
+                fi
+                if [ "$exempt_goal_ok" -eq 1 ]; then
+                    post_goal_verified=1
+                    log_info "Original c640-battery-limit.service state is already restored and live-verified (is-active=$exempt_daemon_state, is-enabled=$exempt_enabled_state match was_enabled=$post_enabled was_active=$post_active); skipping the post-restore verbs so the restored original service is not stopped or disturbed."
+                else
+                    log_warn "The already-restored original c640-battery-limit.service goal no longer matches live state (is-active=${exempt_daemon_state:-unknown}, is-enabled=${exempt_enabled_state:-unknown} vs was_enabled=$post_enabled was_active=$post_active); re-running the idempotent post-restore verbs."
+                fi
+            fi
+            if [ "$post_goal_verified" -eq 1 ]; then
+                : # Verbs skipped (E/E' live-verified above); the
+                # marker+consume tail below still runs.
+            elif [ ! -e "$ec_unit_dst" ]; then
                 if [ "$post_enabled" -eq 0 ] && [ "$post_active" -eq 0 ]; then
-                    local svc_absent_consume_rc=0
-                    manifest_remove_service "c640-battery-limit.service" "ec" "system" || svc_absent_consume_rc=$?
-                    if [ "$svc_absent_consume_rc" -ne 0 ]; then
-                        log_error "Failed to consume the c640-battery-limit.service record after its disabled+inactive goal was already achieved (rc=$svc_absent_consume_rc); records retained for retry."
+                    # Unit-absent 0/0 branch: the goal is only
+                    # achieved once a STRICT re-probe verifies
+                    # inactive (rc 3 + exact "inactive", or the exact
+                    # unit-absent wording). Active/transitional/
+                    # unknown retains everything with NO marker.
+                    _EC_BATTERY_DAEMON_STATE=""
+                    _ec_battery_daemon_state
+                    if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
+                        log_error "Could not verify the disabled+inactive original goal for the absent c640-battery-limit.service unit (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive); records retained for retry and the uninstall-service-restored marker is NOT recorded."
                         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                         return 1
                     fi
+                    post_goal_verified=1
                 else
                     log_error "Original c640-battery-limit.service was enabled or active (was_enabled=$post_enabled was_active=$post_active) but its unit file $ec_unit_dst is absent after the EC file rollback; its original state cannot be restored. Recovery: redeploy the original unit file, then retry uninstall."
                     log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
@@ -1291,13 +1473,51 @@ _uninstall_ec_tools_body() {
                     log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                     return 1
                 fi
-                local svc_consume_rc=0
-                manifest_remove_service "c640-battery-limit.service" "ec" "system" || svc_consume_rc=$?
-                if [ "$svc_consume_rc" -ne 0 ]; then
-                    log_error "Failed to consume the c640-battery-limit.service record after restoring its original state (rc=$svc_consume_rc); records retained for retry."
-                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-                    return 1
+                # Live-goal re-verify after verb rc 0 (or per-verb
+                # off-target exemption): is-active must STRICTLY
+                # match the was_active goal. A mismatch/inconclusive
+                # probe retains the service record with NO marker —
+                # the retry re-runs the idempotent verb pair.
+                _EC_BATTERY_DAEMON_STATE=""
+                _ec_battery_daemon_state
+                if [ "$post_active" -eq 1 ]; then
+                    if [ "$_EC_BATTERY_DAEMON_STATE" != "active" ]; then
+                        log_error "Restored c640-battery-limit.service state could not be verified live (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected active for was_active=1); service record retained for retry and the uninstall-service-restored marker is NOT recorded."
+                        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                        return 1
+                    fi
+                else
+                    if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
+                        log_error "Restored c640-battery-limit.service state could not be verified live (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive for was_active=0); service record retained for retry and the uninstall-service-restored marker is NOT recorded."
+                        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                        return 1
+                    fi
                 fi
+                post_goal_verified=1
+            fi
+            # Durable terminal stage (common tail): record
+            # uninstall-service-restored BEFORE consuming the service
+            # record. A marker-write failure retains the service
+            # record (retryable; the verbs are idempotent and the
+            # live re-verify above runs again). A consume failure
+            # retains BOTH the marker and the record: the retry
+            # recognises the restored original via E (marker present)
+            # instead of refusing its active state as a reactivation.
+            # manifest_add_action is idempotent, so the E case (marker
+            # already present) simply re-records it here.
+            local restored_marker_rc=0
+            manifest_add_action "ec" "uninstall-service-restored" || restored_marker_rc=$?
+            if [ "$restored_marker_rc" -ne 0 ]; then
+                log_error "Failed to record the uninstall-service-restored marker (rc=$restored_marker_rc); service record retained for retry."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
+            local svc_consume_rc=0
+            manifest_remove_service "c640-battery-limit.service" "ec" "system" || svc_consume_rc=$?
+            if [ "$svc_consume_rc" -ne 0 ]; then
+                log_error "Failed to consume the c640-battery-limit.service record after restoring its original state (rc=$svc_consume_rc); the uninstall-service-restored marker and the service record are retained for retry."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
             fi
         fi
 
@@ -1319,8 +1539,16 @@ _uninstall_ec_tools_body() {
         # service record was already consumed), and cleanup retries
         # only the remaining markers. That Stage 5 re-entry
         # converges instead of stranding the retry.
+        # uninstall-service-restored sits AFTER uninstall-daemon-reload
+        # and BEFORE the battery-full remnants: a consume failure on
+        # it leaves the marker plus those remnants for the retry while
+        # every earlier consume above is an idempotent rc 0 when
+        # re-attempted (absent markers write nothing), and the retry
+        # re-enters Stage 5 as described, re-records the consumed
+        # stage markers, re-verifies Stage 7's absent goal, and drains
+        # the remaining markers in the same order.
         local cleanup_marker="" cleanup_rc=0
-        for cleanup_marker in uninstall-files-rolled-back uninstall-reset-done uninstall-quiesced uninstall-daemon-reload battery-full battery-full-pending; do
+        for cleanup_marker in uninstall-files-rolled-back uninstall-reset-done uninstall-quiesced uninstall-daemon-reload uninstall-service-restored battery-full battery-full-pending; do
             cleanup_rc=0
             manifest_remove_action "ec" "$cleanup_marker" || cleanup_rc=$?
             if [ "$cleanup_rc" -ne 0 ]; then

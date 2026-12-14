@@ -59,9 +59,12 @@ jobs:
           # --global cat FAILS (no user-scope unit exists), while the
           # plain/system cat succeeds with stub unit content below
           # (a bare empty rc 0 is a query error since R73-03A2);
-          # is-enabled/is-active FAIL like on a fresh system (unit not
-          # yet enabled/started), so manifest service records are
-          # truthful. `show` for the battery unit returns the installed
+          # is-active prints "inactive" rc 3 and is-enabled fails
+          # silently rc 1, like on a fresh system (unit not yet
+          # enabled/started), so manifest service records are
+          # truthful (0/0 capture preserved) and the uninstaller's
+          # strict is-active probes classify inactive, not unknown.
+          # `show` for the battery unit returns the installed
           # system unit verbatim (the EC uninstall trust check parses
           # it: FragmentPath must be the system unit path, DropInPaths
           # empty, and ExecStart/ExecStop must carry the
@@ -70,7 +73,8 @@ jobs:
           printf '%s\n' '#!/bin/bash' 'case "$*" in' \
             '  *show*c640-battery-limit.service*)' \
             '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
-            '  *--global*cat*|*is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' \
+            '  *is-active*) printf "%s\n" "inactive"; exit 3;;' \
+            '  *--global*cat*|*is-enabled*|*is-system-running*|*is-failed*) exit 1;;' \
             '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' \
             '  *) exit 0;;' \
             'esac' > /usr/local/bin/systemctl
@@ -157,11 +161,11 @@ jobs:
             echo "::error::plugdev membership created by installer was not removed"
             exit 1
           fi
-          # manifest must be fully drained (no records/services/groups left)
+          # manifest must be fully drained (no records/services/groups/actions left)
           python3 -c '
           import json, sys
           d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
-          for key in ("records", "services", "groups"):
+          for key in ("records", "services", "groups", "actions"):
               if d.get(key):
                   print(f"::error::manifest {key} not empty after uninstall: {d[key]}")
                   sys.exit(1)
