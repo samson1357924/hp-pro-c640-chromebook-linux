@@ -26,7 +26,47 @@ show_help() {
     echo "  --help, -h              Show this help message"
 }
 
+# R73-03C install pending gate: while an EC uninstall is in flight
+# (any uninstall-stage marker present), installing/enabling must be
+# refused before anything changes — redeploying mid-uninstall would
+# resurrect the daemon/files while the retained stage markers still
+# claim quiesce/reset/files are done, and the next uninstall would
+# skip those stages against the newly deployed artifacts. Only the
+# four uninstall-stage markers gate; the install-time auth markers
+# (battery-full / battery-full-pending) deliberately do NOT, so a
+# crashed-install retry stays intact. Read-only manifest probes
+# only; the bodies that call this run under run_manifest_operation
+# in production, and direct body callers (tests) are covered because
+# the gate is the first statement of each body. DRY_RUN refuses too,
+# mirroring the corrupt-probe refusals in the uninstall body.
+_ec_uninstall_pending_gate() {
+    local marker="" probe_rc=0 pending="" corrupt=0
+    for marker in uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back; do
+        probe_rc=0
+        manifest_has_action "ec" "$marker" || probe_rc=$?
+        if [ "$probe_rc" -gt 1 ]; then
+            corrupt=1
+        elif [ "$probe_rc" -eq 0 ]; then
+            if [ -n "$pending" ]; then
+                pending="$pending $marker"
+            else
+                pending="$marker"
+            fi
+        fi
+    done
+    if [ "$corrupt" -eq 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to install or enable EC utilities (no changes made)."
+        return 1
+    fi
+    if [ -n "$pending" ]; then
+        log_error "Refusing to install or enable EC utilities: an EC uninstall is still pending (markers: $pending); finish EC uninstall first: ./ec/install-ec.sh --uninstall; nothing was changed."
+        return 1
+    fi
+    return 0
+}
+
 _install_ec_tools_body() {
+    _ec_uninstall_pending_gate || return 1
     log_section "Installing ChromeOS EC Utilities for HP Pro c640 ($DISTRO_NAME)"
     check_dmi_board || true
 
@@ -118,6 +158,11 @@ install_ec_tools() {
 }
 
 _enable_battery_service_body() {
+    # R73-03C pending gate FIRST, before even the legacy scope
+    # migration below: the migration rewrites the manifest, and an
+    # install-while-uninstall-pending refusal must precede ANY
+    # mutation, migration included.
+    _ec_uninstall_pending_gate || return 1
     log_section "Enabling 90% Battery Protection Service & Sleep Hook"
     local srv_dst="/etc/systemd/system/c640-battery-limit.service"
     local srv_src="$SCRIPT_DIR/systemd/c640-battery-limit.service"
@@ -322,6 +367,140 @@ sys.exit(0)
     esac
 }
 
+# _EC_BATTERY_DAEMON_STATE: set by _ec_battery_daemon_state on every
+# call (active|inactive|unknown); mirrors _EC_EFFECTIVE_UNIT_DETAIL.
+_EC_BATTERY_DAEMON_STATE=""
+
+_ec_battery_daemon_state() {
+    # Live-quiescence probe (R73-03C): a retained uninstall-quiesced /
+    # uninstall-reset-done / uninstall-files-rolled-back stage is only
+    # proof the daemon STAYED quiesced when it was written, not that
+    # it still is (reboot/restart/manual start). Runs UNPRIVILEGED
+    # `systemctl is-active` (read-only, safe in DRY_RUN; never sudo)
+    # and captures stdout+stderr trimmed. Verdicts: rc 0 with output
+    # exactly "active" => active; rc 3 => inactive; any other rc with
+    # exactly "Unit c640-battery-limit.service could not be found."
+    # => inactive (absent); everything else => unknown (fail closed
+    # at the caller). Always returns 0: the state travels in the
+    # _EC_BATTERY_DAEMON_STATE out-param, like the effective-unit
+    # helper's detail global.
+    local probe_out="" probe_rc=0
+    _EC_BATTERY_DAEMON_STATE="unknown"
+    probe_out="$(LC_ALL=C systemctl is-active c640-battery-limit.service 2>&1)" || probe_rc=$?
+    probe_out="${probe_out#"${probe_out%%[![:space:]]*}"}"
+    probe_out="${probe_out%"${probe_out##*[![:space:]]}"}"
+    if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = "active" ]; then
+        _EC_BATTERY_DAEMON_STATE="active"
+    elif [ "$probe_rc" -eq 3 ]; then
+        _EC_BATTERY_DAEMON_STATE="inactive"
+    elif [ "$probe_out" = "Unit c640-battery-limit.service could not be found." ]; then
+        _EC_BATTERY_DAEMON_STATE="inactive"
+    else
+        _EC_BATTERY_DAEMON_STATE="unknown"
+    fi
+    return 0
+}
+
+# _EC_TRUST_* globals set by _ec_trust_compute: _EC_TRUST_COMPUTED=1
+# only after a completed computation (a corrupt-probe early return
+# leaves it 0); _EC_TRUST_TRUSTED=1/0, _EC_TRUST_REASON (empty when
+# trusted), _EC_TRUST_EFF_ABSENT, _EC_TRUST_EFF_DETAIL carry the
+# result. Mirrors the _EC_EFFECTIVE_UNIT_DETAIL / _EC_BATTERY_DAEMON_STATE
+# out-param style.
+_EC_TRUST_COMPUTED=0
+_EC_TRUST_TRUSTED=1
+_EC_TRUST_REASON=""
+_EC_TRUST_EFF_ABSENT=0
+_EC_TRUST_EFF_DETAIL=""
+
+_ec_trust_compute() {
+    # $1=ec_binary $2=ec_src $3=ec_lib_dir $4=ec_unit_dst $5=ec_unit_src
+    # $6=svc_owned (1/0). The FULL Stage-5 trust chain, extracted so
+    # the R73-03C live-quiescence preflight and the main trust block
+    # share exactly one computation (a binary-only subset preflight
+    # would strand identically on an effective-unit failure): ec
+    # manifest record for the binary, -x, byte-compare of binary and
+    # runtime libs against this checkout, the EFFECTIVE unit via
+    # _ec_effective_unit_trusted (svc_owned only; effective-absent
+    # waives only the on-disk unit compare), and the on-disk unit
+    # byte-compare (svc_owned, not effective-absent). Read-only
+    # probes only (safe in DRY_RUN). Returns 0 when computed (result
+    # in the _EC_TRUST_* globals), 2 on a corrupt manifest probe
+    # (bin_rc>1) — callers refuse rc 1 retained, exactly like the
+    # original inline block did.
+    local ec_binary="$1" ec_src="$2" ec_lib_dir="$3" ec_unit_dst="$4" ec_unit_src="$5" svc_owned="$6"
+    local bin_rc=0 eff_rc=0
+    _EC_TRUST_COMPUTED=0
+    _EC_TRUST_TRUSTED=1
+    _EC_TRUST_REASON=""
+    _EC_TRUST_EFF_ABSENT=0
+    _EC_TRUST_EFF_DETAIL=""
+    manifest_has_target "$ec_binary" "ec" || bin_rc=$?
+    if [ "$bin_rc" -gt 1 ]; then
+        return 2
+    fi
+    if [ "$bin_rc" -ne 0 ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="no ec-component manifest record for the binary"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ ! -x "$ec_binary" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="$ec_binary is missing or not executable"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && ! cmp -s "$ec_binary" "$ec_src"; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="$ec_binary differs from the project artifact $ec_src"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && ! cmp -s "$ec_lib_dir/logger.sh" "$ROOT_DIR/lib/logger.sh"; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed runtime library logger.sh ($ec_lib_dir/logger.sh) differs from the project artifact"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && ! cmp -s "$ec_lib_dir/syscheck.sh" "$ROOT_DIR/lib/syscheck.sh"; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) differs from the project artifact"
+    fi
+    # Effective-unit check (svc_owned only; runs before the on-disk
+    # compare so effective-absent can waive it). All earlier checks
+    # in the chain still gate it (trusted==1).
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ "$svc_owned" -eq 1 ]; then
+        _EC_EFFECTIVE_UNIT_DETAIL=""
+        _ec_effective_unit_trusted "$ec_unit_dst" "$ec_binary battery-daemon 90" "$ec_binary battery-full" || eff_rc=$?
+        _EC_TRUST_EFF_DETAIL="$_EC_EFFECTIVE_UNIT_DETAIL"
+        case "$eff_rc" in
+            0) ;;
+            1)
+                _EC_TRUST_EFF_ABSENT=1
+                ;;
+            *)
+                _EC_TRUST_TRUSTED=0
+                case "$_EC_TRUST_EFF_DETAIL" in
+                    dropin)
+                        _EC_TRUST_REASON="systemd effective unit for c640-battery-limit.service has drop-in override(s) (DropInPaths is non-empty)"
+                        ;;
+                    fragment)
+                        _EC_TRUST_REASON="systemd effective unit FragmentPath does not match the installed unit $ec_unit_dst"
+                        ;;
+                    execstart)
+                        _EC_TRUST_REASON="systemd effective ExecStart does not match expected '$ec_binary battery-daemon 90'"
+                        ;;
+                    execstop)
+                        _EC_TRUST_REASON="systemd effective ExecStop does not match expected '$ec_binary battery-full'"
+                        ;;
+                    *)
+                        _EC_TRUST_REASON="could not verify the systemd effective unit for c640-battery-limit.service (systemctl show failed or output unparseable)"
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ "$svc_owned" -eq 1 ] && [ "$_EC_TRUST_EFF_ABSENT" -eq 0 ] && ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed unit file $ec_unit_dst differs from the project artifact $ec_unit_src"
+    fi
+    _EC_TRUST_COMPUTED=1
+    return 0
+}
+
 _uninstall_ec_tools_body() {
     log_section "Uninstalling ChromeOS EC Utilities"
     # Ownership gate (#55) BEFORE executing anything. A corrupt manifest
@@ -454,6 +633,125 @@ _uninstall_ec_tools_body() {
         read -r orig_enabled orig_active <<< "$orig_state_out"
     fi
 
+    # R73-03C live-quiescence enforcement, BEFORE the trust block:
+    # a retained quiesced/reset-done/files-done stage proves the
+    # daemon was quiesced/reset when the marker was written, not
+    # that it still is — a reboot/restart/manual start in between
+    # reactivates charging control and would be silently waved
+    # through by the staged skips below. The probe is read-only
+    # (safe in DRY_RUN) and runs only when a retained stage actually
+    # depends on quiescence (svc_owned + any of the three markers).
+    # This insertion point is deliberate: need_trust derives from
+    # the local reset_done BELOW, so invalidating reset_done here
+    # (pre-files) re-enables the trust check for the re-disable /
+    # re-reset fall-through, while need_reset (already derived from
+    # svc_owned) stays 1 even though the install-time auths were
+    # consumed by the verified first reset. The invalidation is
+    # gated on a FULL-trust preflight (see the pre-files branch):
+    # discarding reset-done/quiesced before knowing the fall-through
+    # trust check can pass would destroy the very evidence a later
+    # inactive retry needs to drain via the reset-done bypass.
+    local daemon_state="" daemon_refuse=""
+    _EC_TRUST_COMPUTED=0
+    if [ "$svc_owned" -eq 1 ] && { [ "$quiesced" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$files_done" -eq 1 ]; }; then
+        _EC_BATTERY_DAEMON_STATE=""
+        _ec_battery_daemon_state
+        daemon_state="$_EC_BATTERY_DAEMON_STATE"
+        if [ "$daemon_state" = "active" ]; then
+            if [ "$files_done" -eq 1 ]; then
+                # The trusted binary/unit are already rolled back, so
+                # this run can neither re-disable nor re-reset: refuse
+                # BEFORE any mutation (markers/records retained) and
+                # let the operator stop the service by hand. In
+                # DRY_RUN the dry block below previews the refusal.
+                daemon_refuse="files-active"
+                if [ "${DRY_RUN:-0}" != "1" ]; then
+                    log_error "Refusing to continue the EC uninstall: c640-battery-limit.service is active again after the verified reset and file rollback (uninstall-files-rolled-back retained), but the trusted battery binary/unit have already been rolled back, so the daemon cannot be trusted-quiesced or re-reset from here. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
+                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                    return 1
+                fi
+            else
+                # Pre-files reactivation: discard the stale
+                # quiesce/reset evidence and fall through only if the
+                # FULL trust chain that the fall-through will run
+                # (post-invalidation need_trust, which is 1 here
+                # because svc_owned==1) passes RIGHT NOW. Preflight
+                # BEFORE invalidating is load-bearing: a partial
+                # files rollback may already have consumed the
+                # binary record/file (the retained reset-done is
+                # then the ONLY evidence a later inactive retry can
+                # drain through), and discarding it first would
+                # strand the retry forever at the trust re-check —
+                # with the install pending-gate also blocking the
+                # redeploy recovery. On preflight failure refuse
+                # rc 1 with every marker retained, mirroring the
+                # files_done+active branch: stop the daemon by hand,
+                # then the retry drains via the retained reset-done
+                # (trust skipped, no re-reset). The computed stash
+                # is reused by the main trust block (no double
+                # probe). Read-only probes, safe in DRY_RUN: there
+                # the refusal previews in the dry block and no
+                # invalidation locals are cleared.
+                local preflight_rc=0
+                _ec_trust_compute "$ec_binary" "$ec_src" "$ec_lib_dir" "$ec_unit_dst" "$ec_unit_src" "$svc_owned" || preflight_rc=$?
+                if [ "$preflight_rc" -ne 0 ]; then
+                    log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute $ec_binary or disable c640-battery-limit.service (no side effects performed)."
+                    return 1
+                fi
+                if [ "$_EC_TRUST_TRUSTED" -ne 1 ]; then
+                    daemon_refuse="preflight-untrusted"
+                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                        log_error "Refusing to continue the EC uninstall: c640-battery-limit.service is active again despite a retained staged uninstall, but the trusted artifacts required to re-disable and re-reset it can no longer be verified (${_EC_TRUST_REASON}), so discarding the retained uninstall-reset-done/uninstall-quiesced evidence would strand the retry. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall (the retained markers let it drain via the verified-reset bypass without re-executing the binary). All stage markers and records are retained; nothing was invalidated or changed by this run."
+                        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                        return 1
+                    fi
+                else
+                    # Preflight passed: discard the stale evidence
+                    # and fall through — the main trust block reuses
+                    # the stash, then disable --now and the explicit
+                    # reset run again. Invalidation order is
+                    # reset-done first, then quiesced, each a
+                    # required write: a failure retains state rc 1,
+                    # and a partially invalidated pair converges on
+                    # the next entry (the surviving marker
+                    # re-triggers this same gate, preflight included).
+                    if [ "$reset_done" -eq 1 ]; then
+                        local inv_reset_rc=0
+                        manifest_remove_action "ec" "uninstall-reset-done" || inv_reset_rc=$?
+                        if [ "$inv_reset_rc" -ne 0 ]; then
+                            log_error "Failed to invalidate the stale uninstall-reset-done marker after detecting c640-battery-limit.service active again (rc=$inv_reset_rc); records retained for retry."
+                            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                            return 1
+                        fi
+                        reset_done=0
+                    fi
+                    if [ "$quiesced" -eq 1 ]; then
+                        local inv_quiesce_rc=0
+                        manifest_remove_action "ec" "uninstall-quiesced" || inv_quiesce_rc=$?
+                        if [ "$inv_quiesce_rc" -ne 0 ]; then
+                            log_error "Failed to invalidate the stale uninstall-quiesced marker after detecting c640-battery-limit.service active again (rc=$inv_quiesce_rc); records retained for retry."
+                            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                            return 1
+                        fi
+                        quiesced=0
+                    fi
+                    log_warn "c640-battery-limit.service is active again despite a retained staged EC uninstall; discarding the stale uninstall-reset-done/uninstall-quiesced evidence and re-running quiesce (disable --now) and the verified battery reset from the still-deployed trusted artifacts."
+                fi
+            fi
+        elif [ "$daemon_state" != "inactive" ]; then
+            # Unknown probe output must fail closed like a corrupt
+            # probe: "was quiesced" is not proof when the live state
+            # cannot even be read. (In DRY_RUN the dry block previews
+            # the refusal instead, mirroring the dry trust shape.)
+            daemon_refuse="unknown"
+            if [ "${DRY_RUN:-0}" != "1" ]; then
+                log_error "Could not verify that c640-battery-limit.service is still quiesced (systemctl is-active inconclusive); refusing to continue the staged EC uninstall on stale quiesce/reset evidence. Recovery: verify quiescence with systemctl status c640-battery-limit.service; if the service is active, stop it (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
+        fi
+    fi
+
     # Final-fix (Fix 1) + Stage 5 (R73-04): binary/unit trust is
     # computed BEFORE any execution path — in particular before the
     # pre-disable below, whose ExecStop runs the installed binary as
@@ -476,78 +774,52 @@ _uninstall_ec_tools_body() {
     # installed unit against this checkout, plus the effective-unit
     # show.
     local need_trust=0 trusted=1 trust_reason=""
-    local ec_eff_absent=0 ec_eff_detail="" eff_rc=0
+    local ec_eff_detail=""
     if [ "$reset_done" -eq 0 ] && { [ "$svc_owned" -eq 1 ] || [ "$reset_auth" -eq 1 ]; }; then
         need_trust=1
     fi
     if [ "$need_trust" -eq 1 ]; then
-        local bin_rc=0
-        manifest_has_target "$ec_binary" "ec" || bin_rc=$?
-        if [ "$bin_rc" -gt 1 ]; then
-            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute $ec_binary or disable c640-battery-limit.service (no side effects performed)."
-            return 1
+        # The FULL trust chain lives in _ec_trust_compute (one
+        # computation, shared with the live-quiescence preflight).
+        # When the preflight above already computed it for this
+        # exact post-invalidation state, reuse the stash instead of
+        # probing twice; the stash flag is reset at the
+        # live-quiescence section, so a previous direct body call
+        # in this process can never leak a stale result in.
+        if [ "$_EC_TRUST_COMPUTED" -ne 1 ]; then
+            local trust_compute_rc=0
+            _ec_trust_compute "$ec_binary" "$ec_src" "$ec_lib_dir" "$ec_unit_dst" "$ec_unit_src" "$svc_owned" || trust_compute_rc=$?
+            if [ "$trust_compute_rc" -ne 0 ]; then
+                log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to execute $ec_binary or disable c640-battery-limit.service (no side effects performed)."
+                return 1
+            fi
         fi
-        if [ "$bin_rc" -ne 0 ]; then
-            trusted=0
-            trust_reason="no ec-component manifest record for the binary"
-        fi
-        if [ "$trusted" -eq 1 ] && [ ! -x "$ec_binary" ]; then
-            trusted=0
-            trust_reason="$ec_binary is missing or not executable"
-        fi
-        if [ "$trusted" -eq 1 ] && ! cmp -s "$ec_binary" "$ec_src"; then
-            trusted=0
-            trust_reason="$ec_binary differs from the project artifact $ec_src"
-        fi
-        if [ "$trusted" -eq 1 ] && ! cmp -s "$ec_lib_dir/logger.sh" "$ROOT_DIR/lib/logger.sh"; then
-            trusted=0
-            trust_reason="installed runtime library logger.sh ($ec_lib_dir/logger.sh) differs from the project artifact"
-        fi
-        if [ "$trusted" -eq 1 ] && ! cmp -s "$ec_lib_dir/syscheck.sh" "$ROOT_DIR/lib/syscheck.sh"; then
-            trusted=0
-            trust_reason="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) differs from the project artifact"
-        fi
-        # Effective-unit check (svc_owned only; runs before the
-        # on-disk compare so effective-absent can waive it). All
-        # earlier checks in the chain still gate it (trusted==1).
-        if [ "$trusted" -eq 1 ] && [ "$svc_owned" -eq 1 ]; then
-            _EC_EFFECTIVE_UNIT_DETAIL=""
-            _ec_effective_unit_trusted "$ec_unit_dst" "$ec_binary battery-daemon 90" "$ec_binary battery-full" || eff_rc=$?
-            ec_eff_detail="$_EC_EFFECTIVE_UNIT_DETAIL"
-            case "$eff_rc" in
-                0) ;;
-                1)
-                    ec_eff_absent=1
-                    ;;
-                *)
-                    trusted=0
-                    case "$ec_eff_detail" in
-                        dropin)
-                            trust_reason="systemd effective unit for c640-battery-limit.service has drop-in override(s) (DropInPaths is non-empty)"
-                            ;;
-                        fragment)
-                            trust_reason="systemd effective unit FragmentPath does not match the installed unit $ec_unit_dst"
-                            ;;
-                        execstart)
-                            trust_reason="systemd effective ExecStart does not match expected '$ec_binary battery-daemon 90'"
-                            ;;
-                        execstop)
-                            trust_reason="systemd effective ExecStop does not match expected '$ec_binary battery-full'"
-                            ;;
-                        *)
-                            trust_reason="could not verify the systemd effective unit for c640-battery-limit.service (systemctl show failed or output unparseable)"
-                            ;;
-                    esac
-                    ;;
-            esac
-        fi
-        if [ "$trusted" -eq 1 ] && [ "$svc_owned" -eq 1 ] && [ "$ec_eff_absent" -eq 0 ] && ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
-            trusted=0
-            trust_reason="installed unit file $ec_unit_dst differs from the project artifact $ec_unit_src"
-        fi
+        trusted="$_EC_TRUST_TRUSTED"
+        trust_reason="$_EC_TRUST_REASON"
+        ec_eff_detail="$_EC_TRUST_EFF_DETAIL"
     fi
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        # R73-03C live-quiescence dry previews (mirroring the dry
+        # trust-refusal shape below: preview lines, rc 0). The
+        # pre-files active case needs a refusal line only when its
+        # trust preflight fails (below): when it passes, the
+        # invalidation above is a dry no-op in the manifest but the
+        # cleared locals make the previews below show the re-disable
+        # and re-reset. The files-done and unknown cases can neither
+        # re-disable nor proceed on stale evidence.
+        if [ "$daemon_refuse" = "preflight-untrusted" ]; then
+            log_dryrun "Would REFUSE to continue the EC uninstall: c640-battery-limit.service is active again but the trusted artifacts required to re-disable/re-reset it can no longer be verified (${_EC_TRUST_REASON}); the retained uninstall-reset-done/uninstall-quiesced evidence would NOT be discarded — stop the service first (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
+            return 0
+        fi
+        if [ "$daemon_refuse" = "files-active" ]; then
+            log_dryrun "Would REFUSE to continue the EC uninstall: c640-battery-limit.service is active again after the verified reset and file rollback (uninstall-files-rolled-back recorded) and the trusted binary has already been rolled back; stop the service first (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
+            return 0
+        fi
+        if [ "$daemon_refuse" = "unknown" ]; then
+            log_dryrun "Would REFUSE to continue the EC uninstall: could not verify that c640-battery-limit.service is still quiesced (systemctl is-active inconclusive); verify quiescence with systemctl status c640-battery-limit.service, stop the service if it is active (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
+            return 0
+        fi
         if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
             log_dryrun "Would REFUSE to disable c640-battery-limit.service or execute $ec_binary (untrusted artifacts: ${trust_reason}); nothing would execute"
             if [ "$ec_eff_detail" = "dropin" ]; then
@@ -592,15 +864,30 @@ _uninstall_ec_tools_body() {
     # Stage 1 (trust gate): untrusted artifacts abort BEFORE any
     # disable/execute — the pre-disable's ExecStop would otherwise run
     # the untrusted binary (or a tampered unit's ExecStop) as root.
-    # Nothing is consumed. Skipped entirely once uninstall-reset-done
-    # is recorded (need_trust==0 then): no later stage executes the
-    # binary, so a missing/tampered binary or unit cannot strand the
-    # retry.
+    # Nothing is consumed: the live-quiescence preflight guarantees
+    # the active-retry path reaches here only with a passing trust
+    # stash, so this abort never follows an invalidation. Skipped
+    # entirely once uninstall-reset-done is recorded (need_trust==0
+    # then): no later stage executes the binary, so a
+    # missing/tampered binary or unit cannot strand the retry.
     if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
         log_error "Refusing to disable c640-battery-limit.service or execute $ec_binary: not verified project artifacts (${trust_reason}). Nothing was executed; EC battery state may not have been reset."
-        log_error "Recovery: redeploy the matching binary and unit from this checkout via ./ec/install-ec.sh (with --enable-battery-limit for the unit), then retry the uninstall. To reset charging state only, run scripts/c640-ec-control.sh battery-full directly from a trusted checkout."
+        # The redeploy recovery is only reachable when no uninstall
+        # stage marker is retained yet: with quiesced/daemon-reload/
+        # files markers present, the install pending-gate refuses
+        # ./ec/install-ec.sh until the uninstall finishes, so the
+        # artifacts must be restored manually instead.
+        if [ "$quiesced" -eq 1 ] || [ "$pending_retry" -eq 1 ] || [ "$files_done" -eq 1 ]; then
+            log_error "Recovery: an EC uninstall is already pending (retained stage markers), so ./ec/install-ec.sh is gated until it finishes and cannot redeploy these artifacts; manually restore the matching binary and unit files from this checkout, then retry the uninstall. To reset charging state only, run scripts/c640-ec-control.sh battery-full directly from a trusted checkout."
+        else
+            log_error "Recovery: redeploy the matching binary and unit from this checkout via ./ec/install-ec.sh (with --enable-battery-limit for the unit), then retry the uninstall. To reset charging state only, run scripts/c640-ec-control.sh battery-full directly from a trusted checkout."
+        fi
         if [ "$ec_eff_detail" = "dropin" ]; then
-            log_error "Recovery: remove systemd drop-in override(s) under $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* (e.g. remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/*), daemon-reload, and redeploy via ./ec/install-ec.sh, then retry the uninstall."
+            if [ "$quiesced" -eq 1 ] || [ "$pending_retry" -eq 1 ] || [ "$files_done" -eq 1 ]; then
+                log_error "Recovery: remove systemd drop-in override(s) under $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* (e.g. remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/*), daemon-reload, manually restore the matching binary/unit files from this checkout, and retry the uninstall."
+            else
+                log_error "Recovery: remove systemd drop-in override(s) under $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* (e.g. remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/*), daemon-reload, and redeploy via ./ec/install-ec.sh, then retry the uninstall."
+            fi
         fi
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
         return 1

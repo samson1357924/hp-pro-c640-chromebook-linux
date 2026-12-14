@@ -16789,12 +16789,31 @@ EOF
     # sandbox-rewritten binary ($sandbox/ec/c640-ec-control, matching
     # prepare_caller_sandbox_script's sed rewrite), so the trusted
     # svc_owned EC tests pass the effective-unit gate by default.
+    # R73-03C live-quiescence probe: `is-active` for the battery unit
+    # defaults to rc 3 + "inactive" (the pre-existing tests enter the
+    # staged retries quiesced, which is exactly that state), keyed
+    # FIRST on sandbox flag files: $sandbox/daemon-active-on => rc 0
+    # + "active"; $sandbox/daemon-unknown-on => rc 1 + generic text.
+    # Every other unit/verb keeps the exit-0 default (keyd is-active
+    # checks are untouched).
     {
         printf '#!/usr/bin/env bash\n'
         printf '_CROS_SANDBOX=%q\n' "$sandbox"
         cat << 'EOF'
 printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *is-active*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-active-on" ]; then
+            printf 'active\n'
+            exit 0
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-unknown-on" ]; then
+            printf 'stub: is-active probe failed unexpectedly\n' >&2
+            exit 1
+        fi
+        printf 'inactive\n'
+        exit 3
+        ;;
     *show*c640-battery-limit.service*)
         _bin="$_CROS_SANDBOX/ec/c640-ec-control"
         printf 'FragmentPath=%s/etc/systemd/system/c640-battery-limit.service\n' "$_CROS_SANDBOX"
@@ -22595,6 +22614,11 @@ _setup_ec_systemctl_stub() {
     # daemon-reload exits 1 only while $sandbox/reload-fail-on exists
     # (two-uninstall retry tests remove it between runs). Every other
     # verb (stop, ...) exits 0.
+    # R73-03C live-quiescence contract: `is-active` for the battery
+    # unit defaults to rc 3 + "inactive" in every mode, keyed FIRST on
+    # sandbox flag files: $sandbox/daemon-active-on => rc 0 + "active";
+    # $sandbox/daemon-unknown-on => rc 1 + generic text. Every other
+    # unit/verb keeps the mode behaviour below (keyd untouched).
     # Effective-unit `show` contract (Stage 5): the disable/reload modes
     # above default to show-ok (FragmentPath = sandbox unit-dst seam,
     # DropInPaths empty, ExecStart/ExecStop argv using the
@@ -22618,6 +22642,18 @@ _setup_ec_systemctl_stub() {
         cat << 'EOF'
 printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
+    *is-active*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-active-on" ]; then
+            printf 'active\n'
+            exit 0
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-unknown-on" ]; then
+            printf 'stub: is-active probe failed unexpectedly\n' >&2
+            exit 1
+        fi
+        printf 'inactive\n'
+        exit 3
+        ;;
     *show*c640-battery-limit.service*)
         _bin="$_CROS_SANDBOX/ec/c640-ec-control"
         _frag="$_CROS_SANDBOX/etc/systemd/system/c640-battery-limit.service"
@@ -23435,6 +23471,28 @@ _run_ec_enable_install() {
     fi
 }
 
+_run_ec_tools_install() {
+    # $1=sandbox. Runs the REAL tools-install wrapper under the
+    # sandbox copy; rc lands in $sandbox/tools-install-rc.txt. Used
+    # by the R73-03C pending-gate tests (the gate is the body's first
+    # statement, so no install-side stubs are needed to reach it).
+    local sandbox="$1"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; install_ec_tools || rc=$?
+        printf "%s\n" "$rc" > "$2/tools-install-rc.txt"
+    ' "$2"; then
+        :
+    else
+        :
+    fi
+}
+
 test_ec_enable_battery_install_intent() {
     # Stage 6A (R73-03 install seam): the durable
     # battery-full-pending intent is written BEFORE daemon-reload/
@@ -24106,6 +24164,607 @@ test_uninstall_ownership_ec_files_failure_no_postrestore_retry() {
         "#73 6b EC files-fail run2: post-restore disable verb ran on the retry (orig 0,0, unit present)"
     assert_contains "stop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#73 6b EC files-fail run2: post-restore stop verb ran on the retry"
+    _ec_trust_seams_clear
+}
+
+test_ec_uninstall_pending_gate_install_refused() {
+    # R73-03C install pending gate: drive a real uninstall to the
+    # files-done stage with the Stage 6 daemon-reload failing
+    # (svc_owned=1 + battery-full retained through the staged flow),
+    # snapshot the manifest, then prove install AND enable are
+    # refused rc 1 with the manifest byte-identical, no enable --now,
+    # no unit change, and guidance naming the pending markers.
+    # Healing the reload then lets the uninstall retry drain rc 0
+    # with zero ec-control executions on the retry.
+    local sandbox="/tmp/rollback-test-ec-pending-gate"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before unit_before ec_run1_battery_count
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" reload-toggle
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/reload-fail-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate run1: rc 1 (files-done + reload-fail)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate run1: all four uninstall-stage markers retained"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate run1: service record retained (svc_owned)"
+    ec_run1_battery_count="$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$ec_run1_battery_count" \
+        "R73-03C EC pending-gate run1: explicit reset executed exactly once"
+
+    before="$(file_hex "$mp")"
+    unit_before="$(file_hex "$sandbox/etc/systemd/system/c640-battery-limit.service")"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate: enable install refused rc 1 while uninstall pending"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC pending-gate: manifest byte-identical after refused enable"
+    assert_eq "$unit_before" "$(file_hex "$sandbox/etc/systemd/system/c640-battery-limit.service")" \
+        "R73-03C EC pending-gate: no unit created/changed by refused enable"
+    assert_not_contains "enable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C EC pending-gate: enable --now never called"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate: no new service record from refused enable"
+    assert_contains "finish EC uninstall first: ./ec/install-ec.sh --uninstall; nothing was changed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC pending-gate: guidance names finishing the uninstall first"
+    assert_contains "uninstall-files-rolled-back" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC pending-gate: refusal names the pending markers"
+
+    _run_ec_tools_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate: tools install refused rc 1 while uninstall pending"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC pending-gate: manifest byte-identical after refused tools install"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C EC pending-gate: no file install attempted by refused tools install"
+    assert_contains "finish EC uninstall first: ./ec/install-ec.sh --uninstall; nothing was changed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC pending-gate: tools refusal guidance logged"
+
+    # Heal the reload and retry the uninstall: the pending state is
+    # unchanged by the refusals, so the retry drains rc 0 without
+    # re-executing the ec binary (ec-marker count unchanged).
+    rm -f "$sandbox/reload-fail-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate retry: rc 0 after reload healed"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC pending-gate retry: ec-marker count unchanged by the retry (no re-reset)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C EC pending-gate retry: ec-control must not re-execute"; fi
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC pending-gate retry: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate retry: all stage markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC pending-gate retry: service record drained"
+    _ec_trust_seams_clear
+}
+
+test_ec_uninstall_pending_gate_auth_markers_do_not_gate() {
+    # R73-03C auth-marker control: ONLY the install-time
+    # battery-full-pending intent is planted (the crashed-install
+    # shape). It must NOT trip the pending gate: enable succeeds
+    # rc 0 exactly as before (pending consumed, battery-full kept).
+    local sandbox="/tmp/rollback-test-ec-pending-auth"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data.setdefault("actions", []).append(
+    {"component": "ec", "name": "battery-full-pending",
+     "installed_at": "2026-01-01 00:00:00"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC auth-marker control: enable rc 0 with only battery-full-pending planted"
+    assert_eq "1" "$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC auth-marker control: enable --now called exactly once (gate did not fire)"
+    assert_eq "battery-full" "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC auth-marker control: battery-full present, pending consumed as before"
+    assert_not_contains "uninstall is still pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC auth-marker control: no pending-gate refusal logged"
+}
+
+test_uninstall_ownership_ec_reactivation_files_done_refuses() {
+    # R73-03C live quiescence, files-done entry: plant all stage
+    # markers + the service record with the binary already removed
+    # (the real files-done shape), then reactivate the daemon via
+    # the stub flag. The probe must refuse rc 1 BEFORE any mutation
+    # (manifest byte-identical, markers/record retained, zero ec
+    # executions) with explicit stop guidance, because the trusted
+    # binary is already rolled back. DRY_RUN previews the refusal
+    # rc 0. Clearing the flag lets the retry drain rc 0 still with
+    # zero ec executions.
+    local sandbox="/tmp/rollback-test-own-ec-react-filesdone"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["records"] = []
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _add_ec_target_records "$sandbox" 0 1 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec/c640-ec-control" "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    before="$(file_hex "$mp")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done): rc 1 refusal on reactivated daemon"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC react(files-done): manifest byte-identical (refusal before any mutation)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done): all stage markers retained"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done): service record retained"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done): live is-active probe ran"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC react(files-done): zero ec-control executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C EC react(files-done): ec binary must NEVER execute"; fi
+    assert_not_contains "disable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done): no pre-disable attempted"
+    assert_contains "active again" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done): reactivation logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done): stop-the-service guidance logged"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done): no success claim"
+
+    # DRY_RUN: the read-only probe still runs; the refusal is a
+    # would-refuse preview with rc 0 and untouched manifest bytes.
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done) dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done) dry: would-refuse preview logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done) dry: stop guidance in preview"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC react(files-done) dry: manifest byte-identical"
+
+    # Daemon inactive again: the retry drains with zero ec executions.
+    rm -f "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done) retry: rc 0 once quiesced again"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC react(files-done) retry: still zero ec-control executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C EC react(files-done) retry: ec binary must NEVER execute"; fi
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(files-done) retry: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done) retry: all stage markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(files-done) retry: service record drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_reactivation_reset_done_pre_files() {
+    # R73-03C live quiescence, reset-done pre-files entry: a real
+    # run 1 resets successfully but the files rollback fails on a
+    # missing bound backup (quiesced+reset-done+L retained; the
+    # missing backup is bound to the BINARY record itself so the
+    # binary record/file survive run 1 — the ec2-style fixture would
+    # consume them and make the trust re-check below impossible).
+    # Healing the backup and reactivating the daemon must then
+    # invalidate reset-done/quiesced, re-run trust + disable --now +
+    # the explicit reset (ec-marker total 2 across the runs), and
+    # drain rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-react-resetdone"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local bin_backup="$sandbox/backups/20260101_000000000001$sandbox/ec/c640-ec-control"
+    local ec_run1_battery_count ec_run2_battery_count
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 0 1 "battery-full"
+    _add_ec_missing_backup_record "$sandbox" "$sandbox/ec/c640-ec-control"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(reset-done) run1: rc 1 (files rollback failed on missing backup)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(reset-done) run1: quiesced+reset-done+L retained, no files marker"
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "R73-03C EC react(reset-done) run1: binary RETAINED (its bound backup is the failing record)"; fi
+    ec_run1_battery_count="$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$ec_run1_battery_count" \
+        "R73-03C EC react(reset-done) run1: explicit reset executed exactly once"
+
+    # Heal the bound backup and reactivate the daemon.
+    mkdir -p "$(dirname "$bin_backup")"
+    printf 'ORIGINAL-BINARY\n' > "$bin_backup"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(reset-done) run2: rc 0 after invalidation + re-quiesce + re-reset"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C EC react(reset-done) run2: live is-active probe ran at the gated entry"
+    assert_contains "active again" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(reset-done) run2: stale-evidence invalidation logged loudly"
+    assert_eq "1" "$(grep -c '^disable --now ' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC react(reset-done) run2: disable --now re-ran after invalidation"
+    ec_run2_battery_count="$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$ec_run2_battery_count" \
+        "R73-03C EC react(reset-done) run2: explicit reset re-ran exactly once"
+    assert_eq "2" "$((ec_run1_battery_count + ec_run2_battery_count))" \
+        "R73-03C EC react(reset-done): ec-marker total == 2 across both runs"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(reset-done) run2: success line"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(reset-done) run2: file records drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(reset-done) run2: service record drained"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(reset-done) run2: all stage markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_reactivation_quiesced_only() {
+    # R73-03C live quiescence, quiesced-only entry: run 1 quiesces
+    # then fails the reset (battery-full + uninstall-quiesced
+    # retained, binary untouched). Run 2 with the daemon
+    # reactivated must invalidate the quiesced marker, re-disable
+    # --now, re-run the reset, and drain rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-react-quiesced"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=1
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(quiesced-only) run1: rc 1 (reset failed)"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(quiesced-only) run1: authorization + quiesced retained"
+
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(quiesced-only) run2: rc 0 after invalidation + re-disable + re-reset"
+    assert_contains "active again" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(quiesced-only) run2: stale quiesce invalidation logged"
+    assert_eq "1" "$(grep -c '^disable --now ' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC react(quiesced-only) run2: disable --now re-ran after invalidation"
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC react(quiesced-only) run2: explicit reset re-ran exactly once"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC react(quiesced-only) run2: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(quiesced-only) run2: all markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(quiesced-only) run2: service record drained"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R73-03C EC react(quiesced-only) run2: file records drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_unknown_quiescence_refuses() {
+    # R73-03C unknown live probe: when `systemctl is-active` is
+    # inconclusive (stub flag => rc 1 generic text), BOTH gated
+    # entries (reset-done pre-files and files-done) must refuse
+    # rc 1 with every marker/record retained, zero ec executions,
+    # and verify-quiescence guidance. The pre-files variant also
+    # previews the refusal under DRY_RUN (rc 0, bytes unchanged).
+    local sandbox="/tmp/rollback-test-own-ec-unknown-pre"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-unknown-on"
+    before="$(file_hex "$mp")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(pre-files): rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC unknown(pre-files): manifest byte-identical"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(pre-files): markers retained"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(pre-files): service record retained"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC unknown(pre-files): zero ec-control executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C EC unknown(pre-files): ec binary must NEVER execute"; fi
+    assert_contains "Could not verify" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC unknown(pre-files): unverifiable-quiescence refusal logged"
+    assert_contains "systemctl status c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC unknown(pre-files): verify-with-status guidance logged"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC unknown(pre-files): no success claim"
+
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(pre-files) dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC unknown(pre-files) dry: would-refuse preview logged"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC unknown(pre-files) dry: manifest byte-identical"
+    _ec_trust_seams_clear
+
+    # Files-done variant: same unknown probe, same retained refusal.
+    sandbox="/tmp/rollback-test-own-ec-unknown-files"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["records"] = []
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _add_ec_target_records "$sandbox" 0 1 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec/c640-ec-control" "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-unknown-on"
+    before="$(file_hex "$mp")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(files-done): rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C EC unknown(files-done): manifest byte-identical"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(files-done): markers retained"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C EC unknown(files-done): service record retained"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C EC unknown(files-done): zero ec-control executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C EC unknown(files-done): ec binary must NEVER execute"; fi
+    assert_contains "Could not verify" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC unknown(files-done): unverifiable-quiescence refusal logged"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C EC unknown(files-done): no success claim"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains() {
+    # R73-03C fix loop (deadlock shape): a partial files rollback
+    # consumed the binary record/file but failed on ANOTHER record
+    # (ec2-style missing bound backup), retaining
+    # quiesced+reset-done+L. A retry with the daemon ACTIVE must
+    # preflight the FULL trust chain BEFORE invalidating: the
+    # fall-through trust check would fail (no binary record), so
+    # the run refuses rc 1 with every marker retained and stop
+    # guidance — never discarding the evidence the later inactive
+    # retry needs to drain via the reset-done bypass. Variant B
+    # proves the preflight is the full chain, not binary-only: the
+    # binary is present+recorded but the effective unit carries a
+    # drop-in, so preflight still fails and retains everything.
+    local sandbox="/tmp/rollback-test-own-ec-preflight-consumed"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local ec2_backup="$sandbox/backups/20260101_000000000001$sandbox/etc/ec2.conf"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    printf 'EC2_INSTALLED\n' > "$sandbox/etc/ec2.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _add_ec_missing_backup_record "$sandbox" "$sandbox/etc/ec2.conf"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run1: rc 1 (reset ok, files rollback failed on ec2)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run1: quiesced+reset-done+L retained"
+    if [ ! -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "R73-03C preflight(consumed) run1: binary GONE (consumed by the partial rollback)"; fi
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run1: only the broken ec2 record retained"
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C preflight(consumed) run1: explicit reset executed exactly once"
+
+    # Run 2: daemon reactivated. Preflight must refuse BEFORE any
+    # invalidation: markers byte-retained, zero ec executions.
+    before="$(file_hex "$mp")"
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run2: rc 1 refusal (untrusted fall-through preflighted)"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C preflight(consumed) run2: manifest byte-identical (NO invalidation performed)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run2: reset-done+quiesced+L ALL RETAINED"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run2: service record retained"
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run2: ec2 record retained"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C preflight(consumed) run2: zero ec-control executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C preflight(consumed) run2: ec binary must NEVER execute"; fi
+    assert_not_contains "disable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run2: no pre-disable attempted"
+    assert_contains "no ec-component manifest record for the binary" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run2: preflight trust reason logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run2: stop guidance logged"
+    assert_not_contains "re-running quiesce" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run2: no invalidation fall-through logged"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run2: no success claim"
+
+    # DRY_RUN at the same gated entry: would-refuse preview rc 0,
+    # no would-invalidate lines, manifest bytes untouched.
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) dry: would-refuse preview logged"
+    assert_contains "would NOT be discarded" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) dry: retention preview logged"
+    assert_not_contains "Would consume action record: [ec] uninstall-reset-done" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) dry: no would-invalidate preview"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C preflight(consumed) dry: manifest byte-identical"
+
+    # Run 3: daemon inactive again + backup healed. The RETAINED
+    # reset-done bypasses trust (binary still gone) and drains.
+    rm -f "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    mkdir -p "$(dirname "$ec2_backup")"
+    printf 'EC2_ORIGINAL\n' > "$ec2_backup"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run3: rc 0 drains via retained reset-done"
+    assert_not_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run3: trust bypassed despite binary gone (retained markers work)"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C preflight(consumed) run3: no reset re-execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C preflight(consumed) run3: ec binary must NEVER execute"; fi
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(consumed) run3: success line"
+    assert_eq "EC2_ORIGINAL" "$(cat "$sandbox/etc/ec2.conf" 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run3: ec2 restored from the healed bound backup"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run3: file records drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run3: service record drained"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(consumed) run3: all stage markers drained"
+    _ec_trust_seams_clear
+
+    # Variant B: binary present+recorded, effective unit tampered
+    # (show-dropin). Active pre-files entry must preflight-fail on
+    # the FULL chain and retain every marker.
+    sandbox="/tmp/rollback-test-own-ec-preflight-dropin"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-dropin
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    before="$(file_hex "$mp")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(dropin): rc 1 refusal (full-chain preflight, not binary-only)"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03C preflight(dropin): manifest byte-identical (no invalidation)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(dropin): all stage markers retained"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03C preflight(dropin): service record retained"
+    assert_contains "show --property=FragmentPath,DropInPaths,ExecStart,ExecStop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C preflight(dropin): effective-unit show probed by the preflight"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03C preflight(dropin): zero ec-control executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03C preflight(dropin): ec binary must NEVER execute"; fi
+    assert_not_contains "disable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03C preflight(dropin): no pre-disable attempted"
+    assert_contains "drop-in override" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(dropin): effective-unit trust reason logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(dropin): stop guidance logged"
+    assert_not_contains "re-running quiesce" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(dropin): no invalidation fall-through logged"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03C preflight(dropin): no success claim"
     _ec_trust_seams_clear
 }
 
@@ -26785,6 +27444,13 @@ test_uninstall_ownership_ec_scope_both_exist_refuses
 test_uninstall_ownership_ec_foreign_keyboard_user_record_untouched
 test_uninstall_ownership_ec_reset_done_entry_tampered
 test_uninstall_ownership_ec_files_failure_no_postrestore_retry
+test_ec_uninstall_pending_gate_install_refused
+test_ec_uninstall_pending_gate_auth_markers_do_not_gate
+test_uninstall_ownership_ec_reactivation_files_done_refuses
+test_uninstall_ownership_ec_reactivation_reset_done_pre_files
+test_uninstall_ownership_ec_reactivation_quiesced_only
+test_uninstall_ownership_ec_unknown_quiescence_refuses
+test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains
 test_ec_control_installed_layout_lib_pinning
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest
