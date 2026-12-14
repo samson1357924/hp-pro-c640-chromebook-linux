@@ -146,6 +146,10 @@ _fingerprint_recovery_gate() {
 # are cleared on every call otherwise.
 _FP_PKG_EVRA=""
 _FP_PKG_ARCH=""
+# Set by configure_service_and_pam only when the fprintd restart AND the
+# fprintd-list probe both succeed; consumed as the $2 argument of
+# _fp_complete_seed_ownership to gate seed-ownership promotion.
+_FP_ACTIVATION_VERIFIED=0
 _fp_pkg_query_state() {
     local pkg_type="" qrc=0
     _FP_PKG_EVRA=""
@@ -991,7 +995,9 @@ _fp_remove_owned_package() {
 # {was_existing:true, backup} (provenance `existing`, unchanged).
 # Phase 2 (_fp_complete_seed_ownership, after configure_service_and_pam
 # succeeds) upgrades the intent to `created` only when the seed was still
-# absent immediately before that restart. First-wins on reinstall.
+# absent immediately before that restart AND activation was verified
+# (fprintd restart + fprintd-list both succeeded); otherwise the intent
+# is retained. First-wins on reinstall.
 # Failure refuses the install before udev/package/fprintd mutation; retry
 # is idempotent. DRY_RUN is a read-only probe + logger via the aware
 # helper. Migration: was_existing=false+added_by_project=true records
@@ -1012,16 +1018,23 @@ _fp_record_seed_ownership() {
 # _install_fp_body AFTER configure_service_and_pam succeeds, with $1 =
 # seed_seen_before_pam (1 when the seed lexisted immediately BEFORE that
 # call — captured in _install_fp_body between the installed_ok check and
-# the configure call). Discriminator 0 (seed absent at first restart):
-# the deployed driver is the only plausible creator of a seed appearing
-# from now on, so upgrade the Phase-1 intent via manifest_mark_record_
-# added (the writer itself no-ops on was_existing=true records and
-# refuses missing/duplicate/corrupt shapes). Discriminator 1 (seed
-# appeared before the new driver ran): do NOT upgrade — it may be
-# external — and warn when its provenance is still legacy/intent.
-# DRY_RUN is a log-only no-op rc0 (no manifest mutation, no lock).
+# the configure call) and $2 = activation_verified (1 only when that
+# call's fprintd restart AND fprintd-list probe both succeeded; default
+# 0 fail-safe). Discriminator 0 + verified (seed absent at first
+# restart): the deployed driver is the only plausible creator of a seed
+# appearing from now on, so upgrade the Phase-1 intent via
+# manifest_mark_record_added (the writer itself no-ops on
+# was_existing=true records and refuses missing/duplicate/corrupt
+# shapes). Discriminator 1 (seed appeared before the new driver ran):
+# do NOT upgrade — it may be external — and warn when its provenance is
+# still legacy/intent. Discriminator 0 but unverified: do NOT upgrade
+# either — successful package/PAM setup is not evidence the driver ever
+# ran, so a later external seed must stay indistinguishable from intent
+# and be kept on uninstall; warn and return 0 (the install itself still
+# succeeds; its rc contract is unchanged). DRY_RUN is a log-only no-op
+# rc0 (no manifest mutation, no lock) and precedes every gate below.
 _fp_complete_seed_ownership() {
-    local seed_seen_before_pam="${1:-1}"
+    local seed_seen_before_pam="${1:-1}" activation_verified="${2:-0}"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Fingerprint seed ownership completion is a dry-run no-op (no manifest change): $_FP_SEED_PATH (seed_seen_before_pam=$seed_seen_before_pam)"
         return 0
@@ -1035,6 +1048,10 @@ _fp_complete_seed_ownership() {
         if [ "$seed_token" = "legacy" ]; then
             log_warn "Fingerprint seed $_FP_SEED_PATH appeared before completed deployment; kept on uninstall — remove manually if desired (no ownership upgrade; intent record retained)"
         fi
+        return 0
+    fi
+    if [ "$activation_verified" != "1" ]; then
+        log_warn "Fingerprint activation unverified (fprintd restart and/or fprintd-list probe did not both succeed); seed ownership intent retained for $_FP_SEED_PATH — the seed will be kept on uninstall, remove manually if desired (no ownership upgrade)"
         return 0
     fi
     if ! manifest_mark_record_added "$_FP_SEED_PATH" "fingerprint"; then
@@ -1459,7 +1476,10 @@ configure_udev_and_sleep_hook() {
 }
 
 configure_service_and_pam() {
-    local real_user
+    local real_user restart_ok=0 list_ok=0
+    # Activation evidence is per-call: reset before anything (the
+    # DRY_RUN branch below never verifies, so the global stays 0).
+    _FP_ACTIVATION_VERIFIED=0
     real_user="$(get_real_user)"
 
     log_info "Configuring fprintd service & PAM integration..."
@@ -1476,17 +1496,29 @@ configure_service_and_pam() {
         # (this runs in an errexit-suppressed tested context when called
         # from _install_fp_body): a silent failure here must not fall
         # through to the success banner. The fprintd restart and the
-        # fprintd-list probe stay best-effort (#71-5 deferred).
+        # fprintd-list probe stay best-effort for THIS function's rc
+        # contract (their failure never fails the install, #71-5
+        # deferred), but their outcomes are captured explicitly: only
+        # restart_ok AND list_ok set _FP_ACTIVATION_VERIFIED=1, which is
+        # the evidence _fp_complete_seed_ownership requires before
+        # promoting a seed intent to created ownership.
         if ! sudo systemctl daemon-reload; then
             log_error "systemctl daemon-reload failed; refusing to continue with fprintd/PAM configuration"
             return 1
         fi
-        sudo systemctl restart fprintd.service 2> /dev/null || sudo systemctl restart fprintd 2> /dev/null || true
+        if sudo systemctl restart fprintd.service 2> /dev/null || sudo systemctl restart fprintd 2> /dev/null; then
+            restart_ok=1
+        fi
         if ! configure_pam_fingerprint; then
             log_error "PAM fingerprint configuration failed; refusing to claim a successful fingerprint setup"
             return 1
         fi
-        fprintd-list "$real_user" || true
+        if fprintd-list "$real_user"; then
+            list_ok=1
+        fi
+        if [ "$restart_ok" = "1" ] && [ "$list_ok" = "1" ]; then
+            _FP_ACTIVATION_VERIFIED=1
+        fi
     fi
     return 0
 }
@@ -4836,9 +4868,11 @@ _install_fp_body() {
     # R73-02 Stage 4 discriminator: capture seed presence IMMEDIATELY
     # BEFORE configure_service_and_pam (whose fprintd restart is the
     # first post-deployment driver use). Absent here + a completed
-    # configure below upgrades the Phase-1 intent to created evidence;
-    # present here means the seed appeared before the new driver ran
-    # and must never be upgraded on this lifecycle's say-so.
+    # configure below with verified activation (restart + fprintd-list
+    # both ok) upgrades the Phase-1 intent to created evidence; absent
+    # but unverified retains the intent; present here means the seed
+    # appeared before the new driver ran and must never be upgraded on
+    # this lifecycle's say-so.
     local seed_seen_before_pam=0
     if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
         seed_seen_before_pam=1
@@ -4847,6 +4881,7 @@ _install_fp_body() {
     # Configure PAM & restart fprintd service. Explicit rc capture
     # (tested context suppresses errexit): a daemon-reload or PAM
     # failure must not fall through to the success banner below.
+    _FP_ACTIVATION_VERIFIED=0
     if ! configure_service_and_pam; then
         log_error "fprintd service/PAM configuration failed; refusing to claim a successful fingerprint setup"
         return 1
@@ -4854,10 +4889,11 @@ _install_fp_body() {
 
     # Phase-2 seed completion (R73-02 Stage 4), between the PAM success
     # above and the success/dry-run banner below: upgrade the intent
-    # only on discriminator 0 (see _fp_complete_seed_ownership). A write
-    # failure fails the install rc1 with the intent record retained, so
-    # uninstall keeps the seed meanwhile and a retry can complete it.
-    if ! _fp_complete_seed_ownership "$seed_seen_before_pam"; then
+    # only on discriminator 0 with verified activation (see
+    # _fp_complete_seed_ownership). A write failure fails the install
+    # rc1 with the intent record retained, so uninstall keeps the seed
+    # meanwhile and a retry can complete it.
+    if ! _fp_complete_seed_ownership "$seed_seen_before_pam" "$_FP_ACTIVATION_VERIFIED"; then
         log_error "Fingerprint seed ownership completion failed; retry install to complete seed ownership; uninstall will keep the seed meanwhile"
         return 1
     fi

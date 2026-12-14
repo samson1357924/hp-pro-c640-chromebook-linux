@@ -20787,7 +20787,10 @@ test_uninstall_ownership_fingerprint_pam_only_dryrun_preview() {
 # stage 2 is the REAL uninstall_fp in the same sandbox via
 # run_ownership_uninstall (TTY-ok + y by default, Stage-3 harness).
 # Modes: udev-fail | prebuilt-rc1 | prebuilt-rc3 | pam-fail |
-# success-absent (configure stub creates the seed, then rc0) |
+# success-absent (configure stub creates the seed, reports verified
+# activation, then rc0) |
+# success-unverified (configure stub rc0 but creates NO seed and does
+# not report verified activation — the activation-failed scenario) |
 # success-appeared (install stub creates an external seed mid-deploy) |
 # retry-success (stubs succeed, pre-existing external seed untouched).
 _run_fp_seed_lifecycle_install_stage() {
@@ -20832,6 +20835,13 @@ _run_fp_seed_lifecycle_install_stage() {
                 success-absent)
                     mkdir -p "$SB/fp"
                     printf "DRIVER-SEED\n" > "$SB/fp/crfpmoc.key"
+                    _FP_ACTIVATION_VERIFIED=1
+                    ;;
+                success-unverified)
+                    # Activation failed/unverified (review round 3):
+                    # rc0 like a best-effort restart/list failure, but
+                    # NO seed is created and verified activation is NOT
+                    # reported, so the intent must be retained.
                     ;;
             esac
             return 0
@@ -21006,6 +21016,37 @@ test_uninstall_ownership_fingerprint_seed2_retry_after_failure_kept() {
         "R73-02 Stage4 T6: external seed kept byte-identical after retry+uninstall"
     assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
         "R73-02 Stage4 T6: intent record stripped"
+}
+
+# T11: completed install (rc0) with the seed absent before the restart
+# but activation UNVERIFIED (configure stub rc0, creates no seed, does
+# not report verified activation) -> intent retained (False/None), so
+# an external seed created afterwards survives uninstall byte-identical.
+test_uninstall_ownership_fingerprint_seed2_success_unverified_keeps_external() {
+    local sandbox="/tmp/rollback-test-own-fp-seed2-unverified"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    _run_fp_seed_lifecycle_install_stage "$sandbox" success-unverified
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T11: install rc0 (unverified activation does not fail the install)"
+    assert_eq "False None 1" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T11: intent retained without flag (activation unverified)"
+    assert_contains "activation unverified" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-02 Stage4 T11: activation-unverified warning logged"
+    if [ ! -e "$sandbox/fp/crfpmoc.key" ]; then ok; else fail "R73-02 Stage4 T11: no seed created by the unverified configure stub"; fi
+    printf 'EXTERNAL-SEED\n' > "$sandbox/fp/crfpmoc.key"
+    cp "$sandbox/fp/crfpmoc.key" "$sandbox/external-seed.copy"
+    local before
+    before="$(sha256sum "$sandbox/fp/crfpmoc.key")"
+    _setup_debian_pkg_stubs "$sandbox"
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T11: uninstall rc0"
+    assert_eq "$before" "$(sha256sum "$sandbox/fp/crfpmoc.key" 2> /dev/null || echo MISSING)" \
+        "R73-02 Stage4 T11: external seed bytes byte-identical after uninstall (sha256)"
+    if cmp -s "$sandbox/external-seed.copy" "$sandbox/fp/crfpmoc.key"; then ok; else fail "R73-02 Stage4 T11: external seed byte-identical after uninstall (cmp)"; fi
+    assert_eq "MISSING MISSING 0" "$(_fp_seed_record_shape "$sandbox")" \
+        "R73-02 Stage4 T11: intent record stripped by uninstall gate"
 }
 
 # R73-05b two-stage: dnf remove fails run 1 -> PAM live state restored but
@@ -26250,6 +26291,7 @@ test_uninstall_ownership_fingerprint_seed2_pam_fail_keeps_seed
 test_uninstall_ownership_fingerprint_seed2_success_created_deleted
 test_uninstall_ownership_fingerprint_seed2_appeared_before_pam_kept
 test_uninstall_ownership_fingerprint_seed2_retry_after_failure_kept
+test_uninstall_ownership_fingerprint_seed2_success_unverified_keeps_external
 test_uninstall_ownership_fingerprint_package_fail_pam_not_consumed_two_stage
 test_uninstall_ownership_fingerprint_cross_family_baseline
 test_manifest_seed_provenance_and_flagged_first_wins

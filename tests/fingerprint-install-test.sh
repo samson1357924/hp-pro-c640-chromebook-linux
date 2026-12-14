@@ -540,6 +540,7 @@ EOF
 printf 'systemctl %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
     *daemon-reload*) exit "${STUB_DAEMON_RELOAD_RC:-0}" ;;
+    *restart*) exit "${STUB_SYSTEMCTL_RESTART_RC:-0}" ;;
 esac
 exit 0
 EOF
@@ -6579,8 +6580,8 @@ test_install_fp_body_seed_absent_recorded_before_udev() {
     # INTENT record (was_existing=false, added_by_project flag ABSENT)
     # must already exist when configure_udev_and_sleep_hook runs —
     # before any driver/device use. Only after the completed body
-    # (configure stub rc0, seed absent before it) is the intent upgraded
-    # to added_by_project=true.
+    # (configure stub rc0 + verified activation, seed absent before it)
+    # is the intent upgraded to added_by_project=true.
     setup_case_sandbox "body-seed-absent"
     local s="$CASE_SANDBOX"
     write_runner_header "$s"
@@ -6596,7 +6597,7 @@ configure_udev_and_sleep_hook() {
     return 0
 }
 install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
-configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; _FP_ACTIVATION_VERIFIED=1; }
 INSTALL_MODE=source
 rc=0
 _install_fp_body || rc=$?
@@ -6612,6 +6613,65 @@ EOF
         "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
         "R73-02 seed-absent Stage4: after completed body record upgraded to was_existing=False + added_by_project=True"
     if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 seed-absent: installer itself never creates the seed"; fi
+}
+
+test_install_fp_body_seed_activation_unverified_retains_intent() {
+    # R73-02 (review round 3): REAL configure_service_and_pam with the
+    # PAM helper stubbed rc0. Seed absent before the restart, but
+    # activation unverified (restart fail and/or fprintd-list fail) =>
+    # the body still returns rc0 (the PAM rc contract is unchanged)
+    # yet the Phase-1 intent is RETAINED (was_existing=False,
+    # added_by_project flag ABSENT) with an activation-unverified
+    # warning. Cases: both fail, restart-only fail, list-only fail.
+    # Both-ok promotion is covered by
+    # test_install_fp_body_seed_absent_recorded_before_udev above (its
+    # configure stub reports verified activation).
+    local mode s restart_rc list_rc
+    for mode in both-fail restart-fail list-fail; do
+        case "$mode" in
+            both-fail)
+                restart_rc=1
+                list_rc=1
+                ;;
+            restart-fail)
+                restart_rc=1
+                list_rc=0
+                ;;
+            list-fail)
+                restart_rc=0
+                list_rc=1
+                ;;
+        esac
+        setup_case_sandbox "body-seed-act-$mode"
+        s="$CASE_SANDBOX"
+        write_runner_header "$s"
+        {
+            printf 'export STUB_SYSTEMCTL_RESTART_RC=%s\n' "$restart_rc"
+            printf 'export STUB_FPRINTD_LIST_RC=%s\n' "$list_rc"
+        } >> "$s/run.sh"
+        cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; return 0; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+configure_pam_fingerprint() { printf 'pam\n' >> "$SANDBOX/body.log"; return 0; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+        run_snippet "$s"
+
+        assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 activation ($mode): body rc0 despite unverified activation"
+        assert_eq "False None" \
+            "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+            "R73-02 activation ($mode): intent retained (was_existing=False, flag absent)"
+        assert_contains "activation unverified" "$(run_log "$s")" "R73-02 activation ($mode): activation-unverified warning logged"
+        assert_contains "systemctl restart fprintd" "$(calls_log "$s")" "R73-02 activation ($mode): fprintd restart attempted"
+        assert_contains "fprintd-list" "$(calls_log "$s")" "R73-02 activation ($mode): fprintd-list probe ran"
+        assert_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R73-02 activation ($mode): success banner still printed (install rc contract unchanged)"
+        if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 activation ($mode): installer itself never creates the seed"; fi
+    done
 }
 
 test_install_fp_body_seed_preexisting_backed_up() {
@@ -8948,6 +9008,7 @@ test_source_conflict_appearing_during_build_late_refusal
 test_source_toctou_parent_swap_aborts
 test_install_fp_body_udev_failure_blocks_all
 test_install_fp_body_seed_absent_recorded_before_udev
+test_install_fp_body_seed_activation_unverified_retains_intent
 test_install_fp_body_seed_preexisting_backed_up
 test_install_fp_body_seed_record_failure_blocks_driver_use
 test_source_parent_symlink_external_pkgconfig_refuses
