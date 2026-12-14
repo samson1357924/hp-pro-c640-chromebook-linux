@@ -283,7 +283,7 @@ jobs:
           cat /tmp/dnf-plan-collateral.txt
           echo "--- dnf simulate stderr (collateral capture) ---"
           cat /tmp/dnf-plan-collateral.err
-          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages' /tmp/dnf-plan-collateral.txt
+          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages?' /tmp/dnf-plan-collateral.txt
           # Parser input = combined stdout+stderr: dnf5 puts the
           # anchored "Operation aborted by the user." line on stderr
           # (see header comment), so stdout-only input starved the
@@ -332,7 +332,7 @@ jobs:
           cat /tmp/dnf-plan-clean.txt
           echo "--- dnf simulate stderr (clean capture) ---"
           cat /tmp/dnf-plan-clean.err
-          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages' /tmp/dnf-plan-clean.txt
+          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages?' /tmp/dnf-plan-clean.txt
           cat /tmp/dnf-plan-clean.txt /tmp/dnf-plan-clean.err > /tmp/dnf-plan-clean-combined.txt
           sed -E 's/^([[:space:]]*)sl([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-clean-combined.txt > /tmp/dnf-plan-clean-renamed.txt
           (
@@ -561,13 +561,52 @@ jobs:
           # `auth include system-auth` anchor lib/pam.sh configures is
           # present (prepended when absent). The snapshot taken here is
           # the expected-restore bytes for the round-trip cmp below.
-          touch /etc/pam.d/sudo
+          # Never touch-shadow a stock stack: when /etc/pam.d/sudo is
+          # absent, copy /usr/lib/pam.d/sudo first (an empty
+          # /etc/pam.d/sudo would shadow the stock stack, account
+          # lines included); touch only as fallback if neither exists.
+          if [ ! -e /etc/pam.d/sudo ] && [ -e /usr/lib/pam.d/sudo ]; then
+            cp /usr/lib/pam.d/sudo /etc/pam.d/sudo
+          fi
+          if [ ! -e /etc/pam.d/sudo ]; then
+            touch /etc/pam.d/sudo
+          fi
+          # Fedora ships a real /etc/pam.d/system-auth, so this is a
+          # no-op there; kept for symmetry/robustness (stock-copy, then
+          # minimal creation) in case the file is absent. The
+          # system-auth file is not part of the restore cmp below
+          # (throwaway container only).
+          if [ ! -e /etc/pam.d/system-auth ] && [ -e /usr/lib/pam.d/system-auth ]; then
+            cp /usr/lib/pam.d/system-auth /etc/pam.d/system-auth
+          fi
+          if [ ! -e /etc/pam.d/system-auth ]; then
+            printf '%s\n' 'auth include common-auth' > /etc/pam.d/system-auth
+          fi
           if ! grep -Eq '^auth[[:space:]]+include[[:space:]]+system-auth' /etc/pam.d/sudo; then
             printf '%s\n' 'auth include system-auth' > "$tmpdir/sudo.new"
             cat /etc/pam.d/sudo >> "$tmpdir/sudo.new"
             cat "$tmpdir/sudo.new" > /etc/pam.d/sudo
           fi
           cp -a /etc/pam.d/sudo "$tmpdir/sudo.orig"
+          # Post-fixture fail-fast sudo gate: the pre-fixture
+          # `sudo -n true` above only proves the stock stack; the
+          # fixture just rewrote /etc/pam.d/sudo, so re-prove sudo
+          # before sourcing lib/pam.sh (whose first library sudo
+          # call would otherwise fail opaquely). Capture rc instead
+          # of running bare under set -e so diagnostics still run.
+          sudo_rc=0
+          sudo -n true || sudo_rc=$?
+          if [ "$sudo_rc" -ne 0 ]; then
+            echo "::error::sudo gate failed after PAM fixture (rc=$sudo_rc); diagnostics:"
+            id || true
+            ls -l /etc/pam.d/sudo /usr/lib/pam.d/sudo /etc/pam.d/system-auth 2>&1 || true
+            cat /etc/pam.d/sudo || true
+            getent shadow root | awk -F: '{print "shadow-len=" length($2), "first=" substr($2,1,1), "lastchg=" $3, "max=" $4, "expire=" $8}' || true
+            passwd -S root || true
+            sudo -l || true
+            exit 1
+          fi
+          echo "sudo gate after PAM fixture OK"
           source ./lib/pam.sh
 
           # SC2119: configure_pam_fingerprint forwards "$@" to its body
@@ -650,15 +689,16 @@ jobs:
           # root account is locked and has no NOPASSWD entry, while the
           # library calls `sudo` unconditionally (no seam), so set a
           # throwaway root password + grant NOPASSWD and fail fast if
-          # sudo still refuses. Empty/locked root (`passwd -d`) fails
-          # the PAM account phase on Leap despite NOPASSWD (pam_unix
-          # account rejects locked/empty passwords without nullok, and
-          # NOPASSWD does not skip the account phase; observed as
-          # `sudo: account validation failure, is your account locked?`
-          # after the sudoers entry parsed OK). Use a real throwaway
-          # password hash (chpasswd, else openssl-fallback usermod),
-          # leaving the account unlocked and unexpired so the account
-          # phase passes. Throwaway container only — never on a host.
+          # sudo still refuses. Keeping a real throwaway password hash
+          # (chpasswd, else openssl-fallback usermod) is harmless and
+          # helpful for the PAM account phase in general (pam_unix
+          # account can reject locked/empty passwords, and NOPASSWD
+          # does not skip the account phase), but it was NOT the cause
+          # of the observed Leap failure: this initial `sudo -n true`
+          # gate passed silently here, and sudo only broke later,
+          # after the fixture below rewrote /etc/pam.d/sudo (see the
+          # fixture comment). Throwaway container only — never on a
+          # host.
           if ! printf 'root:ci-root-password\n' | chpasswd; then
             usermod -p "$(openssl passwd -6 -salt ci2026 'ci-root-password')" root
           fi
@@ -671,13 +711,56 @@ jobs:
           # common-auth); only ensure the `auth include system-auth`
           # anchor the SUSE branch of lib/pam.sh configures is present
           # (prepended when absent). Snapshot = expected-restore bytes.
-          touch /etc/pam.d/sudo
+          # Leap normally has no /etc/pam.d/sudo: `touch` there would
+          # shadow the stock /usr/lib/pam.d/sudo with an empty file,
+          # leaving no valid account stack (observed failure: the
+          # pre-fixture sudo gate passed, then the first library sudo
+          # call failed pam_acct_mgmt). Copy the stock file first;
+          # touch only as fallback if neither exists. Likewise Leap
+          # has no system-auth service (pam-config generates
+          # common-*-pc), so create a minimal /etc/pam.d/system-auth
+          # (`auth include common-auth`) when absent — lib/pam.sh
+          # hard-requires the literal anchor in /etc/pam.d/sudo and
+          # must not be changed for this. system-auth is not part of
+          # the restore cmp below (throwaway container only); the
+          # snapshot is taken after all fixture edits.
+          if [ ! -e /etc/pam.d/sudo ] && [ -e /usr/lib/pam.d/sudo ]; then
+            cp /usr/lib/pam.d/sudo /etc/pam.d/sudo
+          fi
+          if [ ! -e /etc/pam.d/sudo ]; then
+            touch /etc/pam.d/sudo
+          fi
+          if [ ! -e /etc/pam.d/system-auth ] && [ -e /usr/lib/pam.d/system-auth ]; then
+            cp /usr/lib/pam.d/system-auth /etc/pam.d/system-auth
+          fi
+          if [ ! -e /etc/pam.d/system-auth ]; then
+            printf '%s\n' 'auth include common-auth' > /etc/pam.d/system-auth
+          fi
           if ! grep -Eq '^auth[[:space:]]+include[[:space:]]+system-auth' /etc/pam.d/sudo; then
             printf '%s\n' 'auth include system-auth' > "$tmpdir/sudo.new"
             cat /etc/pam.d/sudo >> "$tmpdir/sudo.new"
             cat "$tmpdir/sudo.new" > /etc/pam.d/sudo
           fi
           cp -a /etc/pam.d/sudo "$tmpdir/sudo.orig"
+          # Post-fixture fail-fast sudo gate: the pre-fixture
+          # `sudo -n true` above only proves the stock stack; the
+          # fixture just rewrote /etc/pam.d/sudo, so re-prove sudo
+          # before sourcing lib/pam.sh (whose first library sudo
+          # call would otherwise fail opaquely). Capture rc instead
+          # of running bare under set -e so diagnostics still run.
+          sudo_rc=0
+          sudo -n true || sudo_rc=$?
+          if [ "$sudo_rc" -ne 0 ]; then
+            echo "::error::sudo gate failed after PAM fixture (rc=$sudo_rc); diagnostics:"
+            id || true
+            ls -l /etc/pam.d/sudo /usr/lib/pam.d/sudo /etc/pam.d/system-auth 2>&1 || true
+            cat /etc/pam.d/sudo || true
+            getent shadow root | awk -F: '{print "shadow-len=" length($2), "first=" substr($2,1,1), "lastchg=" $3, "max=" $4, "expire=" $8}' || true
+            passwd -S root || true
+            sudo -l || true
+            exit 1
+          fi
+          echo "sudo gate after PAM fixture OK"
           source ./lib/pam.sh
 
           # SC2119: configure_pam_fingerprint forwards "$@" to its body
