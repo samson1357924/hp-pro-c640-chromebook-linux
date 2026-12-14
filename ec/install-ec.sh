@@ -216,6 +216,23 @@ _enable_battery_service_body() {
                 log_error "Failed to record the c640-battery-limit.service system-scope service state; refusing to enable c640-battery-limit.service (charging state unchanged)."
                 return 1
             fi
+            # R73-03A2 expected-record gate: the writer legitimately
+            # records NOTHING for a confirmed-absent unit (rc 0), yet
+            # the unit file was just deployed above — enabling it
+            # without a service snapshot would leave uninstall with
+            # reset authorization but no record of the daemon's
+            # original state to restore/quiesce. Require the expected
+            # system-scope record BEFORE the battery-full-pending
+            # intent, daemon-reload, or enable --now. The deployed
+            # unit file and its backup record may stand (retryable);
+            # no reset intent, enable, or charging change is allowed
+            # without the snapshot.
+            local svc_probe_rc=0
+            manifest_has_service "c640-battery-limit.service" "ec" "system" || svc_probe_rc=$?
+            if [ "$svc_probe_rc" -ne 0 ]; then
+                log_error "Refusing to enable c640-battery-limit.service: no system-scope service record for ec after manifest_add_service (rc=$svc_probe_rc); the deployed unit file is left in place for a retry, but no battery-full-pending intent was written and charging state is unchanged."
+                return 1
+            fi
             # R73-03 install seam (Stage 6A): record the durable
             # battery-full-pending intent BEFORE the daemon is enabled
             # — i.e. before anything may change charging state. If this

@@ -57,7 +57,8 @@ jobs:
           # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
           # systemctl stub modelling a fresh system with NO user unit:
           # --global cat FAILS (no user-scope unit exists), while the
-          # plain/system cat succeeds via the catch-all below;
+          # plain/system cat succeeds with stub unit content below
+          # (a bare empty rc 0 is a query error since R73-03A2);
           # is-enabled/is-active FAIL like on a fresh system (unit not
           # yet enabled/started), so manifest service records are
           # truthful. `show` for the battery unit returns the installed
@@ -70,6 +71,7 @@ jobs:
             '  *show*c640-battery-limit.service*)' \
             '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
             '  *--global*cat*|*is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' \
+            '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' \
             '  *) exit 0;;' \
             'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
@@ -184,7 +186,7 @@ jobs:
       - name: Stub Boot-Time Tools (systemctl / udevadm / systemd-hwdb)
         run: |
           set -euo pipefail
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
@@ -506,7 +508,7 @@ jobs:
           # shellcheck disable=SC2016 # $1 is literal stub content
           # systemctl stub so rollback_component's service restore works
           # (container has no systemd; python subprocess.run needs systemctl)
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           # Defense in depth: the PAM sandbox snippets strip /usr/sbin from
           # PATH, so an absent stub resolves to "not found" rather than to the

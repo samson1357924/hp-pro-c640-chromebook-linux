@@ -4305,17 +4305,55 @@ _manifest_add_service_body() {
     # validated by the wrapper) — never infer it. A same-name unit in
     # the OTHER scope must not capture this record. Existence is still
     # probed in the intended scope only: user -> user unit path or
-    # --global cat; system -> plain cat. Not found in the intended
-    # scope is rc 0 with no record (load-bearing for absent units).
+    # --global cat; system -> plain cat.
+    # R73-03A2: a failed probe is NOT the same as a confirmed-absent
+    # unit. Only an exact single-line absent message ("No files found
+    # for <unit>." / "Unit <unit> could not be found.") is rc 0 with
+    # no record (load-bearing for absent units); any other probe
+    # failure — another rc/text, embedded newlines, or rc 0 with empty
+    # output — is rc 1 with no record, so a transient query error can
+    # never masquerade as "no original service to restore". Real
+    # systemctl reports the ".service"-normalized name for bare unit
+    # arguments (mirroring systemctl_stderr_unit_absent below), so
+    # both the verbatim and normalized forms count as the exact text.
+    local cat_out="" cat_rc=0 probe_needed=0
+    local unit_norm="$1"
+    case "$1" in
+        *.*) ;;
+        *) unit_norm="$1.service" ;;
+    esac
     if [ "$scope" = "user" ]; then
         is_user=1
-        if ! { [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ] \
-            || systemctl --global cat "$1" > /dev/null 2>&1; }; then
-            return 0
+        if ! { [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ]; }; then
+            probe_needed=1
         fi
     else
-        if ! systemctl cat "$1" > /dev/null 2>&1; then
+        probe_needed=1
+    fi
+    if [ "$probe_needed" = "1" ]; then
+        if [ "$is_user" = "1" ]; then
+            cat_out="$(LC_ALL=C systemctl --global cat "$1" 2>&1)" || cat_rc=$?
+        else
+            cat_out="$(LC_ALL=C systemctl cat "$1" 2>&1)" || cat_rc=$?
+        fi
+        # Trim trailing whitespace/newlines only; an embedded newline
+        # survives and so can never equal an absent message below.
+        while [ -n "$cat_out" ]; do
+            case "$cat_out" in
+                *' ' | *$'\t' | *$'\r' | *$'\n') cat_out="${cat_out%?}" ;;
+                *) break ;;
+            esac
+        done
+        if [ "$cat_rc" -eq 0 ] && [ -n "$cat_out" ]; then
+            :
+        elif [ "$cat_rc" -ne 0 ] && { [ "$cat_out" = "No files found for $1." ] \
+            || [ "$cat_out" = "Unit $1 could not be found." ] \
+            || [ "$cat_out" = "No files found for $unit_norm." ] \
+            || [ "$cat_out" = "Unit $unit_norm could not be found." ]; }; then
             return 0
+        else
+            log_error "Failed to query $scope-scope unit $1 via systemctl cat (rc=$cat_rc); refusing to record its service state"
+            return 1
         fi
     fi
     local enabled active

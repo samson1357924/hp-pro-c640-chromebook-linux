@@ -8254,7 +8254,7 @@ test_service_reinstall_first_wins() {
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
 
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) exit 1 ;;\n  *" cat "*) exit 0 ;;\n  *"is-enabled"*|*"is-active"*) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) exit 1 ;;\n  *cat*) echo "[Unit]"; exit 0 ;;\n  *"is-enabled"*|*"is-active"*) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
 
     run_sandboxed "$sandbox" '
@@ -8348,7 +8348,7 @@ test_manifest_add_service_scope_coexistence() {
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) exit 0 ;;
+    *cat*) echo '[Unit]'; exit 0 ;;
     *"--global is-enabled"*) exit 0 ;;
     *is-enabled*) exit 1 ;;
     *is-active*) exit 1 ;;
@@ -8377,7 +8377,7 @@ EOF
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) exit 0 ;;
+    *cat*) echo '[Unit]'; exit 0 ;;
     *is-enabled*) exit 0 ;;
     *is-active*) exit 0 ;;
     *) exit 0 ;;
@@ -8419,6 +8419,172 @@ PY
     assert_eq "False" \
         "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["was_enabled"])' "$manifest")" \
         "R73-03A coexistence: legacy record state untouched by the deduped add"
+}
+
+# ---------------------------------------------------------------------------
+# 11d. R73-03A2: systemctl cat failure classification in
+#     manifest_add_service. Only an exact single-line absent message
+#     is rc 0 with no record; a generic query error, an absent text
+#     with an embedded newline, or rc 0 with empty output is rc 1
+#     with no record (fail closed, so a transient lookup failure can
+#     never masquerade as "unit was absent"); rc 0 with unit content
+#     writes the record.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_cat_query_error_vs_absent() {
+    local sandbox="/tmp/rollback-test-svc-cat-classify"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [],
+           "services": []},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *is-enabled*|*is-active*) exit 1 ;;
+    *cat*)
+        _unit=""
+        for _a in "$@"; do _unit="$_a"; done
+        _mode="$(cat "${STUB_CAT_MODE_FILE:-/nonexistent}" 2> /dev/null || echo ok)"
+        case "$_mode" in
+            generic)
+                printf 'Connection timed out\n' >&2
+                exit 1
+                ;;
+            absent-no-files)
+                printf 'No files found for %s.\n' "$_unit" >&2
+                exit 1
+                ;;
+            absent-unit)
+                printf 'Unit %s could not be found.\n' "$_unit" >&2
+                exit 1
+                ;;
+            absent-norm)
+                printf 'No files found for %s.service.\n' "$_unit" >&2
+                exit 1
+                ;;
+            embedded)
+                printf 'No files found for %s.\nConnection timed out\n' "$_unit" >&2
+                exit 1
+                ;;
+            empty)
+                exit 0
+                ;;
+            *)
+                printf '[Unit]\nDescription=demo\n'
+                exit 0
+                ;;
+        esac
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/systemctl" "$sandbox/stub/sudo"
+
+    # Generic query failure: rc 1, no record, refusal names unit + rc.
+    printf 'generic\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/generic.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/generic.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: generic query error rc 1"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: generic query error writes no record"
+    assert_contains "Failed to query system-scope unit demo.service via systemctl cat (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A2 cat classify: generic query error refusal names unit + rc"
+
+    # Confirmed absent ("No files found ..."): rc 0, no record.
+    printf 'absent-no-files\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/absent-no-files.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent-no-files.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: confirmed absent (No files found) rc 0"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: confirmed absent writes no record"
+
+    # Confirmed absent ("Unit ... could not be found."): rc 0, no record.
+    printf 'absent-unit\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/absent-unit.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent-unit.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: confirmed absent (Unit could not be found) rc 0"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: Unit-absent wording writes no record"
+
+    # Absent text with an embedded newline is NOT a single-line match.
+    printf 'embedded\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/embedded.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/embedded.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: embedded-newline absent text rc 1"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: embedded-newline absent text writes no record"
+
+    # rc 0 with empty output proves nothing: rc 1, no record.
+    printf 'empty\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/empty.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/empty.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: rc 0 empty output rc 1"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: rc 0 empty output writes no record"
+    assert_contains "Failed to query system-scope unit demo.service via systemctl cat (rc=0)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A2 cat classify: rc 0 empty refusal names unit + rc"
+
+    # Bare name, ".service"-normalized absent text (real systemctl
+    # wording for `systemctl cat tlp`): confirmed absent, rc 0.
+    printf 'absent-norm\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/absent-norm.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent-norm.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: bare-name normalized absent text rc 0"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: bare-name normalized absent writes no record"
+
+    # rc 0 with unit content: the record is written.
+    printf 'ok\n' > "$sandbox/cat-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CAT_MODE_FILE="$2/cat-mode"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/ok.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/ok.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 cat classify: rc 0 with unit content rc 0"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03A2 cat classify: rc 0 with unit content writes the record"
+    assert_eq "demo.service:system" \
+        "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s" % (s["name"], s.get("scope")))' "$manifest")" \
+        "R73-03A2 cat classify: written record is the system-scope demo.service record"
 }
 
 # ---------------------------------------------------------------------------
@@ -8858,7 +9024,7 @@ test_kbd_backlight_sync_install() {
     mkdir -p "$sandbox/etc/udev/rules.d" "$sandbox/etc/systemd/user" "$sandbox/usr/local/bin" "$sandbox/usr/lib/systemd/system-sleep"
 
     # Stub systemctl to handle --global and --user queries (user service: --global cat succeeds)
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"--global is-enabled"*|*"--global is-active"*) exit 1 ;;\n  *"is-enabled"*|*"is-active"*) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) echo "[Unit]"; exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"--global is-enabled"*|*"--global is-active"*) exit 1 ;;\n  *"is-enabled"*|*"is-active"*) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     # The rollback python runs under `sudo python3`; a sudo stub is required
     # so its PATH still resolves to this systemctl stub (real sudo resets PATH).
     printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
@@ -8930,7 +9096,7 @@ test_kbd_backlight_double_install() {
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
     mkdir -p "$sandbox/etc/systemd/user"
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"is-enabled"*|*"is-active"*) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) echo "[Unit]"; exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"is-enabled"*|*"is-active"*) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     # Keep PATH inside `sudo python3` so rollback's systemctl calls hit the
     # stub instead of the host's real systemd.
     printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
@@ -9024,6 +9190,7 @@ case "$*" in
     # ownership guard is actually exercised (default: keyd active/enabled).
     *"is-enabled keyd"*|*"is-enabled --quiet keyd"*) [ "${STUB_SVC_ENABLED:-1}" = "1" ] && exit 0 || exit 3 ;;
     *"is-active keyd"*|*"is-active --quiet keyd"*) [ "${STUB_SVC_ACTIVE:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *cat*) echo '[Unit]' ;;
 esac
 # Opt-in fault injection for rollback state restoration. Checked AFTER the
 # cases above so is-enabled/is-active/restart semantics stay unchanged.
@@ -11050,6 +11217,7 @@ case "\$*" in
     *"restart keyd"*)
         printf 'SNAP:%s\n' "\$(find '$sandbox/snapshots' -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" >> "\${STUB_SYSTEMCTL_LOG:?}"
         ;;
+    *cat*) echo '[Unit]' ;;
 esac
 exit 0
 EOF
@@ -11401,7 +11569,7 @@ test_keyd_service_manifest_failure_recovery() {
     # The shared default stub answers every cat with success; keep the
     # explicit --global cat failure so this stub also models a host with
     # NO user-scope keyd unit (the system-scope writer probes only the
-    # plain cat, which falls through to exit 0 below).
+    # plain cat, which prints unit content and exits 0 below).
     # Also log the snapshot count at restart time so "two snapshots existed"
     # cannot pass vacuously.
     rm -f "$sandbox/stub/python3"
@@ -11412,6 +11580,7 @@ case "\$*" in
     "--global cat keyd")
         exit 1
         ;;
+    *cat*) echo '[Unit]' ;;
     *"restart keyd"*)
         printf 'SNAP:%s\n' "\$(find '$sandbox/snapshots' -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" >> "\${STUB_SYSTEMCTL_LOG:?}"
         ;;
@@ -11842,6 +12011,7 @@ case "\$*" in
     *"restart keyd"*)
         printf 'SNAP:%s\n' "\$(find '$custom_base' -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" >> "\${STUB_SYSTEMCTL_LOG:?}"
         ;;
+    *cat*) echo '[Unit]' ;;
 esac
 exit 0
 EOF
@@ -15034,7 +15204,7 @@ test_lock_writers_use_unique_temp() {
     local mp="$sandbox/manifest/install-manifest.json"
     local oldtmp="$sandbox/manifest/install-manifest.json.tmp"
     mkdir -p "$oldtmp"
-    printf '#!/usr/bin/env bash\nexit 0\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *cat*) echo "[Unit]"; exit 0 ;;\nesac\nexit 0\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
     printf 'ORIGINAL AUDIO\n' > "$sandbox/root/audio.conf"
 
@@ -16846,6 +17016,7 @@ case "$*" in
         printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
         printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
         ;;
+    *cat*) echo '[Unit]' ;;
 esac
 exit 0
 EOF
@@ -23022,6 +23193,7 @@ case "$*" in
         esac
         exit 0
         ;;
+    *cat*) echo '[Unit]' ;;
     *disable*c640-battery-limit.service*)
         case "$_disable_mode" in
             show-absent)
@@ -24140,7 +24312,7 @@ _setup_ec_enable_install_sandbox() {
 #!/usr/bin/env bash
 case "$*" in
     *"--global cat"*) exit 1 ;;
-    *cat*) exit 0 ;;
+    *cat*) echo '[Unit]'; exit 0 ;;
     *is-enabled*) exit 1 ;;
     *is-active*) exit 1 ;;
     *) exit 0 ;;
@@ -24306,7 +24478,7 @@ test_ec_enable_battery_install_scope_coexistence() {
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) exit 0 ;;
+    *cat*) echo '[Unit]'; exit 0 ;;
     *is-enabled*) exit 1 ;;
     *is-active*) exit 1 ;;
     *) exit 0 ;;
@@ -24379,6 +24551,85 @@ PY
         "R73-03A EC enable both-exist: recovery guidance logged"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "R73-03A EC enable both-exist: both records retained untouched"
+}
+
+test_ec_enable_cat_query_error_blocks_enable() {
+    # R73-03A2: a generic systemctl cat query failure during
+    # manifest_add_service is rc 1 (not confirmed-absent rc 0), so the
+    # enable body refuses BEFORE battery-full-pending, daemon-reload,
+    # or enable --now — even though enable --now would have succeeded.
+    # No reset authorization may exist without a service snapshot.
+    local sandbox="/tmp/rollback-test-ec-enable-cat-error"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count
+
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) printf 'Connection timed out\n' >&2; exit 1 ;;
+    *is-enabled*) exit 1 ;;
+    *is-active*) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 EC enable cat-error: rc 1"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03A2 EC enable cat-error: enable --now NEVER called"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A2 EC enable cat-error: daemon-reload NEVER called"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03A2 EC enable cat-error: zero actions (no battery-full-pending intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A2 EC enable cat-error: no service record written"
+    assert_contains "Failed to query system-scope unit c640-battery-limit.service via systemctl cat (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A2 EC enable cat-error: query refusal logged"
+    assert_contains "refusing to enable c640-battery-limit.service" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A2 EC enable cat-error: enable refusal logged"
+}
+
+test_ec_enable_cat_confirmed_absent_refuses_expected_record() {
+    # R73-03A2 expected-record gate: systemctl cat reports the unit
+    # confirmed-absent (exact "No files found for ... ."), so the
+    # writer returns rc 0 but writes NO record — yet the unit file was
+    # just deployed. The EC gate must still refuse before the
+    # battery-full-pending intent, daemon-reload, or enable --now:
+    # no reset authorization without a service snapshot. The enable
+    # would have succeeded (catch-all rc 0), which is the point.
+    local sandbox="/tmp/rollback-test-ec-enable-cat-absent"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count
+
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) printf 'No files found for c640-battery-limit.service.\n' >&2; exit 1 ;;
+    *is-enabled*) exit 1 ;;
+    *is-active*) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A2 EC enable cat-absent: rc 1 (expected-record gate)"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03A2 EC enable cat-absent: enable --now NEVER called"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A2 EC enable cat-absent: daemon-reload NEVER called"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03A2 EC enable cat-absent: zero actions (no battery-full-pending intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A2 EC enable cat-absent: no service record (confirmed-absent writer)"
+    assert_contains "Refusing to enable c640-battery-limit.service: no system-scope service record for ec after manifest_add_service (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A2 EC enable cat-absent: expected-record refusal logged"
 }
 
 test_uninstall_ownership_ec_pending_only_reset() {
@@ -26011,6 +26262,9 @@ esac
 if [ -n "${STUB_SYSTEMCTL_FAIL_CMD:-}" ] && [[ "$*" == *"$STUB_SYSTEMCTL_FAIL_CMD"* ]]; then
     exit "${STUB_SYSTEMCTL_FAIL_RC:-1}"
 fi
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+esac
 case "$*" in
     *daemon-reload*)
         if [ "${STUB_KBD_REACTIVATE_ON_RELOAD:-0}" = "1" ]; then
@@ -28660,6 +28914,7 @@ test_group_reinstall_first_wins
 test_service_reinstall_first_wins
 test_manifest_add_service_requires_explicit_scope
 test_manifest_add_service_scope_coexistence
+test_manifest_add_service_cat_query_error_vs_absent
 test_group_remove_keeps_record_on_failure
 # Finding #4: record membership before changing /etc/group; roll back on failure
 test_ensure_group_manifest_write_failure_no_membership_change
@@ -28838,6 +29093,8 @@ test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
 test_ec_enable_battery_install_intent
 test_ec_enable_battery_install_scope_coexistence
+test_ec_enable_cat_query_error_blocks_enable
+test_ec_enable_cat_confirmed_absent_refuses_expected_record
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
