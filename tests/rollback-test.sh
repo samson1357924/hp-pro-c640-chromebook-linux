@@ -17339,7 +17339,11 @@ _setup_debian_pkg_stubs() {
     #    pre-existing removal test keeps its exact flow. Stage-3
     #    strictness effects: apt summary-mismatch|header-extra|
     #    unknown-line, dnf dup-summary|unknown-section, zypper
-    #    unknown-will-be|dup-removed.
+    #    unknown-will-be|dup-removed. Simulate STDERR seams:
+    #    STUB_DNF_SIM_STDERR=junk replaces the default real-dnf5
+    #    stderr lines (see the dnf stub) with one unknown line;
+    #    STUB_APT_SIM_STDERR=warning|junk emits the apt stable-CLI
+    #    WARNING line (or an unknown line) on stderr.
     #  - R73-05 Stage-3 executing-plan branches: when
     #    STUB_<MGR>_REAL_PLAN_EFFECT is set, the REAL remove prints a
     #    plan including the extra fprintd, reads one stdin line, and
@@ -17446,6 +17450,12 @@ case "$*" in
             *)
                 printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  libfprint-crfpmoc\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv libfprint-crfpmoc [1.94.10-2]\n'
                 ;;
+        esac
+        # Simulate-stderr seam: warning = the benign apt stable-CLI
+        # line real apt may emit on stderr; junk = an unknown line.
+        case "${STUB_APT_SIM_STDERR:-}" in
+            warning) printf 'WARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n' >&2 ;;
+            junk) printf 'stub apt simulate junk stderr\n' >&2 ;;
         esac
         exit "${STUB_APT_PLAN_RC:-0}"
         ;;
@@ -17568,10 +17578,16 @@ printf 'dnf %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
     *--assumeno*)
         # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
-        # mutates. --assumeno aborts rc1 with the exact aborted line.
+        # mutates. Real dnf5 puts the "After this operation, ..."
+        # size line and the exact "Operation aborted by the user."
+        # line on STDERR (dnf4: only "Operation aborted."); the
+        # stdout below therefore omits them and the stderr block
+        # after the case emits them, mirroring the real streams
+        # production allowlists. STUB_DNF_SIM_STDERR=junk replaces
+        # them with one unknown stderr line.
         case "${STUB_DNF_PLAN_EFFECT:-only-target}" in
             extra)
-                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nRemoving dependent packages:\n fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB\n\nTransaction Summary:\n Removing: 2 packages\n\nOperation aborted by the user.\n'
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nRemoving dependent packages:\n fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB\n\nTransaction Summary:\n Removing: 2 packages\n\n'
                 ;;
             unknown)
                 printf 'Error: stub solver failure\n' >&2
@@ -17581,19 +17597,31 @@ case "$*" in
                 printf 'stub dnf plan garbage\n'
                 ;;
             dnf4)
-                printf 'Dependencies resolved.\nPackage Arch Version Repository Size\nRemoving:\n libfprint-crfpmoc x86_64 1.94.10-2.fc42 @System 1.0 MiB\n\nTransaction Summary\n================================================================================\nRemove  1 Package\n\nTotal download size: 0\nOperation aborted.\n'
+                printf 'Dependencies resolved.\nPackage Arch Version Repository Size\nRemoving:\n libfprint-crfpmoc x86_64 1.94.10-2.fc42 @System 1.0 MiB\n\nTransaction Summary\n================================================================================\nRemove  1 Package\n\nTotal download size: 0\n'
                 ;;
             extra-install)
-                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nInstalling dependencies:\n evilpkg             x86_64    0:1.0-1.fc42          fedora               1.0 MiB\n\nTransaction Summary:\n Installing: 1 packages\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nInstalling dependencies:\n evilpkg             x86_64    0:1.0-1.fc42          fedora               1.0 MiB\n\nTransaction Summary:\n Installing: 1 packages\n Removing: 1 packages\n\n'
                 ;;
             dup-summary)
-                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n Removing: 1 packages\n\n'
                 ;;
             unknown-section)
-                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nUpgrading dependent packages:\n evilpkg             x86_64    0:1.0-1.fc42          fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nUpgrading dependent packages:\n evilpkg             x86_64    0:1.0-1.fc42          fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\n'
                 ;;
             *)
-                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\n'
+                ;;
+        esac
+        case "${STUB_DNF_SIM_STDERR:-}" in
+            junk)
+                printf 'stub dnf simulate junk stderr\n' >&2
+                ;;
+            *)
+                case "${STUB_DNF_PLAN_EFFECT:-only-target}" in
+                    dnf4) printf 'Operation aborted.\n' >&2 ;;
+                    malformed) : ;;
+                    *) printf 'After this operation, 4 MiB will be freed (install 0 B, remove 4 MiB).\nOperation aborted by the user.\n' >&2 ;;
+                esac
                 ;;
         esac
         exit "${STUB_DNF_PLAN_RC:-1}"
@@ -17773,7 +17801,9 @@ run_ownership_uninstall() {
             STUB_DNF_REMOVE_RC="${STUB_DNF_REMOVE_RC:-0}" STUB_DNF_REMOVE_EFFECT="${STUB_DNF_REMOVE_EFFECT:-removed}" \
             STUB_ZYPPER_REMOVE_RC="${STUB_ZYPPER_REMOVE_RC:-0}" STUB_ZYPPER_REMOVE_EFFECT="${STUB_ZYPPER_REMOVE_EFFECT:-removed}" \
             STUB_APT_PLAN_EFFECT="${STUB_APT_PLAN_EFFECT:-only-target}" STUB_APT_PLAN_RC="${STUB_APT_PLAN_RC:-}" \
+            STUB_APT_SIM_STDERR="${STUB_APT_SIM_STDERR:-}" \
             STUB_DNF_PLAN_EFFECT="${STUB_DNF_PLAN_EFFECT:-only-target}" STUB_DNF_PLAN_RC="${STUB_DNF_PLAN_RC:-}" \
+            STUB_DNF_SIM_STDERR="${STUB_DNF_SIM_STDERR:-}" \
             STUB_ZYPPER_PLAN_EFFECT="${STUB_ZYPPER_PLAN_EFFECT:-only-target}" STUB_ZYPPER_PLAN_RC="${STUB_ZYPPER_PLAN_RC:-}" \
             STUB_APT_REAL_PLAN_EFFECT="${STUB_APT_REAL_PLAN_EFFECT:-}" \
             STUB_DNF_REAL_PLAN_EFFECT="${STUB_DNF_REAL_PLAN_EFFECT:-}" \
@@ -19863,6 +19893,88 @@ test_uninstall_ownership_fingerprint_zypper_installing_section_retained() {
         "R73-05fix zypper installing-section: installed package named in refusal"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
         "R73-05fix zypper installing-section: ownership entry RETAINED"
+}
+
+# Simulate stderr allowlist: real dnf5 emits its anchored aborted
+# line and "After this operation, ..." size line on STDERR (the dnf
+# stub now does so by default, so every dnf plan test above already
+# exercises the append path); an unknown stderr line must still
+# reject with nothing removed. apt's benign stable-CLI WARNING
+# proceeds, any other apt stderr line rejects.
+
+test_uninstall_ownership_fingerprint_dnf_sim_stderr_junk_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-dnf-sim-junk"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    _stamp_owned_identity "$sandbox" "1.94.10-2.x86_64" "x86_64"
+    export STUB_DNF_SIM_STDERR=junk
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 fedora 0 removed 0
+    unset STUB_DNF_SIM_STDERR
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 sim-stderr dnf junk: rc 1 (unknown stderr rejects, record retained)"
+    assert_contains "dnf remove --assumeno libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr dnf junk: simulate ran"
+    assert_not_contains "dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr dnf junk: real remove argv absent"
+    assert_contains "transaction plan is unknown or unparseable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr dnf junk: unknown-plan refusal logged"
+    if [ -e "$sandbox/pkg-present" ]; then ok; else fail "R73-05 sim-stderr dnf junk: package still present (simulate did not mutate)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 sim-stderr dnf junk: ownership entry RETAINED"
+}
+
+test_uninstall_ownership_fingerprint_apt_sim_stderr_warning_removed() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-apt-sim-warning"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_APT_SIM_STDERR=warning
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_APT_SIM_STDERR
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 sim-stderr apt warning: rc 0 (allowlisted WARNING proceeds)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr apt warning: simulate ran"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr apt warning: real remove ran after clean plan"
+    if [ ! -e "$sandbox/pkg.status" ]; then ok; else fail "R73-05 sim-stderr apt warning: owned package removed"; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 sim-stderr apt warning: ownership consumed after verified absence"
+}
+
+test_uninstall_ownership_fingerprint_apt_sim_stderr_junk_retained() {
+    local sandbox="/tmp/rollback-test-own-fp-r73-apt-sim-junk"
+    setup_caller_uninstall_sandbox "$sandbox" fingerprint
+    mkdir -p "$sandbox/fp" "$sandbox/etc"
+    printf 'SEED\n' > "$sandbox/fp/crfpmoc.key"
+    printf 'FP_CONF\n' > "$sandbox/etc/fingerprint.conf"
+    _setup_debian_pkg_stubs "$sandbox"
+    _write_ownership_manifest "$sandbox" fingerprint owned
+    export STUB_APT_SIM_STDERR=junk
+    run_ownership_uninstall "$sandbox" fingerprint uninstall_fp 0 debian 0 removed 0
+    unset STUB_APT_SIM_STDERR
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-05 sim-stderr apt junk: rc 1 (unknown stderr rejects, record retained)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr apt junk: simulate ran"
+    assert_not_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr apt junk: real remove argv absent"
+    assert_contains "transaction plan is unknown or unparseable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-05 sim-stderr apt junk: unknown-plan refusal logged"
+    assert_eq "install ok installed" "$(cat "$sandbox/pkg.status" 2> /dev/null || echo MISSING)" \
+        "R73-05 sim-stderr apt junk: package untouched"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$sandbox/manifest/install-manifest.json")" \
+        "R73-05 sim-stderr apt junk: ownership entry RETAINED"
 }
 
 # R73-05 Stage 3: the simulate is only advisory — the EXECUTING
@@ -28808,6 +28920,9 @@ test_uninstall_ownership_fingerprint_zypper_unknown_plan_retained
 test_uninstall_ownership_fingerprint_dnf4_style_plan_removed
 test_uninstall_ownership_fingerprint_dnf_installing_section_retained
 test_uninstall_ownership_fingerprint_zypper_installing_section_retained
+test_uninstall_ownership_fingerprint_dnf_sim_stderr_junk_retained
+test_uninstall_ownership_fingerprint_apt_sim_stderr_warning_removed
+test_uninstall_ownership_fingerprint_apt_sim_stderr_junk_retained
 test_uninstall_ownership_fingerprint_apt_plan_changes_at_execute_declined_retained
 test_uninstall_ownership_fingerprint_dnf_plan_changes_at_execute_declined_retained
 test_uninstall_ownership_fingerprint_zypper_plan_changes_at_execute_declined_retained

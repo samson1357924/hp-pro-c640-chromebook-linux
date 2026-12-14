@@ -166,6 +166,8 @@ write_stubs() {
     #     --dry-run, matched BEFORE *remove* in each stub, never
     #     mutating): STUB_<MGR>_PLAN_EFFECT=only-target|extra|unknown|
     #     malformed (+STUB_<MGR>_PLAN_RC override), default only-target.
+    #     STUB_APT_SIM_STDERR=warning|junk emits the apt stable-CLI
+    #     WARNING line (or an unknown line) on simulate stderr.
     #   R2-P2 dependency-transaction effects (install_packages override
     #     in write_runner_header; env-gated, applied BEFORE the forced
     #     STUB_INSTALL_PACKAGES_RC return so effect + rc 1 models a
@@ -710,6 +712,12 @@ case "$*" in
             *)
                 printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  libfprint-crfpmoc\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv libfprint-crfpmoc [1.94.10-2]\n'
                 ;;
+        esac
+        # Simulate-stderr seam (see write_stubs header): warning is
+        # the benign apt stable-CLI line; junk is an unknown line.
+        case "${STUB_APT_SIM_STDERR:-}" in
+            warning) printf 'WARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n' >&2 ;;
+            junk) printf 'stub apt simulate junk stderr\n' >&2 ;;
         esac
         exit "${STUB_APT_PLAN_RC:-0}"
         ;;
@@ -4474,6 +4482,43 @@ EOF
     assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup ok: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "absent+half cleanup ok: PAM configuration NEVER invoked"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "absent+half cleanup ok: no prebuilt success log"
+}
+
+test_prebuilt_cleanup_apt_sim_stderr_warning_removes_verified() {
+    # R73-05 simulate-stderr (cleanup site): same absent+half flow as
+    # test_auto_absent_half_cleanup_removes_verified, but the apt
+    # simulate also emits the benign stable-CLI WARNING line on
+    # stderr — allowlisted, so the guarded cleanup still proceeds.
+    setup_case_sandbox "pkg-auto-absent-half-cleanup-sim-warning"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_REMOVE_RC=0
+export STUB_APT_SIM_STDERR=warning
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05 sim-stderr apt warning: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 sim-stderr apt warning: simulate ran"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 sim-stderr apt warning: removal attempted"
+    assert_absent "$s/pkg.status" "R73-05 sim-stderr apt warning: package files removed"
+    assert_contains "absence verified" "$(run_log "$s")" "R73-05 sim-stderr apt warning: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R73-05 sim-stderr apt warning: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05 sim-stderr apt warning: PAM configuration NEVER invoked"
 }
 
 test_prebuilt_cleanup_transaction_plan_extra_blocks_removal() {
@@ -8953,6 +8998,7 @@ test_prebuilt_arch_happy_and_missing_stops
 test_auto_preserved_healthy_old_rpm
 test_auto_preserved_healthy_old_arch
 test_auto_absent_half_cleanup_removes_verified
+test_prebuilt_cleanup_apt_sim_stderr_warning_removes_verified
 test_prebuilt_cleanup_transaction_plan_extra_blocks_removal
 test_prebuilt_cleanup_no_tty_blocks_removal_rc3
 test_auto_absent_half_cleanup_remove_fails

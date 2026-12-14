@@ -168,10 +168,18 @@ jobs:
       # parser ignores those post-summary lines, so appending
       # stderr after stdout does not disturb its summary logic).
       # Production (_fp_guarded_remove_package) captures stderr
-      # separately into a file and only parses stdout when that
-      # file is empty; this step exercises the parsers themselves
-      # against the full simulate output, so it feeds the combined
-      # stream for all three managers uniformly. The anchored
+      # separately into a file and, per manager, admits only
+      # allowlisted benign stderr lines (dnf: the anchored
+      # Operation-aborted line and the "After this operation, ..."
+      # size line; apt: the stable-CLI WARNING line; zypper: none),
+      # feeding its parsers stdout plus those allowlisted lines
+      # appended in order — so it now parses the same combined
+      # shape this step feeds (for the observed streams: dnf's
+      # allowlisted lines are in the combined input, apt/zypper
+      # stderr is empty; any non-allowlisted production stderr
+      # would reject before parsing instead). This step therefore
+      # mirrors production parser input (stdout plus allowlisted
+      # stderr lines) for all three managers. The anchored
       # Operation-aborted requirement is NOT weakened: the combined
       # input must still contain that exact anchored line. The parser
       # runs in a subshell (like the Fedora Phase A subshell below)

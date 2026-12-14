@@ -250,6 +250,21 @@ _fp_remove_tty_ok() {
 # not be answered interactively, so automated removal refuses
 # (rc 1, _FP_REMOVE_PLAN_REJECTED=1, exact manual command printed)
 # and never reads non-TTY stdin (it cannot hang on a prompt).
+# SIMULATE STDERR POLICY: the simulate's stderr is captured
+# separately and judged line-by-line against a tight per-manager
+# benign allowlist of anchored full-line patterns. fedora admits
+# exactly "Operation aborted by the user." (dnf5 generation
+# anchor), "Operation aborted." (dnf4 generation anchor), and
+# "After this operation, ..." (the size line real dnf5 prints on
+# stderr); debian admits exactly the apt stable-CLI warning
+# ("WARNING: apt does not have a stable CLI interface...."); suse
+# admits nothing (its dry-run stderr is empty in CI evidence).
+# Parser input is stdout plus the allowlisted stderr lines
+# appended in order, so the dnf generation anchor that real dnf5
+# emits on stderr counts and the parsers see the
+# terminal-equivalent plan. ANY other stderr line (incl. a sudo
+# prompt) rejects exactly as the former empty-stderr gate did
+# (rc 1, _FP_REMOVE_PLAN_REJECTED=1, nothing removed).
 # Pacman is EXEMPT from both the simulate and the TTY gate: a single
 # `pacman -R --noconfirm` resolves and executes one libalpm
 # transaction in the same invocation and refuses to break
@@ -296,9 +311,12 @@ _fp_plan_apt_token_valid() {
 }
 
 _fp_plan_parse_apt() {
-    # $1 = `apt-get -s remove` stdout. Strict allowlist, fail-safe by
+    # $1 = `apt-get -s remove` parser input (stdout plus any
+    # allowlisted stderr lines appended — see the simulate stderr
+    # policy in the contract above). Strict allowlist, fail-safe by
     # design (a false reject only routes to the manual flow): blank
-    # lines, Reading.../Building... progress lines, the REMOVED
+    # lines, the inert apt stable-CLI WARNING line,
+    # Reading.../Building... progress lines, the REMOVED
     # header, indented header names, the summary, the autoremove
     # advisory block (below), and Remv/Purg/Inst/Conf lines —
     # anything else rejects. Accept iff exactly one REMOVED header
@@ -322,6 +340,12 @@ _fp_plan_parse_apt() {
     while IFS= read -r line; do
         case "$line" in
             "")
+                in_header=0
+                in_advisory=0
+                ;;
+            "WARNING: apt does not have a stable CLI interface."*)
+                # Inert allowlisted stderr line (production appends
+                # it to the parser input); never a plan element.
                 in_header=0
                 in_advisory=0
                 ;;
@@ -449,7 +473,9 @@ _fp_plan_parse_apt() {
 }
 
 _fp_plan_parse_dnf() {
-    # $1 = `dnf remove --assumeno` stdout; $2 = aborted-line kind
+    # $1 = `dnf remove --assumeno` parser input (stdout plus any
+    # allowlisted stderr lines appended — see the simulate stderr
+    # policy in the contract above); $2 = aborted-line kind
     # (dnf5: "Operation aborted by the user."; dnf4: "Operation
     # aborted."). Collect first-token names under the Removing:/
     # Removing dependent packages:/Removing unused dependencies:
@@ -598,7 +624,9 @@ _fp_plan_parse_dnf() {
 }
 
 _fp_plan_parse_zypper() {
-    # $1 = `zypper remove --dry-run` stdout. Collect every name token
+    # $1 = `zypper remove --dry-run` parser input (stdout plus any
+    # allowlisted stderr lines appended — none are allowlisted for
+    # zypper; see the contract above). Collect every name token
     # on the indented lines under any REMOVED header form —
     # "The following package(s) will be REMOVED:" (older zypper) or
     # "The following package is going to be REMOVED:" /
@@ -722,6 +750,7 @@ _fp_guarded_remove_package() {
     # rejection log). See the contract above.
     local context="${1:-owned}" manager="" plan_rc=0 plan_out="" plan_err=""
     local err_file="" plan_ok=0 aborted_kind="" reason="" retained_note=""
+    local plan_parse_input="" plan_err_ok=1 err_line=""
     _FP_REMOVE_PLAN_REJECTED=0
     _FP_REMOVE_PLAN_EXTRA=""
     _FP_REMOVE_RC=0
@@ -744,11 +773,45 @@ _fp_guarded_remove_package() {
                 esac
                 plan_err="$(cat "$err_file" 2> /dev/null)" || plan_err=""
                 rm -f "$err_file"
-                # Any stderr (incl. a sudo prompt) makes the plan unknown.
-                if [ -z "$plan_err" ]; then
+                # Simulate stderr policy (see contract above): judge
+                # stderr line-by-line against the tight per-manager
+                # benign allowlist; allowlisted lines append to the
+                # parser input in order, ANY other line (incl. a sudo
+                # prompt) makes the plan unknown — the same reject
+                # path the former empty-stderr gate took.
+                plan_parse_input="$plan_out"
+                plan_err_ok=1
+                if [ -n "$plan_err" ]; then
+                    while IFS= read -r err_line; do
+                        case "$DISTRO_FAMILY" in
+                            debian)
+                                case "$err_line" in
+                                    "WARNING: apt does not have a stable CLI interface."*)
+                                        plan_parse_input="${plan_parse_input}"$'\n'"${err_line}"
+                                        ;;
+                                    *) plan_err_ok=0 ;;
+                                esac
+                                ;;
+                            fedora)
+                                case "$err_line" in
+                                    "Operation aborted by the user." | "Operation aborted." | "After this operation, "*)
+                                        plan_parse_input="${plan_parse_input}"$'\n'"${err_line}"
+                                        ;;
+                                    *) plan_err_ok=0 ;;
+                                esac
+                                ;;
+                            *)
+                                # suse: no allowlist — stderr must be
+                                # empty, as before.
+                                plan_err_ok=0
+                                ;;
+                        esac
+                    done <<< "$plan_err"
+                fi
+                if [ "$plan_err_ok" -eq 1 ]; then
                     case "$DISTRO_FAMILY" in
                         debian)
-                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_apt "$plan_out"; then
+                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_apt "$plan_parse_input"; then
                                 plan_ok=1
                             fi
                             ;;
@@ -758,18 +821,18 @@ _fp_guarded_remove_package() {
                             # "Operation aborted."; rc is 0 or 1 for both
                             # (--assumeno). The parser's summary contract
                             # differs per generation (see there).
-                            case $'\n'"$plan_out"$'\n' in
+                            case $'\n'"$plan_parse_input"$'\n' in
                                 *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
                                 *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
                             esac
                             if { [ "$plan_rc" -eq 0 ] || [ "$plan_rc" -eq 1 ]; } \
                                 && [ -n "$aborted_kind" ] \
-                                && _fp_plan_parse_dnf "$plan_out" "$aborted_kind"; then
+                                && _fp_plan_parse_dnf "$plan_parse_input" "$aborted_kind"; then
                                 plan_ok=1
                             fi
                             ;;
                         suse)
-                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_zypper "$plan_out"; then
+                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_zypper "$plan_parse_input"; then
                                 plan_ok=1
                             fi
                             ;;

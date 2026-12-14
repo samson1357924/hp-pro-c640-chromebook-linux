@@ -128,36 +128,35 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-15 — rollback suite 於 HEAD `4f803fd` + final-fix pending（第三輪 Stages 1–8 commits `4dae60c`..`9e761fe`，其下為 `2e77d7d`，docs commit `4f803fd`，加上未提交的 final-fix）重新實測；fingerprint-install suite 未重跑（final-fix 不影響其路徑）；push 前本機；docs commit 在其後）
+#### 現況與測試總數（截至 2026-12-15 — 兩個 suite 皆於 HEAD `4caed70` + this fix pending（CI combined-input capture commit `4caed70`，加上未提交的 simulate-stderr fix）重新實測；push 前本機；docs commit 在其後）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | 此 HEAD push 前本機（1189＋48＋3 個新增：48 R27-T＋3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | 此 HEAD push 前本機；stub |
-| `tests/rollback-test.sh` | **7533 通過、3 失敗（共 7536，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-15 於 HEAD `4f803fd` + final-fix pending 在本機實測；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（state／selection／byte copies）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
-| `tests/fingerprint-install-test.sh` | **1691 通過、0 失敗** | root；2026-12-15 於 HEAD `9e761fe` 在本機實測（沿用：final-fix 不觸及 fingerprint install 路徑，此 suite 未為其重跑）；sandboxed（特權工具 stub、host 路徑重導） |
+| `tests/rollback-test.sh` | **7550 通過、3 失敗（共 7553，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-15 於 HEAD `4caed70` + this fix pending 在本機實測；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（state／selection／byte copies）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
+| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root；2026-12-15 於 HEAD `4caed70` + this fix pending 在本機實測（為此 fix 重跑：guarded-removal 路徑的 simulate-stderr 處理）；sandboxed（特權工具 stub、host 路徑重導） |
 
 **出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
 HEAD 上重跑）。**＋51 daemon 案例（共 1240：48 R27-T＋3 R29 精度）**是 CI 之後在本機新增的，下次
-push 會再被 CI 覆蓋。本機 rollback 於 HEAD `4f803fd` + final-fix pending
-（第三輪 Stages 1–8 commits `4dae60c`..`9e761fe`，其下為 `2e77d7d`；
+push 會再被 CI 覆蓋。本機 rollback 於 HEAD `4caed70` + this fix pending
+（CI combined-input capture commit `4caed70`，加上未提交的 simulate-stderr fix；
 2026-12-15）的執行結果為
-**7533 通過／3 失敗（共 7536）**（`0750` 家目錄）；可 traversal 副本變體未於此 SHA
+**7550 通過／3 失敗（共 7553）**（`0750` 家目錄）；可 traversal 副本變體未於此 SHA
 重新實測（待 CI）——上方 **3271/0** 是歷史上 `c840c01` 的 CI 結果。下方真實 S3 是本台 HP Pro c640 的
 實機執行，與所有 stub 測試不同，不可混為一談。
 
 **出處：**上述四個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。於
-HEAD `4f803fd` + final-fix pending（第三輪 Stages 1–8 commits `4dae60c`..`9e761fe`，其下為
-`2e77d7d`）在本台不可 traversal 的
+HEAD `4caed70` + this fix pending（CI combined-input capture commit `4caed70`，加上未提交的 simulate-stderr fix）在本台不可 traversal 的
 `0750` 家目錄上，rollback suite 回報
-**7533/3（共 7536）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
+**7550/3（共 7553）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
 （state／selection／byte copies）失敗，因為 uid 65534 無法 traversal `0750` 家目錄以
 source `lib/pam.sh`；可 traversal 副本變體未於此 SHA 重新實測（待 CI）。歷史上，在此處記錄的
 `c840c01` 時代執行中，**3271/0 只在 byte-identical、可 traversal 的副本上取得**，且當時
 不可 traversal 的 `0750` 執行改為回報**七次**本機環境失敗——**3× PAM-164 uid-65534 探測 +
 4× PAM-167 restore-seam fault injection**；真實 PAM helper + libpam oracle 的 CI job 在 review 基準通過，ownership stage 也有真實
-libpam self-test 通過。目前 HEAD `4f803fd` + final-fix pending 的 CI 數字尚未產生（Fedora／SUSE 真實工具
+libpam self-test 通過。目前 HEAD `4caed70` + this fix pending 的 CI 數字尚未產生（Fedora／SUSE 真實工具
 round-trip、EC smoke、plan capture／parser steps、actionlint 與 rollback jobs
 皆在內——全數待最終 push；前一個 SHA 的 full rollback CI 已通過，但那不是此 SHA 的
 證據）：**只有最終 push 出去的 SHA 自己的 CI、在 pushed HEAD 上重跑，是驗收依據**；
@@ -844,7 +843,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   的明確傳參，且只在 sandbox snippet 內 export，後續 uninstall 不會繼承。新增
   **PAM-9** 回歸先注入 fail=1，再故意把父環境污染為 fail=0，驗證 rollback 乾淨完成、
   PAM 檔案位元組完全相同（+5 assertions，當時總數來到 **1392**；rollback suite 當時為
-  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **7536**
+  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **7553**
   個案例））。
 
 #### 第十二次 re-review 修復（2026-11-24，僅單元測試）
