@@ -276,37 +276,67 @@ _fp_plan_parse_apt() {
     # $1 = `apt-get -s remove` stdout. Strict allowlist, fail-safe by
     # design (a false reject only routes to the manual flow): blank
     # lines, Reading.../Building... progress lines, the REMOVED
-    # header, indented header names, the summary, and
-    # Remv/Purg/Inst/Conf lines — anything else rejects. Accept iff
-    # exactly one REMOVED header and exactly one anchored summary
-    # "0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.",
-    # the header name set and the Remv name set are each exactly
-    # {libfprint-crfpmoc} (a header-only extra rejects by name; a
-    # summary-shaped line with any other counts rejects), no other
-    # Remv/Purg line, and no Inst/Conf line at all.
-    local plan_out="$1" line="" rest="" tok="" name="" extra=""
+    # header, indented header names, the summary, the autoremove
+    # advisory block (below), and Remv/Purg/Inst/Conf lines —
+    # anything else rejects. Accept iff exactly one REMOVED header
+    # and exactly one anchored summary
+    # "0 upgraded, 0 newly installed, 1 to remove and N not upgraded."
+    # (any N >= 0 — packages held back from upgrade are unrelated to
+    # this removal), the header name set and the Remv name set are
+    # each exactly {libfprint-crfpmoc} (a header-only extra rejects
+    # by name; a summary-shaped line with any other counts rejects),
+    # no other Remv/Purg line, no Inst/Conf line at all, and any
+    # autoremove advisory block is well paired (see below). The
+    # advisory names are inert annotations — apt only prints them to
+    # suggest `apt autoremove`, which this code NEVER executes — so
+    # they are token-validated and DISCARDED, never collected into
+    # the header/Remv sets; an invalid advisory token still rejects.
+    local plan_out="$1" line="" rest="" tok="" name="" extra="" not_upgraded=""
     local -a header_names=() remv_names=() toks=()
     local target_count=0 summary_count=0 header_count=0 in_header=0 reject=0
+    local advisory_header_count=0 advisory_use_count=0 in_advisory=0
     local i=0
     while IFS= read -r line; do
         case "$line" in
             "")
                 in_header=0
+                in_advisory=0
                 ;;
             Reading\ * | Building\ *)
                 in_header=0
+                in_advisory=0
                 ;;
             "The following packages will be REMOVED:" | "The following package will be REMOVED:")
                 header_count=$((header_count + 1))
                 in_header=1
+                in_advisory=0
                 ;;
-            "0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.")
-                summary_count=$((summary_count + 1))
+            "The following packages were automatically installed and are no longer required:" | \
+                "The following package was automatically installed and is no longer required:")
+                advisory_header_count=$((advisory_header_count + 1))
+                in_advisory=1
                 in_header=0
+                ;;
+            "Use 'apt autoremove' to remove them." | "Use 'apt autoremove' to remove it." | \
+                "Use 'apt-get autoremove' to remove them." | "Use 'apt-get autoremove' to remove it.")
+                advisory_use_count=$((advisory_use_count + 1))
+                in_advisory=0
+                in_header=0
+                ;;
+            "0 upgraded, 0 newly installed, 1 to remove and "*" not upgraded.")
+                not_upgraded="${line#* and }"
+                not_upgraded="${not_upgraded% not upgraded.}"
+                case "$not_upgraded" in
+                    "" | *[!0-9]*) reject=1 ;;
+                    *) summary_count=$((summary_count + 1)) ;;
+                esac
+                in_header=0
+                in_advisory=0
                 ;;
             *" upgraded, "*" newly installed, "*" to remove and "*" not upgraded.")
                 reject=1
                 in_header=0
+                in_advisory=0
                 ;;
             Remv\ *)
                 rest="${line#* }"
@@ -325,6 +355,7 @@ _fp_plan_parse_apt() {
                     esac
                 fi
                 in_header=0
+                in_advisory=0
                 ;;
             Purg\ * | Inst\ * | Conf\ *)
                 rest="${line#* }"
@@ -334,9 +365,24 @@ _fp_plan_parse_apt() {
                     *) extra="${extra}${tok} " ;;
                 esac
                 in_header=0
+                in_advisory=0
                 ;;
             [[:space:]]*)
-                if [ "$in_header" -eq 1 ]; then
+                if [ "$in_advisory" -eq 1 ]; then
+                    # Autoremove advisory names: validate every token
+                    # but DISCARD them — they never join the header or
+                    # Remv sets (apt would only remove them via a
+                    # separate `apt autoremove` run, which is never
+                    # executed here). An invalid token rejects.
+                    read -r -a toks <<< "$line" || true
+                    i=0
+                    while [ "$i" -lt "${#toks[@]}" ]; do
+                        if ! _fp_plan_apt_token_valid "${toks[$i]}"; then
+                            reject=1
+                        fi
+                        i=$((i + 1))
+                    done
+                elif [ "$in_header" -eq 1 ]; then
                     read -r -a toks <<< "$line" || true
                     i=0
                     while [ "$i" -lt "${#toks[@]}" ]; do
@@ -362,15 +408,21 @@ _fp_plan_parse_apt() {
             *)
                 reject=1
                 in_header=0
+                in_advisory=0
                 ;;
         esac
     done <<< "$plan_out"
     _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    # Advisory pairing: every advisory header must be matched by its
+    # "Use 'apt autoremove'..." line, and at most one advisory block
+    # may appear (0 headers == 0 use-lines is the no-advisory case).
     [ "$reject" -eq 0 ] && [ "$header_count" -eq 1 ] \
         && [ "$summary_count" -eq 1 ] && [ "$target_count" -eq 1 ] \
         && [ "${#remv_names[@]}" -eq 1 ] && [ "${#header_names[@]}" -eq 1 ] \
         && [ "${header_names[0]:-}" = "libfprint-crfpmoc" ] \
-        && [ "${remv_names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ]
+        && [ "${remv_names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ] \
+        && [ "$advisory_use_count" -eq "$advisory_header_count" ] \
+        && [ "$advisory_header_count" -le 1 ]
 }
 
 _fp_plan_parse_dnf() {
@@ -524,9 +576,13 @@ _fp_plan_parse_dnf() {
 
 _fp_plan_parse_zypper() {
     # $1 = `zypper remove --dry-run` stdout. Collect every name token
-    # on the indented lines under "The following package(s) will be
-    # REMOVED:"; accept iff exactly the target once, under exactly
-    # one REMOVED header whose singular/plural form matches the count.
+    # on the indented lines under any REMOVED header form —
+    # "The following package(s) will be REMOVED:" (older zypper) or
+    # "The following package is going to be REMOVED:" /
+    # "The following packages are going to be REMOVED:" (current
+    # Leap 16 zypper, observed in CI capture); accept iff exactly
+    # the target once, under exactly one REMOVED header whose
+    # singular/plural form matches the count.
     # Tokens under any non-removal action section ("... will be
     # installed:", "... NEW packages ...", upgraded/downgraded/
     # replaced variants) reject by name, mirroring the apt Inst/Conf
@@ -545,6 +601,18 @@ _fp_plan_parse_zypper() {
                 continue
                 ;;
             "The following packages will be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=0
+                in_section=1
+                continue
+                ;;
+            "The following package is going to be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=1
+                in_section=1
+                continue
+                ;;
+            "The following packages are going to be REMOVED:")
                 removed_header_count=$((removed_header_count + 1))
                 removed_singular=0
                 in_section=1

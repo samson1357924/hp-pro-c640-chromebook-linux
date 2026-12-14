@@ -151,15 +151,41 @@ jobs:
           ./setup.sh --check --dry-run
           ./setup.sh --uninstall --dry-run
 
-      # R73-05 Stage 3: capture the REAL manager simulate formats
-      # (non-mutating only: apt -s / dnf --assumeno / zypper --dry-run)
-      # so the transaction-plan parsers in fingerprint/
-      # install-fingerprint.sh are anchored to observed output, not
-      # modeled text. These steps only print + grep canonical anchors
-      # (visible in the job log, saved via tee to /tmp); they install
-      # the stock libfprint package (+ fprintd where available, as the
-      # dependent-cascade witness) but never remove anything.
-      - name: Capture real apt remove plan format (non-mutating)
+      # R73-05 Stage 3: capture the REAL manager simulate formats and
+      # exercise the REAL transaction-plan parsers (fingerprint/
+      # install-fingerprint.sh) against them, so parser correctness
+      # is anchored to observed output, not modeled text or grep-only
+      # anchors. Captures are non-mutating simulates (apt -s / dnf
+      # --assumeno / zypper --dry-run) with stdout and stderr saved
+      # to SEPARATE files, mirroring production (the parser input is
+      # stdout only; see _fp_guarded_remove_package). The parser
+      # runs in a subshell (like the Fedora Phase A subshell below)
+      # over a sandbox copy of the installer with the CLI dispatcher
+      # stripped at the ACTION= marker; the copy's SCRIPT_DIR is
+      # rewritten to this checkout's fingerprint/ directory
+      # (mirroring prepare_fp_sandbox_script in
+      # tests/fingerprint-install-test.sh) because a copy under /tmp
+      # would compute ROOT_DIR=/ and fail its lib/ sources.
+      # set +u guards the step's pipefail mode against unset
+      # expansions at library source time; the subshell discards all
+      # source-time state on exit.
+      #
+      # Witness rename: the CI witnesses are the distro stock
+      # packages (libfprint-2-2 / libfprint) but the production
+      # parsers hardcode the project target libfprint-crfpmoc, so
+      # the captured target token is renamed before parsing. The
+      # shape-only grep anchors below only prove that a plan-shaped
+      # capture exists; accept/reject is decided by the real parser
+      # (collateral captures must REJECT naming fprintd, clean
+      # captures must ACCEPT).
+      #
+      # Mutation scope: simulates never mutate. The apt clean leg
+      # removes the fprintd witness dependent before recapturing
+      # (throwaway container only; no downstream debian step needs
+      # fprintd), and the dnf clean leg installs the leaf package
+      # sl (harmless to the authselect step below). Nothing is
+      # removed on a host distro.
+      - name: Capture real apt remove plan format and exercise parser
         if: matrix.distro.family == 'debian'
         run: |
           set -euo pipefail
@@ -167,13 +193,57 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfprint-2-2
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fprintd \
             || echo "::warning::fprintd unavailable in this leg; dependent-cascade witness skipped"
-          apt-get -s remove -y libfprint-2-2 2>&1 | tee /tmp/apt-remove-plan.txt
-          grep -q 'The following packages will be REMOVED:' /tmp/apt-remove-plan.txt
-          grep -Eq '^0 upgraded, 0 newly installed, [0-9]+ to remove and 0 not upgraded\.$' /tmp/apt-remove-plan.txt
-          grep -Eq '^Remv libfprint-2-2(:| )' /tmp/apt-remove-plan.txt
-          echo "real apt remove plan anchors OK"
+          apt-get -s remove -y libfprint-2-2 > /tmp/apt-plan-collateral.txt 2> /tmp/apt-plan-collateral.err
+          echo "--- apt simulate stdout (collateral capture) ---"
+          cat /tmp/apt-plan-collateral.txt
+          echo "--- apt simulate stderr (collateral capture) ---"
+          cat /tmp/apt-plan-collateral.err
+          grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' /tmp/apt-plan-collateral.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-collateral.txt > /tmp/apt-plan-collateral-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/apt-plan-collateral-renamed.txt)"
+            if _fp_plan_parse_apt "$plan_out"; then
+              echo "::error::apt parser ACCEPTED the collateral plan (fprintd cascade must reject)"
+              exit 1
+            fi
+            case "${_FP_REMOVE_PLAN_EXTRA:-}" in
+              *fprintd*) echo "apt parser rejected collateral plan; extra names: ${_FP_REMOVE_PLAN_EXTRA:-}" ;;
+              *) echo "::error::apt collateral rejection extra does not name fprintd: '${_FP_REMOVE_PLAN_EXTRA:-}'"; exit 1 ;;
+            esac
+          )
+          echo "real apt collateral plan rejected by production parser OK"
+          # Clean-accept leg: remove the fprintd witness dependent in
+          # this throwaway container so libfprint-2-2 is the sole
+          # removal, then recapture and require parser ACCEPT.
+          DEBIAN_FRONTEND=noninteractive apt-get remove -y fprintd
+          apt-get -s remove -y libfprint-2-2 > /tmp/apt-plan-clean.txt 2> /tmp/apt-plan-clean.err
+          echo "--- apt simulate stdout (clean capture) ---"
+          cat /tmp/apt-plan-clean.txt
+          echo "--- apt simulate stderr (clean capture) ---"
+          cat /tmp/apt-plan-clean.err
+          grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' /tmp/apt-plan-clean.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-clean.txt > /tmp/apt-plan-clean-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/apt-plan-clean-renamed.txt)"
+            if ! _fp_plan_parse_apt "$plan_out"; then
+              echo "::error::apt parser REJECTED the clean plan (extra: '${_FP_REMOVE_PLAN_EXTRA:-}')"
+              exit 1
+            fi
+            echo "apt parser accepts clean plan"
+          )
+          echo "real apt remove plan format + parser exercise OK"
 
-      - name: Capture real dnf remove plan format (non-mutating)
+      - name: Capture real dnf remove plan format and exercise parser
         if: matrix.distro.family == 'fedora'
         run: |
           set -euo pipefail
@@ -181,23 +251,138 @@ jobs:
           dnf install -y fprintd \
             || echo "::warning::fprintd unavailable in this leg; dependent-cascade witness skipped"
           plan_rc=0
-          dnf remove --assumeno libfprint 2>&1 | tee /tmp/dnf-remove-plan.txt || plan_rc=$?
+          dnf remove --assumeno libfprint > /tmp/dnf-plan-collateral.txt 2> /tmp/dnf-plan-collateral.err || plan_rc=$?
           echo "dnf remove --assumeno rc=$plan_rc (0 or 1 expected; plan aborted by design)"
-          grep -q '^Removing:' /tmp/dnf-remove-plan.txt
-          grep -Eq 'Removing: [0-9]+ packages' /tmp/dnf-remove-plan.txt
-          grep -q 'libfprint' /tmp/dnf-remove-plan.txt
-          grep -Eq '^Operation aborted' /tmp/dnf-remove-plan.txt
-          echo "real dnf remove plan anchors OK"
+          echo "--- dnf simulate stdout (collateral capture) ---"
+          cat /tmp/dnf-plan-collateral.txt
+          echo "--- dnf simulate stderr (collateral capture) ---"
+          cat /tmp/dnf-plan-collateral.err
+          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages' /tmp/dnf-plan-collateral.txt
+          sed -E 's/^([[:space:]]*)libfprint([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-collateral.txt > /tmp/dnf-plan-collateral-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/dnf-plan-collateral-renamed.txt)"
+            aborted_kind=""
+            case $'\n'"$plan_out"$'\n' in
+              *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
+              *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
+            esac
+            if [ -z "$aborted_kind" ]; then
+              echo "::error::dnf collateral plan has no anchored Operation-aborted line (generation undecidable)"
+              exit 1
+            fi
+            if _fp_plan_parse_dnf "$plan_out" "$aborted_kind"; then
+              echo "::error::dnf parser ACCEPTED the collateral plan (fprintd cascade must reject)"
+              exit 1
+            fi
+            case "${_FP_REMOVE_PLAN_EXTRA:-}" in
+              *fprintd*) echo "dnf parser rejected collateral plan; extra names: ${_FP_REMOVE_PLAN_EXTRA:-}" ;;
+              *) echo "::error::dnf collateral rejection extra does not name fprintd: '${_FP_REMOVE_PLAN_EXTRA:-}'"; exit 1 ;;
+            esac
+          )
+          echo "real dnf collateral plan rejected by production parser OK"
+          # Clean-accept leg: sl is a tiny leaf package (libc only)
+          # in Fedora, so its remove plan should name sl alone.
+          # If a future Fedora sl gains dependents the plan cascades
+          # and the parser assert below goes red — that surfacing is
+          # intentional, and a different leaf must then be chosen.
+          # Renaming sl's first token to the target exercises the
+          # clean accept path; installing sl is harmless to the
+          # authselect step below.
+          dnf install -y sl
+          plan_rc=0
+          dnf remove --assumeno sl > /tmp/dnf-plan-clean.txt 2> /tmp/dnf-plan-clean.err || plan_rc=$?
+          echo "dnf remove --assumeno sl rc=$plan_rc (0 or 1 expected; plan aborted by design)"
+          echo "--- dnf simulate stdout (clean capture) ---"
+          cat /tmp/dnf-plan-clean.txt
+          echo "--- dnf simulate stderr (clean capture) ---"
+          cat /tmp/dnf-plan-clean.err
+          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages' /tmp/dnf-plan-clean.txt
+          sed -E 's/^([[:space:]]*)sl([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-clean.txt > /tmp/dnf-plan-clean-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/dnf-plan-clean-renamed.txt)"
+            aborted_kind=""
+            case $'\n'"$plan_out"$'\n' in
+              *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
+              *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
+            esac
+            if [ -z "$aborted_kind" ]; then
+              echo "::error::dnf clean plan has no anchored Operation-aborted line (generation undecidable)"
+              exit 1
+            fi
+            if ! _fp_plan_parse_dnf "$plan_out" "$aborted_kind"; then
+              echo "::error::dnf parser REJECTED the clean plan (extra: '${_FP_REMOVE_PLAN_EXTRA:-}')"
+              exit 1
+            fi
+            echo "dnf parser accepts clean plan"
+          )
+          echo "real dnf remove plan format + parser exercise OK"
 
-      - name: Capture real zypper remove plan format (non-mutating)
+      - name: Capture real zypper remove plan format and exercise parser
         if: matrix.distro.family == 'suse'
         run: |
           set -euo pipefail
           zypper --non-interactive install -y --no-recommends libfprint-2-2
-          zypper --non-interactive remove --dry-run libfprint-2-2 2>&1 | tee /tmp/zypper-remove-plan.txt
-          grep -Eq 'will be REMOVED:' /tmp/zypper-remove-plan.txt
-          grep -q 'libfprint-2-2' /tmp/zypper-remove-plan.txt
-          echo "real zypper remove plan anchors OK (trailer observed in log above; parser tightening waits for this capture)"
+          plan_rc=0
+          zypper --non-interactive remove --dry-run libfprint-2-2 > /tmp/zypper-plan-clean.txt 2> /tmp/zypper-plan-clean.err || plan_rc=$?
+          echo "zypper remove --dry-run rc=$plan_rc (expected 0)"
+          echo "--- zypper simulate stdout (clean capture) ---"
+          cat /tmp/zypper-plan-clean.txt
+          echo "--- zypper simulate stderr (clean capture) ---"
+          cat /tmp/zypper-plan-clean.err
+          grep -Eq '(will be|is going to be|are going to be) REMOVED:' /tmp/zypper-plan-clean.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/zypper-plan-clean.txt > /tmp/zypper-plan-clean-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/zypper-plan-clean-renamed.txt)"
+            if ! _fp_plan_parse_zypper "$plan_out"; then
+              echo "::error::zypper parser REJECTED the clean plan (extra: '${_FP_REMOVE_PLAN_EXTRA:-}')"
+              exit 1
+            fi
+            echo "zypper parser accepts clean plan"
+          )
+          echo "real zypper clean plan accepted by production parser OK"
+          # Collateral-reject leg (synthetic, derived from the real
+          # capture above): rename the witness to the target, switch
+          # the header to the plural going-to-be form, and insert an
+          # fprintd name line under it. The parser must REJECT
+          # naming fprintd.
+          sed -e 's/libfprint-2-2/libfprint-crfpmoc/g' \
+              -e 's/^The following package is going to be REMOVED:/The following packages are going to be REMOVED:/' \
+              -e '/^  libfprint-crfpmoc$/a\  fprintd' \
+              /tmp/zypper-plan-clean.txt > /tmp/zypper-plan-collateral-renamed.txt
+          echo "--- zypper collateral derivative (sed-inserted fprintd) ---"
+          cat /tmp/zypper-plan-collateral-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/zypper-plan-collateral-renamed.txt)"
+            if _fp_plan_parse_zypper "$plan_out"; then
+              echo "::error::zypper parser ACCEPTED the collateral plan (inserted fprintd must reject)"
+              exit 1
+            fi
+            case "${_FP_REMOVE_PLAN_EXTRA:-}" in
+              *fprintd*) echo "zypper parser rejected collateral plan; extra names: ${_FP_REMOVE_PLAN_EXTRA:-}" ;;
+              *) echo "::error::zypper collateral rejection extra does not name fprintd: '${_FP_REMOVE_PLAN_EXTRA:-}'"; exit 1 ;;
+            esac
+          )
+          echo "real zypper remove plan format + parser exercise OK"
 
       # R73-07/R73-08: prove the Fedora baseline capture parser against the
       # REAL `authselect current` output format (Phase A, isolated manifest

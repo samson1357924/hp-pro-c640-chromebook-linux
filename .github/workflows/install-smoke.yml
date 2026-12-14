@@ -57,8 +57,11 @@ jobs:
           # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
           # systemctl: is-enabled/is-active must FAIL like on a fresh system
           # (unit not yet enabled/started), so manifest service records are
-          # truthful; everything else (incl. daemon-reload) is a no-op.
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          # truthful; --global cat must also FAIL here (EC job only: the
+          # planner's scope detection treats a successful --global cat as
+          # a system-scope unit, which would mis-record this user unit);
+          # everything else (incl. daemon-reload) is a no-op.
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *--global*cat*|*is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm

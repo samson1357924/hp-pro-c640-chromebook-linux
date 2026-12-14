@@ -1,0 +1,17 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following packages were automatically installed and are no longer required:
+  dbus dbus-bin dbus-daemon dbus-session-bus-common dbus-system-bus-common
+  libargon2-1 libcryptsetup12 libdbus-1-3 libdevmapper1.02.1 libduktape207
+  libfdisk1 libfprint-2-tod1 libglib2.0-0t64 libgudev-1.0-0 libgusb2
+  libjson-c5 libjson-glib-1.0-0 libjson-glib-1.0-common libkmod2 libnspr4
+  libnss3 libpam-systemd libpixman-1-0 libpolkit-agent-1-0
+  libpolkit-gobject-1-0 libsqlite3-0 libsystemd-shared libusb-1.0-0 polkitd
+  sgml-base systemd systemd-dev systemd-sysv xml-core
+Use 'apt autoremove' to remove them.
+The following packages will be REMOVED:
+  fprintd libfprint-crfpmoc
+0 upgraded, 0 newly installed, 2 to remove and 31 not upgraded.
+Remv fprintd [1.94.3-1]
+Remv libfprint-crfpmoc [1:1.94.7+tod1-0ubuntu5~24.04.9]

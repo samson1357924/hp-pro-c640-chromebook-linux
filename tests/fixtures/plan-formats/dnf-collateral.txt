@@ -1,0 +1,18 @@
+Package      Arch   Version       Repository      Size
+Removing:
+ libfprint-crfpmoc   x86_64 1.94.9-1.fc42 fedora     839.0 KiB
+Removing dependent packages:
+ fprintd     x86_64 1.94.5-1.fc42 updates    829.9 KiB
+Removing unused dependencies:
+ json-glib   x86_64 1.10.8-1.fc42 updates    592.3 KiB
+ libgudev    x86_64 238-7.fc42    fedora      87.8 KiB
+ libgusb     x86_64 0.4.9-3.fc42  fedora     162.0 KiB
+ libusb1     x86_64 1.0.29-4.fc42 updates    171.3 KiB
+ pixman      x86_64 0.46.2-1.fc42 updates    710.3 KiB
+ polkit-libs x86_64 126-3.fc42.2  updates    199.8 KiB
+
+Transaction Summary:
+ Removing:           8 packages
+
+After this operation, 4 MiB will be freed (install 0 B, remove 4 MiB).
+Operation aborted by the user.

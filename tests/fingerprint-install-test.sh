@@ -7739,6 +7739,57 @@ RUN_EOF
     assert_contains "apt-arch-ok rc=0" "$results" "Final-A apt tokens: single-colon name:arch tokens still accept"
 }
 
+test_fp_plan_format_fixtures() {
+    # Real-format fixtures (tests/fixtures/plan-formats/, provenance
+    # in that directory's README): manager stdout captured from the
+    # distro-matrix CI logs (run 49208071475), with only the stock
+    # witness package renamed to the production target
+    # libfprint-crfpmoc (see fixture README for the per-file edits).
+    # Pins the parsers against observed grammar: apt's autoremove
+    # advisory block plus a non-zero "not upgraded" count, dnf's
+    # wide-spacing Removing summary, and zypper's "is going to be
+    # REMOVED:" header with its size-change trailer. Collateral
+    # fixtures must reject with the extra packages named in
+    # _FP_REMOVE_PLAN_EXTRA; clean fixtures must accept.
+    setup_case_sandbox "pkg-plan-format-fixtures"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'RUN_EOF'
+: > "$SANDBOX/parser-results.txt"
+record_result() {
+    printf '%s rc=%s extra=%s\n' "$1" "$2" "${_FP_REMOVE_PLAN_EXTRA:-}" >> "$SANDBOX/parser-results.txt"
+}
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/apt-clean.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-clean" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/apt-collateral.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-collateral" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/dnf-clean.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-clean" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/dnf-collateral.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-collateral" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/zypper-clean.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-clean" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/zypper-collateral.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-collateral" "$rc"
+RUN_EOF
+    run_snippet "$s"
+
+    local results=""
+    results="$(cat "$s/parser-results.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "apt-clean rc=0" "$results" "fixtures apt: real advisory + 31-not-upgraded single-target plan accepts"
+    assert_contains "apt-collateral rc=1 extra=fprintd" "$results" "fixtures apt: real collateral plan rejects naming fprintd"
+    assert_contains "dnf-clean rc=0" "$results" "fixtures dnf: real-spacing single-target plan accepts"
+    assert_contains "dnf-collateral rc=1 extra=fprintd json-glib libgudev libgusb libusb1 pixman polkit-libs" "$results" "fixtures dnf: real collateral plan rejects naming every extra"
+    assert_contains "zypper-clean rc=0" "$results" "fixtures zypper: real going-to-be single-target plan with trailer accepts"
+    assert_contains "zypper-collateral rc=1 extra=fprintd" "$results" "fixtures zypper: plural going-to-be collateral plan rejects naming fprintd"
+}
+
 test_cli_uninstall_dryrun_package_preview() {
     # C-MINOR2 CLI variant: a real --uninstall --dry-run subprocess with
     # a pre-seeded tracked manifest previews the package step from the
@@ -8733,6 +8784,7 @@ test_auto_rc2_cleanup_removes_verified_fedora
 test_cli_uninstall_clean_local_warns
 test_cli_uninstall_dryrun_package_preview
 test_fp_plan_parsers_blank_and_token_edges
+test_fp_plan_format_fixtures
 test_setup_dryrun_all_no_success_banner
 test_configure_service_and_pam_success_banner
 test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3
