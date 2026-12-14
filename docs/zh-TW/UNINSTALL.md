@@ -278,14 +278,17 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   因此在完成部署前，retry 仍會被同一個信任 gate 擋下。未經證明的重置絕不回報為已完成。
 * **鍵盤背光清理 scope 精確且需歸屬證據。** user／global 與 system 的
   `c640-kbd-backlight-sync.service` disable 各自需要其自身 scope 的 manifest service
-  紀錄；任何 scope 的外部同名 unit 都不會被碰觸。亮度還原與 state 清除亦需
-  daemon＋service 檔案＋user-service 證據。在消耗任何紀錄之前，卸載會先持久化
-  `kbd-backlight-cleanup` marker 與 manifest 旁的 daemon 所存亮度 token
-  （`kbd-backlight-cleanup-pending`，first-wins），因此背光紀錄已被部分 rollback 消耗、
-  但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行。亮度僅能從該已驗證的
-  存檔值還原（絕不用 half-max heuristic），並在寫入後讀回 sysfs 節點驗證；無有效存檔值時
-  亮度維持不變並提示手動設定方式。marker 與 daemon state 檔僅在還原已驗證且 state 檔
-  確實刪除後才消耗；任何寫入／讀回或刪除失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試。
+  紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：先對有紀錄的 scope
+  執行 quiesce（`disable --now` 並驗證 inactive——gate-1 未通過時不會消耗任何證據），再
+  持久化 `kbd-backlight-cleanup` marker 與綁定擷取者 uid 的 daemon 所存亮度
+  （manifest 旁的 `saved=<token> uid=<uid>`，first-wins），因此背光紀錄已被部分 rollback
+  消耗、但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行，但由不同使用者
+  重試時會被拒絕。檔案 rollback 與 hwdb/udev 刷新後，gate-2 會再次驗證 quiescence 才進行
+  亮度/state 清理；亮度僅能從 sidecar token 還原（絕不用 half-max heuristic），並在寫入後
+  讀回 sysfs 節點驗證；無有效存檔值時亮度維持不變並提示手動設定方式。marker 與 sidecar
+  僅在還原已驗證且 state 檔確實刪除後以 action-first 順序消耗；任何寫入／讀回、刪除或消耗
+  失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試。原始 service 的 enabled/active
+  狀態最後才還原，之後才消耗延遲的 service 紀錄。清理尚未完成時安裝會被拒絕——請先完成卸載。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、

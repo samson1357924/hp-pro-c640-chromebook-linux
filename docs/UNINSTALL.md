@@ -378,20 +378,26 @@ above).` instead:
 * **Keyboard backlight cleanup is scope-exact and ownership-gated.** The
   user/global and system `c640-kbd-backlight-sync.service` disables each
   require their own scoped manifest service record; a foreign same-name
-  unit in any scope is left untouched. Brightness restore and state
-  cleanup likewise require daemon + service-file + user-service evidence.
-  Before any record is consumed, the uninstall persists a durable
-  `kbd-backlight-cleanup` marker plus the daemon-saved brightness token
-  beside the manifest (`kbd-backlight-cleanup-pending`, first-wins), so a
-  partial rollback that consumes the backlight records while an unrelated
-  record fails cannot strand the cleanup: the retry still runs it from
-  the marker. Brightness is restored only from that validated saved
-  value (never a half-max heuristic), verified by reading the sysfs node
-  back after the write; with no valid saved value the brightness is left
-  unchanged with manual-setting guidance. The marker and the daemon
-  state files are consumed only after the restore is verified and the
-  state files are actually gone; any write/read-back or deletion failure
-  is reported as incomplete (never as "restored") and retained for retry.
+  unit in any scope is left untouched. The uninstall is staged: it first
+  quiesces each recorded scope (`disable --now`, verified inactive —
+  gate-1 aborts before anything is consumed), then persists a durable
+  `kbd-backlight-cleanup` marker plus the daemon-saved brightness bound
+  to the capturing user's uid (`saved=<token> uid=<uid>` beside the
+  manifest, first-wins), so a partial rollback that consumes the backlight
+  records while an unrelated record fails cannot strand the cleanup: the
+  retry still runs it from the marker, but a retry under a different user
+  is refused. After the file rollback and the hwdb/udev refresh, gate-2
+  re-verifies quiescence before any brightness/state cleanup; brightness
+  is restored only from the sidecar token (never a half-max heuristic),
+  verified by reading the sysfs node back after the write; with no valid
+  saved value the brightness is left unchanged with manual-setting
+  guidance. The marker and sidecar are consumed action-first only after
+  the restore is verified and the state files are actually gone; any
+  write/read-back, deletion or consume failure is reported as incomplete
+  (never as "restored") and retained for retry. The original service
+  enabled/active state is restored last, after the cleanup, and only then
+  is the deferred service record consumed. Installing while a cleanup is
+  still pending is refused — finish the uninstall first.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through
