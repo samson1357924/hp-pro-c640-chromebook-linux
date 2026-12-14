@@ -982,7 +982,7 @@ _install_keyd_step_body() {
     # active but unknown to uninstall's ownership guard. This stays AFTER both
     # file backups so a failed backup keeps its own fail-closed semantics, and
     # BEFORE the symlink removal/config deploy so no half-deployed state remains.
-    if ! manifest_add_service "keyd" "keyboard"; then
+    if ! manifest_add_service "keyd" "keyboard" "system"; then
         log_error "Keyd service manifest write failed; refusing to deploy keyd config or enable/restart keyd (uninstall would not restore service state)"
         _keyd_snapshot_retain_notice "service manifest failed"
         KEYD_STATE="failed"
@@ -1951,7 +1951,7 @@ _install_keyboard_body() {
     else
         sudo install -D -m 0644 "$SERVICE_SRC" "$SERVICE_DST"
         # Record service state before enabling (first-wins)
-        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard"
+        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard" "user"
         sudo systemctl daemon-reload 2> /dev/null || true
         # Reload user manager and enable globally
         local real_user3

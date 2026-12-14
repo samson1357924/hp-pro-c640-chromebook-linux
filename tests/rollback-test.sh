@@ -8260,20 +8260,165 @@ test_service_reinstall_first_wins() {
     run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH"
         source "$1/lib/backup.sh"
-        manifest_add_service "demo.service" "demo"
+        manifest_add_service "demo.service" "demo" "system"
     '
     # install enables+starts the unit; a reinstall must not re-record that
     touch "$sandbox/unit-enabled"
     run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_UNIT_STATE_FILE="$2/unit-enabled"
         source "$1/lib/backup.sh"
-        manifest_add_service "demo.service" "demo"
+        manifest_add_service "demo.service" "demo" "system"
     '
 
     local state
     state="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", [])[0]; print(s["was_enabled"], s["was_active"])' "$sandbox/manifest/install-manifest.json")"
     assert_eq "False False" "$state" "first service record wins over reinstall"
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "only one service record after reinstall"
+}
+
+# ---------------------------------------------------------------------------
+# 11b. R73-03A: manifest_add_service requires an explicit valid scope.
+#     Missing/empty/bogus scope is rc 1 BEFORE the DRY_RUN return and
+#     leaves the manifest byte-identical; a valid scope in DRY_RUN is
+#     rc 0 and its log line carries scope=$3.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_requires_explicit_scope() {
+    local sandbox="/tmp/rollback-test-svc-scope-required"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *" cat "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [],
+           "services": [{"name": "existing.service", "component": "demo",
+                         "was_enabled": True, "was_active": False,
+                         "scope": "system"}]},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    local before
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/missing.rc"
+        rc=0; manifest_add_service "demo.service" "demo" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/bogus.rc"
+        rc=0; manifest_add_service "demo.service" "demo" "" || rc=$?; printf "%s\n" "$rc" > "$2/empty.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "demo.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/dry-missing.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "demo.service" "demo" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/dry-bogus.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "demo.service" "demo" "user" || rc=$?; printf "%s\n" "$rc" > "$2/dry-user.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/missing.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A scope-required: missing scope rc 1"
+    assert_eq "1" "$(cat "$sandbox/bogus.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A scope-required: bogus scope rc 1"
+    assert_eq "1" "$(cat "$sandbox/empty.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A scope-required: empty scope rc 1"
+    assert_eq "1" "$(cat "$sandbox/dry-missing.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A scope-required: missing scope rc 1 even in DRY_RUN (validation precedes dry return)"
+    assert_eq "1" "$(cat "$sandbox/dry-bogus.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A scope-required: bogus scope rc 1 even in DRY_RUN"
+    assert_eq "0" "$(cat "$sandbox/dry-user.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A scope-required: valid scope rc 0 in DRY_RUN"
+    assert_contains "Would record service state: demo.service scope=user" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A scope-required: DRY log line carries scope=\$3"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A scope-required: manifest byte-identical after refused adds"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03A scope-required: no service record added"
+}
+
+# ---------------------------------------------------------------------------
+# 11c. R73-03A: same name+component in BOTH scopes records two distinct
+#     records (each captured in its own scope) and the dedup key is the
+#     name+component+effective-scope triple: re-adding a scope with
+#     flipped live state is first-wins for that scope only. A legacy
+#     record with NO scope field normalizes to "system" for dedup.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_scope_coexistence() {
+    local sandbox="/tmp/rollback-test-svc-scope-coexist"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    # Both scopes' units exist (every cat succeeds). User capture sees
+    # --global is-enabled=true; system capture sees plain is-enabled
+    # failing. SUDO_USER/USER are cleared in the snippets so the --user
+    # is-active capture is deterministically inactive.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) exit 0 ;;
+    *"--global is-enabled"*) exit 0 ;;
+    *is-enabled*) exit 1 ;;
+    *is-active*) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/systemctl" "$sandbox/stub/sudo"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        unset SUDO_USER
+        USER=""
+        export USER
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo" "system"
+        manifest_add_service "demo.service" "demo" "user"
+    '
+    local services_dump
+    services_dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]; print(" ".join("%s:%s:%s" % (x.get("scope"), x["was_enabled"], x["was_active"]) for x in sorted(s, key=lambda y: y.get("scope", ""))))' "$manifest")"
+    assert_eq "system:False:False user:True:False" "$services_dump" \
+        "R73-03A coexistence: same name+component recorded once per scope with distinct captured state"
+
+    # Flip the live state in BOTH scopes and re-add: first-wins per
+    # triple, so nothing changes and still exactly two records.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) exit 0 ;;
+    *is-enabled*) exit 0 ;;
+    *is-active*) exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        unset SUDO_USER
+        USER=""
+        export USER
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo" "system"
+        manifest_add_service "demo.service" "demo" "user"
+    '
+    services_dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]; print(" ".join("%s:%s:%s" % (x.get("scope"), x["was_enabled"], x["was_active"]) for x in sorted(s, key=lambda y: y.get("scope", ""))))' "$manifest")"
+    assert_eq "system:False:False user:True:False" "$services_dump" \
+        "R73-03A coexistence: re-add with flipped state leaves both first records untouched"
+    assert_eq "2" "$(manifest_count "$manifest" services)" \
+        "R73-03A coexistence: still exactly two service records after re-adds"
+
+    # Legacy missing-scope normalization: a record with no scope field
+    # is effective-system, so a system re-add dedups against it (the
+    # flipped live capture must not append or overwrite).
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [],
+           "services": [{"name": "demo.service", "component": "demo",
+                         "was_enabled": False, "was_active": False}]},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo" "system"
+    '
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03A coexistence: legacy no-scope record dedups a system add"
+    assert_eq "False" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["was_enabled"])' "$manifest")" \
+        "R73-03A coexistence: legacy record state untouched by the deduped add"
 }
 
 # ---------------------------------------------------------------------------
@@ -8737,7 +8882,7 @@ test_kbd_backlight_sync_install() {
         backup_file_manifest_aware "$2/etc/systemd/user/c640-kbd-backlight-sync.service" "keyboard"
         mkdir -p "$(dirname "$2/etc/systemd/user/c640-kbd-backlight-sync.service")"
         echo "[Unit]" > "$2/etc/systemd/user/c640-kbd-backlight-sync.service"
-        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard"
+        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard" "user"
         backup_file_manifest_aware "$2/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh" "keyboard"
         mkdir -p "$(dirname "$2/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh")"
         echo "#!/bin/sh" > "$2/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh"
@@ -8796,7 +8941,7 @@ test_kbd_backlight_double_install() {
         source "$1/lib/backup.sh"
         echo "ORIGINAL" > "$2/etc/systemd/user/c640-kbd-backlight-sync.service"
         backup_file_manifest_aware "$2/etc/systemd/user/c640-kbd-backlight-sync.service" "keyboard"
-        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard"
+        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard" "user"
     '
     # modify file and reinstall (should keep original backup, first service record wins)
     echo "CUSTOM" > "$sandbox/etc/systemd/user/c640-kbd-backlight-sync.service"
@@ -8805,7 +8950,7 @@ test_kbd_backlight_double_install() {
         export PATH="$2/stub:$PATH" STUB_UNIT_STATE_FILE="$2/unit-enabled"
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/systemd/user/c640-kbd-backlight-sync.service" "keyboard"
-        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard"
+        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard" "user"
     '
     local svc_state
     svc_state="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", [])[0]; print(s["was_enabled"], s.get("scope",""))' "$sandbox/manifest/install-manifest.json")"
@@ -11251,8 +11396,10 @@ test_keyd_service_manifest_failure_recovery() {
         return 0
     fi
 
-    # Make --global cat keyd fail so the service record gets the real system
-    # scope (the shared default stub answers every --global cat with success).
+    # The shared default stub answers every cat with success; keep the
+    # explicit --global cat failure so this stub also models a host with
+    # NO user-scope keyd unit (the system-scope writer probes only the
+    # plain cat, which falls through to exit 0 below).
     # Also log the snapshot count at restart time so "two snapshots existed"
     # cannot pass vacuously.
     rm -f "$sandbox/stub/python3"
@@ -11346,7 +11493,7 @@ EOF
     run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
         source "$1/lib/backup.sh"
-        manifest_add_service "keyd" "keyboard"
+        manifest_add_service "keyd" "keyboard" "system"
         printf "%s\n" "$?" > "$2/helper-rc.txt"
     '
     assert_eq "1" "$(cat "$sandbox/helper-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -12498,7 +12645,7 @@ test_corrupt_manifest_payloads_fail_closed() {
             source "$1/lib/backup.sh"
             rc=0; manifest_has_target "/tmp/probe" || rc=$?; printf "%s\n" "$rc" > "$2/has-rc.txt"
             rc=0; manifest_add_entry "/tmp/probe" "demo" 0 || rc=$?; printf "%s\n" "$rc" > "$2/entry-rc.txt"
-            rc=0; manifest_add_service "probe.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/svc-rc.txt"
+            rc=0; manifest_add_service "probe.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svc-rc.txt"
             rc=0; manifest_add_group "plugdev" "testuser" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/grp-rc.txt"
         '
         assert_eq "2" "$(cat "$sandbox/has-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -12551,7 +12698,7 @@ test_missing_manifest_still_creates_data() {
             source "$1/lib/backup.sh"
             case "$3" in
                 entry) manifest_add_entry "/tmp/probe" "demo" 0 ;;
-                service) manifest_add_service "probe.service" "demo" ;;
+                service) manifest_add_service "probe.service" "demo" "system" ;;
                 group) manifest_add_group "plugdev" "testuser" "demo" ;;
             esac
             printf "%s\n" "$?" > "$2/writer-rc.txt"
@@ -12808,7 +12955,7 @@ test_manifest_field_type_payloads_fail_closed() {
             printf "%s\n" "$MANIFEST_JSON" > "$2/json.txt"
             rc=0; manifest_has_target "/tmp/probe" || rc=$?; printf "%s\n" "$rc" > "$2/has-rc.txt"
             rc=0; manifest_add_entry "/tmp/probe" "demo" 0 || rc=$?; printf "%s\n" "$rc" > "$2/entry-rc.txt"
-            rc=0; manifest_add_service "probe.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/svc-rc.txt"
+            rc=0; manifest_add_service "probe.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svc-rc.txt"
             rc=0; manifest_add_group "plugdev" "testuser" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/grp-rc.txt"
         '
         assert_eq "1" "$(cat "$sandbox/load-rc.txt")" "[$case_name] manifest_load rc 1"
@@ -12923,7 +13070,7 @@ test_schema_optional_fields_and_roundtrip_accepted() {
         export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
         source "$1/lib/backup.sh"
         rc=0; backup_file_manifest_aware "$2/etc/demo.conf" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/aware-rc.txt"
-        rc=0; manifest_add_service "probe.service" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/svc-rc.txt"
+        rc=0; manifest_add_service "probe.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/svc-rc.txt"
         rc=0; manifest_add_group "plugdev" "testuser" "demo" || rc=$?; printf "%s\n" "$rc" > "$2/grp-rc.txt"
         rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
         printf "%s\n" "$MANIFEST_JSON" > "$2/json.txt"
@@ -14686,6 +14833,69 @@ test_rollback_skip_services_deferred() {
         "Stage 6A skip: follow-up restores the deferred service (enable)"
     assert_contains "start deferred.service" "$(cat "$sandbox/systemctl.log")" \
         "Stage 6A skip: follow-up restores the deferred service (start)"
+
+    # R73-03A (4): scope-specific deferral. Same name+component in BOTH
+    # scopes; skipping "demo.service@system" defers ONLY the system
+    # record (retained, no plain verb) while the user record is
+    # restored+consumed via its --global verb. The user record is
+    # was_enabled=false/was_active=false and SUDO_USER is unset, so
+    # the --global disable alone achieves its goal (no user bus).
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":true,"scope":"system"},{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false,"scope":"user"}]' \
+        '[]'
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        unset SUDO_USER
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" "demo.service@system" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback3-rc.txt"
+    ' > "$sandbox/rollback3.out" 2> "$sandbox/rollback3.log"
+    assert_eq "0" "$(cat "$sandbox/rollback3-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A scoped skip: rollback rc 0"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03A scoped skip: exactly one (system) record retained"
+    assert_eq "system" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("scope", "system"))' "$manifest")" \
+        "R73-03A scoped skip: retained record is the system-scope one"
+    assert_contains "--global disable demo.service" "$(cat "$sandbox/systemctl.log")" \
+        "R73-03A scoped skip: user record restored via --global verb"
+    if grep -qx 'enable demo.service' "$sandbox/systemctl.log"; then
+        fail "R73-03A scoped skip: NO plain enable for the deferred system record"
+    else
+        ok
+    fi
+    if grep -qx 'start demo.service' "$sandbox/systemctl.log"; then
+        fail "R73-03A scoped skip: NO plain start for the deferred system record"
+    else
+        ok
+    fi
+    assert_contains "Skipping service restore (deferred by caller): demo.service" \
+        "$(cat "$sandbox/rollback3.out")" "R73-03A scoped skip: deferral logged"
+    assert_not_contains "SERVICE_RESTORE_FAILED" "$(cat "$sandbox/rollback3.log")" \
+        "R73-03A scoped skip: no problem entry"
+
+    # R73-03A bare-name compat: a bare "demo.service" token defers BOTH
+    # scopes (legacy behavior), so no systemctl verb runs at all.
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":true,"scope":"system"},{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false,"scope":"user"}]' \
+        '[]'
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        unset SUDO_USER
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" "demo.service" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback4-rc.txt"
+    ' > "$sandbox/rollback4.out" 2> "$sandbox/rollback4.log"
+    assert_eq "0" "$(cat "$sandbox/rollback4-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A bare skip: rollback rc 0"
+    assert_eq "2" "$(manifest_count "$manifest" services)" \
+        "R73-03A bare skip: both scope records retained"
+    assert_not_contains "demo.service" "$(cat "$sandbox/systemctl.log")" \
+        "R73-03A bare skip: NO systemctl verb for either scope"
+    assert_contains "Skipping service restore (deferred by caller): demo.service" \
+        "$(cat "$sandbox/rollback4.out")" "R73-03A bare skip: deferral logged for both scopes"
 }
 
 # ---------------------------------------------------------------------------
@@ -14809,7 +15019,7 @@ test_lock_writers_use_unique_temp() {
         rc=0
         case "$3" in
             add_entry)    manifest_add_entry "$2/root/audio.conf" audio 0 || rc=$? ;;
-            add_service)  manifest_add_service "demo.service" demo || rc=$? ;;
+            add_service)  manifest_add_service "demo.service" demo system || rc=$? ;;
             add_group)    manifest_add_group plugdev testuser demo 0 || rc=$? ;;
             remove_group) manifest_remove_group plugdev testuser demo || rc=$? ;;
             rollback)     rollback_component demo || rc=$? ;;
@@ -15041,7 +15251,7 @@ test_lock_dryrun_and_no_python3_untouched() {
             rc=0
             case "$fn" in
                 add_entry)            manifest_add_entry "$2/root/audio.conf" audio 0 || rc=$? ;;
-                add_service)          manifest_add_service demo.service demo || rc=$? ;;
+                add_service)          manifest_add_service demo.service demo system || rc=$? ;;
                 add_group)            manifest_add_group plugdev testuser demo 0 || rc=$? ;;
                 remove_group)         manifest_remove_group plugdev testuser demo || rc=$? ;;
                 ensure_group)         ensure_group_membership plugdev testuser demo || rc=$? ;;
@@ -18095,6 +18305,127 @@ PY
     assert_eq "1" "$(cat "$sandbox/absent-stop-verbmismatch.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: stop form does not match a disable verb"
     assert_eq "1" "$(cat "$sandbox/absent-locale.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: non-English text does not match"
     assert_eq "1" "$(cat "$sandbox/absent-multiline.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: multi-line text does not match"
+}
+
+test_manifest_migrate_service_scope_writer() {
+    # R73-03A: manifest_migrate_service_scope rewrites ONLY the
+    # unambiguous case (exactly one from-scope record, zero to-scope
+    # records; was_* verbatim). Zero matches and an absent manifest
+    # are rc 0 no-ops; duplicates, an existing target, invalid
+    # scopes and a corrupt manifest are rc 1 with NO write.
+    local sandbox="/tmp/rollback-test-svc-scope-migrate"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    local before dump
+    # Plant helper (replanted per segment): $1 = services JSON.
+    _plant_migrate_fixture() {
+        python3 - "$manifest" "$1" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [],
+           "services": json.loads(sys.argv[2])},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    }
+
+    # Absent manifest: rc 0, still absent afterwards.
+    rm -f "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/absent.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: absent manifest rc 0"
+    if [ ! -e "$manifest" ]; then ok; else fail "R73-03A migrate: absent manifest stays absent (no create)"; fi
+
+    # No from-scope match: rc 0 no-op, byte-identical.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"system"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/noop.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/noop.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: zero matches rc 0"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: zero matches leaves manifest byte-identical"
+
+    # Exactly one match, zero targets: scope rewritten, was_* verbatim,
+    # other-component record untouched.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"keyboard","was_enabled":false,"was_active":true,"scope":"user"}]'
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/ok.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/ok.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: single match rc 0"
+    dump="$(python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("%s:%s:%s:%s" % (x["component"], x.get("scope"), x["was_enabled"], x["was_active"]) for x in ss))' "$manifest")"
+    assert_eq "ec:system:True:False keyboard:user:False:True" "$dump" \
+        "R73-03A migrate: ec record rewritten to system with was_* preserved; keyboard record untouched"
+
+    # Duplicate from-scope records: rc 1, no write.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":true,"scope":"user"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dup.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/dup.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: duplicate from-scope records rc 1"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: duplicate refusal writes nothing"
+
+    # To-scope record already present: rc 1, no write.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":false,"scope":"system"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/target.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/target.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: existing to-scope record rc 1"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: target-exists refusal writes nothing"
+
+    # DRY_RUN: rc 0, no mutation.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/dry.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: DRY_RUN rc 0"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: DRY_RUN does not mutate"
+    assert_eq "user" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("scope"))' "$manifest")" \
+        "R73-03A migrate: DRY_RUN record still user scope"
+
+    # Corrupt manifest: rc 1, byte-identical.
+    printf '{not json' > "$manifest"
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/corrupt.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/corrupt.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: corrupt manifest rc 1"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: corrupt manifest byte-identical (no write)"
+
+    # Effective-scope normalization: a legacy record with NO scope
+    # field is a system record, so system->user migrates it.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":true}]'
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_migrate_service_scope "svc-a.service" "ec" "system" "user" || rc=$?; printf "%s\n" "$rc" > "$2/legacy.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/legacy.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: legacy no-scope record migrates from effective system"
+    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"]))' "$manifest")"
+    assert_eq "user:False:True" "$dump" \
+        "R73-03A migrate: legacy record rewritten to user scope with was_* preserved"
 }
 
 test_manifest_load_nonregular_and_probe_sentinel() {
@@ -23043,7 +23374,7 @@ _setup_ec_enable_install_sandbox() {
     # _enable_battery_service_body: a systemd unit SOURCE under the
     # sandbox SCRIPT_DIR (no sleep-hook source, so that branch skips),
     # a silent systemctl stub modelling manifest_add_service's probes
-    # (--global cat fails, cat succeeds => system scope; is-enabled/
+    # (plain cat succeeds => system scope; is-enabled/
     # is-active fail => was_enabled/was_active false) plus
     # daemon-reload/enable --now (the sudo stub logs those lines), and
     # a python3 stub that fails ONLY the writer argv selected by
@@ -23184,6 +23515,99 @@ test_ec_enable_battery_install_intent() {
     assert_contains "90% Battery protection service and resume hook enabled!" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage 6A EC install intent: success still logged after consume failure"
+}
+
+test_ec_enable_battery_install_scope_coexistence() {
+    # R73-03A (3) + enable-entry migration: the production writer no
+    # longer probes --global for a SYSTEM add, so even a stub whose
+    # --global cat SUCCEEDS (the old CI fixture shape that recorded
+    # user scope) yields exactly one system-scope record (the body
+    # installs the unit before the add, so the plain cat succeeds).
+    # A pre-planted legacy user-only record is migrated at the enable
+    # entry (was_* preserved through the deduped system add); a
+    # both-scopes plant refuses rc 1 before any write.
+    local sandbox="/tmp/rollback-test-ec-enable-scope"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before dump enable_count
+
+    # --global cat succeeds too: still exactly one system record.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) exit 0 ;;
+    *is-enabled*) exit 1 ;;
+    *is-active*) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC enable coexistence: rc 0 when --global cat succeeds"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A EC enable coexistence: exactly one service record"
+    assert_eq "system" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("scope"))' "$mp")" \
+        "R73-03A EC enable coexistence: the single record is system scope"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "R73-03A EC enable coexistence: enable --now called exactly once"
+
+    # Legacy user-only record: migrated at enable entry, was_*
+    # (True/False, distinct from the stub capture False/False)
+    # preserved through the deduped system add.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": True,
+                         "was_active": False, "scope": "user"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC enable migrate: user-only legacy record rc 0"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A EC enable migrate: exactly one service record after migration"
+    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"]))' "$mp")"
+    assert_eq "system:True:False" "$dump" \
+        "R73-03A EC enable migrate: record is system scope with was_* preserved"
+    assert_contains "Migrated legacy user-scope c640-battery-limit.service record to system scope" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC enable migrate: migration logged loudly"
+
+    # Both scopes planted: refuse rc 1 before any write — manifest
+    # byte-identical, no install/enable verbs, guidance logged.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": True,
+                         "was_active": False, "scope": "user"})
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": False,
+                         "was_active": False, "scope": "system"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    before="$(file_hex "$mp")"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC enable both-exist: rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03A EC enable both-exist: manifest byte-identical"
+    assert_not_contains "enable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A EC enable both-exist: enable --now never called"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A EC enable both-exist: no file install attempted"
+    assert_contains "manually remove the stale user-scope" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC enable both-exist: recovery guidance logged"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A EC enable both-exist: both records retained untouched"
 }
 
 test_uninstall_ownership_ec_pending_only_reset() {
@@ -23409,6 +23833,161 @@ test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset() {
         "#73 6b EC legacy-svc-owned: service record consumed"
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
         "#73 6b EC legacy-svc-owned: all stage markers consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_legacy_user_scope_migrates() {
+    # R73-03A (5): legacy shape — the battery service record exists
+    # ONLY in user scope (pre-explicit-scope writer) plus the binary
+    # record and a battery-full action. The uninstall entry migrates
+    # it user->system BEFORE the probe block, so the staged flow sees
+    # a normal system-owned service: pre-disable --now runs, the
+    # verified reset executes exactly once, and everything is
+    # consumed (services 0, actions 0) with no wrong-scope record
+    # stranded behind a success line.
+    local sandbox="/tmp/rollback-test-own-ec-legacy-user"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": False,
+                         "was_active": False, "scope": "user"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC legacy-user: rc 0 after entry migration"
+    assert_contains "Migrated legacy user-scope c640-battery-limit.service record to system scope" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC legacy-user: migration logged loudly"
+    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A EC legacy-user: pre-disable --now ran for the migrated record"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A EC legacy-user: ec-marker present (reset executed)"; fi
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03A EC legacy-user: battery-full executed exactly once"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A EC legacy-user: services 0 after uninstall (no stranded wrong-scope record)"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03A EC legacy-user: actions 0 after uninstall"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R73-03A EC legacy-user: file records consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_scope_both_exist_refuses() {
+    # R73-03A (6): BOTH a user-scope and a system-scope EC battery
+    # record are planted. The migration is ambiguous, so the
+    # uninstall entry refuses rc 1 BEFORE any mutation: manifest
+    # byte-identical, no systemctl/ec verbs, recovery guidance
+    # (remove the stale user record manually, keep the system one).
+    local sandbox="/tmp/rollback-test-own-ec-both-scope"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": False,
+                         "was_active": False, "scope": "user"})
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": False,
+                         "was_active": False, "scope": "system"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    local before
+    before="$(file_hex "$mp")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC both-exist: rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03A EC both-exist: manifest byte-identical (zero mutations)"
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A EC both-exist: no disable verb ran"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A EC both-exist: no daemon-reload ran"
+    assert_not_contains "ec-control" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A EC both-exist: no ec-control execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A EC both-exist: ec binary must NEVER execute"; fi
+    assert_contains "manually remove the stale user-scope" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC both-exist: recovery guidance present"
+    assert_contains "keep the system-scope record" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC both-exist: guidance says keep the system record"
+    assert_contains "Uninstall incomplete" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC both-exist: incomplete uninstall logged"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A EC both-exist: both records retained untouched"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_foreign_keyboard_user_record_untouched() {
+    # R73-03A (7): a FOREIGN keyboard user-scope backlight record
+    # planted alongside a normal EC system install must survive the
+    # EC uninstall byte-identical (migration/final-assertion probes
+    # are name+component+scope-exact): EC uninstall rc 0, the EC
+    # record consumed, the keyboard record untouched.
+    local sandbox="/tmp/rollback-test-own-ec-foreign-kbd"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-kbd-backlight-sync.service",
+                         "component": "keyboard", "was_enabled": True,
+                         "was_active": False, "scope": "user"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    local kbd_before kbd_after
+    kbd_before="$(python3 -c 'import json,sys; ss=[s for s in json.load(open(sys.argv[1]))["services"] if s.get("component") == "keyboard"]; print(json.dumps(ss, sort_keys=True))' "$mp")"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC foreign-kbd: rc 0 (foreign user record does not block EC uninstall)"
+    kbd_after="$(python3 -c 'import json,sys; ss=[s for s in json.load(open(sys.argv[1]))["services"] if s.get("component") == "keyboard"]; print(json.dumps(ss, sort_keys=True))' "$mp")"
+    assert_eq "$kbd_before" "$kbd_after" \
+        "R73-03A EC foreign-kbd: keyboard user record byte-identical after EC uninstall"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03A EC foreign-kbd: only the foreign keyboard record remains"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03A EC foreign-kbd: ec actions consumed"
     _ec_trust_seams_clear
 }
 
@@ -26017,6 +26596,8 @@ test_group_manifest
 test_legacy_manifest
 test_group_reinstall_first_wins
 test_service_reinstall_first_wins
+test_manifest_add_service_requires_explicit_scope
+test_manifest_add_service_scope_coexistence
 test_group_remove_keeps_record_on_failure
 # Finding #4: record membership before changing /etc/group; roll back on failure
 test_ensure_group_manifest_write_failure_no_membership_change
@@ -26168,6 +26749,7 @@ test_fingerprint_uninstall_cleanup_order_unchanged
 test_caller_uninstall_regression_detects_unguarded_rollback
 # #55 uninstall ownership gates (probe, packages[], FP/EC/keyboard gating)
 test_manifest_component_state_and_packages
+test_manifest_migrate_service_scope_writer
 test_manifest_load_nonregular_and_probe_sentinel
 test_uninstall_ownership_fingerprint_absent
 test_uninstall_ownership_fingerprint_corrupt
@@ -26193,10 +26775,14 @@ test_uninstall_ownership_ec_effective_unit_mismatch_refuses
 test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
 test_ec_enable_battery_install_intent
+test_ec_enable_battery_install_scope_coexistence
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
 test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset
+test_uninstall_ownership_ec_legacy_user_scope_migrates
+test_uninstall_ownership_ec_scope_both_exist_refuses
+test_uninstall_ownership_ec_foreign_keyboard_user_record_untouched
 test_uninstall_ownership_ec_reset_done_entry_tampered
 test_uninstall_ownership_ec_files_failure_no_postrestore_retry
 test_ec_control_installed_layout_lib_pinning

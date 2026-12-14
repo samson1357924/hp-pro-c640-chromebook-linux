@@ -124,6 +124,32 @@ _enable_battery_service_body() {
     local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
     local sleep_src="$SCRIPT_DIR/systemd/c640-ec-sleep.sh"
 
+    # R73-03A legacy scope repair, BEFORE any write in this entry: a
+    # pre-explicit-scope install may have recorded the battery service
+    # in user scope. Migrate that single record to system scope so the
+    # system-scoped add below dedups against it (was_* preserved) and
+    # uninstall's system probe can own it. A corrupt manifest fails
+    # closed; an ambiguous migration (user+system both present, or
+    # duplicates) refuses rc 1 before any write, with the stale
+    # user-scope record left for manual removal.
+    local user_svc_probe_rc=0
+    manifest_has_service "c640-battery-limit.service" "ec" "user" || user_svc_probe_rc=$?
+    if [ "$user_svc_probe_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to enable c640-battery-limit.service (no writes performed)."
+        return 1
+    fi
+    if [ "$user_svc_probe_rc" -eq 0 ]; then
+        local svc_migrate_rc=0
+        manifest_migrate_service_scope "c640-battery-limit.service" "ec" "user" "system" || svc_migrate_rc=$?
+        if [ "$svc_migrate_rc" -ne 0 ]; then
+            log_error "Refusing to enable c640-battery-limit.service: the legacy user-scope service record cannot be migrated unambiguously (rc=$svc_migrate_rc). Recovery: manually remove the stale user-scope c640-battery-limit.service record from $MANIFEST_FILE and keep the system-scope record, then retry."
+            return 1
+        fi
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE."
+        fi
+    fi
+
     # Deploy system-sleep hook for instant resume protection
     if [ -f "$sleep_src" ]; then
         backup_file_manifest_aware "$sleep_dst" "ec"
@@ -141,7 +167,10 @@ _enable_battery_service_body() {
             log_dryrun "Deploy and enable $srv_dst"
         else
             sudo install -D -m 0644 "$srv_src" "$srv_dst"
-            manifest_add_service "c640-battery-limit.service" "ec"
+            if ! manifest_add_service "c640-battery-limit.service" "ec" "system"; then
+                log_error "Failed to record the c640-battery-limit.service system-scope service state; refusing to enable c640-battery-limit.service (charging state unchanged)."
+                return 1
+            fi
             # R73-03 install seam (Stage 6A): record the durable
             # battery-full-pending intent BEFORE the daemon is enabled
             # — i.e. before anything may change charging state. If this
@@ -347,6 +376,28 @@ _uninstall_ec_tools_body() {
             return 1
             ;;
     esac
+    # R73-03A legacy scope repair, BEFORE the probe block below (so a
+    # migrated record is seen by the system-scope probe) and before
+    # any mutation: a pre-explicit-scope install may have recorded
+    # the battery service in user scope. rc 2 (corrupt) is folded
+    # into the existing >1 refusal below; rc 0 migrates user->system
+    # (single record, was_* preserved). An ambiguous migration
+    # (user+system both present, or duplicates) refuses rc 1 here
+    # with zero mutations performed.
+    local user_svc_probe_rc=0
+    manifest_has_service "c640-battery-limit.service" "ec" "user" || user_svc_probe_rc=$?
+    if [ "$user_svc_probe_rc" -eq 0 ]; then
+        local svc_migrate_rc=0
+        manifest_migrate_service_scope "c640-battery-limit.service" "ec" "user" "system" || svc_migrate_rc=$?
+        if [ "$svc_migrate_rc" -ne 0 ]; then
+            log_error "Refusing to uninstall EC utilities: the legacy user-scope c640-battery-limit.service record cannot be migrated unambiguously (rc=$svc_migrate_rc). Recovery: manually remove the stale user-scope c640-battery-limit.service record from $MANIFEST_FILE and keep the system-scope record, then retry the uninstall."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE."
+        fi
+    fi
     local ec_binary="/usr/local/bin/c640-ec-control"
     local reset_probe_rc=0 intent_probe_rc=0 svc_probe_rc=0 pending_probe_rc=0
     local quiesced_probe_rc=0 reset_done_probe_rc=0 files_done_probe_rc=0
@@ -362,7 +413,7 @@ _uninstall_ec_tools_body() {
     manifest_has_action "ec" "uninstall-quiesced" || quiesced_probe_rc=$?
     manifest_has_action "ec" "uninstall-reset-done" || reset_done_probe_rc=$?
     manifest_has_action "ec" "uninstall-files-rolled-back" || files_done_probe_rc=$?
-    if [ "$reset_probe_rc" -gt 1 ] || [ "$intent_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ] || [ "$quiesced_probe_rc" -gt 1 ] || [ "$reset_done_probe_rc" -gt 1 ] || [ "$files_done_probe_rc" -gt 1 ]; then
+    if [ "$user_svc_probe_rc" -gt 1 ] || [ "$reset_probe_rc" -gt 1 ] || [ "$intent_probe_rc" -gt 1 ] || [ "$svc_probe_rc" -gt 1 ] || [ "$pending_probe_rc" -gt 1 ] || [ "$quiesced_probe_rc" -gt 1 ] || [ "$reset_done_probe_rc" -gt 1 ] || [ "$files_done_probe_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall EC utilities (no side effects performed)."
         return 1
     fi
@@ -711,7 +762,7 @@ _uninstall_ec_tools_body() {
     local rollback_rc=0
     if [ "$files_done" -eq 0 ]; then
         local files_rc=0 group_rc=0
-        rollback_component "ec" "c640-battery-limit.service" || files_rc=$?
+        rollback_component "ec" "c640-battery-limit.service@system" || files_rc=$?
         # gpasswd -d failure is reported by the helper as rc 1; capture it
         # here so `set -e` does not skip the daemon-reload below, then fold.
         remove_group_membership "plugdev" "$(get_real_user)" "ec" || group_rc=$?
@@ -867,6 +918,19 @@ _uninstall_ec_tools_body() {
                 return 1
             fi
         done
+
+        # R73-03A final assertion: no user-scope EC battery record may
+        # remain (a wrong-scope record would be silently stranded
+        # while the success tail below claims removal). rc 0 (still
+        # present) or rc 2 (corrupt probe) fails closed; only an
+        # absent user-scope record (rc 1) lets success be reported.
+        local final_user_probe_rc=0
+        manifest_has_service "c640-battery-limit.service" "ec" "user" || final_user_probe_rc=$?
+        if [ "$final_user_probe_rc" -eq 0 ] || [ "$final_user_probe_rc" -gt 1 ]; then
+            log_error "EC uninstall incomplete: a user-scope c640-battery-limit.service record remains in $MANIFEST_FILE after the staged rollback (probe rc=$final_user_probe_rc). Recovery: manually remove the stale user-scope c640-battery-limit.service record, then retry the uninstall."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
     fi
     # Only report success when every stage succeeded. A failed stage
     # retains state for a later retry, so a success line here would

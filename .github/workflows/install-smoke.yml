@@ -92,6 +92,17 @@ jobs:
           /usr/local/bin/c640-ec-control status > /dev/null 2>&1 || true
           test -f /etc/systemd/system/c640-battery-limit.service
           test -f /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
+          # R73-03A: exactly one EC service record, in system scope
+          # (a user-scope record here previously survived uninstall).
+          # Formatting-tolerant grep (no jq/python): field spacing
+          # around ":" is allowed to vary.
+          manifest=/var/lib/cros-enablement/install-manifest.json
+          test "$(grep -Ec '"name"[[:space:]]*:[[:space:]]*"c640-battery-limit\.service"' "$manifest")" = "1"
+          grep -Eq '"scope"[[:space:]]*:[[:space:]]*"system"' "$manifest"
+          if grep -Eq '"scope"[[:space:]]*:[[:space:]]*"user"' "$manifest"; then
+            echo "::error::EC service record was recorded in user scope (expected system)"
+            exit 1
+          fi
 
       - name: Assert CLI Validation
         run: |

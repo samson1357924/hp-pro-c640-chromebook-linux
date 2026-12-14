@@ -4300,19 +4300,23 @@ _manifest_add_service_body() {
         return 1
     fi
     local is_user=0
-    local scope="system"
-    # Detect user service by path or --global cat success
-    if [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ]; then
+    local scope="${3:-}"
+    # R73-03A: the caller states the intended scope explicitly ($3,
+    # validated by the wrapper) — never infer it. A same-name unit in
+    # the OTHER scope must not capture this record. Existence is still
+    # probed in the intended scope only: user -> user unit path or
+    # --global cat; system -> plain cat. Not found in the intended
+    # scope is rc 0 with no record (load-bearing for absent units).
+    if [ "$scope" = "user" ]; then
         is_user=1
-        scope="user"
-    elif systemctl --global cat "$1" > /dev/null 2>&1; then
-        is_user=1
-        scope="user"
-    elif systemctl cat "$1" > /dev/null 2>&1; then
-        is_user=0
-        scope="system"
+        if ! { [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ] \
+            || systemctl --global cat "$1" > /dev/null 2>&1; }; then
+            return 0
+        fi
     else
-        return 0
+        if ! systemctl cat "$1" > /dev/null 2>&1; then
+            return 0
+        fi
     fi
     local enabled active
     if [ "$is_user" = "1" ]; then
@@ -4345,7 +4349,8 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
+if not any(s.get("name") == name and s.get("component") == comp
+        and s.get("scope", "system") == scope for s in data["services"]):
     data["services"].append({
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1",
@@ -4358,14 +4363,27 @@ atomic_write_json(mp, data)
 }
 
 manifest_add_service() {
-    # $1=unit $2=component — record the enable/active state of a systemd
-    # unit at install time so rollback can restore it on uninstall.
-    # First record wins: a reinstall must not overwrite the state captured
-    # at the original install, or rollback would undo installer-created state.
-    # Supports both system services and user services (--global scope).
+    # $1=unit $2=component $3=scope — record the enable/active state of a
+    # systemd unit at install time so rollback can restore it on
+    # uninstall. Scope is REQUIRED and explicit (R73-03A): the caller
+    # states the intended scope ("system"/"user") and the writer never
+    # infers it from same-name units in the other scope. First record
+    # wins PER name+component+scope triple: a reinstall must not
+    # overwrite the state captured at the original install, or rollback
+    # would undo installer-created state, while the same name in the
+    # other scope is a distinct record.
+    # Scope is validated BEFORE the DRY_RUN return so a dry run cannot
+    # bless a call the real writer would refuse.
     # DRY_RUN returns BEFORE the lock so no lock file/sudo call is made.
+    case "${3:-}" in
+        system | user) ;;
+        *)
+            log_error "manifest_add_service requires an explicit scope of 'system' or 'user' for $1 (got '${3:-}')"
+            return 1
+            ;;
+    esac
     [ "${DRY_RUN:-0}" = "1" ] && {
-        log_dryrun "Would record service state: $1"
+        log_dryrun "Would record service state: $1 scope=$3"
         return 0
     }
     manifest_lock || return 1
@@ -5587,6 +5605,83 @@ manifest_remove_service() {
     return "$rc"
 }
 
+_manifest_migrate_service_scope_body() {
+    # $1=name $2=component $3=from-scope $4=to-scope — held under the
+    # reentrant manifest lock, with manifest_load() as the fail-closed
+    # gate exactly like the service consumer. The python re-reads the
+    # file under the lock and rewrites NOTHING unless the migration is
+    # unambiguous: zero from-scope matches is an idempotent no-op (rc
+    # 0); exactly one match and zero to-scope records rewrites that
+    # record's scope (was_enabled/was_active verbatim); anything else
+    # (duplicate from-scope records, or a to-scope record already
+    # present) is rc 1 with no write.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to migrate service record $1 scope"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_MIGRATE_SERVICE_SCOPE
+import json, sys, os
+mp, name, comp, from_scope, to_scope = sys.argv[1:6]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("services", [])
+matches = [s for s in d["services"]
+           if isinstance(s, dict) and s.get("name") == name
+           and s.get("component") == comp
+           and s.get("scope", "system") == from_scope]
+targets = [s for s in d["services"]
+           if isinstance(s, dict) and s.get("name") == name
+           and s.get("component") == comp
+           and s.get("scope", "system") == to_scope]
+if not matches:
+    sys.exit(0)
+if len(matches) == 1 and not targets:
+    matches[0]["scope"] = to_scope
+    atomic_write_json(mp, d)
+    sys.exit(0)
+sys.exit(1)
+' "$MANIFEST_FILE" "$1" "$2" "$3" "$4"
+}
+
+manifest_migrate_service_scope() {
+    # $1=name $2=component $3=from-scope $4=to-scope — rewrite the
+    # single from-scope service record to the to-scope (R73-03A legacy
+    # scope repair). Idempotent rc 0 when no record matches or the
+    # manifest is absent; rc 1 (no write) when the migration would be
+    # ambiguous. Callers must treat rc 1 as a refusal, never as a
+    # partial success.
+    local name="${1:-}" component="${2:-}" from_scope="${3:-}" to_scope="${4:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_migrate_service_scope requires a non-empty service name and component"
+        return 1
+    fi
+    case "$from_scope" in
+        system | user) ;;
+        *)
+            log_error "manifest_migrate_service_scope requires a from-scope of 'system' or 'user' (got '${from_scope}')"
+            return 1
+            ;;
+    esac
+    case "$to_scope" in
+        system | user) ;;
+        *)
+            log_error "manifest_migrate_service_scope requires a to-scope of 'system' or 'user' (got '${to_scope}')"
+            return 1
+            ;;
+    esac
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_migrate_service_scope_body "$name" "$component" "$from_scope" "$to_scope" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
 _manifest_remove_record_body() {
     # $1=target $2=component — held under the reentrant manifest lock, with
     # manifest_load() as the fail-closed gate exactly like the package
@@ -5853,11 +5948,23 @@ UNKNOWN = object()
 problems = []   # single source of truth for the final rc
 
 # Deferred services (rollback_component $2, threaded via env so argv
-# stays argc=6): exact service-name matches are retained untouched —
-# no systemctl call, no problems[] entry (their restore is owned by a
-# later stage, Stage 6B). Empty/unset = empty set = legacy behavior.
-SKIP_SERVICES = {n for n in os.environ.get(
-    "CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES", "").split(",") if n}
+# stays argc=6): matches are retained untouched — no systemctl call,
+# no problems[] entry (their restore is owned by a later stage,
+# Stage 6B). Grammar (R73-03A): each csv token is "name@scope" (split
+# on the LAST "@"; the suffix is a scope only when it is exactly
+# "system"/"user") or a bare "name". A bare name defers every scope
+# (legacy compat); "name@scope" defers only that effective scope.
+# Empty/unset = empty set = legacy behavior.
+SKIP_SERVICES = set()
+for _skip_tok in os.environ.get(
+        "CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES", "").split(","):
+    if not _skip_tok:
+        continue
+    _skip_parts = _skip_tok.rsplit("@", 1)
+    if len(_skip_parts) == 2 and _skip_parts[1] in ("system", "user"):
+        SKIP_SERVICES.add((_skip_parts[0], _skip_parts[1]))
+    else:
+        SKIP_SERVICES.add((_skip_tok, None))
 
 def prefix_match(cand, patterns):
     # Boundary-aware mirror of the meson parser prefix_match: literal
@@ -5990,8 +6097,11 @@ for svc in services:
     # Deferred by the caller (after the component filter, before any
     # was_* handling): retain the record verbatim, run no systemctl
     # verb for it, and record no problem — the later stage that owns
-    # this service restore consumes it then.
-    if name in SKIP_SERVICES:
+    # this service restore consumes it then. Scope-specific tokens
+    # match only the EFFECTIVE scope of this record (a missing scope field
+    # reads as "system"); a bare-name token (scope None) matches any.
+    scope = svc.get("scope", "system")
+    if (name, scope) in SKIP_SERVICES or (name, None) in SKIP_SERVICES:
         print("Skipping service restore (deferred by caller): %s" % name)
         remaining_services.append(svc)
         continue

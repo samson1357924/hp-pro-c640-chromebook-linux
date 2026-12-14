@@ -196,8 +196,8 @@ _install_power_body() {
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # Record pre-install service state so uninstall can restore it.
-        manifest_add_service "thermald" "power"
-        manifest_add_service "tlp" "power"
+        manifest_add_service "thermald" "power" "system"
+        manifest_add_service "tlp" "power" "system"
         sudo systemctl enable --now thermald 2> /dev/null || true
         sudo systemctl enable --now tlp 2> /dev/null || true
     fi
