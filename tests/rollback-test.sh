@@ -22754,6 +22754,320 @@ EOF
     chmod +x "$sandbox/stub/systemctl"
 }
 
+# ---------------------------------------------------------------------------
+# R73-03B: the REAL scripts/backup-restore.sh entry point must route ec
+# (explicit or via the default "all") through the staged EC uninstall
+# subprocess and never through the generic rollback_component directly.
+# Fixture: tracked EC daemon (binary + system service records) parked
+# at the reset-done stage (uninstall-quiesced + uninstall-reset-done
+# planted), so the staged flow must do zero additional ec-control
+# executions and no pre-disable. The subprocess inherits the stub PATH
+# and CROS_ENABLEMENT_EC_* trust seams exactly like the caller-sandbox
+# EC harness above; SUDO_USER=testuser mirrors its get_real_user stub.
+# Note: the staged flow's internal file rollback logs the generic
+# "Rollback for component [ec] finished!" line once by design (see the
+# existing EC tests); the routing contract asserted here is that the
+# TOP-level generic rollback never adds a second one / an [all] claim.
+# ---------------------------------------------------------------------------
+_setup_entrypoint_ec_fixture() {
+    # $1=sandbox $2=default|reload-fail (systemctl stub mode)
+    local sandbox="$1" mode="${2:-default}"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "uninstall-quiesced,uninstall-reset-done"
+    if [ "$mode" = "reload-fail" ]; then
+        _setup_ec_systemctl_stub "$sandbox" reload-fail
+    fi
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec-marker" "$sandbox/entry-out.txt" "$sandbox/entry-rc.txt"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+}
+
+_add_demo_file_record() {
+    # $1=sandbox: a second-component (demo) newly-created file record.
+    local sandbox="$1"
+    printf 'DEMO_CONF\n' > "$sandbox/etc/demo.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf" << 'PY'
+import json, sys
+mp, target = sys.argv[1:3]
+data = json.load(open(mp))
+data["records"].append({"target": target, "component": "demo", "was_existing": False})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_demo_record_json() {
+    # $1=sandbox: canonical JSON of the demo records[] entries.
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([r for r in d.get("records",[]) if r.get("component")=="demo"], sort_keys=True))' "$1/manifest/install-manifest.json"
+}
+
+_run_backup_restore_entrypoint() {
+    # $1=sandbox $2=component (empty = bare --rollback, i.e. the
+    # default "all") $3=entrypoint script path (empty = the real repo
+    # scripts/backup-restore.sh) $4=DRY_RUN value (empty = unset).
+    # Runs the real entry point under run_sandboxed
+    # (manifest/backup/allowed-prefix/log env) with the caller-sandbox
+    # stub PATH + EC trust seams exported so the EC subprocess inherits
+    # them; rc lands in entry-rc.txt.
+    local sandbox="$1" comp_arg="$2" script="${3:-}" dry="${4:-}" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
+            STUB_EC_MARKER="$2/ec-marker" STUB_EC_RC=0 STUB_EC_BATTERY_RC=0 \
+            SUDO_USER=testuser \
+            CROS_ENABLEMENT_EC_CONTROL_SRC="$2/ec/c640-ec-control.src" \
+            CROS_ENABLEMENT_EC_LIB_DIR="$2/ec-lib" \
+            CROS_ENABLEMENT_EC_UNIT_DST="$2/etc/systemd/system/c640-battery-limit.service" \
+            CROS_ENABLEMENT_EC_UNIT_SRC="$2/ec/c640-battery-limit.service.src"
+        if [ -n "${5:-}" ]; then export DRY_RUN="$5"; fi
+        entry_script="${4:-$1/scripts/backup-restore.sh}"
+        timeout 60 bash "$entry_script" --rollback $3 > "$2/entry-out.txt" 2>&1
+        printf "%s\n" "$?" > "$2/entry-rc.txt"
+        exit 0
+    ' "$comp_arg" "$script" "$dry"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -ne 0 ] && [ ! -e "$sandbox/entry-rc.txt" ]; then
+        printf "%s\n" "$rc" > "$sandbox/entry-rc.txt"
+    fi
+}
+
+test_backup_restore_entrypoint_ec_reset_done_routes_staged() {
+    local sandbox="/tmp/rollback-test-entry-ec"
+    _setup_entrypoint_ec_fixture "$sandbox" default
+    _run_backup_restore_entrypoint "$sandbox" ec ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reset-done): rc 0 via staged subprocess"
+    assert_contains "EC utilities removed." "$out" \
+        "R73-03B entrypoint ec (reset-done): staged success line present"
+    assert_contains "already verified the battery reset (uninstall-reset-done)" "$out" \
+        "R73-03B entrypoint ec (reset-done): staged reset-done entry taken (reset not re-run)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03B entrypoint ec (reset-done): ZERO additional ec-control executions"; fi
+    assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03B entrypoint ec (reset-done): no ec-control call logged"
+    assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03B entrypoint ec (reset-done): NO pre-disable (reset-done entry skips it)"
+    assert_not_contains "enable c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03B entrypoint ec (reset-done): no enable verb anywhere (generic rollback would enable first)"
+    assert_not_contains "start c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03B entrypoint ec (reset-done): no start verb anywhere (generic rollback would start before files)"
+    assert_eq "1" "$(grep -c '^daemon-reload$' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R73-03B entrypoint ec (reset-done): daemon-reload ran exactly once"
+    local reload_at="" post_disable_at=""
+    reload_at="$(grep -n '^daemon-reload$' "$sandbox/caller.log" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    post_disable_at="$(grep -n '^disable c640-battery-limit.service$' "$sandbox/caller.log" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    if [ -n "$reload_at" ] && [ -n "$post_disable_at" ] && [ "$post_disable_at" -gt "$reload_at" ]; then
+        ok
+    else
+        fail "R73-03B entrypoint ec (reset-done): original-service disable must be post-reload (reload@$reload_at disable@$post_disable_at)"
+    fi
+    # Exactly ONE generic finished line: the staged flow's internal
+    # file rollback. A second one would mean the top level ALSO ran
+    # rollback_component ec after the subprocess. The staged success
+    # line must come after it.
+    assert_eq "1" "$(grep -c 'Rollback for component \[ec\] finished!' "$sandbox/entry-out.txt" 2> /dev/null || true)" \
+        "R73-03B entrypoint ec (reset-done): only the internal staged file-rollback finished line (no top-level generic ec rollback)"
+    local ec_finished_at="" ec_success_at=""
+    ec_finished_at="$(grep -n 'Rollback for component \[ec\] finished!' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    ec_success_at="$(grep -n 'EC utilities removed\.' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    if [ -n "$ec_finished_at" ] && [ -n "$ec_success_at" ] && [ "$ec_success_at" -gt "$ec_finished_at" ]; then
+        ok
+    else
+        fail "R73-03B entrypoint ec (reset-done): staged success must follow the internal file rollback (finished@$ec_finished_at success@$ec_success_at)"
+    fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reset-done): file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reset-done): service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reset-done): stage markers drained"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R73-03B entrypoint ec (reset-done): tracked ec file consumed"; fi
+    if [ ! -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "R73-03B entrypoint ec (reset-done): tracked ec binary consumed"; fi
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_ec_reload_failure_refuses_generic() {
+    local sandbox="/tmp/rollback-test-entry-ec-reloadfail"
+    _setup_entrypoint_ec_fixture "$sandbox" reload-fail
+    _run_backup_restore_entrypoint "$sandbox" ec ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reload-fail): rc 1"
+    assert_contains "daemon-reload failed" "$out" \
+        "R73-03B entrypoint ec (reload-fail): staged daemon-reload failure logged"
+    assert_contains "EC staged uninstall failed (rc=1); refusing generic rollback for ec records" "$out" \
+        "R73-03B entrypoint ec (reload-fail): routing refusal guidance present"
+    assert_contains "--uninstall" "$out" \
+        "R73-03B entrypoint ec (reload-fail): fix/retry guidance names --uninstall"
+    assert_not_contains "EC utilities removed." "$out" \
+        "R73-03B entrypoint ec (reload-fail): no staged success claim"
+    assert_eq "1" "$(grep -c 'Rollback for component \[ec\] finished!' "$sandbox/entry-out.txt" 2> /dev/null || true)" \
+        "R73-03B entrypoint ec (reload-fail): only the internal staged file-rollback line (no top-level generic ec rollback)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reload-fail): stage markers retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reload-fail): service record retained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec (reload-fail): file records consumed by the staged rollback before the reload"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03B entrypoint ec (reload-fail): ZERO additional ec-control executions"; fi
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_all_default_routes_then_generic() {
+    local sandbox="/tmp/rollback-test-entry-all"
+    _setup_entrypoint_ec_fixture "$sandbox" default
+    _add_demo_file_record "$sandbox"
+    _run_backup_restore_entrypoint "$sandbox" "" ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint default all: rc 0"
+    assert_contains "EC utilities removed." "$out" \
+        "R73-03B entrypoint default all: staged EC success present"
+    assert_contains "Rollback for component [all] finished!" "$out" \
+        "R73-03B entrypoint default all: generic all rollback ran after the staged EC flow"
+    assert_eq "1" "$(grep -c 'Rollback for component \[ec\] finished!' "$sandbox/entry-out.txt" 2> /dev/null || true)" \
+        "R73-03B entrypoint default all: only the internal staged file-rollback line for ec"
+    local ec_success_at="" all_finished_at=""
+    ec_success_at="$(grep -n 'EC utilities removed\.' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    all_finished_at="$(grep -n 'Rollback for component \[all\] finished!' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    if [ -n "$ec_success_at" ] && [ -n "$all_finished_at" ] && [ "$all_finished_at" -gt "$ec_success_at" ]; then
+        ok
+    else
+        fail "R73-03B entrypoint default all: generic all must run AFTER the staged EC flow (ec-success@$ec_success_at all@$all_finished_at)"
+    fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint default all: ec + demo file records both consumed"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint default all: no ec service record remains"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint default all: no ec stage markers remain"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R73-03B entrypoint default all: tracked ec file consumed"; fi
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then ok; else fail "R73-03B entrypoint default all: demo file consumed by the generic all rollback"; fi
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03B entrypoint default all: ZERO additional ec-control executions"; fi
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_all_ec_failure_leaves_others_untouched() {
+    local sandbox="/tmp/rollback-test-entry-all-reloadfail"
+    _setup_entrypoint_ec_fixture "$sandbox" reload-fail
+    _add_demo_file_record "$sandbox"
+    local demo_before="" demo_hex_before=""
+    demo_before="$(_demo_record_json "$sandbox")"
+    demo_hex_before="$(file_hex "$sandbox/etc/demo.conf")"
+    _run_backup_restore_entrypoint "$sandbox" all ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint all (reload-fail): rc 1"
+    assert_contains "EC staged uninstall failed (rc=1); refusing generic rollback for ec records" "$out" \
+        "R73-03B entrypoint all (reload-fail): routing refusal guidance present"
+    assert_not_contains "EC utilities removed." "$out" \
+        "R73-03B entrypoint all (reload-fail): no staged success claim"
+    assert_not_contains "Rollback for component [all] finished!" "$out" \
+        "R73-03B entrypoint all (reload-fail): no generic all finished claim (generic rollback never ran)"
+    assert_eq "$demo_before" "$(_demo_record_json "$sandbox")" \
+        "R73-03B entrypoint all (reload-fail): demo record byte-identical"
+    assert_eq "$demo_hex_before" "$(file_hex "$sandbox/etc/demo.conf")" \
+        "R73-03B entrypoint all (reload-fail): demo file bytes untouched"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint all (reload-fail): only the demo record remains (ec records consumed by the staged flow)"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint all (reload-fail): EC service record retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint all (reload-fail): EC stage markers retained"
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_missing_installer_fails_closed() {
+    # No ec/install-ec.sh beside the entry point: fail closed BEFORE
+    # any generic mutation. A fakeroot copy (scripts/ + lib/ only, no
+    # ec/) keeps the real repo untouched; everything else is the same
+    # tracked fixture.
+    local sandbox="/tmp/rollback-test-entry-missing"
+    _setup_entrypoint_ec_fixture "$sandbox" default
+    _add_demo_file_record "$sandbox"
+    local fakeroot="$sandbox/fakeroot"
+    mkdir -p "$fakeroot/scripts" "$fakeroot/lib"
+    cp "$REPO_ROOT/scripts/backup-restore.sh" "$fakeroot/scripts/backup-restore.sh"
+    cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/backup.sh" "$fakeroot/lib/"
+    local manifest_before="" demo_hex_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    demo_hex_before="$(file_hex "$sandbox/etc/demo.conf")"
+    _run_backup_restore_entrypoint "$sandbox" ec "$fakeroot/scripts/backup-restore.sh"
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint missing installer: rc 1 (fail closed)"
+    assert_contains "EC staged uninstaller not found" "$out" \
+        "R73-03B entrypoint missing installer: guidance present"
+    assert_contains "refusing generic rollback for ec records" "$out" \
+        "R73-03B entrypoint missing installer: refusal stated"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R73-03B entrypoint missing installer: manifest byte-identical (no mutation)"
+    assert_eq "$demo_hex_before" "$(file_hex "$sandbox/etc/demo.conf")" \
+        "R73-03B entrypoint missing installer: demo file untouched"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R73-03B entrypoint missing installer: ec file retained"; fi
+    assert_not_contains "Rollback for component" "$out" \
+        "R73-03B entrypoint missing installer: no generic rollback ran"
+
+    # Help text states the routing contract (no longer "unsupported").
+    local help_out=""
+    help_out="$(bash "$REPO_ROOT/scripts/backup-restore.sh" --help 2>&1)" || true
+    assert_contains "routed through the staged uninstall" "$help_out" \
+        "R73-03B entrypoint help: ec routed through staged uninstall stated"
+    assert_not_contains "unsupported via this generic rollback" "$help_out" \
+        "R73-03B entrypoint help: stale unsupported note removed"
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_ec_dry_run_previews_only() {
+    # DRY_RUN=1 in the entry point environment must reach the EC
+    # subprocess as --dry-run: previews only, rc 0, and the manifest
+    # (records, service, planted stage markers) byte-identical.
+    local sandbox="/tmp/rollback-test-entry-ec-dry"
+    _setup_entrypoint_ec_fixture "$sandbox" default
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    _run_backup_restore_entrypoint "$sandbox" ec "" 1
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec dry-run: rc 0"
+    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+        "R73-03B entrypoint ec dry-run: staged dry-run preview present"
+    assert_not_contains "EC utilities removed." "$out" \
+        "R73-03B entrypoint ec dry-run: no success claim for a preview"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "R73-03B entrypoint ec dry-run: manifest byte-identical"
+    assert_eq "uninstall-quiesced uninstall-reset-done" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec dry-run: planted stage markers retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R73-03B entrypoint ec dry-run: service record retained"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03B entrypoint ec dry-run: no daemon-reload executed"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R73-03B entrypoint ec dry-run: tracked ec file retained"; fi
+    _ec_trust_seams_clear
+}
+
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
     # Stage 6b (R73-03) replaces the old fold-and-consume behavior: a
     # failed required battery reset aborts BEFORE rollback consumes
@@ -27451,6 +27765,12 @@ test_uninstall_ownership_ec_reactivation_reset_done_pre_files
 test_uninstall_ownership_ec_reactivation_quiesced_only
 test_uninstall_ownership_ec_unknown_quiescence_refuses
 test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains
+test_backup_restore_entrypoint_ec_reset_done_routes_staged
+test_backup_restore_entrypoint_ec_reload_failure_refuses_generic
+test_backup_restore_entrypoint_all_default_routes_then_generic
+test_backup_restore_entrypoint_all_ec_failure_leaves_others_untouched
+test_backup_restore_entrypoint_missing_installer_fails_closed
+test_backup_restore_entrypoint_ec_dry_run_previews_only
 test_ec_control_installed_layout_lib_pinning
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest

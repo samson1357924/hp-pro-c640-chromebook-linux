@@ -16,11 +16,11 @@ show_help() {
     echo ""
     echo "Options:"
     echo "  --list, -l          List all manifest records and backups (default)"
-    echo "  --rollback [COMP]   Rollback a specific component (audio, fingerprint, keyboard, all)"
+    echo "  --rollback [COMP]   Rollback a specific component (audio, ec, fingerprint, keyboard, all)"
     echo "  --help, -h          Show this help message"
     echo ""
     echo "Notes:"
-    echo "  The ec component is unsupported via this generic rollback; use the staged uninstall flow in ec/install-ec.sh (--uninstall) instead."
+    echo "  The ec component is routed through the staged uninstall flow in ec/install-ec.sh (--uninstall), never the generic rollback; 'all' runs that flow first and aborts without any generic rollback if it fails."
 }
 
 list_backups() {
@@ -61,6 +61,33 @@ case "${1:-list}" in
     --rollback | -r | rollback)
         shift
         comp="${1:-all}"
+        # R73-03B: the generic rollback must never consume ec records
+        # directly (it would stop/start the battery daemon around the
+        # file rollback, skip the verified hardware reset, and destroy
+        # the staged-uninstall retry evidence). Route ec (explicitly,
+        # or as part of "all") through the staged uninstall FIRST: no
+        # manifest lock is held at this point (rollback_component is
+        # the only lock entry below and it has not run yet), so the
+        # subprocess takes its own run_manifest_operation lock.
+        if [ "$comp" = "ec" ] || [ "$comp" = "all" ]; then
+            if [ ! -f "$ROOT_DIR/ec/install-ec.sh" ]; then
+                log_error "EC staged uninstaller not found at $ROOT_DIR/ec/install-ec.sh; refusing generic rollback for ec records. Restore ec/install-ec.sh from this checkout, then retry: bash $ROOT_DIR/ec/install-ec.sh --uninstall"
+                exit 1
+            fi
+            ec_rc=0
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                bash "$ROOT_DIR/ec/install-ec.sh" --uninstall --dry-run || ec_rc=$?
+            else
+                bash "$ROOT_DIR/ec/install-ec.sh" --uninstall || ec_rc=$?
+            fi
+            if [ "$ec_rc" -ne 0 ]; then
+                log_error "EC staged uninstall failed (rc=$ec_rc); refusing generic rollback for ec records. Fix/retry: bash $ROOT_DIR/ec/install-ec.sh --uninstall"
+                exit 1
+            fi
+            if [ "$comp" = "ec" ]; then
+                exit 0
+            fi
+        fi
         rollback_component "$comp"
         ;;
     --help | -h)
