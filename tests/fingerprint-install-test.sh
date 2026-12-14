@@ -5008,8 +5008,11 @@ test_prebuilt_already_owned_preexisting_keeps_ownership() {
     # a LEGACY owned entry (no recorded identity) + pre-existing older
     # package upgraded by the candidate proves NO continuity — the
     # empty-evidence record must NOT be refreshed into a delete right.
-    # The record is removed entirely (stable no-record fixed point),
-    # the candidate stays installed, and install still succeeds rc 0.
+    # The record is revoked entirely BEFORE the candidate transaction
+    # (stable no-record fixed point), the candidate stays installed,
+    # and install still succeeds rc 0. The counting wrapper pins the
+    # flag-gated single call: no second manifest_remove_package call
+    # in the post-success Row C branch.
     setup_case_sandbox "pkg-deb-already-owned-upgrade"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
@@ -5021,6 +5024,8 @@ DISTRO_FAMILY=debian
 export STUB_DPKG_RC=0
 export STUB_DPKG_EFFECT=installed
 export STUB_PKG_VERSION=1.94.10-2
+eval "$(declare -f manifest_remove_package | sed '1s/^manifest_remove_package/manifest_remove_package_real/')"
+manifest_remove_package() { printf 'remove_package\n' >> "$SANDBOX/remove-calls.log"; manifest_remove_package_real "$@"; }
 rc=0
 try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
@@ -5029,9 +5034,10 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: rc 0 (install still succeeds)"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: candidate recorded installed"
-    assert_no_package_record "$s" "R73-01 legacy-owned upgrade: legacy record NOT refreshed (removed outright)"
+    assert_no_package_record "$s" "R73-01 legacy-owned upgrade: legacy record NOT refreshed (revoked outright)"
     assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 legacy-owned upgrade: continuity-unproven warn logged"
-    assert_contains "stale package-ownership record was removed" "$(run_log "$s")" "R73-01 legacy-owned upgrade: record removal logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 legacy-owned upgrade: pre-transaction revocation logged"
+    assert_eq "1" "$(grep -c . "$s/remove-calls.log" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: manifest_remove_package called exactly once (pre-transaction, flag-gated post-switch)"
     assert_not_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 legacy-owned upgrade: not the no-record warn"
 }
 
@@ -5094,8 +5100,9 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 I-mismatch: rc 0 (install still succeeds)"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 I-mismatch: candidate recorded installed"
-    assert_no_package_record "$s" "R73-01 I-mismatch: stale record removed (ownership NOT refreshed)"
+    assert_no_package_record "$s" "R73-01 I-mismatch: stale record revoked pre-transaction (ownership NOT refreshed)"
     assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 I-mismatch: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 I-mismatch: pre-transaction revocation logged"
 }
 
 test_prebuilt_identity_p_mismatch_removes_record() {
@@ -5124,8 +5131,9 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 P-mismatch: rc 0 (install still succeeds)"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 P-mismatch: candidate recorded installed"
-    assert_no_package_record "$s" "R73-01 P-mismatch: stale record removed (ownership NOT refreshed)"
+    assert_no_package_record "$s" "R73-01 P-mismatch: stale record revoked pre-transaction (ownership NOT refreshed)"
     assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 P-mismatch: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 P-mismatch: pre-transaction revocation logged"
     assert_contains "pre-candidate present-healthy 1.94.10-9" "$(run_log "$s")" "R73-01 P-mismatch: P identity in warn is the deps-bumped version"
 }
 
@@ -5153,8 +5161,9 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 partial identity: rc 0 (install still succeeds)"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 partial identity: candidate recorded installed"
-    assert_no_package_record "$s" "R73-01 partial identity: partial record removed (ownership NOT refreshed)"
+    assert_no_package_record "$s" "R73-01 partial identity: partial record revoked pre-transaction (ownership NOT refreshed)"
     assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 partial identity: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 partial identity: pre-transaction revocation logged"
 }
 
 test_prebuilt_stale_record_absent_acquires() {
@@ -5190,6 +5199,194 @@ EOF
     assert_eq "1.94.10-2" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: record carries candidate evra"
     assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: record carries candidate arch"
     assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 stale-record absent: no continuity-unproven warn"
+}
+
+test_prebuilt_rowc_revoke_failure_blocks_candidate_then_uninstall_refuses() {
+    # R73-01 re-review 3 acceptance: old owned V1 record, live I=P=V2
+    # (external replacement), the candidate would install successfully,
+    # but the pre-transaction manifest_remove_package is stubbed to
+    # FAIL. The candidate transaction must be refused (rc 3
+    # revoke-failed — deps already ran, so rc 1 would falsely claim no
+    # mutation): no dpkg -i call, live package still V2, the V1 record
+    # intact. The uninstall leg in the SAME sandbox (the real
+    # _fp_remove_owned_package identity gate) must then refuse with
+    # rc 1 and ZERO removal calls: V2 != recorded V1.
+    setup_case_sandbox "pkg-deb-rowc-revoke-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+manifest_remove_package() { printf 'remove_package\n' >> "$SANDBOX/remove-calls.log"; return 1; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+urc=0
+_fp_remove_owned_package || urc=$?
+printf '%s\n' "$urc" > "$SANDBOX/uninstall.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: try rc 3 (revoke-failed, deps already ran)"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "R73-01 rowC revoke-fail: candidate transaction NEVER attempted (no dpkg -i)"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: live package still V2 (candidate state unchanged)"
+    assert_eq "1.94.10-1" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: V1 ownership record intact (revoke failed)"
+    assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: V1 record arch intact"
+    assert_eq "1" "$(grep -c . "$s/remove-calls.log" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: exactly one (pre-transaction) revoke attempt"
+    assert_contains "revoke-failed" "$(run_log "$s")" "R73-01 rowC revoke-fail: revoke-failed cause logged"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 rowC revoke-fail: continuity-unproven logged"
+    assert_contains "Fix the manifest write access/corruption and retry" "$(run_log "$s")" "R73-01 rowC revoke-fail: manifest-fix guidance logged"
+    assert_eq "1" "$(cat "$s/uninstall.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: uninstall leg rc 1 (V2 != recorded V1)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get remove)"
+    assert_not_contains "apt-get -s remove" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get -s remove simulate)"
+    assert_contains "externally replaced" "$(run_log "$s")" "R73-01 rowC revoke-fail: uninstall identity-mismatch refusal logged"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: package still V2 after uninstall leg"
+}
+
+test_prebuilt_rowc_revoked_before_failed_candidate() {
+    # R73-01 re-review 3 timing pin: Row C (record V1, live I=P=V2=1.94.10-9)
+    # with the REAL manifest writer and a FAILING candidate
+    # (STUB_DPKG_RC=1, unchanged effects) => try rc 3, but the record is
+    # already ABSENT (revoked pre-transaction; the old post-success-only
+    # removal would have left it in place on this failure path) while
+    # the live package is untouched at V2.
+    setup_case_sandbox "pkg-deb-rowc-revoke-failed-candidate"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=0
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC timing: failed candidate rc 3"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "R73-01 rowC timing: candidate transaction attempted AFTER revocation"
+    assert_no_package_record "$s" "R73-01 rowC timing: record ABSENT despite candidate failure (revoked pre-transaction)"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC timing: live package still V2"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 rowC timing: pre-transaction revocation logged"
+}
+
+test_prebuilt_corrupt_manifest_no_prerevoke_warn_only() {
+    # R73-01 re-review 3 corrupt pin: a corrupt (unparseable) manifest
+    # makes both ownership probes rc 2. There is NO pre-transaction
+    # revoke attempt and no refusal: the candidate installs rc 0, the
+    # post-success handling stays warn-only (record nothing, delete
+    # nothing), and the manifest bytes are byte-identical afterwards.
+    # (Uninstall fail-closes while the manifest is corrupt; a
+    # full-body corrupt manifest already failed earlier at seed
+    # recording.)
+    setup_case_sandbox "pkg-deb-rowc-corrupt"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    printf 'this is not json\n' > "$s/manifest/install-manifest.json"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 corrupt: rc 0 (candidate success, warn-only)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 corrupt: candidate recorded installed"
+    assert_manifest_unchanged "$s"
+    assert_contains "no ownership record was added or removed" "$(run_log "$s")" "R73-01 corrupt: warn-only no-add/no-remove logged"
+    assert_not_contains "revoked before the candidate transaction" "$(run_log "$s")" "R73-01 corrupt: NO pre-transaction revocation attempted"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 corrupt: not the row-C continuity warn"
+}
+
+test_prebuilt_rowc_dryrun_leaves_record_untouched() {
+    # R73-01 re-review 3 dry pin: a Row C setup (record V1, live
+    # I=V2; P is never taken in DRY_RUN) under DRY_RUN=1 must stay a
+    # pure preview: rc 0, no dpkg call, and the V1 record (and the
+    # whole manifest) byte-untouched — the pre-transaction revocation
+    # lives only in the non-dry branch.
+    setup_case_sandbox "pkg-deb-rowc-dryrun"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export DRY_RUN=1
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC dry: rc 0 (preview semantics)"
+    assert_contains "Would install prebuilt package" "$(run_log "$s")" "R73-01 rowC dry: would-install preview logged"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "R73-01 rowC dry: manager NEVER called"
+    assert_eq "1.94.10-1" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 rowC dry: V1 record untouched"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC dry: live package still V2"
+    assert_manifest_unchanged "$s"
+    assert_not_contains "revoked before the candidate transaction" "$(run_log "$s")" "R73-01 rowC dry: NO revocation in dry run"
+}
+
+test_prebuilt_continuity_add_failure_then_uninstall_refuses() {
+    # R73-01 re-review 3 judgment pin (row B timing unchanged): proven
+    # continuity (record V1 == I == P) with the candidate installing V2
+    # and manifest_add_package stubbed to fail => rc 0 warn-only, the
+    # OLD V1 record kept. The uninstall leg in the same sandbox then
+    # refuses (rc 1, zero removal calls): live V2 != kept record V1.
+    # The kept record mints no new delete right on add failure — it
+    # removes only on an exact live==old match (continuity proven).
+    setup_case_sandbox "pkg-deb-continuity-addfail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+manifest_add_package() { return 1; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+urc=0
+_fp_remove_owned_package || urc=$?
+printf '%s\n' "$urc" > "$SANDBOX/uninstall.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: rc 0 (record failure is warn-only)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: candidate recorded installed"
+    assert_eq "1.94.10-1" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: old V1 record kept"
+    assert_contains "recording its package ownership in the manifest failed" "$(run_log "$s")" "R73-01 continuity add-fail: warn-only failure logged"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 continuity add-fail: no continuity-unproven warn"
+    assert_eq "1" "$(cat "$s/uninstall.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: uninstall leg rc 1 (live V2 != kept record V1)"
+    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get remove)"
+    assert_not_contains "apt-get -s remove" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get -s remove simulate)"
 }
 
 test_auto_dep_failure_preserved_rc3() {
@@ -8717,6 +8914,11 @@ test_prebuilt_identity_i_mismatch_removes_record
 test_prebuilt_identity_p_mismatch_removes_record
 test_prebuilt_partial_identity_removes_record
 test_prebuilt_stale_record_absent_acquires
+test_prebuilt_rowc_revoke_failure_blocks_candidate_then_uninstall_refuses
+test_prebuilt_rowc_revoked_before_failed_candidate
+test_prebuilt_corrupt_manifest_no_prerevoke_warn_only
+test_prebuilt_rowc_dryrun_leaves_record_untouched
+test_prebuilt_continuity_add_failure_then_uninstall_refuses
 test_auto_dep_failure_preserved_rc3
 test_prebuilt_real_distro_apt_update_failure_rc3
 test_prebuilt_only_rc2_cleanup_guidance

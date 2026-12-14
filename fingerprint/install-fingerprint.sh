@@ -1533,6 +1533,8 @@ configure_service_and_pam() {
 #         manual guidance). Never fall back blindly.
 #   rc 3  fail-closed stop: a dependency failure (always, cause
 #         dep-failed), an unknown pre-candidate snapshot (precand-unknown),
+#         a stale-record revocation that cannot be persisted before the
+#         candidate transaction (revoke-failed),
 #         an unknown initial snapshot (snapshot-unknown), an unknown final
 #         query, an attempted transaction ending absent-clean
 #         (attempted-absent), candidate identity recorded but not proven
@@ -1561,8 +1563,9 @@ PREBUILT_POST_ARCH=""
 # succeed, immediately before the candidate transaction), deb-only
 # post-dpkg observation D (only when dpkg fails, before apt repair), the
 # attempted flag, and the failure cause recorded for rc-3 dispatch
-# guidance ("", dep-failed, precand-unknown, snapshot-unknown,
-# attempted-absent). All are reset at try_install_prebuilt_package entry.
+# guidance ("", dep-failed, precand-unknown, revoke-failed,
+# snapshot-unknown, attempted-absent). All are reset at
+# try_install_prebuilt_package entry.
 PREBUILT_PRECAND_CLASS="unknown"
 PREBUILT_PRECAND_EVRA=""
 PREBUILT_PRECAND_ARCH=""
@@ -2555,6 +2558,10 @@ log_prebuilt_rc3_guidance() {
             log_error "Prebuilt install failed (rc=3); the pre-candidate snapshot is unknown (precand-unknown; snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the dependency transaction may have partially mutated other packages; health unproven, so no preserved state is claimed and the candidate transaction was never attempted. Refusing candidate install, source fallback and PAM; inspect the package state manually before retrying."
             return 0
             ;;
+        revoke-failed)
+            log_error "Prebuilt install failed (rc=3); ownership continuity for libfprint-crfpmoc could not be proven and its stale package-ownership record could not be revoked before the candidate transaction (revoke-failed; snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the ownership record is intact and the candidate transaction was never attempted, so the package state is exactly the pre-candidate snapshot. Refusing candidate install, source fallback and PAM; fix the manifest write access/corruption and retry, or inspect the manifest and package state manually before retrying."
+            return 0
+            ;;
         attempted-absent)
             if [ "$snap_class" != "absent-clean" ]; then
                 log_error "Prebuilt install failed (rc=3); the candidate transaction was attempted but libfprint-crfpmoc is now absent-clean (snapshot ${snap_class} ${snap_evra}, current state is absent-clean ${post_evra}) — previous version is NOT intact and wider package-manager transaction health is unproven. Refusing source fallback or PAM; inspect the package-manager state manually before retrying."
@@ -2828,10 +2835,12 @@ try_install_prebuilt_package() {
     # when the live package at I and at P still equals the recorded
     # identity; a not-owned pre-existing package must never gain
     # ownership merely by being reinstalled/upgraded, and a stale record
-    # whose continuity cannot be proven is removed outright (it would
+    # whose continuity cannot be proven is revoked outright BEFORE the
+    # candidate transaction once P is known (row C below; it would
     # otherwise block the uninstall finalize forever while granting no
-    # delete right). Corrupt (2) is not ownership and stays fail-safe:
-    # record nothing, delete nothing (warn-only in row 2).
+    # delete right — and could match the candidate identity again).
+    # Corrupt (2) is not ownership and stays fail-safe: record nothing,
+    # delete nothing (warn-only in row 2, no pre-revoke attempt).
     local pkg_owned_rc=0 old_identity_out="" old_identity_rc=0
     local old_recorded_evra="" old_recorded_arch="" old_identity_full=0
     manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_owned_rc=$?
@@ -2897,6 +2906,66 @@ try_install_prebuilt_package() {
             PREBUILT_FAILURE_CAUSE="precand-unknown"
             log_error "Failed to install $pkg_type package $pkg_file: pre-candidate snapshot is unknown after runtime dependencies (precand-unknown; query rc=$precand_rc, snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); refusing to attempt the candidate transaction (rc=3)"
             return 3
+        fi
+        # R73-01 (re-review 3): ownership continuity is decidable NOW
+        # that P is known, and BEFORE any candidate transaction can make
+        # a stale identity match again. The classification below uses
+        # exactly the post-success Row 2 predicates, computed ONCE here
+        # (pkg_ownership_row) and reused there — never re-derived:
+        #   A  I absent-clean && P absent-clean (P taken)
+        #   Corrupt  pkg_owned_rc==2 || old_identity_rc==2
+        #   B  old full identity && I present==old && P present==old
+        #   C  old_identity_rc==0 && !A && !B (continuity unproven)
+        #   D  otherwise (no old record, package pre-existed)
+        # Row C durably revokes the stale record BEFORE the candidate
+        # runs: the old post-success-only removal was warn-only on
+        # writer failure, so a failed removal left the V1 record alive
+        # while the successful candidate made F==V1 again, and a later
+        # uninstall would have removed a package whose continuity this
+        # very install had already disproven. If the revoke cannot be
+        # persisted, refuse the candidate mutation outright (rc 3
+        # revoke-failed, POST := P mirroring precand-unknown above:
+        # deps already ran, so the rc-1 no-mutation contract would be
+        # false here). Rows A/B/D keep their post-success timing.
+        # Corrupt keeps warn-only post-success handling with NO
+        # pre-revoke attempt: a corrupt probe (rc 2) cannot establish
+        # that a removable record exists at all, uninstall already
+        # fail-closes while the manifest is corrupt, and a full-body
+        # corrupt manifest already failed earlier at seed recording.
+        local pkg_live_is_old=0 pkg_row_c_revoked=0 pkg_ownership_row="D"
+        case "$PREBUILT_SNAP_CLASS" in present-healthy | present-dirty) ;; *) pkg_live_is_old=-1 ;; esac
+        if [ "$pkg_live_is_old" -eq 0 ] && { [ "$PREBUILT_SNAP_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_SNAP_ARCH" != "$old_recorded_arch" ]; }; then
+            pkg_live_is_old=-1
+        fi
+        case "$PREBUILT_PRECAND_CLASS" in present-healthy | present-dirty) ;; *) pkg_live_is_old=-1 ;; esac
+        if [ "$pkg_live_is_old" -eq 0 ] && { [ "$PREBUILT_PRECAND_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_PRECAND_ARCH" != "$old_recorded_arch" ]; }; then
+            pkg_live_is_old=-1
+        fi
+        if [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] \
+            && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] \
+            && [ "${PREBUILT_PRECAND_TAKEN:-0}" = "1" ]; then
+            pkg_ownership_row="A"
+        elif [ "$pkg_owned_rc" -eq 2 ] || [ "$old_identity_rc" -eq 2 ]; then
+            pkg_ownership_row="corrupt"
+        elif [ "$old_identity_rc" -eq 0 ]; then
+            if [ "$old_identity_full" -eq 1 ] && [ "$pkg_live_is_old" -eq 0 ]; then
+                pkg_ownership_row="B"
+            else
+                pkg_ownership_row="C"
+            fi
+        fi
+        if [ "$pkg_ownership_row" = "C" ]; then
+            if manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+                pkg_row_c_revoked=1
+                log_warn "Prebuilt candidate not yet installed, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); the stale package-ownership record was revoked before the candidate transaction, so the package stays installed with no automatic-removal right (remove it manually via your package manager if desired)."
+            else
+                PREBUILT_POST_CLASS="$PREBUILT_PRECAND_CLASS"
+                PREBUILT_POST_EVRA="$PREBUILT_PRECAND_EVRA"
+                PREBUILT_POST_ARCH="$PREBUILT_PRECAND_ARCH"
+                PREBUILT_FAILURE_CAUSE="revoke-failed"
+                log_error "Failed to install $pkg_type package $pkg_file: ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}) and its stale package-ownership record could not be revoked before the candidate transaction (revoke-failed); refusing to attempt the candidate transaction while that record is intact (rc=3). Fix the manifest write access/corruption and retry; no candidate transaction was attempted and the package state is exactly the pre-candidate snapshot."
+                return 3
+            fi
         fi
         PREBUILT_ATTEMPTED=1
         log_info "Installing package ($pkg_type): $pkg_file..."
@@ -3105,49 +3174,58 @@ try_install_prebuilt_package() {
             #     refresh the record to F via the same writer.
             #   C Continuity unproven: an old record exists but A/B do
             #     not hold (legacy/partial old identity, I!=old, P!=old)
-            #     => REMOVE the record entirely (manifest_remove_package;
-            #     a DRY_RUN call would only log a preview, and this
-            #     branch is unreachable in DRY_RUN anyway): a retained
-            #     stale record would block the uninstall/PAM finalize
-            #     forever while granting no delete right, whereas
-            #     removal reaches the stable no-record fixed point.
-            #     The candidate stays installed with no delete right;
+            #     => the record was already REVOKED before the candidate
+            #     transaction (see the pre-candidate classification above;
+            #     a failed revoke refuses the transaction with rc 3, so
+            #     this branch never retries a doomed removal): removal
+            #     reaches the stable no-record fixed point and the
+            #     candidate stays installed with no delete right;
             #     warn-only, install and PAM still succeed (rc 0).
             #   D No old record and I/P present => the pre-existing
             #     package gains NO delete right: warn-only, as before.
             #   Corrupt old identity (probe rc2): warn-only — record
             #     nothing, delete nothing (a corrupt manifest is left
-            #     exactly as found for manual recovery).
-            # Recording/removal failures on the A/B/C paths are likewise
+            #     exactly as found for manual recovery; no pre-revoke
+            #     was attempted either — see above).
+            # The A/B/C/D/corrupt classification is pkg_ownership_row,
+            # computed once before the candidate transaction with these
+            # same predicates and reused here unchanged.
+            # Recording failures on the A/B paths are likewise
             # warn-only: the classification already proved the candidate
             # bytes were applied, so PAM must not be denied over a
             # manifest write.
-            local live_is_old=0
-            case "$PREBUILT_SNAP_CLASS" in present-healthy | present-dirty) ;; *) live_is_old=-1 ;; esac
-            if [ "$live_is_old" -eq 0 ] && { [ "$PREBUILT_SNAP_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_SNAP_ARCH" != "$old_recorded_arch" ]; }; then
-                live_is_old=-1
-            fi
-            case "$PREBUILT_PRECAND_CLASS" in present-healthy | present-dirty) ;; *) live_is_old=-1 ;; esac
-            if [ "$live_is_old" -eq 0 ] && { [ "$PREBUILT_PRECAND_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_PRECAND_ARCH" != "$old_recorded_arch" ]; }; then
-                live_is_old=-1
-            fi
-            if [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] \
-                && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] \
-                && [ "${PREBUILT_PRECAND_TAKEN:-0}" = "1" ]; then
+            if [ "${pkg_ownership_row:-D}" = "A" ]; then
                 # A: new acquisition (candidate introduced the package).
+                # An add failure leaving a stale record that happens to
+                # match F is legitimate, not a continuity wash: I and P
+                # both absent-clean proved THIS lifecycle introduced the
+                # instance, so the delete right matches provenance.
                 if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
                     log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
                 fi
-            elif [ "$old_identity_rc" -eq 2 ] || [ "$pkg_owned_rc" -eq 2 ]; then
+            elif [ "${pkg_ownership_row:-D}" = "corrupt" ]; then
                 log_warn "Prebuilt package installed and verified, but the existing libfprint-crfpmoc package-ownership record could not be read (corrupt manifest?); no ownership record was added or removed, so uninstall will leave this package in place (inspect/repair the manifest manually if desired)."
-            elif [ "$old_identity_rc" -eq 0 ]; then
-                if [ "$old_identity_full" -eq 1 ] && [ "$live_is_old" -eq 0 ]; then
-                    # B: proven continuity — refresh the record to F.
-                    if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
-                        log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
-                    fi
-                else
-                    # C: continuity unproven — drop the stale record.
+            elif [ "${pkg_ownership_row:-D}" = "B" ]; then
+                # B: proven continuity — refresh the record to F. An add
+                # failure leaves the OLD record untouched, which is safe:
+                # uninstall removes only on an exact live==old match, and
+                # B proved I==P==old, so a still-old package carries
+                # proven continuity while any different live identity
+                # fails closed (retain, zero removal).
+                if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
+                    log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                fi
+            elif [ "${pkg_ownership_row:-D}" = "C" ]; then
+                # C: continuity unproven — the stale record was revoked
+                # before the candidate transaction and warned about
+                # there (pkg_row_c_revoked); do NOT call
+                # manifest_remove_package a second time here.
+                if [ "${pkg_row_c_revoked:-0}" -ne 1 ]; then
+                    # Defensive fallback only (unreachable on the
+                    # non-dry flow above, where C is pre-revoked or the
+                    # function already returned rc 3): keep the old
+                    # warn-only removal attempt rather than silently
+                    # retaining a disproven record.
                     if manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
                         log_warn "Prebuilt package installed and verified, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); the stale package-ownership record was removed and the package stays installed with no automatic-removal right (remove it manually via your package manager if desired)."
                     else

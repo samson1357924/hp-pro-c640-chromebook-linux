@@ -5508,7 +5508,14 @@ atomic_write_json(mp, d)
 manifest_remove_package() {
     # $1=name $2=component — consume the ownership entry. Call ONLY after
     # a successful removal whose absence a package-manager query verified
-    # (or after verifying the package is already absent).
+    # (or after verifying the package is already absent). Single
+    # exception: the fingerprint prebuilt installer's
+    # continuity-revoke-before-candidate — revoking a stale
+    # libfprint-crfpmoc ownership record BEFORE the candidate
+    # transaction when ownership continuity cannot be proven, so a
+    # later candidate install can never make the stale identity
+    # removable again (the candidate transaction is refused if this
+    # revoke cannot be persisted).
     local name="${1:-}" component="${2:-}"
     if [ -z "$name" ] || [ -z "$component" ]; then
         log_error "manifest_remove_package requires a non-empty package name and component"
