@@ -326,6 +326,47 @@ jobs:
             echo "dnf parser accepts clean plan"
           )
           echo "real dnf remove plan format + parser exercise OK"
+          # R73-05 round 3 config-override probe: prove dnf5's
+          # --setopt overrides a [main] assumeyes=True drop-in, so
+          # the production real-remove argv cannot be auto-confirmed
+          # by local config. Production-shaped invocation against
+          # the still-installed sl witness with a queued "n":
+          # require a nonzero rc, the visible prompt, and sl still
+          # installed. If the "Is this ok" prompt wording ever
+          # differs this fails loud by design — adjust the grep
+          # deliberately, never silently weaken it. Non-mutating
+          # when the override works (queued n); if it does not, sl
+          # is removed in this throwaway container and the rpm -q
+          # assert below fails loud with the probe output above.
+          # If this probe ever fails on a future Fedora, the
+          # fallback is manual-only dnf removal (see the
+          # transaction-binding contract comment in
+          # fingerprint/install-fingerprint.sh).
+          mkdir -p /etc/dnf/dnf.conf.d
+          printf '[main]\nassumeyes=True\n' > /etc/dnf/dnf.conf.d/99-ci-assumeyes.conf
+          trap 'rm -f /etc/dnf/dnf.conf.d/99-ci-assumeyes.conf || true' EXIT
+          set +e
+          printf 'n\n' | DNF5_FORCE_INTERACTIVE=1 dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove sl > /tmp/dnf-assumeyes-probe.txt 2>&1
+          probe_rc=$?
+          set -e
+          echo "dnf assumeyes-override probe rc=$probe_rc (nonzero expected: queued n declines)"
+          echo "--- dnf assumeyes-override probe output ---"
+          cat /tmp/dnf-assumeyes-probe.txt
+          if [ "$probe_rc" -eq 0 ]; then
+            echo "::error::dnf auto-confirmed despite --setopt overrides (assumeyes=True config won); production prompt guarantee broken"
+            exit 1
+          fi
+          grep -E 'Is this ok' /tmp/dnf-assumeyes-probe.txt || {
+            echo "::error::dnf assumeyes-override probe saw no prompt ('Is this ok'); wording changed or override broken — adjust deliberately"
+            exit 1
+          }
+          rpm -q sl > /dev/null || {
+            echo "::error::sl was removed by the assumeyes probe despite queued n; --setopt override broken on this dnf"
+            exit 1
+          }
+          rm -f /etc/dnf/dnf.conf.d/99-ci-assumeyes.conf || true
+          trap - EXIT
+          echo "dnf --setopt overrides [main] assumeyes probe OK"
 
       - name: Capture real zypper remove plan format and exercise parser
         if: matrix.distro.family == 'suse'

@@ -4052,7 +4052,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair removes: body rc 1 (try rc3 attempted-absent, stops)"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair removes: apt repair attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (direct rc3, already absent)"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (direct rc3, already absent)"
     assert_not_contains "source" "$(cat "$s/body.log")" "#60 apt repair removes: source fallback NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "#60 apt repair removes: PAM configuration NEVER invoked"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 apt repair removes: attempted-transaction refusal logged"
@@ -4136,7 +4136,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: body rc 1 (fail, no fallback)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-01 preserved deb: NO removal of the healthy old package"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-01 preserved deb: NO removal of the healthy old package"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: seed status intact"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved deb: source build NEVER invoked"
@@ -4396,7 +4396,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved rpm: body rc 1 (fail, no fallback)"
-    assert_not_contains "dnf remove" "$(calls_log "$s")" "R72-01 preserved rpm: NO removal of the healthy old package"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-01 preserved rpm: NO removal of the healthy old package"
     assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R72-01 preserved rpm: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved rpm: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "R72-01 preserved rpm: PAM configuration NEVER invoked"
@@ -4468,7 +4468,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup ok: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup ok: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "absent+half cleanup ok: removal attempted"
     assert_absent "$s/pkg.status" "absent+half cleanup ok: package files removed"
     assert_contains "absence verified" "$(run_log "$s")" "absent+half cleanup ok: verified-absence guidance logged"
     assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup ok: source build NEVER invoked"
@@ -4506,7 +4506,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: body rc 1 (fail, no fallback)"
     assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: simulate ran"
-    assert_not_contains "apt-get remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: real remove NEVER ran"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: real remove NEVER ran"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: half-configured state intact"
     assert_contains "would also remove: fprintd" "$(run_log "$s")" "R73-05 cleanup plan-extra: extra package named in refusal"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 manual guidance logged"
@@ -4547,7 +4547,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: body rc 1 (fail, no fallback)"
     assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: advisory simulate ran"
-    assert_not_contains "apt-get remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: real remove NEVER ran"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: real remove NEVER ran"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: half-configured state intact"
     assert_contains "sudo apt-get remove libfprint-crfpmoc" "$(run_log "$s")" "R73-05s3 cleanup no-tty: exact manual command logged"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 manual guidance logged"
@@ -4585,7 +4585,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup fails: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup fails: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "absent+half cleanup fails: removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "absent+half cleanup fails: half-configured state remains"
     assert_not_contains "absence verified" "$(run_log "$s")" "absent+half cleanup fails: no verified-absence claim"
     assert_contains "still present" "$(run_log "$s")" "absent+half cleanup fails: still-present guidance logged"
@@ -4621,7 +4621,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup qerr: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup qerr: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "absent+half cleanup qerr: removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "absent+half cleanup qerr: half-configured state remains"
     assert_not_contains "absence verified" "$(run_log "$s")" "absent+half cleanup qerr: no verified-absence claim"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "absent+half cleanup qerr: unknown-outcome guidance logged"
@@ -4657,7 +4657,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "same-version manager fail: body rc 1 (rc3, not masked success)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "same-version manager fail: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "same-version manager fail: NO removal attempted"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "same-version manager fail: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "same-version manager fail: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "same-version manager fail: PAM configuration NEVER invoked"
@@ -4703,7 +4703,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "apt noop same-version deb: body rc 1 (try rc3, not masked success)"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "apt noop same-version deb: apt repair attempted rc0"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "apt noop same-version deb: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "apt noop same-version deb: NO removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "apt noop same-version deb: seed status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "apt noop same-version deb: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "apt noop same-version deb: source build NEVER invoked"
@@ -4747,7 +4747,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dnf noop same-version rpm: body rc 1 (try rc3, not masked success)"
     assert_contains "dnf install" "$(calls_log "$s")" "dnf noop same-version rpm: dnf install attempted rc0"
-    assert_not_contains "dnf remove" "$(calls_log "$s")" "dnf noop same-version rpm: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dnf noop same-version rpm: NO removal attempted"
     assert_eq $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64' "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dnf noop same-version rpm: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dnf noop same-version rpm: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dnf noop same-version rpm: PAM configuration NEVER invoked"
@@ -5243,7 +5243,7 @@ EOF
     assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 rowC revoke-fail: continuity-unproven logged"
     assert_contains "Fix the manifest write access/corruption and retry" "$(run_log "$s")" "R73-01 rowC revoke-fail: manifest-fix guidance logged"
     assert_eq "1" "$(cat "$s/uninstall.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: uninstall leg rc 1 (V2 != recorded V1)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get remove)"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get remove)"
     assert_not_contains "apt-get -s remove" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get -s remove simulate)"
     assert_contains "externally replaced" "$(run_log "$s")" "R73-01 rowC revoke-fail: uninstall identity-mismatch refusal logged"
     assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: package still V2 after uninstall leg"
@@ -5386,7 +5386,7 @@ EOF
     assert_contains "recording its package ownership in the manifest failed" "$(run_log "$s")" "R73-01 continuity add-fail: warn-only failure logged"
     assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 continuity add-fail: no continuity-unproven warn"
     assert_eq "1" "$(cat "$s/uninstall.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: uninstall leg rc 1 (live V2 != kept record V1)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get remove)"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get remove)"
     assert_not_contains "apt-get -s remove" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get -s remove simulate)"
 }
 
@@ -5418,7 +5418,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dep fail preserved: body rc 1 (rc3, no fallback)"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "dep fail preserved: candidate install NEVER attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dep fail preserved: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dep fail preserved: NO removal attempted"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dep fail preserved: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dep fail preserved: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dep fail preserved: PAM configuration NEVER invoked"
@@ -5483,7 +5483,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "prebuilt-only rc2: body rc 1"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "prebuilt-only rc2: cleanup removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "prebuilt-only rc2: cleanup removal attempted"
     assert_absent "$s/pkg.status" "prebuilt-only rc2: package files removed by cleanup"
     assert_contains "absence verified" "$(run_log "$s")" "prebuilt-only rc2: verified-absence guidance logged"
     assert_not_contains "source" "$(cat "$s/body.log")" "prebuilt-only rc2: source build NEVER invoked"
@@ -5509,7 +5509,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup direct preserved: rc 2 (no-remove)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "cleanup direct preserved: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "cleanup direct preserved: NO removal attempted"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "cleanup direct preserved: seed version intact"
 
     setup_case_sandbox "pkg-cleanup-direct-absent-skip"
@@ -5527,7 +5527,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup direct absent-skip: rc 2 (no-remove)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "cleanup direct absent-skip: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "cleanup direct absent-skip: NO removal attempted"
 }
 
 test_prebuilt_snapshot_unknown_rc3() {
@@ -5750,7 +5750,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup rc4 remove fails but absent: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "cleanup rc4 remove fails but absent: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "cleanup rc4 remove fails but absent: removal attempted"
     assert_absent "$s/pkg.status" "cleanup rc4 remove fails but absent: package actually absent"
     assert_contains "removal command failed (rc=1)" "$(run_log "$s")" "cleanup rc4 remove fails but absent: remove rc value logged"
     assert_contains "absent-clean by query" "$(run_log "$s")" "cleanup rc4 remove fails but absent: absent-by-query rc4 guidance logged"
@@ -5828,7 +5828,7 @@ EOF
     assert_contains "NOT intact" "$(run_log "$s")" "rc3 changed: changed-state guidance logged"
     assert_contains "current state is absent-clean" "$(run_log "$s")" "rc3 changed: current absent-clean state logged"
     assert_contains "1.94.10-1" "$(run_log "$s")" "rc3 changed: snapshot EVR logged"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "rc3 changed: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "rc3 changed: NO cleanup removal attempted"
     assert_absent "$s/pkg.status" "rc3 changed: repair really removed the package files"
     assert_not_contains "source" "$(cat "$s/body.log")" "rc3 changed: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "rc3 changed: PAM configuration NEVER invoked"
@@ -5867,7 +5867,7 @@ EOF
     assert_contains "state query is unknown" "$(run_log "$s")" "post-manager qerr: unknown postcondition logged"
     assert_contains "current state unknown" "$(run_log "$s")" "post-manager qerr: unknown-state dispatch guidance logged"
     assert_not_contains "preserved unchanged" "$(run_log "$s")" "post-manager qerr: NO preserved-unchanged claim"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "post-manager qerr: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "post-manager qerr: NO removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "post-manager qerr: package status intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "post-manager qerr: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "post-manager qerr: PAM configuration NEVER invoked"
@@ -6027,7 +6027,7 @@ EOF
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "meta invalid preserved: seed version intact"
     assert_not_contains "install_packages" "$(calls_log "$s")" "meta invalid preserved: deps NEVER installed"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta invalid preserved: manager NEVER called"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "meta invalid preserved: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "meta invalid preserved: NO removal attempted"
 }
 
 test_prebuilt_rpm_epoch_candidate_not_applied_rc3() {
@@ -7181,7 +7181,7 @@ EOF
     else
         fail "query flap: dpkg-query post query ran (calls: $dq_count, expected >= 4: initial=1 precand=2 verify=3 post=4)"
     fi
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "query flap: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "query flap: NO cleanup removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "query flap: installed status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "query flap: installed version intact"
     assert_contains "inconsistent libfprint-crfpmoc package-state reads" "$(run_log "$s")" "query flap: flap-guard refusal logged"
@@ -7226,7 +7226,7 @@ EOF
     assert_not_contains "pam" "$(cat "$s/body.log")" "config-files transition: PAM configuration NEVER invoked"
     assert_not_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "config-files transition: no rc1 safe-fallback claim"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "config-files transition: attempted-transaction refusal logged"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "config-files transition: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "config-files transition: NO cleanup removal attempted"
     assert_not_contains "absence verified" "$(run_log "$s")" "config-files transition: no rc2 cleanup verified-absence messaging"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "config-files transition: no prebuilt success log"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "config-files transition: no success banner"
@@ -7750,7 +7750,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup fails: body rc 1 (no fallback)"
-    assert_contains "dnf remove" "$(calls_log "$s")" "fedora rc2 cleanup fails: removal attempted"
+    assert_contains "dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc" "$(calls_log "$s")" "fedora rc2 cleanup fails: removal attempted"
     assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup fails: partial package still present"
     assert_not_contains "absence verified" "$(run_log "$s")" "fedora rc2 cleanup fails: no verified-absence claim"
     assert_contains "still present" "$(run_log "$s")" "fedora rc2 cleanup fails: still-present guidance logged"
@@ -7824,7 +7824,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup ok: body rc 1 (no fallback)"
-    assert_contains "dnf remove" "$(calls_log "$s")" "fedora rc2 cleanup ok: removal attempted"
+    assert_contains "dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc" "$(calls_log "$s")" "fedora rc2 cleanup ok: removal attempted"
     assert_absent "$s/rpm.q" "fedora rc2 cleanup ok: package files removed"
     assert_contains "absence verified" "$(run_log "$s")" "fedora rc2 cleanup ok: verified-absence guidance logged"
     assert_not_contains "source" "$(cat "$s/body.log")" "fedora rc2 cleanup ok: source build NEVER invoked"
@@ -8363,7 +8363,7 @@ EOF
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb repair fail absent: try rc 3 (attempted-absent, stops)"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "deb repair fail absent: attempted-transaction refusal logged"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb repair fail absent: apt repair attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "deb repair fail absent: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "deb repair fail absent: NO cleanup removal attempted"
     assert_no_package_record "$s" "deb repair fail absent: no manifest package record added"
 }
 
@@ -8403,7 +8403,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: body rc 1 (try rc3, no cleanup)"
     assert_contains "runtime dependency transaction introduced" "$(run_log "$s")" "R72-15 dep-introduced changed: dep-introduced refusal logged"
     assert_contains "no automatic removal" "$(run_log "$s")" "R72-15 dep-introduced changed: no-automatic-removal logged"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 dep-introduced changed: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 dep-introduced changed: NO cleanup removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: half-configured status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: half-configured version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-15 dep-introduced changed: source build NEVER invoked"
@@ -8446,7 +8446,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: body rc 1 (try rc2, cleanup rc3)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup requery unknown: NO removal attempted on unknown entry query"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 cleanup requery unknown: NO removal attempted on unknown entry query"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: half-configured status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: half-configured version intact"
     assert_contains "state query is unknown; no removal will be attempted" "$(run_log "$s")" "R72-15 cleanup requery unknown: unknown-entry refusal logged"
@@ -8493,7 +8493,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup identity gate: rc 3 (fresh state != recorded F)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup identity gate: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 cleanup identity gate: NO removal attempted"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup identity gate: fresh version intact"
     assert_contains "changed from the recorded failed-candidate state" "$(run_log "$s")" "R72-15 cleanup identity gate: identity refusal logged"
 
@@ -8522,7 +8522,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: rc 3 (P not absent-clean, fresh == F)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup precand gate: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 cleanup precand gate: NO removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: half-configured status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: half-configured version intact"
     assert_contains "pre-candidate snapshot was not absent-clean" "$(run_log "$s")" "R72-15 cleanup precand gate: eligibility refusal logged"
@@ -8681,7 +8681,7 @@ EOF
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb healthy: metadata NEVER queried (download failed)"
     assert_not_contains "install_packages" "$(calls_log "$s")" "dl unavail deb healthy: deps NEVER installed"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "dl unavail deb healthy: manager NEVER called"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb healthy: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail deb healthy: NO removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: seed status intact"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb healthy: source build NEVER invoked"
@@ -8714,7 +8714,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: body rc 1 (try rc3, no fallback)"
     assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb dirty: disposition snapshot query ran"
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb dirty: metadata NEVER queried"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb dirty: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail deb dirty: NO removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: seed status intact"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb dirty: source build NEVER invoked"
@@ -8747,7 +8747,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb unknown: body rc 1 (try rc3 fail closed)"
     assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb unknown: disposition snapshot query ran"
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb unknown: metadata NEVER queried"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb unknown: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail deb unknown: NO removal attempted"
     assert_contains "snapshot is unknown" "$(run_log "$s")" "dl unavail deb unknown: unknown-snapshot refusal logged"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb unknown: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb unknown: source build NEVER invoked"
@@ -8778,7 +8778,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail rpm healthy: body rc 1 (try rc3 preserved, no fallback)"
     assert_contains "rpm -q" "$(calls_log "$s")" "dl unavail rpm healthy: disposition snapshot query ran"
     assert_not_contains "dnf install" "$(calls_log "$s")" "dl unavail rpm healthy: manager NEVER called"
-    assert_not_contains "dnf remove" "$(calls_log "$s")" "dl unavail rpm healthy: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail rpm healthy: NO removal attempted"
     assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dl unavail rpm healthy: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail rpm healthy: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail rpm healthy: PAM configuration NEVER invoked"

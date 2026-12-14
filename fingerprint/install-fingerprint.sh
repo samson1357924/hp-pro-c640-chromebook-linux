@@ -220,13 +220,32 @@ _fp_remove_tty_ok() {
 # database can change between the simulate and the real invocation —
 # so a clean simulate is NOT proof of the actual transaction. The
 # binding is instead the EXECUTING invocation's own approval: the
-# real apt/dnf/zypper remove runs WITHOUT `-y`/`--assumeyes`/
-# `--non-interactive`, with stdin inherited untouched (never piped,
-# never /dev/null), so the prompt that executes presents the plan
-# that actually executes and requires an affirmative answer (apt
-# default [Y/n]; dnf/zypper default n — stated in the log). A plan
-# that gained collateral by execution time is seen and must be
-# declined by the user at that prompt; nothing is auto-confirmed.
+# real removal is forced interactive PER MANAGER, because merely
+# omitting the auto-confirm flag does not guarantee a prompt — a
+# manager config file can set it (apt APT::Get::Assume-Yes=true,
+# dnf [main] assumeyes=True). Guarantee basis per manager:
+#   apt:    `-o APT::Get::Assume-Yes=false
+#           -o APT::Get::Assume-No=false` on the command line
+#           override every apt config file, so apt must prompt.
+#   dnf:    `--setopt=assumeyes=False
+#           --setopt=defaultyes=False
+#           --setopt=assumeno=False` override any [main]
+#           assumeyes/defaultyes/assumeno, so dnf must prompt.
+#           Evidence level (honest): dnf documentation plus the
+#           Fedora CI probe in distro-matrix.yml, which fails
+#           loudly if the override does not hold on Fedora's dnf5;
+#           if that probe ever fails, dnf removal falls back to
+#           manual-only (see the probe comment there).
+#   zypper: no auto-confirm config mechanism exists (upstream
+#           zypper.conf has no transaction auto-confirm key; the
+#           CLI-only --non-interactive is absent here), so flag
+#           omission plus the TTY gate below guarantees the prompt.
+# Stdin is inherited untouched (never piped, never /dev/null), so
+# the prompt that executes presents the plan that actually
+# executes and requires an affirmative answer (apt default [Y/n];
+# dnf/zypper default n — stated in the log). A plan that gained
+# collateral by execution time is seen and must be declined by the
+# user at that prompt; nothing is auto-confirmed.
 # TTY gate: without a terminal on stdin the executing prompt could
 # not be answered interactively, so automated removal refuses
 # (rc 1, _FP_REMOVE_PLAN_REJECTED=1, exact manual command printed)
@@ -801,11 +820,11 @@ _fp_guarded_remove_package() {
     case "$DISTRO_FAMILY" in
         debian)
             log_info "Removing libfprint-crfpmoc package via apt (interactive confirmation required: review the plan presented by the following executing apt-get invocation and confirm; apt prompt default is [Y/n])..."
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
             ;;
         fedora)
             log_info "Removing libfprint-crfpmoc package via dnf (interactive confirmation required: review the plan presented by the following executing dnf invocation and confirm; dnf prompt default is n [y/N])..."
-            sudo dnf remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            sudo dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
             ;;
         arch)
             log_info "Removing libfprint-crfpmoc package via pacman..."
