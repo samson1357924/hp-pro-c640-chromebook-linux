@@ -257,8 +257,13 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
 * **鍵盤背光清理 scope 精確且需歸屬證據。** user／global 與 system 的
   `c640-kbd-backlight-sync.service` disable 各自需要其自身 scope 的 manifest service
   紀錄；任何 scope 的外部同名 unit 都不會被碰觸。亮度還原與 state 清除亦需
-  daemon＋service 檔案＋user-service 證據，亮度停留在 0 時有效時還原 daemon 所存的亮度值，並在
-  鍵盤紀錄 rollback 失敗時保留（不做破壞性重複）供重試。
+  daemon＋service 檔案＋user-service 證據。在消耗任何紀錄之前，卸載會先持久化
+  `kbd-backlight-cleanup` marker 與 manifest 旁的 daemon 所存亮度 token
+  （`kbd-backlight-cleanup-pending`，first-wins），因此背光紀錄已被部分 rollback 消耗、
+  但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行。亮度僅能從該已驗證的
+  存檔值還原（絕不用 half-max heuristic），並在寫入後讀回 sysfs 節點驗證；無有效存檔值時
+  亮度維持不變並提示手動設定方式。marker 與 daemon state 檔僅在還原已驗證且 state 檔
+  確實刪除後才消耗；任何寫入／讀回或刪除失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、

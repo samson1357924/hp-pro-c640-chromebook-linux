@@ -23772,7 +23772,7 @@ _setup_kbd_backlight_uninstall_sandbox() {
     # outside the sandbox — is refused with rc 99 + a marker, never
     # executed. Flags (leading -) and the `--` separator are skipped.
     local _tool
-    for _tool in rm rmdir tee; do
+    for _tool in rm rmdir tee ln; do
         cat > "$sandbox/stub/$_tool" << 'GUARD_EOF'
 #!/usr/bin/env bash
 _CROS_SANDBOX="__CROS_SANDBOX__"
@@ -23799,6 +23799,35 @@ for _a in "$@"; do
             ;;
     esac
 done
+# Stage 7 fault knobs (brightness/state cleanup only; inert when unset):
+# STUB_BRIGHTNESS_FAULT=fail makes the brightness tee fail rc 1 without
+# writing; =wrong makes it write 99 instead of the intended value rc 0.
+# STUB_STATE_RM_FAIL=1 makes rm refuse the two daemon state files rc 1.
+_tgt=""
+for _a in "$@"; do
+    case "$_a" in
+        *chromeos::kbd_backlight/brightness) _tgt="$_a" ;;
+    esac
+done
+if [ "$_CROS_TOOL" = "tee" ] && [ -n "${_tgt:-}" ] && [ -n "${STUB_BRIGHTNESS_FAULT:-}" ]; then
+    cat > /dev/null 2> /dev/null || true
+    if [ "$STUB_BRIGHTNESS_FAULT" = "fail" ]; then
+        exit 1
+    fi
+    if [ "$STUB_BRIGHTNESS_FAULT" = "wrong" ]; then
+        if ! printf '99\n' > "$_tgt" 2> /dev/null; then
+            exit 1
+        fi
+        exit 0
+    fi
+fi
+if [ "$_CROS_TOOL" = "rm" ] && [ "${STUB_STATE_RM_FAIL:-0}" = "1" ]; then
+    for _a in "$@"; do
+        case "$_a" in
+            *"/c640-kbd-backlight.state" | *"/c640-kbd-backlight/state") exit 1 ;;
+        esac
+    done
+fi
 exec "/usr/bin/$_CROS_TOOL" "$@"
 GUARD_EOF
         sed -i \
@@ -23814,8 +23843,56 @@ case "$*" in
     *) exec /usr/bin/id "$@" ;;
 esac
 EOF
+    # chmod passthrough for the Stage 7 sidecar publish: the mode
+    # token is not a path; every absolute path argument must stay in
+    # the sandbox (same fail-closed bar as the guarded stubs above).
+    cat > "$sandbox/stub/chmod" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    case "$_a" in
+        -*) ;;
+        /*)
+            case "$_a" in
+                "__CROS_SANDBOX__" | "__CROS_SANDBOX__"/*) ;;
+                *) echo "GUARDED-STUB-REFUSAL tool=chmod arg=$_a sandbox=__CROS_SANDBOX__" >&2; exit 99 ;;
+            esac
+            ;;
+        *)
+            if [[ "$_a" =~ ^[0-7]+$ ]]; then
+                :
+            else
+                echo "GUARDED-STUB-REFUSAL tool=chmod arg=$_a sandbox=__CROS_SANDBOX__" >&2; exit 99
+            fi
+            ;;
+    esac
+done
+exec /usr/bin/chmod "$@"
+EOF
+    sed -i "s|__CROS_SANDBOX__|$sandbox|g" "$sandbox/stub/chmod"
+    # python3 stub extension (Stage 7): keep the total-rollback fault
+    # injection, and add STUB_FAIL_KBD_MARKER=1 failing ONLY the
+    # manifest_add_action writer for kbd-backlight-cleanup (argc=6,
+    # $5=name; the remove writer is argc=5 and never faulted here).
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [ "${5:-}" = "kbd-backlight-cleanup" ] && [ "${STUB_FAIL_KBD_MARKER:-0}" = "1" ]; then
+    case "$2" in
+        *MANIFEST_REMOVE_ACTION*) ;;
+        *)
+            printf 'stub: forced kbd cleanup marker writer failure\n' >&2
+            exit 1
+            ;;
+    esac
+fi
+exec /usr/bin/python3 "$@"
+EOF
     chmod +x "$sandbox/stub/gpasswd" "$sandbox/stub/rm" "$sandbox/stub/rmdir" \
-        "$sandbox/stub/tee" "$sandbox/stub/id"
+        "$sandbox/stub/tee" "$sandbox/stub/id" "$sandbox/stub/ln" \
+        "$sandbox/stub/chmod" "$sandbox/stub/python3"
     # Rewrite EVERY host path the cleanup can touch into the sandbox:
     # LED sysfs, /run/user, /run/c640-kbd-backlight, and the literal
     # /tmp/c640-kbd- prefix (root_fallback="/tmp/c640-kbd-0" is the
@@ -23842,12 +23919,16 @@ EOF
 _run_kbd_backlight_uninstall() {
     # $1=sandbox $2=1 to force rollback failure $3=1 for DRY_RUN
     # $4=gpasswd stub rc (default 0; final-fix Fix 2 group-failure injection)
+    # $5=STUB_BRIGHTNESS_FAULT ("" | fail | wrong; Stage 7 tee knobs)
+    # $6=STUB_FAIL_KBD_MARKER (default 0; Stage 7 marker-writer fault)
+    # $7=STUB_STATE_RM_FAIL (default 0; Stage 7 state-rm fault)
     local sandbox="$1" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_DIR="$2/stub" \
             STUB_FAIL_ROLLBACK_PY="$3" TMPDIR="$2/tmp" DRY_RUN="$4" \
-            STUB_GPASSWD_RC="${5:-0}"
+            STUB_GPASSWD_RC="${5:-0}" STUB_BRIGHTNESS_FAULT="${6:-}" \
+            STUB_FAIL_KBD_MARKER="${7:-0}" STUB_STATE_RM_FAIL="${8:-0}"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo "testuser"; }
         # Deterministic group path: the helper otherwise greps the HOST
@@ -23858,12 +23939,60 @@ _run_kbd_backlight_uninstall() {
         rc=0
         _uninstall_keyboard_body || rc=$?
         exit "$rc"
-    ' "$2" "$3" "${4:-0}"; then
+    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}"; then
         rc=0
     else
         rc=$?
     fi
     printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+# Stage 7 helpers: the durable pending-cleanup sidecar lives beside
+# the manifest ($MANIFEST_FILE dir), i.e. $sandbox/manifest/ in this
+# harness. _kbd_break_hwdb_backup makes the hwdb record
+# was_existing=true with NO resolvable backup (a REAL partial
+# rollback: backlight records consume, hwdb is retained rc 1);
+# _kbd_heal_hwdb_backup plants the sole legacy backup candidate.
+_kbd_sidecar_path() {
+    printf '%s/manifest/kbd-backlight-cleanup-pending' "$1"
+}
+
+_kbd_break_hwdb_backup() {
+    python3 - "$1/manifest/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for rec in data.get("records", []):
+    if rec.get("target", "").endswith("/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb"):
+        rec["was_existing"] = True
+        rec.pop("backup", None)
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_kbd_heal_hwdb_backup() {
+    local sandbox="$1" heal=""
+    heal="$sandbox/backups/heal-orig${sandbox}/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb"
+    mkdir -p "$(dirname "$heal")"
+    printf 'ORIGINAL-HWDB\n' > "$heal"
+}
+
+# Plant a marker-only retry state: no file/service records, only the
+# kbd-backlight-cleanup action plus the group record the harness
+# needs for a deterministic group step. $2 = sidecar token.
+_kbd_plant_cleanup_marker() {
+    local sandbox="$1" token="$2"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["records"] = []
+data["services"] = []
+data["actions"] = [{"component": "keyboard", "name": "kbd-backlight-cleanup",
+                    "installed_at": "2026-01-01 00:00:00"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    printf '%s\n' "$token" > "$(_kbd_sidecar_path "$sandbox")"
 }
 
 test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched() {
@@ -23894,6 +24023,9 @@ test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched() {
         "#73 6c KBD hwdb-only: brightness/state skip logged"
     assert_contains "Keyboard mapping uninstallation completed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6c KBD hwdb-only: hwdb uninstall still succeeds"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD hwdb-only: no cleanup marker minted without ownership evidence"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD hwdb-only: no cleanup sidecar written"; fi
 }
 
 test_uninstall_ownership_keyboard_user_scope_gates_system_disable() {
@@ -23965,6 +24097,9 @@ test_uninstall_ownership_keyboard_owned_brightness_restored_and_cleaned() {
         "#73 6c KBD owned: owned service disabled (global)"
     assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
         "#73 6c KBD owned: file records consumed by rollback"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD owned: cleanup marker consumed after verified restore"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD owned: cleanup sidecar consumed after verified restore"; fi
     # Stage 6c fixer (MAJOR): the sandbox copy must not retain the
     # literal host /tmp/c640-kbd- path (sed-rewritten into the sandbox).
     assert_not_contains '"/tmp/c640-kbd-' "$(cat "$sandbox/install-keyboard-sandbox.sh")" \
@@ -23975,11 +24110,15 @@ test_uninstall_ownership_keyboard_owned_brightness_restored_and_cleaned() {
     # effective guard check.)
 }
 
-test_uninstall_ownership_keyboard_saved_overflow_falls_back_to_heuristic() {
-    # Stage 6c fixer MINOR 1: a 26-digit saved value would overflow
-    # bash arithmetic (wrap negative) if converted unchecked. Both
-    # state sources carry it here, so the half-max heuristic applies:
-    # brightness 50, rc 0, no negative/garbage write.
+test_uninstall_ownership_keyboard_saved_overflow_no_write() {
+    # Stage 6c fixer MINOR 1, Stage 7 update: a 26-digit saved value
+    # would overflow bash arithmetic (wrap negative) if converted
+    # unchecked, and is INVALID under the <=9-digit grammar. Both
+    # state sources carry it here, so NO valid saved value exists:
+    # Stage 7 dropped the half-max heuristic — brightness stays 0,
+    # nothing is claimed restored, manual guidance is logged, and
+    # the (valueless) cleanup still completes and consumes the
+    # marker.
     local sandbox="/tmp/rollback-test-own-kbd-overflow"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
     printf '99999999999999999999999999\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
@@ -23987,18 +24126,23 @@ test_uninstall_ownership_keyboard_saved_overflow_falls_back_to_heuristic() {
     _run_kbd_backlight_uninstall "$sandbox" 0 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 6c fixer KBD overflow: rc 0"
-    assert_eq "50" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 6c fixer KBD overflow: half-max heuristic (no overflow arithmetic)"
-    assert_contains "Restored kbd backlight to 50/100 after uninstall (half-max heuristic" \
+        "#73 Stage 7 KBD overflow: rc 0"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD overflow: brightness unchanged at 0 (no half-max heuristic)"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD overflow: no restored claim without a valid saved value"
+    assert_contains "To set kbd backlight brightness manually" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 6c fixer KBD overflow: heuristic source logged"
+        "#73 Stage 7 KBD overflow: manual-guidance logged"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD overflow: marker consumed (no valid recovery value retained)"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD overflow: sidecar consumed"; fi
 }
 
 test_uninstall_ownership_keyboard_invalid_user_state_uses_root_state() {
     # Stage 6c fixer MINOR 2: a present-but-INVALID per-user saved
-    # value falls through to a valid root state value (41), instead of
-    # skipping straight to the heuristic.
+    # value falls through to a valid root state value (41) at capture
+    # time; the sidecar then carries 41 through the marker flow.
     local sandbox="/tmp/rollback-test-own-kbd-root-fallback"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
     printf 'not-a-number\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
@@ -24009,37 +24153,53 @@ test_uninstall_ownership_keyboard_invalid_user_state_uses_root_state() {
         "#73 6c fixer KBD root-fallback: rc 0"
     assert_eq "41" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 6c fixer KBD root-fallback: root saved value 41 used"
-    assert_contains "Restored kbd backlight to 41/100 after uninstall (daemon saved brightness (root state)" \
+    assert_contains "Restored kbd backlight to 41/100 after uninstall (daemon saved brightness)" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 6c fixer KBD root-fallback: root-state source logged"
+        "#73 Stage 7 KBD root-fallback: restored log (sidecar carries the captured root value)"
 }
 
 test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state() {
-    # Item 14: rollback failure retains brightness/state for retry
-    # (hwdb/udev/daemon-reload refresh still runs ungated); the retry
-    # with rollback fixed restores the saved value and cleans state.
+    # Item 14, Stage 7 update: TOTAL rollback failure (stub) plus a
+    # brightness write fault. Cleanup is decoupled from records_rc
+    # and ATTEMPTED via the durable marker, but the write fault
+    # retains brightness/state/marker for retry (no restored claim);
+    # hwdb/udev/daemon-reload refresh still runs ungated. Clearing
+    # both faults on the retry (records still present, owned again)
+    # restores the saved value and consumes the marker. The marker
+    # is what retains the proof here — records_rc=1 alone no longer
+    # gates (or strands) the cleanup.
     local sandbox="/tmp/rollback-test-own-kbd-rb-fail-bright"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
-    _run_kbd_backlight_uninstall "$sandbox" 1 0
+    _run_kbd_backlight_uninstall "$sandbox" 1 0 0 fail
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 6c KBD rb-fail run1: rc 1"
+        "#73 Stage 7 KBD rb-fail run1: rc 1"
     assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 6c KBD rb-fail run1: brightness RETAINED at 0 for retry"
+        "#73 Stage 7 KBD rb-fail run1: brightness RETAINED at 0 for retry (write fault)"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
-        "#73 6c KBD rb-fail run1: saved state RETAINED for retry"
-    assert_contains "Skipping kbd backlight brightness/state cleanup because keyboard rollback failed" \
+        "#73 Stage 7 KBD rb-fail run1: saved state RETAINED for retry"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD rb-fail run1: cleanup marker retained for retry"
+    assert_eq "37" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD rb-fail run1: sidecar saved value retained for retry"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD rb-fail run1: no restored claim on write failure"
+    assert_contains "cleanup marker retained for retry" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 6c KBD rb-fail run1: skip logged"
+        "#73 Stage 7 KBD rb-fail run1: retention logged"
     assert_contains "daemon-reload" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
         "#73 6c KBD rb-fail run1: hwdb/udev/daemon-reload refresh still ran (ungated)"
 
     _run_kbd_backlight_uninstall "$sandbox" 0 0
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 6c KBD rb-fail run2: rc 0"
+        "#73 Stage 7 KBD rb-fail run2: rc 0"
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 6c KBD rb-fail run2: brightness restored to saved value on retry"
-    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD rb-fail run2: state cleaned on retry"; fi
+        "#73 Stage 7 KBD rb-fail run2: brightness restored to saved value on retry"
+    assert_contains "Restored kbd backlight to 37/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD rb-fail run2: verified restore logged on retry"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD rb-fail run2: marker consumed on retry"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD rb-fail run2: state cleaned on retry"; fi
 }
 
 test_uninstall_ownership_keyboard_group_failure_still_cleans_brightness_state() {
@@ -24059,6 +24219,8 @@ test_uninstall_ownership_keyboard_group_failure_still_cleans_brightness_state() 
     if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 final-fix KBD group-fail run1: state cleaned despite group failure"; fi
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" groups 2> /dev/null || echo MISSING)" \
         "#73 final-fix KBD group-fail run1: group record retained for retry"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD group-fail run1: marker consumed (cleanup verified despite group failure)"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 final-fix KBD group-fail run1: incomplete logged"
 
@@ -24095,6 +24257,373 @@ test_uninstall_ownership_keyboard_backlight_dry_run_preview() {
     assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 6c KBD dry: brightness unchanged"
     if [ -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 6c KBD dry: state file untouched"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD dry: no marker written in dry-run"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD dry: no sidecar written in dry-run"; fi
+}
+
+test_uninstall_ownership_keyboard_partial_rollback_marker_retry() {
+    # Stage 7 (R73-04 acceptance): REAL partial consumption — the
+    # backlight records consume but the hwdb record (was_existing=true,
+    # no backup) fails, so records_rc=1. Run 1 also injects a
+    # brightness write fault: cleanup is attempted via the durable
+    # marker and RETAINED (brightness 0, state+marker+sidecar kept).
+    # Run 2 (write fault cleared, hwdb still broken): cleanup runs
+    # from the marker alone (owned now 0), restores+verifies 37 and
+    # consumes the marker, final rc 1 from hwdb only. Run 3 (hwdb
+    # healed with a sole legacy backup): rc 0, original hwdb restored.
+    local sandbox="/tmp/rollback-test-own-kbd7-partial-fault"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _kbd_break_hwdb_backup "$sandbox"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 fail
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run1: rc 1 (hwdb + write fault)"
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run1: only the hwdb record retained (backlight records consumed)"
+    assert_contains "90-chromebook-keyboard.hwdb" "$(cat "$mp" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD partial run1: retained record is the hwdb one"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD partial run1: brightness retained at 0 (write fault)"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run1: saved state retained"
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run1: cleanup marker retained"
+    assert_eq "37" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run1: sidecar saved value retained"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD partial run1: no restored claim on write failure"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run2: rc 1 (hwdb only)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD partial run2: brightness restored via marker despite records_rc=1"
+    assert_contains "Restored kbd backlight to 37/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD partial run2: verified restore logged"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run2: marker consumed after verified cleanup"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD partial run2: sidecar consumed"; fi
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD partial run2: state cleaned"; fi
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run2: hwdb record still retained"
+
+    _kbd_heal_hwdb_backup "$sandbox"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run3: rc 0 after hwdb healed"
+    assert_eq "ORIGINAL-HWDB" "$(cat "$sandbox/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run3: original hwdb restored from healed backup"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial run3: all records consumed"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD partial run3: brightness still at saved value"
+}
+
+test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes() {
+    # Stage 7 variant without a write fault: run 1 cleanup COMPLETES
+    # despite records_rc=1 (real partial hwdb failure) and consumes
+    # the marker; run 2 (hwdb still broken) is precisely rc 1 with
+    # cleanup skipped (owned=0, marker gone) and brightness untouched
+    # at the restored value; run 3 healed is rc 0.
+    local sandbox="/tmp/rollback-test-own-kbd7-partial-ok"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _kbd_break_hwdb_backup "$sandbox"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial-ok run1: rc 1 (hwdb only)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD partial-ok run1: brightness restored despite records_rc=1"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial-ok run1: marker consumed in run 1"
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial-ok run1: hwdb record retained"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD partial-ok run1: state cleaned in run 1"; fi
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial-ok run2: rc 1 precisely (hwdb still broken, marker already consumed)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD partial-ok run2: brightness unchanged at restored value"
+    assert_contains "Skipping kbd backlight brightness/state cleanup" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD partial-ok run2: cleanup correctly skipped once consumed"
+
+    _kbd_heal_hwdb_backup "$sandbox"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial-ok run3: rc 0 after hwdb healed"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD partial-ok run3: all records consumed"
+}
+
+test_uninstall_ownership_keyboard_marker_only_retry() {
+    # Stage 7: plant marker+sidecar with NO file/service records.
+    # Cleanup must run from the marker alone, and the sidecar value
+    # (37) wins over a later state-file reading (99) — first-wins.
+    local sandbox="/tmp/rollback-test-own-kbd7-marker-only"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _kbd_plant_cleanup_marker "$sandbox" 37
+    printf '99\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
+    printf '99\n' > "$sandbox/run/c640-kbd-backlight/state"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-only: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD marker-only: sidecar value 37 restored (first-wins over state 99)"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-only: marker consumed"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD marker-only: sidecar consumed"; fi
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD marker-only: state cleaned"; fi
+}
+
+test_uninstall_ownership_keyboard_brightness_write_failure() {
+    # Stage 7: sysfs write failure (tee stub rc 1) is a false-success
+    # regression guard — rc 1, no "Restored" claim, state+sidecar+
+    # marker retained even though the records already consumed;
+    # clearing the fault reruns from the marker to rc 0 restored.
+    local sandbox="/tmp/rollback-test-own-kbd7-write-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 fail
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD write-fail run1: rc 1"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD write-fail run1: records consumed (marker is the retry proof now)"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD write-fail run1: brightness unchanged at 0"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD write-fail run1: no restored claim"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD write-fail run1: saved state retained (sole evidence not deleted)"
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD write-fail run1: marker retained"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD write-fail run2: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD write-fail run2: brightness restored on retry"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD write-fail run2: marker consumed"
+}
+
+test_uninstall_ownership_keyboard_readback_mismatch() {
+    # Stage 7: tee reports success but writes the wrong value (99).
+    # Read-back verification must fail retained rc 1 with no
+    # restored claim; the retry writes the intended 37 and succeeds.
+    local sandbox="/tmp/rollback-test-own-kbd7-readback"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 wrong
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD readback run1: rc 1"
+    assert_eq "99" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD readback run1: stub wrote the wrong value 99"
+    assert_contains "read-back '99' != intended 37" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD readback run1: mismatch logged"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD readback run1: no restored claim on mismatch"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD readback run1: saved state retained"
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD readback run1: marker retained"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD readback run2: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD readback run2: intended value written on retry"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD readback run2: marker consumed"
+}
+
+test_uninstall_ownership_keyboard_no_saved_value_manual_guidance() {
+    # Stage 7: owned, but neither state source exists — no heuristic
+    # write, brightness stays 0, no restored claim, honest manual
+    # guidance, cleanup completes (marker consumed) rc 0.
+    local sandbox="/tmp/rollback-test-own-kbd7-no-saved"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    rm -f "$sandbox/run/user/1000/c640-kbd-backlight.state" "$sandbox/run/c640-kbd-backlight/state"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD no-saved: rc 0"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD no-saved: brightness unchanged at 0 (no half-max write)"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD no-saved: no restored claim"
+    assert_contains "brightness is left unchanged" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD no-saved: left-unchanged logged"
+    assert_contains "To set kbd backlight brightness manually" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD no-saved: manual guidance logged"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD no-saved: marker consumed"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD no-saved: sidecar consumed"; fi
+}
+
+test_uninstall_ownership_keyboard_saved_zero_already_off() {
+    # Stage 7: daemon saved 0 (user had the backlight off) and the
+    # current value is already 0 — verified success with no write
+    # and no "restored to 0" overclaim; state cleaned, marker consumed.
+    local sandbox="/tmp/rollback-test-own-kbd7-saved-zero"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    printf '0\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
+    printf '0\n' > "$sandbox/run/c640-kbd-backlight/state"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD saved-zero: rc 0"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD saved-zero: brightness stays 0"
+    assert_not_contains "Restored kbd backlight to 0/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD saved-zero: no restored-to-0 overclaim"
+    assert_contains "already at the daemon-saved brightness 0/100" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD saved-zero: already-off accurately logged"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD saved-zero: marker consumed"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD saved-zero: state cleaned"; fi
+}
+
+test_uninstall_ownership_keyboard_saved_above_max_clamped() {
+    # Stage 7: a valid saved value above max_brightness (150 > 100)
+    # clamps to max, is written and read-back verified as 100.
+    local sandbox="/tmp/rollback-test-own-kbd7-clamp"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    printf '150\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
+    printf '150\n' > "$sandbox/run/c640-kbd-backlight/state"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD clamp: rc 0"
+    assert_eq "100" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD clamp: brightness clamped to max 100"
+    assert_contains "clamping to 100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD clamp: clamp logged"
+    assert_contains "Restored kbd backlight to 100/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD clamp: verified restore logged"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD clamp: marker consumed"
+}
+
+test_uninstall_ownership_keyboard_marker_write_failure() {
+    # Stage 7: the manifest action writer fails for the cleanup
+    # marker. The uninstall must abort rc 1 BEFORE
+    # rollback_component consumes records (records/services intact,
+    # brightness/state untouched; the scoped disables already ran
+    # and are idempotent); the sidecar written first is first-wins
+    # proof for the retry, which then completes cleanly.
+    local sandbox="/tmp/rollback-test-own-kbd7-marker-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 1
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run1: rc 1"
+    assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run1: file records intact (rollback never ran)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run1: service record intact"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run1: no marker committed"
+    assert_eq "37" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run1: sidecar durable first-wins for the retry"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD marker-fail run1: brightness untouched"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run1: saved state untouched"
+    assert_contains "Failed to persist the kbd backlight cleanup marker" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD marker-fail run1: refusal logged"
+    assert_not_contains "Rolling Back / Uninstalling [keyboard]" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD marker-fail run1: rollback_component never called"
+    assert_contains "disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD marker-fail run1: scoped disable already ran (marker capture is post-disable)"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run2: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD marker-fail run2: brightness restored on retry"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run2: records consumed on retry"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD marker-fail run2: marker consumed"
+}
+
+test_uninstall_ownership_keyboard_state_deletion_failure() {
+    # Stage 7: brightness verifies, but the state-file rm fails.
+    # The marker+sidecar are retained rc 1 (idempotent retry); the
+    # retry sees current==saved, cleans state, and consumes.
+    local sandbox="/tmp/rollback-test-own-kbd7-state-rm-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 1
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD state-rm run1: rc 1"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD state-rm run1: brightness itself verified restored"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD state-rm run1: state file retained (rm failed)"
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD state-rm run1: marker retained"
+    assert_eq "37" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD state-rm run1: sidecar retained"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD state-rm run2: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD state-rm run2: brightness still at saved value"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD state-rm run2: marker consumed"
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD state-rm run2: state cleaned on retry"; fi
+}
+
+test_uninstall_ownership_keyboard_owned_dry_run_no_marker() {
+    # Stage 7 DRY_RUN (owned): previews only — no marker action, no
+    # sidecar, no brightness write, records/state untouched, and the
+    # wording promises restore only from a valid saved value.
+    local sandbox="/tmp/rollback-test-own-kbd7-dry-owned"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 1
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD dry-owned: rc 0"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 7 KBD dry-owned: brightness unchanged"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD dry-owned: state untouched"
+    assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD dry-owned: records untouched"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 7 KBD dry-owned: no marker written"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD dry-owned: no sidecar written"; fi
+    assert_contains "Would persist the kbd-backlight-cleanup marker" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD dry-owned: marker preview logged"
+    assert_contains "restore brightness only from that valid saved value (no half-max heuristic)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD dry-owned: restore-only-if-valid preview wording"
+    assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD dry-owned: no restored claim in dry-run"
+    assert_not_contains "disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 7 KBD dry-owned: no systemctl disable executed"
 }
 
 # ---------------------------------------------------------------------------
@@ -25501,11 +26030,22 @@ test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched
 test_uninstall_ownership_keyboard_user_scope_gates_system_disable
 test_uninstall_ownership_keyboard_system_scope_gates_user_disable
 test_uninstall_ownership_keyboard_owned_brightness_restored_and_cleaned
-test_uninstall_ownership_keyboard_saved_overflow_falls_back_to_heuristic
+test_uninstall_ownership_keyboard_saved_overflow_no_write
 test_uninstall_ownership_keyboard_invalid_user_state_uses_root_state
 test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state
 test_uninstall_ownership_keyboard_group_failure_still_cleans_brightness_state
 test_uninstall_ownership_keyboard_backlight_dry_run_preview
+test_uninstall_ownership_keyboard_partial_rollback_marker_retry
+test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes
+test_uninstall_ownership_keyboard_marker_only_retry
+test_uninstall_ownership_keyboard_brightness_write_failure
+test_uninstall_ownership_keyboard_readback_mismatch
+test_uninstall_ownership_keyboard_no_saved_value_manual_guidance
+test_uninstall_ownership_keyboard_saved_zero_already_off
+test_uninstall_ownership_keyboard_saved_above_max_clamped
+test_uninstall_ownership_keyboard_marker_write_failure
+test_uninstall_ownership_keyboard_state_deletion_failure
+test_uninstall_ownership_keyboard_owned_dry_run_no_marker
 test_uninstall_ownership_fingerprint_configfiles_consumed
 test_uninstall_ownership_fingerprint_dpkg_query_error
 test_uninstall_ownership_fingerprint_half_configured

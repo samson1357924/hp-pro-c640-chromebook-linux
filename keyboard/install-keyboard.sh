@@ -1275,6 +1275,236 @@ _kbd_saved_brightness_from_file() {
     printf '%s' "$raw"
 }
 
+# Durable pending-cleanup sidecar for the kbd backlight uninstall
+# cleanup (R73-04 Stage 7). actions[] entries have no payload field,
+# so the daemon-saved brightness captured before rollback is
+# persisted beside the manifest (the PAM sidecar idiom: first-wins
+# hard-link publish via a tmp file + `ln -T`, chmod 0644 so a
+# non-root uninstaller can read it back). The location derives from
+# $MANIFEST_FILE, so the CROS_ENABLEMENT_MANIFEST_DIR sandbox
+# override works unchanged. Content is exactly one token: a
+# validated bare decimal integer (<=9 digits, the same grammar as
+# _kbd_saved_brightness_from_file) or the literal "none" when no
+# valid daemon-saved value existed at capture time.
+_kbd_backlight_cleanup_file() {
+    # shellcheck disable=SC2154 # MANIFEST_FILE/MANIFEST_DIR are defined in lib/backup.sh
+    local dir="${MANIFEST_FILE%/*}"
+    if [ "$dir" = "$MANIFEST_FILE" ]; then
+        dir="${MANIFEST_DIR:-.}"
+    fi
+    printf '%s/kbd-backlight-cleanup-pending' "$dir"
+}
+
+# Print the sidecar token iff the sidecar is a regular (non-symlink)
+# file holding exactly "none" or a valid <=9-digit integer. rc 1 =
+# absent, symlink, unreadable, multi-line or otherwise invalid; the
+# caller treats rc 1 as "no valid saved value" (never a heuristic).
+_kbd_cleanup_saved_from_sidecar() {
+    local file="" raw=""
+    file="$(_kbd_backlight_cleanup_file)"
+    if [ -L "$file" ]; then
+        return 1
+    fi
+    if [ ! -f "$file" ]; then
+        return 1
+    fi
+    raw="$(cat "$file" 2> /dev/null || echo "")"
+    case "$raw" in
+        *$'\n'*) return 1 ;;
+        none) printf 'none' ;;
+        *)
+            if ! [[ "$raw" =~ ^[0-9]+$ ]]; then
+                return 1
+            fi
+            if [ "${#raw}" -gt 9 ]; then
+                return 1
+            fi
+            printf '%s' "$raw"
+            ;;
+    esac
+}
+
+# Echo the currently-valid daemon-saved brightness (per-user state
+# first, then the root state — the same source order the pre-marker
+# cleanup used), or "none" when neither source carries a valid
+# value. Read-only; always returns 0 so the caller can persist the
+# resulting token.
+_kbd_capture_saved_brightness() {
+    local saved_val="" saved_user="" saved_uid=""
+    saved_user="$(get_real_user)"
+    if [ -n "$saved_user" ] && [ "$saved_user" != "root" ]; then
+        saved_uid="$(id -u "$saved_user" 2> /dev/null || echo "")"
+    fi
+    if [ -n "${saved_uid:-}" ] \
+        && saved_val="$(_kbd_saved_brightness_from_file "/run/user/$saved_uid/c640-kbd-backlight.state")"; then
+        printf '%s' "$saved_val"
+        return 0
+    fi
+    if saved_val="$(_kbd_saved_brightness_from_file "/run/c640-kbd-backlight/state")"; then
+        printf '%s' "$saved_val"
+        return 0
+    fi
+    printf 'none'
+}
+
+# Publish $1 (a validated token from _kbd_capture_saved_brightness)
+# as the pending-cleanup sidecar, FIRST-WINS: an existing sidecar
+# (even a corrupt or symlink one — the reader fails closed on those)
+# is never overwritten, so a later reading (possibly "none" after a
+# partial cleanup) can never replace the value captured before
+# rollback. Atomic tmp + hard-link publish mirrors lib/pam.sh.
+# rc 0 = a sidecar is durable afterwards; rc 1 = the write/publish
+# failed and no sidecar exists, so the caller must abort BEFORE
+# rollback_component consumes any record.
+_kbd_write_cleanup_sidecar_once() {
+    local token="$1" file="" tmp="" rc=0 got=""
+    file="$(_kbd_backlight_cleanup_file)"
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        return 0
+    fi
+    tmp="${file}.tmp.$$"
+    printf '%s\n' "$token" | sudo tee "$tmp" > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        sudo chmod 0644 -- "$tmp" 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        if sudo ln -T -- "$tmp" "$file" 2> /dev/null; then
+            got="$(_kbd_cleanup_saved_from_sidecar)" || rc=1
+            if [ "$rc" -eq 0 ] && [ "$got" != "$token" ]; then
+                rc=1
+            fi
+        elif [ -e "$file" ] || [ -L "$file" ]; then
+            rc=0
+        else
+            rc=1
+        fi
+    fi
+    sudo rm -f -- "$tmp" > /dev/null 2>&1 || true
+    return "$rc"
+}
+
+# Remove every kbd backlight state file the uninstall cleanup owns.
+# rc 0 only when every targeted path is actually gone afterwards
+# (a failed rm, or a path that still exists, is rc 1 so the caller
+# retains the cleanup marker for an idempotent retry). The empty
+# /run/c640-kbd-backlight directory removal stays best-effort: a
+# directory left non-empty by foreign files is not our state.
+_kbd_cleanup_backlight_state_files() {
+    local state_rc=0 ru="" ruid="" kbd_tmpdir="" root_fallback="" root_tmpdir="" p=""
+    local -a state_paths=()
+    sudo rm -f /run/c640-kbd-backlight/state 2> /dev/null || state_rc=1
+    state_paths+=("/run/c640-kbd-backlight/state")
+    ru="$(get_real_user)"
+    if [ -n "$ru" ] && [ "$ru" != "root" ]; then
+        ruid="$(id -u "$ru" 2> /dev/null || echo "")"
+        if [ -n "$ruid" ]; then
+            sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state" 2> /dev/null || state_rc=1
+            state_paths+=("/run/user/$ruid/c640-kbd-backlight.state")
+            sudo rm -f "/run/user/$ruid/c640-kbd-backlight.lock" 2> /dev/null || state_rc=1
+            state_paths+=("/run/user/$ruid/c640-kbd-backlight.lock")
+            sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state.lock" 2> /dev/null || state_rc=1
+            state_paths+=("/run/user/$ruid/c640-kbd-backlight.state.lock")
+            kbd_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$ruid"
+            if [ -n "$kbd_tmpdir" ] && [ "$kbd_tmpdir" != "/" ] && [ "$kbd_tmpdir" != "/tmp" ]; then
+                sudo rm -rf -- "$kbd_tmpdir" 2> /dev/null || state_rc=1
+                state_paths+=("$kbd_tmpdir")
+            fi
+        fi
+    fi
+    root_fallback="/tmp/c640-kbd-0"
+    if [ -n "$root_fallback" ] && [ "$root_fallback" != "/" ] && [ "$root_fallback" != "/tmp" ]; then
+        sudo rm -rf -- "$root_fallback" 2> /dev/null || state_rc=1
+        state_paths+=("$root_fallback")
+    fi
+    root_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$(id -u 2> /dev/null || echo 0)"
+    if [ -n "$root_tmpdir" ] && [ "$root_tmpdir" != "/" ] && [ "$root_tmpdir" != "/tmp" ]; then
+        sudo rm -rf -- "$root_tmpdir" 2> /dev/null || state_rc=1
+        state_paths+=("$root_tmpdir")
+    fi
+    sudo rmdir /run/c640-kbd-backlight 2> /dev/null || true
+    for p in "${state_paths[@]}"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            log_error "kbd backlight state path $p still exists after cleanup; saved state/cleanup marker retained for retry."
+            state_rc=1
+        fi
+    done
+    return "$state_rc"
+}
+
+# Restore the kbd backlight brightness ONLY from the validated
+# daemon-saved value persisted in the pending-cleanup sidecar (the
+# half-max heuristic is gone: it was never ownership evidence or the
+# user's original value). There is no valid saved value -> no write
+# at all, brightness left as-is with honest manual guidance. Saved
+# values above max_brightness clamp to max. A write goes through one
+# privileged path (`sudo tee`, the _keyd_snapshot_write idiom) whose
+# rc is captured, then the sysfs value is read back and compared
+# exactly (10# semantics) with the intended value; current already
+# at intended (including saved 0 with the backlight off) is a
+# verified success without any write. rc 0 = verified complete (or
+# honestly nothing to write / no sysfs node); rc 1 = write or
+# read-back failure, in which case no success is claimed and the
+# caller retains the state files and the cleanup marker for retry.
+_kbd_restore_saved_brightness() {
+    local brightness_path="/sys/class/leds/chromeos::kbd_backlight/brightness"
+    local max_path="/sys/class/leds/chromeos::kbd_backlight/max_brightness"
+    local saved_token="" curr="" max="" readback="" sidecar_file=""
+    local intended=0 write_rc=0 readback_ok=0
+    if [ ! -f "$brightness_path" ]; then
+        log_warn "kbd backlight sysfs node $brightness_path is absent; nothing to restore (adjust brightness manually if the hardware exposes a backlight node)."
+        return 0
+    fi
+    curr="$(cat "$brightness_path" 2> /dev/null || echo "")"
+    if ! [[ "$curr" =~ ^[0-9]+$ ]] || [ "${#curr}" -gt 9 ]; then
+        curr=""
+    fi
+    max="$(cat "$max_path" 2> /dev/null || echo "")"
+    if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "${#max}" -gt 9 ]; then
+        max=100
+    elif [ "$max" -eq 0 ]; then
+        max=100
+    fi
+    sidecar_file="$(_kbd_backlight_cleanup_file)"
+    if ! saved_token="$(_kbd_cleanup_saved_from_sidecar)"; then
+        if [ -e "$sidecar_file" ] || [ -L "$sidecar_file" ]; then
+            log_warn "Pending kbd backlight saved brightness at $sidecar_file is invalid; ignoring it (no valid daemon-saved value to restore)."
+        fi
+        saved_token="none"
+    fi
+    if [ "$saved_token" = "none" ]; then
+        log_warn "No valid daemon-saved kbd backlight brightness is pending, so brightness is left unchanged (current: ${curr:-unknown}). To set kbd backlight brightness manually, write an integer between 0 and $max to $brightness_path (e.g. printf '%s\\n' 50 | sudo tee $brightness_path), or use your desktop brightness controls."
+        return 0
+    fi
+    intended=$((10#$saved_token))
+    if [ "$intended" -gt "$max" ]; then
+        log_info "Daemon-saved kbd backlight brightness $intended exceeds max $max; clamping to $max."
+        intended=$((10#$max))
+    fi
+    if [ -n "$curr" ] && [ $((10#$curr)) -eq "$intended" ]; then
+        if [ "$intended" -eq 0 ]; then
+            log_info "kbd backlight already at the daemon-saved brightness 0/$max (saved with the backlight off); leaving it unchanged, no write needed."
+        else
+            log_info "kbd backlight already at daemon-saved brightness $intended/$max; no write needed."
+        fi
+        return 0
+    fi
+    printf '%s\n' "$intended" | sudo tee "$brightness_path" > /dev/null 2>&1 || write_rc=$?
+    if [ "$write_rc" -ne 0 ]; then
+        log_error "Failed to write kbd backlight brightness $intended to $brightness_path (tee rc=$write_rc); brightness NOT verified as restored, saved state and cleanup marker retained for retry."
+        return 1
+    fi
+    readback="$(cat "$brightness_path" 2> /dev/null || echo "")"
+    if [[ "$readback" =~ ^[0-9]+$ ]] && [ "${#readback}" -le 9 ] && [ $((10#$readback)) -eq "$intended" ]; then
+        readback_ok=1
+    fi
+    if [ "$readback_ok" -ne 1 ]; then
+        log_error "kbd backlight read-back '${readback:-unreadable}' != intended $intended after write; brightness NOT verified as restored, saved state and cleanup marker retained for retry."
+        return 1
+    fi
+    log_info "Restored kbd backlight to $intended/$max after uninstall (daemon saved brightness)."
+    return 0
+}
+
 _uninstall_keyboard_body() {
     log_section "Uninstalling Keyboard Top-Row hwdb Mapping & Backlight Sync"
 
@@ -1364,6 +1594,27 @@ _uninstall_keyboard_body() {
         backlight_owned=1
     fi
 
+    # Durable cleanup marker (R73-04 Stage 7): brightness/state
+    # cleanup stays retryable even when a partial rollback consumes
+    # the backlight evidence records while an unrelated record
+    # (e.g. hwdb) fails — on the next run the probes above read
+    # owned=0, but the retained marker still owes the cleanup. A
+    # manifest drained to this actions[] entry alone still reads
+    # tracked via manifest_component_state, so the retry reaches
+    # here. Corrupt (rc 2) fails closed before any side effect.
+    local cleanup_marker_rc=0 cleanup_marker_present=0 cleanup_owed=0
+    manifest_has_action "keyboard" "kbd-backlight-cleanup" || cleanup_marker_rc=$?
+    if [ "$cleanup_marker_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change kbd backlight cleanup state during uninstall (no side effects performed)."
+        return 1
+    fi
+    if [ "$cleanup_marker_rc" -eq 0 ]; then
+        cleanup_marker_present=1
+    fi
+    if [ "$backlight_owned" -eq 1 ] || [ "$cleanup_marker_present" -eq 1 ]; then
+        cleanup_owed=1
+    fi
+
     # Disable the backlight service before rollback, per scope, ONLY
     # with that scope's project service record (R73-04): the user-scope
     # record gates both the --user disable (stops the running daemon
@@ -1446,6 +1697,41 @@ _uninstall_keyboard_body() {
         fi
     fi
 
+    # Persist AFTER the scoped disables above (the daemon is stopped,
+    # so the state files hold their final saved value) and BEFORE
+    # _prepare_keyd_link_for_rollback()/rollback_component() can
+    # consume the records that prove ownership: the saved brightness
+    # token first (first-wins sidecar, never overwritten by a later
+    # reading), then the actions[] commit marker. A crash between
+    # the two writes leaves every record untouched and the retry
+    # completes both; any write failure aborts rc 1 here with no
+    # records consumed (the disables are idempotent and rollback
+    # restores the recorded service state on the retry). DRY_RUN
+    # previews only: manifest_add_action is a no-op logger there
+    # and the sidecar writer must not run at all.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ "$cleanup_owed" -eq 1 ]; then
+            if [ "$cleanup_marker_present" -eq 1 ]; then
+                log_dryrun "Would use the pending kbd-backlight-cleanup marker and its saved brightness (only if valid) after rollback; no marker/saved-value or brightness write in dry-run"
+            else
+                log_dryrun "Would persist the kbd-backlight-cleanup marker and the daemon-saved brightness (if valid) before rollback, then restore brightness only from that valid saved value (no half-max heuristic); no writes in dry-run"
+            fi
+        fi
+    elif [ "$cleanup_owed" -eq 1 ]; then
+        local marker_ensure_rc=0 captured_saved=""
+        captured_saved="$(_kbd_capture_saved_brightness)"
+        _kbd_write_cleanup_sidecar_once "$captured_saved" || marker_ensure_rc=$?
+        if [ "$marker_ensure_rc" -eq 0 ] && [ "$cleanup_marker_present" -ne 1 ]; then
+            manifest_add_action "keyboard" "kbd-backlight-cleanup" || marker_ensure_rc=$?
+        fi
+        if [ "$marker_ensure_rc" -ne 0 ]; then
+            log_error "Failed to persist the kbd backlight cleanup marker/saved brightness (rc=$marker_ensure_rc); refusing to consume keyboard records before the marker is durable (records retained for retry; the scoped disables above are idempotent)."
+            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+            return 1
+        fi
+        cleanup_marker_present=1
+    fi
+
     # The installer deletes our legacy default.conf symlink. Rollback
     # restores an absent was_existing=true target from its backup, so the
     # placeholder _prepare_keyd_link_for_rollback() may create is
@@ -1460,13 +1746,16 @@ _uninstall_keyboard_body() {
     # unguarded call would abort here and SKIP the group removal and the
     # udev/brightness/state cleanup below. Capture the rc, finish every
     # cleanup step, and propagate it at the very end of the function.
-    # records_rc (file/service record rollback) gates the
-    # brightness/state cleanup below; group_rc folds only into the
-    # final rc. Final-fix (Fix 2): a group-membership failure alone
-    # must NOT strand brightness/state cleanup — rollback already
-    # consumed the ownership evidence, so gating on the folded rc
-    # would make the retry probe owned=0 forever.
-    local records_rc=0 group_rc=0 rollback_rc=0
+    # Neither records_rc (file/service record rollback) nor group_rc
+    # gates the brightness/state cleanup below (Stage 7): cleanup is
+    # owed by the ownership evidence captured before rollback or by
+    # the durable marker persisted above, and runs regardless of
+    # this run's rollback outcome — a partial rollback may already
+    # have consumed the backlight records while an unrelated record
+    # failed, and gating on records_rc would strand the cleanup
+    # forever (the retry re-probes owned=0). All three rcs fold into
+    # the final rc at the end of the function.
+    local records_rc=0 group_rc=0 rollback_rc=0 brightness_rc=0
     rollback_component "keyboard" || records_rc=$?
     # gpasswd -d failure is reported by the helper as rc 1; capture it here so
     # `set -e` does not skip the udev/brightness cleanup below, then fold it in.
@@ -1491,109 +1780,67 @@ _uninstall_keyboard_body() {
         fi
         log_info "Updated systemd-hwdb, udev and daemon-reload."
 
-        # Brightness/state cleanup (Stage 6c, R73-04): gated on BOTH
-        # the ownership evidence captured before rollback (daemon +
-        # service-file records + user-scope service record) AND a
-        # successful RECORD rollback (records_rc — a group-membership
-        # failure alone does not gate, see the split above) — a failed
-        # record rollback retains the records for retry, and
-        # destroying the saved brightness/state here would lose
-        # exactly what the retry needs. The hwdb/udev/daemon-reload
-        # refresh above stays ungated best-effort.
-        if [ "$backlight_owned" -ne 1 ]; then
-            log_info "Skipping kbd backlight brightness/state cleanup: backlight daemon/service is not owned by this project (missing daemon/service file or user-scope service record); brightness and state files untouched."
-        elif [ "$records_rc" -ne 0 ]; then
-            log_info "Skipping kbd backlight brightness/state cleanup because keyboard rollback failed; brightness and state retained for retry."
+        # Brightness/state cleanup (Stage 6c ownership gate, Stage 7
+        # retryable marker): runs when cleanup is owed — ownership
+        # evidence captured before rollback OR the durable
+        # kbd-backlight-cleanup marker persisted before rollback —
+        # REGARDLESS of this run's records_rc/group_rc. A partial
+        # rollback may already have consumed the backlight records
+        # while an unrelated record (e.g. hwdb) failed; the marker +
+        # sidecar saved value are what let the retry still perform
+        # and verify the cleanup. Marker and sidecar are consumed
+        # only after the brightness write is read-back verified (or
+        # no valid saved value exists, honestly logged) AND the
+        # state files are actually gone; any failure retains both,
+        # sets brightness_rc, and folds into the final rc below. The
+        # hwdb/udev/daemon-reload refresh above stays ungated.
+        if [ "$cleanup_owed" -ne 1 ]; then
+            log_info "Skipping kbd backlight brightness/state cleanup: backlight daemon/service is not owned by this project (missing daemon/service file or user-scope service record) and no pending cleanup marker exists; brightness and state files untouched."
         else
-            # Restore kbd backlight if left at 0 (avoid dark after uninstall)
-            if [ -f "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
-                local curr max val
-                curr="$(cat /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || echo "?")"
-                if [ "$curr" = "0" ]; then
-                    max="$(cat /sys/class/leds/chromeos::kbd_backlight/max_brightness 2> /dev/null || echo 100)"
-                    if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "$max" -eq 0 ]; then
-                        max=100
-                    fi
-                    # The daemon's saved brightness wins over the
-                    # half-max heuristic; read it BEFORE cleanup below
-                    # deletes the state files. Sources are tried in
-                    # order — per-user state, then the root state — and
-                    # a source counts only when its value is VALID
-                    # (single-line bare integer, <=9 digits; see
-                    # _kbd_saved_brightness_from_file): an absent,
-                    # malformed, or overflowing per-user value falls
-                    # through to a valid root value, else heuristic.
-                    val=""
-                    local saved_val="" saved_source=""
-                    local saved_user saved_uid
-                    saved_user="$(get_real_user)"
-                    if [ -n "$saved_user" ] && [ "$saved_user" != "root" ]; then
-                        saved_uid="$(id -u "$saved_user" 2> /dev/null || echo "")"
-                    fi
-                    if [ -n "${saved_uid:-}" ] \
-                        && saved_val="$(_kbd_saved_brightness_from_file "/run/user/$saved_uid/c640-kbd-backlight.state")"; then
-                        saved_source="daemon saved brightness (per-user state)"
-                    elif saved_val="$(_kbd_saved_brightness_from_file "/run/c640-kbd-backlight/state")"; then
-                        saved_source="daemon saved brightness (root state)"
-                    else
-                        saved_val=""
-                    fi
-                    if [ -n "$saved_val" ]; then
-                        val=$((10#$saved_val))
-                        if [ "$val" -gt "$max" ]; then
-                            val="$max"
+            log_info "Running kbd backlight brightness/state cleanup from the durable pending cleanup marker."
+            _kbd_restore_saved_brightness || brightness_rc=$?
+            if [ "$brightness_rc" -eq 0 ]; then
+                local state_cleanup_rc=0
+                _kbd_cleanup_backlight_state_files || state_cleanup_rc=$?
+                if [ "$state_cleanup_rc" -ne 0 ]; then
+                    brightness_rc=1
+                    log_error "kbd backlight state cleanup failed; saved state and cleanup marker retained for retry."
+                else
+                    local consume_rc=0 cleanup_sidecar=""
+                    cleanup_sidecar="$(_kbd_backlight_cleanup_file)"
+                    sudo rm -f -- "$cleanup_sidecar" 2> /dev/null || consume_rc=$?
+                    if [ "$consume_rc" -eq 0 ]; then
+                        if [ -e "$cleanup_sidecar" ] || [ -L "$cleanup_sidecar" ]; then
+                            consume_rc=1
                         fi
-                    else
-                        val=$((max / 2))
-                        saved_source="half-max heuristic (no valid saved brightness)"
                     fi
-                    if [ -w "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
-                        echo "$val" > /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || true
-                    else
-                        echo "$val" | sudo tee /sys/class/leds/chromeos::kbd_backlight/brightness > /dev/null 2>&1 || true
+                    if [ "$consume_rc" -eq 0 ]; then
+                        manifest_remove_action "keyboard" "kbd-backlight-cleanup" || consume_rc=$?
                     fi
-                    log_info "Restored kbd backlight to $val/$max after uninstall (${saved_source})."
-                fi
-            fi
-            # Clean up state files
-            sudo rm -f /run/c640-kbd-backlight/state 2> /dev/null || true
-            sudo rmdir /run/c640-kbd-backlight 2> /dev/null || true
-            local ru
-            ru="$(get_real_user)"
-            if [ -n "$ru" ] && [ "$ru" != "root" ]; then
-                local ruid
-                ruid="$(id -u "$ru" 2> /dev/null || echo "")"
-                if [ -n "$ruid" ]; then
-                    sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state" 2> /dev/null || true
-                    sudo rm -f "/run/user/$ruid/c640-kbd-backlight.lock" 2> /dev/null || true
-                    sudo rm -f "/run/user/$ruid/c640-kbd-backlight.state.lock" 2> /dev/null || true
-                    local kbd_tmpdir
-                    kbd_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$ruid"
-                    if [ -n "$kbd_tmpdir" ] && [ "$kbd_tmpdir" != "/" ] && [ "$kbd_tmpdir" != "/tmp" ]; then
-                        sudo rm -rf -- "$kbd_tmpdir" 2> /dev/null || true
+                    if [ "$consume_rc" -ne 0 ]; then
+                        brightness_rc=1
+                        log_error "Failed to consume the kbd-backlight-cleanup marker after verified brightness/state cleanup (rc=$consume_rc); marker retained for retry (cleanup is idempotent)."
+                    else
+                        log_info "kbd backlight brightness/state cleanup verified complete; pending cleanup marker consumed."
                     fi
                 fi
-            fi
-            # Also clean fallback tmp for root
-            local root_fallback
-            root_fallback="/tmp/c640-kbd-0"
-            if [ -n "$root_fallback" ] && [ "$root_fallback" != "/" ] && [ "$root_fallback" != "/tmp" ]; then
-                sudo rm -rf -- "$root_fallback" 2> /dev/null || true
-            fi
-            local root_tmpdir
-            root_tmpdir="${TMPDIR:-/tmp}/c640-kbd-$(id -u 2> /dev/null || echo 0)"
-            if [ -n "$root_tmpdir" ] && [ "$root_tmpdir" != "/" ] && [ "$root_tmpdir" != "/tmp" ]; then
-                sudo rm -rf -- "$root_tmpdir" 2> /dev/null || true
+            else
+                log_error "kbd backlight brightness cleanup not verified; state files and cleanup marker retained for retry."
             fi
         fi
     else
         log_dryrun "Would run: systemd-hwdb update, udevadm trigger, daemon-reload"
-        if [ "$backlight_owned" -eq 1 ]; then
-            log_dryrun "Would restore brightness (daemon saved state value if valid, else half max) and clean: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+        if [ "$cleanup_owed" -eq 1 ]; then
+            if [ "$cleanup_marker_present" -eq 1 ]; then
+                log_dryrun "Would restore brightness only from the pending daemon-saved value if valid (no half-max heuristic; no write when already at the saved value), clean state files only after that verified restore, then consume the kbd-backlight-cleanup marker: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+            else
+                log_dryrun "Would persist the kbd-backlight-cleanup marker and daemon-saved brightness (if valid) before rollback, then restore brightness only from that valid saved value (no half-max heuristic), clean state files only after the verified restore, then consume the marker: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+            fi
         else
-            log_dryrun "Would skip kbd backlight brightness/state cleanup (backlight daemon/service not owned by this project)"
+            log_dryrun "Would skip kbd backlight brightness/state cleanup (backlight daemon/service not owned by this project and no pending cleanup marker)"
         fi
     fi
+    [ "$brightness_rc" -eq 0 ] || rollback_rc=1
     # Only report success when rollback fully succeeded. A failed rollback
     # retains state for a later retry, so a SUCCESS line here
     # would mislead both users and log parsers (see docs/UNINSTALL.md).

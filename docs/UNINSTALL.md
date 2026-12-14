@@ -337,10 +337,19 @@ above).` instead:
   user/global and system `c640-kbd-backlight-sync.service` disables each
   require their own scoped manifest service record; a foreign same-name
   unit in any scope is left untouched. Brightness restore and state
-  cleanup likewise require daemon + service-file + user-service evidence,
-  restore the daemon-saved value when current brightness is left at 0 and
-  the saved value is valid, and are retained (not repeated destructively)
-  when keyboard record rollback fails, for retry.
+  cleanup likewise require daemon + service-file + user-service evidence.
+  Before any record is consumed, the uninstall persists a durable
+  `kbd-backlight-cleanup` marker plus the daemon-saved brightness token
+  beside the manifest (`kbd-backlight-cleanup-pending`, first-wins), so a
+  partial rollback that consumes the backlight records while an unrelated
+  record fails cannot strand the cleanup: the retry still runs it from
+  the marker. Brightness is restored only from that validated saved
+  value (never a half-max heuristic), verified by reading the sysfs node
+  back after the write; with no valid saved value the brightness is left
+  unchanged with manual-setting guidance. The marker and the daemon
+  state files are consumed only after the restore is verified and the
+  state files are actually gone; any write/read-back or deletion failure
+  is reported as incomplete (never as "restored") and retained for retry.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through
