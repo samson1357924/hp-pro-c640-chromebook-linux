@@ -638,7 +638,7 @@ deterministic H6 inode reuse／同 inode 改值 fixture、
 選出單一 active local graphical session 並在 root journal fail closed、uid 釘住與沿用、
 0700 runtime dir 檢查、不寫 LED）。另有唯讀的
 `keyboard/tests/loginctl-contract-check.sh`（systemd host 為 `CONTRACT OK`、其他為 `SKIP`
-——不是真實 S3 測試）。rollback 測試（`tests/rollback-test.sh`，需 root）有 7032 個案例，包含損毀
+——不是真實 S3 測試）。rollback 測試（`tests/rollback-test.sh`，需 root）有 7064 個案例，包含損毀
 與欄位型別錯誤的 manifest fail-closed、副作用前的 rollback gate、非絕對 target 拒絕（rc 1）、
 unknown 狀態 fail closed、目標缺席時從第一份備份還原、取代失敗時保留目標的原子還原、
 找不到備份回 rc 1、root-only `0600` holder 鎖的絕對路徑/canonical/字面 symlink/inode/
@@ -656,7 +656,7 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1240 個案例（1189＋48 R27-T＋3 R29）
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
-sudo bash tests/rollback-test.sh                       # 7032 個案例（需 root）
+sudo bash tests/rollback-test.sh                       # 7064 個案例（需 root）
 ```
 
 #### Handoff 發布與協調合約（第十七次 re-review）

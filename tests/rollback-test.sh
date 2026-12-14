@@ -23803,12 +23803,33 @@ done
 # STUB_BRIGHTNESS_FAULT=fail makes the brightness tee fail rc 1 without
 # writing; =wrong makes it write 99 instead of the intended value rc 0.
 # STUB_STATE_RM_FAIL=1 makes rm refuse the two daemon state files rc 1.
+# STUB_SIDECAR_TEE_FAULT (path-scoped to the kbd-backlight-cleanup-pending
+# sidecar tmp ONLY — never the sysfs brightness tee): =partial3 writes
+# only "3" for the intended token rc 0 (a partial write the producer's
+# missing-pipefail pipeline cannot see); =empty truncates to empty rc 0.
 _tgt=""
+_sidecar_tgt=""
 for _a in "$@"; do
     case "$_a" in
         *chromeos::kbd_backlight/brightness) _tgt="$_a" ;;
+        *kbd-backlight-cleanup-pending*) _sidecar_tgt="$_a" ;;
     esac
 done
+if [ "$_CROS_TOOL" = "tee" ] && [ -n "${_sidecar_tgt:-}" ] && [ -n "${STUB_SIDECAR_TEE_FAULT:-}" ]; then
+    cat > /dev/null 2> /dev/null || true
+    if [ "$STUB_SIDECAR_TEE_FAULT" = "partial3" ]; then
+        if ! printf '3\n' > "$_sidecar_tgt" 2> /dev/null; then
+            exit 1
+        fi
+        exit 0
+    fi
+    if [ "$STUB_SIDECAR_TEE_FAULT" = "empty" ]; then
+        if ! : > "$_sidecar_tgt" 2> /dev/null; then
+            exit 1
+        fi
+        exit 0
+    fi
+fi
 if [ "$_CROS_TOOL" = "tee" ] && [ -n "${_tgt:-}" ] && [ -n "${STUB_BRIGHTNESS_FAULT:-}" ]; then
     cat > /dev/null 2> /dev/null || true
     if [ "$STUB_BRIGHTNESS_FAULT" = "fail" ]; then
@@ -23922,13 +23943,15 @@ _run_kbd_backlight_uninstall() {
     # $5=STUB_BRIGHTNESS_FAULT ("" | fail | wrong; Stage 7 tee knobs)
     # $6=STUB_FAIL_KBD_MARKER (default 0; Stage 7 marker-writer fault)
     # $7=STUB_STATE_RM_FAIL (default 0; Stage 7 state-rm fault)
+    # $8=STUB_SIDECAR_TEE_FAULT ("" | partial3 | empty; sidecar-tee fault)
     local sandbox="$1" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
             STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_DIR="$2/stub" \
             STUB_FAIL_ROLLBACK_PY="$3" TMPDIR="$2/tmp" DRY_RUN="$4" \
             STUB_GPASSWD_RC="${5:-0}" STUB_BRIGHTNESS_FAULT="${6:-}" \
-            STUB_FAIL_KBD_MARKER="${7:-0}" STUB_STATE_RM_FAIL="${8:-0}"
+            STUB_FAIL_KBD_MARKER="${7:-0}" STUB_STATE_RM_FAIL="${8:-0}" \
+            STUB_SIDECAR_TEE_FAULT="${9:-}"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo "testuser"; }
         # Deterministic group path: the helper otherwise greps the HOST
@@ -23939,7 +23962,7 @@ _run_kbd_backlight_uninstall() {
         rc=0
         _uninstall_keyboard_body || rc=$?
         exit "$rc"
-    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}"; then
+    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}" "${8:-}"; then
         rc=0
     else
         rc=$?
@@ -24380,6 +24403,118 @@ test_uninstall_ownership_keyboard_marker_only_retry() {
         "#73 Stage 7 KBD marker-only: marker consumed"
     if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD marker-only: sidecar consumed"; fi
     if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD marker-only: state cleaned"; fi
+}
+
+test_uninstall_ownership_keyboard_sidecar_partial_write_retry() {
+    # Final Review C MAJOR-1: the sidecar tee writes only "3" of the
+    # intended "37" yet exits 0 (the producer pipeline has no
+    # pipefail, so the partial write is invisible at write time).
+    # Run 1 must fail closed rc 1 BEFORE rollback: the just-linked
+    # poisoned sidecar is unlinked (absent afterwards, so a retry
+    # re-captures instead of trusting "3" as a saved value),
+    # records/services/state intact, brightness untouched. Run 2
+    # (fault cleared) restores the verified 37 and consumes the
+    # marker.
+    local sandbox="/tmp/rollback-test-own-kbd7-sidecar-partial"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 partial3
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: rc 1"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 MAJOR-1 KBD sidecar-partial run1: poisoned sidecar unlinked (absent)"; fi
+    assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: file records intact (rollback never ran)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: service record intact"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: no marker committed"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: brightness untouched"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: saved state intact"
+    assert_not_contains "Rolling Back / Uninstalling [keyboard]" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: rollback_component never called"
+    assert_contains "Failed to persist the kbd backlight cleanup marker" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 MAJOR-1 KBD sidecar-partial run1: refusal logged"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run2: rc 0 (fault cleared)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 MAJOR-1 KBD sidecar-partial run2: brightness 37 restored verified"
+    assert_contains "Restored kbd backlight to 37/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 MAJOR-1 KBD sidecar-partial run2: verified restore logged"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-partial run2: marker consumed"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 MAJOR-1 KBD sidecar-partial run2: sidecar consumed"; fi
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 MAJOR-1 KBD sidecar-partial run2: state cleaned"; fi
+}
+
+test_uninstall_ownership_keyboard_sidecar_empty_write_retry() {
+    # MAJOR-1 empty variant: the sidecar tee truncates to empty yet
+    # exits 0. Same fail-closed contract as the partial write:
+    # run 1 rc 1 pre-rollback with the empty sidecar unlinked and
+    # records/state intact; run 2 restores the verified 37.
+    local sandbox="/tmp/rollback-test-own-kbd7-sidecar-empty"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 empty
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-empty run1: rc 1"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 MAJOR-1 KBD sidecar-empty run1: empty sidecar unlinked (absent)"; fi
+    assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-empty run1: file records intact"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 MAJOR-1 KBD sidecar-empty run1: brightness untouched"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-empty run1: saved state intact"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-empty run2: rc 0 (fault cleared)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 MAJOR-1 KBD sidecar-empty run2: brightness 37 restored verified"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-empty run2: marker consumed"
+}
+
+test_uninstall_ownership_keyboard_preexisting_invalid_sidecar_aborts() {
+    # MAJOR-1 early-return validation: a pre-existing INVALID
+    # sidecar fails closed rc 1 BEFORE rollback, is preserved
+    # byte-identical (foreign/unknown evidence is never deleted by
+    # the writer), and records/state/brightness stay untouched.
+    local sandbox="/tmp/rollback-test-own-kbd7-sidecar-invalid"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    printf 'garbage-not-a-token\n' > "$(_kbd_sidecar_path "$sandbox")"
+    local before=""
+    before="$(cat "$(_kbd_sidecar_path "$sandbox")")"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-invalid: rc 1 abort pre-rollback"
+    assert_eq "$before" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-invalid: sidecar preserved byte-identical"
+    assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-invalid: file records intact"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-invalid: service record intact"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-invalid: no marker committed"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 MAJOR-1 KBD sidecar-invalid: no brightness write"
+    assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 MAJOR-1 KBD sidecar-invalid: saved state intact"
+    assert_not_contains "Rolling Back / Uninstalling [keyboard]" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 MAJOR-1 KBD sidecar-invalid: rollback_component never called"
+    assert_contains "inspect/remove the sidecar manually" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 MAJOR-1 KBD sidecar-invalid: manual recovery guidance logged"
 }
 
 test_uninstall_ownership_keyboard_brightness_write_failure() {
@@ -26038,6 +26173,9 @@ test_uninstall_ownership_keyboard_backlight_dry_run_preview
 test_uninstall_ownership_keyboard_partial_rollback_marker_retry
 test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes
 test_uninstall_ownership_keyboard_marker_only_retry
+test_uninstall_ownership_keyboard_sidecar_partial_write_retry
+test_uninstall_ownership_keyboard_sidecar_empty_write_retry
+test_uninstall_ownership_keyboard_preexisting_invalid_sidecar_aborts
 test_uninstall_ownership_keyboard_brightness_write_failure
 test_uninstall_ownership_keyboard_readback_mismatch
 test_uninstall_ownership_keyboard_no_saved_value_manual_guidance

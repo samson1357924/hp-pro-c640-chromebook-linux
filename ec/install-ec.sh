@@ -842,9 +842,21 @@ _uninstall_ec_tools_body() {
         # Stage 8 (cleanup): consume every stage marker (and any
         # install-time authorization remnants) only now that the
         # reset, files, reload and original-service restore are all
-        # proven. Any failure is rc 1 with the markers retained; the
-        # retry re-enters at the files-done stage (reload, absent
-        # service goal, cleanup retry).
+        # proven. Any failure is rc 1 with the not-yet-consumed
+        # markers retained. Retry re-entry depends on where the
+        # loop stopped: cleanup consumes uninstall-files-rolled-back
+        # and uninstall-reset-done FIRST, so a failure on the files
+        # marker itself retains it and the retry enters at the
+        # files-done stage (Stage 6 reload, Stage 7 absent-goal
+        # service restore, cleanup retry — the rollback is not
+        # re-run), while a failure on any later marker has already
+        # consumed those two, so the retry re-enters at Stage 5: the
+        # idempotent rollback+group removal re-runs (records already
+        # consumed, rc 0; the files marker is re-recorded), then
+        # reload and the Stage 7 absent-goal service restore (the
+        # service record was already consumed), and cleanup retries
+        # only the remaining markers. That Stage 5 re-entry
+        # converges instead of stranding the retry.
         local cleanup_marker="" cleanup_rc=0
         for cleanup_marker in uninstall-files-rolled-back uninstall-reset-done uninstall-quiesced uninstall-daemon-reload battery-full battery-full-pending; do
             cleanup_rc=0

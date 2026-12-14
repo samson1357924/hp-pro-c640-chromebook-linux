@@ -247,6 +247,30 @@ _fp_remove_tty_ok() {
 _FP_REMOVE_PLAN_REJECTED=0
 _FP_REMOVE_PLAN_EXTRA=""
 _FP_REMOVE_RC=0
+_FP_REMOVE_TTY_REFUSED=0
+
+# Validate one apt package token ("name" or "name:arch"): at most
+# one colon, a non-empty name in the pre-existing header charset,
+# and — when the colon is present — a non-empty arch suffix of
+# [A-Za-z0-9_-] only. Multiple colons (or an invalid arch) reject.
+_fp_plan_apt_token_valid() {
+    local tok="$1" name_part="" arch_part=""
+    case "$tok" in
+        *:*)
+            name_part="${tok%%:*}"
+            arch_part="${tok#*:}"
+            case "$arch_part" in
+                *:* | "" | *[!A-Za-z0-9_-]*) return 1 ;;
+            esac
+            ;;
+        *) name_part="$tok" ;;
+    esac
+    [ -n "$name_part" ] || return 1
+    case "$name_part" in
+        *[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
 
 _fp_plan_parse_apt() {
     # $1 = `apt-get -s remove` stdout. Strict allowlist, fail-safe by
@@ -287,6 +311,9 @@ _fp_plan_parse_apt() {
             Remv\ *)
                 rest="${line#* }"
                 tok="${rest%% *}"
+                if ! _fp_plan_apt_token_valid "$tok"; then
+                    reject=1
+                fi
                 name="${tok%%:*}"
                 remv_names+=("$name")
                 if [ "$name" = "libfprint-crfpmoc" ]; then
@@ -314,19 +341,18 @@ _fp_plan_parse_apt() {
                     i=0
                     while [ "$i" -lt "${#toks[@]}" ]; do
                         tok="${toks[$i]}"
-                        case "$tok" in
-                            *[!A-Za-z0-9._+:-]* | :* | *:) reject=1 ;;
-                            *)
-                                name="${tok%%:*}"
-                                header_names+=("$name")
-                                if [ "$name" != "libfprint-crfpmoc" ]; then
-                                    case " $extra " in
-                                        *" $tok "*) ;;
-                                        *) extra="${extra}${tok} " ;;
-                                    esac
-                                fi
-                                ;;
-                        esac
+                        if ! _fp_plan_apt_token_valid "$tok"; then
+                            reject=1
+                        else
+                            name="${tok%%:*}"
+                            header_names+=("$name")
+                            if [ "$name" != "libfprint-crfpmoc" ]; then
+                                case " $extra " in
+                                    *" $tok "*) ;;
+                                    *) extra="${extra}${tok} " ;;
+                                esac
+                            fi
+                        fi
                         i=$((i + 1))
                     done
                 else
@@ -363,6 +389,10 @@ _fp_plan_parse_dnf() {
     #         collected names, and no contradictory count may appear.
     # More than one Removing:/Remove summary line, or any unlisted
     # `...:` section header before the summary, rejects (fail-safe).
+    # Blank lines never terminate a section (an indented name after
+    # a blank line still counts toward the current section), and a
+    # header-shaped non-empty line after the summary (a new unknown
+    # section) likewise rejects.
     local plan_out="$1" aborted_kind="${2:-}"
     local line="" tok="" trimmed="" rest="" word1="" word2=""
     local -a names=() bad_names=()
@@ -379,6 +409,14 @@ _fp_plan_parse_dnf() {
         esac
         trimmed="${line#"${line%%[![:space:]]*}"}"
         if [ "$summary_seen" -eq 1 ]; then
+            # Post-summary unknown section: a header-shaped line
+            # (non-space first char, no other colon, colon then only
+            # blanks) rejects. Summary lines such as the indented
+            # " Removing: N packages" never match this shape.
+            if [[ "$line" =~ ^[^[:space:]][^:]*:[[:space:]]*$ ]]; then
+                unknown_section=1
+                continue
+            fi
             word1="${trimmed%%[[:space:]]*}"
             rest="${trimmed#"$word1"}"
             rest="${rest#"${rest%%[![:space:]]*}"}"
@@ -421,6 +459,13 @@ _fp_plan_parse_dnf() {
                 in_section=2
                 continue
                 ;;
+        esac
+        # A blank line does not terminate the current section: an
+        # indented name after blank lines still counts toward the
+        # section above them (whitespace-only lines already behave
+        # this way via the [[:space:]]* arms below).
+        case "$line" in
+            "") continue ;;
         esac
         if [ "$in_section" -eq 1 ]; then
             case "$line" in
@@ -530,6 +575,12 @@ _fp_plan_parse_zypper() {
                 continue
                 ;;
         esac
+        # A blank line does not terminate the current section: an
+        # indented name after blank lines still counts toward the
+        # section above them.
+        case "$line" in
+            "") continue ;;
+        esac
         if [ "$in_section" -eq 1 ] || [ "$in_section" -eq 2 ]; then
             case "$line" in
                 [[:space:]]*)
@@ -583,6 +634,7 @@ _fp_guarded_remove_package() {
     _FP_REMOVE_PLAN_REJECTED=0
     _FP_REMOVE_PLAN_EXTRA=""
     _FP_REMOVE_RC=0
+    _FP_REMOVE_TTY_REFUSED=0
     manager="$(_fp_pkg_manager_name)"
     case "$DISTRO_FAMILY" in
         debian | fedora | suse)
@@ -665,6 +717,7 @@ _fp_guarded_remove_package() {
     # this rc 1 to its existing rc 3 manual-recovery path.
     if [ "$DISTRO_FAMILY" != "arch" ] && ! _fp_remove_tty_ok; then
         _FP_REMOVE_PLAN_REJECTED=1
+        _FP_REMOVE_TTY_REFUSED=1
         if [ "$context" = "cleanup" ]; then
             retained_note="manual recovery is required"
         else
@@ -1176,6 +1229,7 @@ _uninstall_fp_body() {
             fi
         else
             local pkg_probe_rc=0 fp_pkg_family_known=0
+            local pkg_identity_out="" pkg_identity_rc=0 pkg_rec_evra="" pkg_rec_arch=""
             case "${DISTRO_FAMILY:-}" in
                 debian | fedora | arch | suse)
                     fp_pkg_family_known=1
@@ -1185,14 +1239,33 @@ _uninstall_fp_body() {
             case "$pkg_probe_rc" in
                 0)
                     if [ "$fp_pkg_family_known" = "1" ]; then
-                        case "${DISTRO_FAMILY:-}" in
-                            arch)
-                                log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run executes pacman -R --noconfirm directly — single-transaction bound, no interactive confirmation or TTY required"
-                                ;;
-                            *)
-                                log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run requires interactive confirmation at the executing package-manager prompt — apt default [Y/n], dnf/zypper default n — and refuses automated removal without a terminal; manual alternative: $(_fp_manual_remove_cmd)"
-                                ;;
-                        esac
+                        # Read-only identity probe (same probe class as
+                        # the has_package check above): a legacy or
+                        # partial recorded identity cannot prove the
+                        # installed package is ours, so a real run
+                        # would retain it — preview that refusal
+                        # instead of promising a removal. A complete
+                        # identity previews the removal below exactly
+                        # as before.
+                        pkg_identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || pkg_identity_rc=$?
+                        if [ "$pkg_identity_rc" -eq 0 ]; then
+                            pkg_rec_evra="${pkg_identity_out%%$'\t'*}"
+                            pkg_rec_arch="${pkg_identity_out#*$'\t'}"
+                        fi
+                        if [ "$pkg_identity_rc" -ne 0 ]; then
+                            log_dryrun "Cannot preview package identity for libfprint-crfpmoc (manifest_package_identity rc=$pkg_identity_rc); a real uninstall would fail closed and retain the ownership record instead of removing it"
+                        elif [ -z "$pkg_rec_evra" ] || [ -z "$pkg_rec_arch" ]; then
+                            log_dryrun "Leave package libfprint-crfpmoc in place (owned, but would retain: no complete recorded identity — legacy or partial record; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
+                        else
+                            case "${DISTRO_FAMILY:-}" in
+                                arch)
+                                    log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run executes pacman -R --noconfirm directly — single-transaction bound, no interactive confirmation or TTY required"
+                                    ;;
+                                *)
+                                    log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run requires interactive confirmation at the executing package-manager prompt — apt default [Y/n], dnf/zypper default n — and refuses automated removal without a terminal; manual alternative: $(_fp_manual_remove_cmd)"
+                                    ;;
+                            esac
+                        fi
                     else
                         log_dryrun "Leave package libfprint-crfpmoc in place (owned, but distro family '${DISTRO_FAMILY:-}' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
                     fi
@@ -2253,6 +2326,12 @@ cleanup_failed_prebuilt_package() {
     # errexit.
     local pkg_type="${1:-${PREBUILT_SNAP_PKG_TYPE:-}}"
     PREBUILT_CLEANUP_REMOVE_RC=""
+    # Clear the guarded-removal outcome flags so an rc 3 returned
+    # before the guarded helper runs is never mislabeled by the
+    # reporter below from a stale earlier call (the helper resets
+    # and sets them itself when it does run).
+    _FP_REMOVE_PLAN_REJECTED=0
+    _FP_REMOVE_TTY_REFUSED=0
     if [ -z "$pkg_type" ]; then
         case "${DISTRO_FAMILY:-}" in
             debian) pkg_type="deb" ;;
@@ -2362,7 +2441,18 @@ report_failed_prebuilt_cleanup() {
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup removal was attempted but the package is still present/dirty; a clean package state could not be verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
             ;;
         3)
-            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager operation failed); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            # A guarded-helper refusal (plan rejected, or the TTY gate
+            # refusing automated removal) is distinguished from a
+            # generic package-manager failure: the helper already
+            # logged the exact manual command, referenced here rather
+            # than repeating a misleading generic failure.
+            if [ "${_FP_REMOVE_TTY_REFUSED:-0}" = "1" ]; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (guarded removal refused: stdin is not a terminal, so no automated removal ran — the exact manual command was already logged by the guarded removal helper above; run that command manually, then inspect the package state); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying."
+            elif [ "${_FP_REMOVE_PLAN_REJECTED:-0}" = "1" ]; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (guarded removal refused: transaction plan rejected or unparseable, so no packages were removed — the exact manual command was already logged by the guarded removal helper above; remove manually using that command if desired); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying."
+            else
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager operation failed); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            fi
             ;;
         4)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."

@@ -128,29 +128,30 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-14 — rollback 與 fingerprint-install suite 於 HEAD `ea8c26a`（第二輪 Stages 1–7 commits `7b9d364`..`ea8c26a`，其下為 `28b940c`／`fd18c1e`）重新實測；push 前本機；docs commit 在其後）
+#### 現況與測試總數（截至 2026-12-14 — rollback 與 fingerprint-install suite 於 HEAD `481a33f` 加上其上未提交的 final-fix 變更（final-fix commit 待提交；第二輪 Stages 1–7 commits `7b9d364`..`ea8c26a`，其下為 `28b940c`／`fd18c1e`，docs commit `481a33f`）重新實測；push 前本機；docs commit 在其後）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | 此 HEAD push 前本機（1189＋48＋3 個新增：48 R27-T＋3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | 此 HEAD push 前本機；stub |
-| `tests/rollback-test.sh` | **7029 通過、3 失敗（共 7032，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-14 於 HEAD `ea8c26a`（第二輪 Stages 1–7 commits `7b9d364`..`ea8c26a`，其下為 `28b940c`／`fd18c1e`）在本機實測；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（state／selection／byte copies）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
-| `tests/fingerprint-install-test.sh` | **1603 通過、0 失敗** | root；2026-12-14 於 HEAD `ea8c26a`（第二輪 Stages 1–7 commits `7b9d364`..`ea8c26a`，其下為 `28b940c`／`fd18c1e`）在本機實測；sandboxed（特權工具 stub、host 路徑重導） |
+| `tests/rollback-test.sh` | **7061 通過、3 失敗（共 7064，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-14 於 HEAD `481a33f` 加上 final-fix 工作區變更（commit 待提交）在本機實測；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（state／selection／byte copies）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
+| `tests/fingerprint-install-test.sh` | **1620 通過、0 失敗** | root；2026-12-14 於 HEAD `481a33f` 加上 final-fix 工作區變更（commit 待提交）在本機實測；sandboxed（特權工具 stub、host 路徑重導） |
 
 **出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
 HEAD 上重跑）。**＋51 daemon 案例（共 1240：48 R27-T＋3 R29 精度）**是 CI 之後在本機新增的，下次
-push 會再被 CI 覆蓋。本機 rollback 於 HEAD `ea8c26a`（第二輪 Stages 1–7 commits
-`7b9d364`..`ea8c26a`，最新為 `89fcdb1`..`ea8c26a`，其下為 `28b940c`／`fd18c1e`；
+push 會再被 CI 覆蓋。本機 rollback 於 HEAD `481a33f` 加上 final-fix 工作區變更
+（commit 待提交；第二輪 Stages 1–7 commits `7b9d364`..`ea8c26a`，最新為
+`89fcdb1`..`ea8c26a`，其下為 `28b940c`／`fd18c1e`，docs commit `481a33f`；
 2026-12-14）的執行結果為
-**7029 通過／3 失敗（共 7032）**（`0750` 家目錄）；可 traversal 副本變體未於此 SHA
+**7061 通過／3 失敗（共 7064）**（`0750` 家目錄）；可 traversal 副本變體未於此 SHA
 重新實測（待 CI）——上方 **3271/0** 是歷史上 `c840c01` 的 CI 結果。下方真實 S3 是本台 HP Pro c640 的
 實機執行，與所有 stub 測試不同，不可混為一談。
 
 **出處：**上述四個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。於
-HEAD `ea8c26a`（第二輪 Stages 1–7 commits `7b9d364`..`ea8c26a`，其下為 `28b940c`／
-`fd18c1e`）在本台不可 traversal 的 `0750` 家目錄上，rollback suite 回報
-**7029/3（共 7032）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
+HEAD `481a33f` 加上 final-fix 工作區變更（commit 待提交）在本台不可 traversal 的
+`0750` 家目錄上，rollback suite 回報
+**7061/3（共 7064）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
 （state／selection／byte copies）失敗，因為 uid 65534 無法 traversal `0750` 家目錄以
 source `lib/pam.sh`；可 traversal 副本變體未於此 SHA 重新實測（待 CI）。歷史上，在此處記錄的
 `c840c01` 時代執行中，**3271/0 只在 byte-identical、可 traversal 的副本上取得**，且當時
@@ -831,7 +832,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   的明確傳參，且只在 sandbox snippet 內 export，後續 uninstall 不會繼承。新增
   **PAM-9** 回歸先注入 fail=1，再故意把父環境污染為 fail=0，驗證 rollback 乾淨完成、
   PAM 檔案位元組完全相同（+5 assertions，當時總數來到 **1392**；rollback suite 當時為
-  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **7032**
+  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **7064**
   個案例））。
 
 #### 第十二次 re-review 修復（2026-11-24，僅單元測試）

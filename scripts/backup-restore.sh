@@ -18,6 +18,9 @@ show_help() {
     echo "  --list, -l          List all manifest records and backups (default)"
     echo "  --rollback [COMP]   Rollback a specific component (audio, fingerprint, keyboard, all)"
     echo "  --help, -h          Show this help message"
+    echo ""
+    echo "Notes:"
+    echo "  The ec component is unsupported via this generic rollback; use the staged uninstall flow in ec/install-ec.sh (--uninstall) instead."
 }
 
 list_backups() {

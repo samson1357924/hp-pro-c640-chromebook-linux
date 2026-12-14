@@ -1348,21 +1348,32 @@ _kbd_capture_saved_brightness() {
 }
 
 # Publish $1 (a validated token from _kbd_capture_saved_brightness)
-# as the pending-cleanup sidecar, FIRST-WINS: an existing sidecar
-# (even a corrupt or symlink one — the reader fails closed on those)
-# is never overwritten, so a later reading (possibly "none" after a
-# partial cleanup) can never replace the value captured before
-# rollback. Atomic tmp + hard-link publish mirrors lib/pam.sh.
-# rc 0 = a sidecar is durable afterwards; rc 1 = the write/publish
-# failed and no sidecar exists, so the caller must abort BEFORE
-# rollback_component consumes any record.
+# as the pending-cleanup sidecar, FIRST-WINS: a pre-existing VALID
+# sidecar (validated with the reader grammar above: exactly "none"
+# or a <=9-digit integer in a single-line regular non-symlink file)
+# is kept untouched and rc 0 is returned, so a later reading
+# (possibly "none" after a partial cleanup) can never replace the
+# value captured before rollback. A pre-existing INVALID sidecar
+# fails closed rc 1 WITHOUT deleting it (foreign/unknown evidence
+# is preserved for manual recovery). Atomic tmp + hard-link publish
+# mirrors lib/pam.sh. rc 0 = a validated sidecar is durable
+# afterwards; on any post-link validation failure the just-linked
+# file is unlinked again before rc 1 is returned, so no poisoned
+# (partial-write) sidecar remains for a retry to misread. Either
+# rc 1 path makes the caller abort BEFORE rollback_component
+# consumes any record.
 _kbd_write_cleanup_sidecar_once() {
     local token="$1" file="" tmp="" rc=0 got=""
     file="$(_kbd_backlight_cleanup_file)"
     if [ -e "$file" ] || [ -L "$file" ]; then
-        return 0
+        if _kbd_cleanup_saved_from_sidecar > /dev/null; then
+            return 0
+        fi
+        log_error "Pending kbd backlight cleanup sidecar $file already exists but is invalid (not exactly 'none' or a <=9-digit integer in a single-line regular non-symlink file); refusing to overwrite or delete it (foreign/unknown evidence preserved) and aborting before rollback — inspect/remove the sidecar manually (check its contents are a valid saved brightness token, or remove it if it is not genuine project state), then rerun uninstall."
+        return 1
     fi
     tmp="${file}.tmp.$$"
+    sudo rm -f -- "$tmp" > /dev/null 2>&1 || true
     printf '%s\n' "$token" | sudo tee "$tmp" > /dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then
         sudo chmod 0644 -- "$tmp" 2> /dev/null || rc=$?
@@ -1373,8 +1384,17 @@ _kbd_write_cleanup_sidecar_once() {
             if [ "$rc" -eq 0 ] && [ "$got" != "$token" ]; then
                 rc=1
             fi
+            if [ "$rc" -ne 0 ]; then
+                sudo rm -f -- "$file" > /dev/null 2>&1 || true
+            fi
         elif [ -e "$file" ] || [ -L "$file" ]; then
-            rc=0
+            got="$(_kbd_cleanup_saved_from_sidecar)" || rc=1
+            if [ "$rc" -eq 0 ] && [ "$got" != "$token" ]; then
+                rc=1
+            fi
+            if [ "$rc" -ne 0 ]; then
+                sudo rm -f -- "$file" > /dev/null 2>&1 || true
+            fi
         else
             rc=1
         fi

@@ -4509,6 +4509,8 @@ EOF
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: half-configured state intact"
     assert_contains "would also remove: fprintd" "$(run_log "$s")" "R73-05 cleanup plan-extra: extra package named in refusal"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 manual guidance logged"
+    assert_contains "transaction plan rejected or unparseable" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 reporter distinguishes the plan refusal"
+    assert_contains "exact manual command was already logged by the guarded removal helper" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 reporter references the already-logged manual command"
     assert_not_contains "absence verified" "$(run_log "$s")" "R73-05 cleanup plan-extra: no verified-absence claim"
     assert_not_contains "source" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: PAM configuration NEVER invoked"
@@ -4548,6 +4550,8 @@ EOF
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: half-configured state intact"
     assert_contains "sudo apt-get remove libfprint-crfpmoc" "$(run_log "$s")" "R73-05s3 cleanup no-tty: exact manual command logged"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 manual guidance logged"
+    assert_contains "guarded removal refused: stdin is not a terminal, so no automated removal ran" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 reporter distinguishes the TTY refusal"
+    assert_contains "exact manual command was already logged by the guarded removal helper" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 reporter references the already-logged manual command"
     assert_not_contains "absence verified" "$(run_log "$s")" "R73-05s3 cleanup no-tty: no verified-absence claim"
     assert_not_contains "source" "$(cat "$s/body.log")" "R73-05s3 cleanup no-tty: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05s3 cleanup no-tty: PAM configuration NEVER invoked"
@@ -7605,10 +7609,141 @@ test_cli_uninstall_clean_local_warns() {
     assert_absent "$cli_manifest_dir/install-manifest.json" "CLI uninstall warn: dry run wrote no manifest"
 }
 
+test_fp_plan_parsers_blank_and_token_edges() {
+    # Final Review A parser edges (direct parser calls in the sandbox
+    # copy): blank lines must NOT terminate the dnf/zypper sections
+    # (a name after blank lines counts toward the section above),
+    # a header-shaped line after the dnf Transaction Summary
+    # rejects, and apt name tokens accept at most one colon with a
+    # [A-Za-z0-9_-]+ arch. Positive controls pin that the same
+    # shapes without the edge still accept.
+    setup_case_sandbox "pkg-plan-parser-edges"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'RUN_EOF'
+: > "$SANDBOX/parser-results.txt"
+record_result() {
+    printf '%s rc=%s extra=%s\n' "$1" "$2" "${_FP_REMOVE_PLAN_EXTRA:-}" >> "$SANDBOX/parser-results.txt"
+}
+# dnf: extra name after a blank line under Removing: counts (and is
+# named as extra), even though the summary count matches.
+cat > "$SANDBOX/plan-dnf-blank.txt" << 'PLAN_EOF'
+Package              Arch      Version              Repository           Size
+Removing:
+ libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB
+
+ fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB
+
+Transaction Summary:
+ Removing: 2 packages
+
+Operation aborted by the user.
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-dnf-blank.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-blank-extra" "$rc"
+# dnf positive control: blank line between header and sole target.
+cat > "$SANDBOX/plan-dnf-blank-ok.txt" << 'PLAN_EOF'
+Package              Arch      Version              Repository           Size
+Removing:
+
+ libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB
+
+Transaction Summary:
+ Removing: 1 packages
+
+Operation aborted by the user.
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-dnf-blank-ok.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-blank-ok" "$rc"
+# dnf: a header-shaped line after the Transaction Summary rejects
+# (post-summary unknown section), despite a matching summary count.
+cat > "$SANDBOX/plan-dnf-postsummary.txt" << 'PLAN_EOF'
+Package              Arch      Version              Repository           Size
+Removing:
+ libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB
+
+Transaction Summary:
+ Removing: 1 packages
+Frobbing:
+
+Operation aborted by the user.
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-dnf-postsummary.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-postsummary-header" "$rc"
+# zypper: extra name after a blank line under the REMOVED header
+# counts toward the section and rejects by name.
+cat > "$SANDBOX/plan-zypper-blank.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+
+  libfprint-crfpmoc
+
+  fprintd
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-zypper-blank.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-blank-extra" "$rc"
+# zypper positive control: blank line between header and sole target.
+cat > "$SANDBOX/plan-zypper-blank-ok.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+
+  libfprint-crfpmoc
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-zypper-blank-ok.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-blank-ok" "$rc"
+# apt: multi-colon header token rejects.
+cat > "$SANDBOX/plan-apt-header-multicolon.txt" << 'PLAN_EOF'
+The following packages will be REMOVED:
+  libfprint-crfpmoc:amd64:extra
+0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+Remv libfprint-crfpmoc [1.94.10-2]
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-apt-header-multicolon.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-header-multicolon" "$rc"
+# apt: multi-colon Remv token rejects.
+cat > "$SANDBOX/plan-apt-remv-multicolon.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+  libfprint-crfpmoc
+0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+Remv libfprint-crfpmoc:amd64:extra [1.94.10-2]
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-apt-remv-multicolon.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-remv-multicolon" "$rc"
+# apt positive control: single-colon name:arch tokens accept.
+cat > "$SANDBOX/plan-apt-arch-ok.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+  libfprint-crfpmoc:amd64
+0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+Remv libfprint-crfpmoc:amd64 [1.94.10-2]
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-apt-arch-ok.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-arch-ok" "$rc"
+RUN_EOF
+    run_snippet "$s"
+
+    local results=""
+    results="$(cat "$s/parser-results.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "dnf-blank-extra rc=1 extra=fprintd" "$results" "Final-A dnf blank-line: extra name after blank line counts and rejects by name"
+    assert_contains "dnf-blank-ok rc=0" "$results" "Final-A dnf blank-line: sole target after blank line still accepts"
+    assert_contains "dnf-postsummary-header rc=1" "$results" "Final-A dnf post-summary: header-shaped line after Transaction Summary rejects"
+    assert_contains "zypper-blank-extra rc=1 extra=fprintd" "$results" "Final-A zypper blank-line: extra name after blank line counts and rejects by name"
+    assert_contains "zypper-blank-ok rc=0" "$results" "Final-A zypper blank-line: sole target after blank line still accepts"
+    assert_contains "apt-header-multicolon rc=1" "$results" "Final-A apt tokens: multi-colon header token rejects"
+    assert_contains "apt-remv-multicolon rc=1" "$results" "Final-A apt tokens: multi-colon Remv token rejects"
+    assert_contains "apt-arch-ok rc=0" "$results" "Final-A apt tokens: single-colon name:arch tokens still accept"
+}
+
 test_cli_uninstall_dryrun_package_preview() {
     # C-MINOR2 CLI variant: a real --uninstall --dry-run subprocess with
     # a pre-seeded tracked manifest previews the package step from the
-    # packages[] ownership record (owned -> "Remove ...", tracked-only
+    # packages[] ownership record (owned+full identity -> "Remove ...",
+    # owned+legacy identity -> would-retain refusal, tracked-only
     # -> "Leave ..."), rc 0, manifest bytes unchanged. Dry safety is
     # the same audit as test_cli_uninstall_clean_local_warns above:
     # run_manifest_operation and rollback_component return before any
@@ -7616,7 +7751,7 @@ test_cli_uninstall_dryrun_package_preview() {
     # the (sandbox-irrelevant) seed path, and the new preview probe
     # (manifest_has_package) is read-only/lock-free manifest_load only.
     local variant cli_manifest_dir cli_backup_dir cli_out cli_log cli_mp before after cli_rc expected
-    for variant in owned tracked; do
+    for variant in owned legacy tracked; do
         cli_manifest_dir="$SANDBOX_ROOT/cli-dry-preview-$variant-manifest"
         cli_backup_dir="$SANDBOX_ROOT/cli-dry-preview-$variant-backups"
         cli_out="$SANDBOX_ROOT/cli-dry-preview-$variant.out"
@@ -7631,6 +7766,14 @@ data = {"version": "2.0",
                      "was_existing": False}],
         "services": [], "groups": [], "packages": []}
 if variant == "owned":
+    # Full recorded identity: the Remove preview below stays valid.
+    data["packages"].append({"name": "libfprint-crfpmoc",
+                             "component": "fingerprint",
+                             "evra": "1.94.10-2", "arch": "amd64"})
+elif variant == "legacy":
+    # Ownership record without evra/arch (pre-identity-tracking):
+    # the preview must refuse (would retain) instead of promising
+    # a removal the real run would gate on identity continuity.
     data["packages"].append({"name": "libfprint-crfpmoc",
                              "component": "fingerprint"})
 json.dump(data, open(mp, "w"), indent=2)
@@ -7646,10 +7789,16 @@ PY
         assert_eq "$before" "$after" "CLI dry preview ($variant): manifest bytes unchanged (dry run wrote nothing)"
         if [ "$variant" = "owned" ]; then
             expected='Remove package libfprint-crfpmoc (owned: packages[] ownership record present)'
+        elif [ "$variant" = "legacy" ]; then
+            expected='would retain: no complete recorded identity'
         else
             expected='Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)'
         fi
         assert_contains "$expected" "$(cat "$cli_out")" "CLI dry preview ($variant): ownership-aware preview line"
+        if [ "$variant" = "legacy" ]; then
+            assert_not_contains 'Remove package libfprint-crfpmoc (owned: packages[] ownership record present)' \
+                "$(cat "$cli_out")" "CLI dry preview (legacy): no removal promise for a legacy identity"
+        fi
         assert_not_contains "Remove package libfprint-crfpmoc if present" \
             "$(cat "$cli_out")" "CLI dry preview ($variant): old unconditional preview gone"
     done
@@ -8583,6 +8732,7 @@ test_auto_rc2_cleanup_still_installed_arch
 test_auto_rc2_cleanup_removes_verified_fedora
 test_cli_uninstall_clean_local_warns
 test_cli_uninstall_dryrun_package_preview
+test_fp_plan_parsers_blank_and_token_edges
 test_setup_dryrun_all_no_success_banner
 test_configure_service_and_pam_success_banner
 test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3
