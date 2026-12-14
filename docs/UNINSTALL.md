@@ -459,7 +459,24 @@ above).` instead:
   under a different user, or with an invalid/legacy sidecar, is refused
   **before any disable** with zero side effects (evidence retained);
   only a marker with no sidecar binds to the current user (with a
-  warning). It then quiesces each recorded scope (`disable --now`,
+  warning). The deferred original-service restore carries its **own**
+  bound identity for the whole uninstall (sources, in priority order:
+  the pending-restore sidecar, the service record's recorded owner
+  (`owner_uid`/`owner_user`, written at install capture), the cleanup
+  sidecar uid, or — only for a fresh install whose daemon/service file
+  records are still intact — the current user, with a warning). All
+  present sources must agree and the current user must match the bound
+  owner; any disagreement, a corrupt/partial owner, an invalid restore
+  sidecar, or **no evidence at all** (for example a pre-fix partial run
+  that already consumed the file records) is refused as ambiguous with
+  zero service mutations — the restore is never rebound to whoever
+  happens to retry it. Legacy recovery (no environment override):
+  verify the original user who installed the backlight service, then
+  annotate the user-scope `c640-kbd-backlight-sync.service` manifest
+  record with `"owner_uid":<int>,"owner_user":"<name>"` and rerun as
+  that user, or remove the stale `kbd-backlight-service-restore`
+  marker and `kbd-backlight-restore-pending` sidecar (only if no
+  deferred restore is genuinely owed) and rerun. It then quiesces each recorded scope (`disable --now`,
   verified inactive — gate-1 failure aborts before any new marker is
   persisted, before any record is consumed or rolled back, retaining
   any pre-existing marker), then persists a durable
@@ -467,29 +484,51 @@ above).` instead:
   to that uid (`saved=<token> uid=<uid>` beside the
   manifest, first-wins), so a partial rollback that consumes the backlight
   file records while an unrelated record fails cannot strand the cleanup: the
-  retry still runs it from the marker. After the file rollback, the
-  hwdb/udev/daemon-reload refresh runs best-effort and **never gates
-  the cleanup** — the brightness/state cleanup still runs even when the
-  file rollback (or that refresh) failed, while the deferred service
-  restore below **is** gated on the rollback/group outcome. Gate-2
-  then re-verifies quiescence for each quiesced scope (one stop attempt
-  plus re-verify) before any brightness/state cleanup; if a scope is
-  still active or the probe is inconclusive, cleanup and consume are
-  skipped with the marker and sidecar retained for retry. Brightness
+  retry still runs it from the marker. Whenever a deferred service
+  restore is owed (a user/system backlight service record), a distinct
+  `kbd-backlight-service-restore` marker plus a
+  `scopes=<system|user|user,system> uid=<none|uint> user=<none|name>`
+  sidecar (first-wins, beside the manifest) are minted at the same
+  pre-rollback point — even when no brightness cleanup is owed — in the
+  order cleanup sidecar → cleanup marker → restore sidecar → restore
+  marker. After the file rollback, the hwdb/udev refresh still runs
+  best-effort and **never gates the cleanup** — the brightness/state
+  cleanup still runs even when the file rollback (or that refresh)
+  failed, while the deferred service restore below **is** gated on the
+  rollback/group outcome. The systemd **daemon-reload is different**:
+  for each scope whose service record remains, a verified reload is
+  required before gate-2 and before any original-service restore
+  (`sudo env LC_ALL=C systemctl daemon-reload` for the system scope;
+  `sudo -u <bound user> … systemctl --user daemon-reload` for the user
+  scope; a user scope with no bound-user manager fails only when the
+  original service was active). Any required reload failure skips
+  gate-2, the brightness cleanup, the service restore **and** the
+  evidence consume with everything retained for retry — the restored
+  unit definition must be provably loaded before it is started/stopped
+  or its record consumed. Gate-2 then re-verifies quiescence for each
+  quiesced scope (one stop attempt plus re-verify; only an exact
+  `active` probe triggers the stop, and transitional/`failed`/unknown
+  is-active output fails closed) before any brightness/state cleanup;
+  if a scope is still active or the probe is inconclusive, cleanup is
+  skipped with both markers and sidecars retained for retry. Brightness
   is restored only from the sidecar token (never a half-max heuristic),
   verified by reading the sysfs node back after the write; with no valid
   saved value the brightness is left unchanged with manual-setting
-  guidance. The marker and sidecar are consumed **action-first** (the
-  action verified gone, then the sidecar removed and verified gone)
-  only after the restore is verified and the state files are actually
-  gone; any write/read-back, deletion or consume failure is reported
-  as incomplete (never as "restored") and retained for retry. The
-  backlight service records are deferred through the rollback
-  (scope-qualified) and their original enabled/active state is restored
-  last — only after the file rollback and group removal succeeded and
-  the cleanup (if owed) succeeded — and only then is each deferred
-  service record consumed. Installing while a cleanup is
-  still pending is refused — finish the uninstall first.
+  guidance. The backlight service records are deferred through the
+  rollback (scope-qualified) and their original enabled/active state is
+  restored — only after the file rollback and group removal succeeded,
+  the required reload succeeded, and the cleanup (if owed) verified —
+  and only then is each deferred service record consumed. **All pending
+  evidence is consumed last**, after that restore: cleanup action →
+  cleanup sidecar → restore sidecar → restore action, each verified
+  gone, stopping at the first failure with the remainder retained. Any
+  write/read-back, deletion or consume failure is reported as
+  incomplete (never as "restored") and retained for retry, and a crash
+  anywhere after mint retries idempotently (consumed scopes skip; a
+  marker-only tail drains through the final consume). Installing while
+  a cleanup **or restore** is still pending (either marker, either
+  sidecar, corrupt marker probes included) is refused — finish the
+  uninstall first.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through

@@ -64,6 +64,8 @@ jobs:
           # enabled/started), so manifest service records are
           # truthful (0/0 capture preserved) and the uninstaller's
           # strict is-active probes classify inactive, not unknown.
+          # The --quiet is-active form stays silent rc 3 (rc-only
+          # callers are unaffected).
           # `show` for the battery unit returns the installed
           # system unit verbatim (the EC uninstall trust check parses
           # it: FragmentPath must be the system unit path, DropInPaths
@@ -73,6 +75,7 @@ jobs:
           printf '%s\n' '#!/bin/bash' 'case "$*" in' \
             '  *show*c640-battery-limit.service*)' \
             '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
+            '  *is-active*--quiet*|*--quiet*is-active*) exit 3;;' \
             '  *is-active*) printf "%s\n" "inactive"; exit 3;;' \
             '  *--global*cat*|*is-enabled*|*is-system-running*|*is-failed*) exit 1;;' \
             '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' \

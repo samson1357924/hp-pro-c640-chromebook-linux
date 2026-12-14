@@ -329,24 +329,48 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：pending 的清理會先
   綁定到擷取它的使用者 uid——由不同使用者重試、或 sidecar 為 invalid／legacy 時，
   會在**任何 disable 之前**拒絕且零副作用（證據保留）；只有「有 marker 但無 sidecar」
-  的情況會以警告方式綁定到目前使用者。接著先對有紀錄的 scope 執行 quiesce
+  的情況會以警告方式綁定到目前使用者。延遲的原始 service 還原在整個卸載過程中攜帶
+  **自身的綁定身分**（來源優先序：pending-restore sidecar、service 紀錄所記錄的 owner
+  `owner_uid`／`owner_user`（安裝擷取時寫入）、cleanup sidecar uid，或——僅限 daemon／
+  service 檔案紀錄仍完整的全新安裝——目前使用者，並以警告記錄）。所有存在的來源必須
+  一致，且目前使用者必須符合綁定 owner；任何不一致、owner 損壞／僅部分存在、restore
+  sidecar 無效，或**完全沒有證據**（例如舊版部分執行已消耗檔案紀錄）都會以 ambiguous
+  拒絕且零 service 異動——還原絕不會改綁到執行重試的人。舊版復原（無環境變數覆寫）：
+  先確認安裝鍵盤背光 service 的原始使用者，再將 user scope 的
+  `c640-kbd-backlight-sync.service` manifest 紀錄標註
+  `"owner_uid":<int>,"owner_user":"<name>"` 並以該使用者重跑，或（僅在確實不欠還原時）
+  移除過期的 `kbd-backlight-service-restore` marker 與
+  `kbd-backlight-restore-pending` sidecar 後重跑。接著先對有紀錄的 scope 執行 quiesce
   （`disable --now` 並驗證 inactive——gate-1 未通過時，不會持久化新的 marker、不會消耗
   或 rollback 任何紀錄，既有的 marker 亦保留），再持久化
   `kbd-backlight-cleanup` marker 與綁定該 uid 的 daemon 所存亮度
   （manifest 旁的 `saved=<token> uid=<uid>`，first-wins），因此背光檔案紀錄已被部分
   rollback 消耗、但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行。檔案
-  rollback 之後，hwdb/udev/daemon-reload 刷新以 best-effort 執行且**絕不 gate 清理**
+  rollback 之後，hwdb/udev 刷新仍以 best-effort 執行且**絕不 gate 清理**
   ——即使檔案 rollback（或該刷新）失敗，亮度/state 清理仍會執行；而下方延遲的 service
-  還原**會**受 rollback／group 結果的 gate。gate-2 接著對每個已 quiesce 的 scope
-  再次驗證 quiescence（一次 stop 嘗試再驗證）才進行亮度/state 清理；scope 仍 active
-  或 probe 不明時，清理與消耗都會跳過，marker 與 sidecar 保留供重試。亮度僅能從
+  還原**會**受 rollback／group 結果的 gate。systemd **daemon-reload 不同**：對每個
+  service 紀錄仍在的 scope，gate-2 與任何原始 service 還原之前都必須有已驗證的 reload
+  成功（system scope 使用 `sudo env LC_ALL=C systemctl daemon-reload`；user scope 使用
+  `sudo -u <綁定使用者> … systemctl --user daemon-reload`；無綁定使用者 manager 的 user
+  scope 僅在原始 service 為 active 時視為 reload 失敗）。任一必要 reload 失敗都會跳過
+  gate-2、亮度清理、service 還原**與**證據消耗，一切保留待重試——還原後的 unit 定義必須
+  可證明已載入，才可啟動／停止或消耗其紀錄。只要有延遲還原欠繳（存在 user／system 背光
+  service 紀錄），即在同一 rollback 前時點另外 mint `kbd-backlight-service-restore`
+  marker 與 `scopes=<system|user|user,system> uid=<none|uint> user=<none|name>` sidecar
+  （first-wins，位於 manifest 旁；即使不欠亮度清理也 mint），順序為 cleanup sidecar →
+  cleanup marker → restore sidecar → restore marker。gate-2 接著對每個已 quiesce 的 scope
+  再次驗證 quiescence（一次 stop 嘗試再驗證；只有精確的 `active` probe 會觸發 stop，
+  過渡中／`failed`／未知的 is-active 輸出皆 fail closed）才進行亮度/state 清理；scope 仍
+  active 或 probe 不明時，清理跳過，兩個 marker 與 sidecar 保留供重試。亮度僅能從
   sidecar token 還原（絕不用 half-max heuristic），並在寫入後讀回 sysfs 節點驗證；
-  無有效存檔值時亮度維持不變並提示手動設定方式。marker 與 sidecar 僅在還原已驗證且
-  state 檔確實刪除後以 **action-first** 順序消耗（先確認 action 已消失，再移除 sidecar
-  並確認已消失）；任何寫入／讀回、刪除或消耗失敗都會回報為未完成（絕不宣稱「已還原」）
-  並保留供重試。背光 service 紀錄會以 scope-qualified 方式遞延於 rollback 之外，原始
-  service 的 enabled/active 狀態最後才還原——僅在檔案 rollback 與 group 移除成功、且
-  清理（如有）成功之後——之後才消耗延遲的 service 紀錄。清理尚未完成時安裝會被拒絕——請先完成卸載。
+  無有效存檔值時亮度維持不變並提示手動設定方式。背光 service 紀錄會以 scope-qualified
+  方式遞延於 rollback 之外，原始 service 的 enabled/active 狀態隨後還原——僅在檔案 rollback
+  與 group 移除成功、必要 reload 成功、且清理（如有）已驗證之後——之後才消耗延遲的 service
+  紀錄。**所有 pending 證據最後才消耗**，順序為 cleanup action → cleanup sidecar →
+  restore sidecar → restore action，每步驗證消失，第一次失敗即停並保留其餘；任何寫入／
+  讀回、刪除或消耗失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試，mint 之後的任何
+  中斷都可冪等地重試（已消耗的 scope 跳過；僅剩 marker 的尾段由最後消耗階段排空）。清理
+  **或還原**尚未完成（任一 marker、任一 sidecar，含損壞的 marker probe）時安裝會被拒絕——請先完成卸載。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、

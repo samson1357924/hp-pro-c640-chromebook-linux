@@ -9644,6 +9644,14 @@ run_keyd_caller() {
             WITH_KEYD="$3" KEYD_ALLOW_CONFIG_ONLY="$4" DRY_RUN="$5"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo ""; }
+        # Stage 6 harness alignment: S5 owner capture reads
+        # _get_real_user_backup (env SUDO_USER/USER), bypassing the
+        # get_real_user override above. Without this, a suite run via
+        # sudo from a named account binds the captured backlight
+        # record to that account while run_keyd_uninstall resolves
+        # root, and the Stage-6 binding correctly refuses the
+        # mismatched uninstall. Keep both resolvers empty here.
+        _get_real_user_backup() { echo ""; }
         if [ "$6" = "1" ]; then
             keyd_bin() { return 1; }
         fi
@@ -27007,9 +27015,21 @@ def rec(target):
     records.append({"target": sb + target, "component": "keyboard",
                     "was_existing": False})
 def svc(scope):
-    services.append({"name": "c640-kbd-backlight-sync.service",
-                     "component": "keyboard", "was_enabled": we,
-                     "was_active": wa, "scope": scope})
+    s = {"name": "c640-kbd-backlight-sync.service",
+         "component": "keyboard", "was_enabled": we,
+         "was_active": wa, "scope": scope}
+    # Stage 6 fixture change: the user-only variant models a post-S5
+    # capture (owner bound at install: uid 1000/testuser), which is
+    # what lets it bind without daemon/service file records. The
+    # owned/owned-active variants deliberately stay legacy-unbound
+    # (no owner fields): their intact file records exercise the
+    # fresh-current binding path (incl. the root-capture sub-case),
+    # and the legacy-ambiguous regression strips the file records
+    # from exactly that unbound shape.
+    if scope == "user" and variant == "user-only":
+        s["owner_uid"] = 1000
+        s["owner_user"] = "testuser"
+    services.append(s)
 if variant in ("hwdb-only", "owned", "owned-active"):
     rec("/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb")
 if variant in ("user-only", "owned", "owned-active"):
@@ -27129,10 +27149,17 @@ fi
 if [ "$_CROS_TOOL" = "ln" ] && [ -n "${STUB_LN_RACE:-}" ]; then
     _ln_dest=""
     for _a in "$@"; do _ln_dest="$_a"; done
-    if ! printf '%s\n' "$STUB_LN_RACE" > "$_ln_dest" 2> /dev/null; then
-        exit 1
-    fi
-    exit 1
+    # Stage 6: path-scope the planted race to the CLEANUP sidecar
+    # only (the restore sidecar publish in the same mint sequence
+    # must run the real ln; it has its own first-wins semantics).
+    case "$_ln_dest" in
+        *kbd-backlight-cleanup-pending)
+            if ! printf '%s\n' "$STUB_LN_RACE" > "$_ln_dest" 2> /dev/null; then
+                exit 1
+            fi
+            exit 1
+            ;;
+    esac
 fi
 if [ "$_CROS_TOOL" = "tee" ] && [ -n "${_tgt:-}" ]; then
     _snap_user=0
@@ -27199,6 +27226,12 @@ if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_ACTION"* ]] && [ "${STUB_FAIL
     printf 'stub: forced kbd cleanup action-remove failure\n' >&2
     exit 1
 fi
+# Stage 6 follow-up seam: the restore-action remove writer exits 0
+# WITHOUT writing (argc=5, $5=name) — only the verify-gone probe
+# after it can catch the still-present marker.
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_ACTION"* ]] && [ "${5:-}" = "kbd-backlight-service-restore" ] && [ "${STUB_KBD_RESTORE_REMOVE_NOOP:-0}" = "1" ]; then
+    exit 0
+fi
 if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [ "${5:-}" = "kbd-backlight-cleanup" ] && [ "${STUB_FAIL_KBD_MARKER:-0}" = "1" ]; then
     case "$2" in
         *MANIFEST_REMOVE_ACTION*) ;;
@@ -27260,9 +27293,22 @@ case "$*" in
 esac
 case "$*" in
     *daemon-reload*)
+        # Stage 6 scope-split reload faults: --user in argv selects
+        # the user knob, anything else the system knob.
+        case "$*" in
+            *"--user"*)
+                if [ "${STUB_KBD_USER_RELOAD_FAIL:-0}" = "1" ]; then exit 1; fi
+                ;;
+            *)
+                if [ "${STUB_KBD_SYS_RELOAD_FAIL:-0}" = "1" ]; then exit 1; fi
+                ;;
+        esac
         if [ "${STUB_KBD_REACTIVATE_ON_RELOAD:-0}" = "1" ]; then
             : > "$_CROS_SANDBOX/kbd-active-user"
             : > "$_CROS_SANDBOX/kbd-active-system"
+        fi
+        if [ "${STUB_KBD_IS_ACTIVE_MODE:-}" = "activating-on-reload" ]; then
+            : > "$_CROS_SANDBOX/kbd-activating"
         fi
         exit 0
         ;;
@@ -27281,6 +27327,19 @@ case "$*" in
         _flag="$_CROS_SANDBOX/kbd-active-$_scope"
         case "$_verb" in
             is-active)
+                # Stage 6 exact-probe modes: activating|deactivating|
+                # failed|garbage print that word rc 3 (never quiescent);
+                # activating-on-reload stays normal until a
+                # daemon-reload plants the flag (gate-1 passes,
+                # gate-2 trips unknown).
+                if [ "${STUB_KBD_IS_ACTIVE_MODE:-}" = "activating-on-reload" ] && [ -e "$_CROS_SANDBOX/kbd-activating" ]; then
+                    printf 'activating\n'
+                    exit 3
+                fi
+                if [ -n "${STUB_KBD_IS_ACTIVE_MODE:-}" ] && [ "${STUB_KBD_IS_ACTIVE_MODE:-}" != "activating-on-reload" ]; then
+                    printf '%s\n' "${STUB_KBD_IS_ACTIVE_MODE}"
+                    exit 3
+                fi
                 if [ "${STUB_KBD_STUCK_ACTIVE:-0}" = "1" ] || [ -e "$_flag" ]; then
                     printf 'active\n'
                     exit 0
@@ -27372,6 +27431,9 @@ _run_kbd_backlight_uninstall() {
     # $14=STUB_LN_RACE (competing sidecar content planted by ln stub)
     # $15=STUB_FAIL_KBD_ACTION_REMOVE $16=STUB_SIDECAR_RM_FAIL
     # $17=STUB_KBD_START_FAIL $18=STUB_KBD_ENABLE_FAIL
+    # $19=STUB_KBD_SYS_RELOAD_FAIL $20=STUB_KBD_USER_RELOAD_FAIL
+    # $21=STUB_KBD_IS_ACTIVE_MODE (Stage 6 appended knobs)
+    # $22=STUB_KBD_RESTORE_REMOVE_NOOP (Stage 6 follow-up seam)
     local sandbox="$1" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
@@ -27384,7 +27446,9 @@ _run_kbd_backlight_uninstall() {
             STUB_KBD_REACTIVATE_ON_RELOAD="${13:-0}" STUB_KBD_STUCK_ACTIVE="${14:-0}" \
             STUB_LN_RACE="${15:-}" STUB_FAIL_KBD_ACTION_REMOVE="${16:-0}" \
             STUB_SIDECAR_RM_FAIL="${17:-0}" STUB_KBD_START_FAIL="${18:-0}" \
-            STUB_KBD_ENABLE_FAIL="${19:-0}"
+            STUB_KBD_ENABLE_FAIL="${19:-0}" STUB_KBD_SYS_RELOAD_FAIL="${20:-0}" \
+            STUB_KBD_USER_RELOAD_FAIL="${21:-0}" STUB_KBD_IS_ACTIVE_MODE="${22:-}" \
+            STUB_KBD_RESTORE_REMOVE_NOOP="${23:-0}"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo "${STUB_REAL_USER:-testuser}"; }
         # Deterministic group path: the helper otherwise greps the HOST
@@ -27395,7 +27459,7 @@ _run_kbd_backlight_uninstall() {
         rc=0
         _uninstall_keyboard_body || rc=$?
         exit "$rc"
-    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}" "${8:-}" "${9:-testuser}" "${10:-0}" "${11:-0}" "${12:-0}" "${13:-0}" "${14:-}" "${15:-0}" "${16:-0}" "${17:-0}" "${18:-0}"; then
+    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}" "${8:-}" "${9:-testuser}" "${10:-0}" "${11:-0}" "${12:-0}" "${13:-0}" "${14:-}" "${15:-0}" "${16:-0}" "${17:-0}" "${18:-0}" "${19:-0}" "${20:-0}" "${21:-}" "${22:-0}"; then
         rc=0
     else
         rc=$?
@@ -27411,6 +27475,18 @@ _run_kbd_backlight_uninstall() {
 # _kbd_heal_hwdb_backup plants the sole legacy backup candidate.
 _kbd_sidecar_path() {
     printf '%s/manifest/kbd-backlight-cleanup-pending' "$1"
+}
+
+# Stage 6: the deferred-restore sidecar beside the manifest.
+_kbd_restore_sidecar_path() {
+    printf '%s/manifest/kbd-backlight-restore-pending' "$1"
+}
+
+# Stage 6: comma-joined manifest action names (e.g.
+# "kbd-backlight-cleanup,kbd-backlight-service-restore") for exact
+# retained-evidence assertions where counts alone are ambiguous.
+_kbd_action_names() {
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(",".join(a.get("name","") for a in (d.get("actions") or []) if isinstance(a,dict)))' "$1/manifest/install-manifest.json" 2> /dev/null || echo MISSING
 }
 
 _kbd_break_hwdb_backup() {
@@ -27655,8 +27731,10 @@ test_uninstall_ownership_keyboard_rollback_failure_retains_brightness_state() {
         "#73 Stage 7 KBD rb-fail run1: brightness RETAINED at 0 for retry (write fault)"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD rb-fail run1: saved state RETAINED for retry"
-    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD rb-fail run1: cleanup marker retained for retry"
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD rb-fail run1: BOTH markers retained for retry (consume last)"
+    assert_eq "kbd-backlight-cleanup,kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox")" \
+        "#73 Stage 6 KBD rb-fail run1: cleanup+restore markers retained (names)"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD rb-fail run1: sidecar saved value retained for retry"
     assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -27696,8 +27774,10 @@ test_uninstall_ownership_keyboard_group_failure_still_cleans_brightness_state() 
     if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 final-fix KBD group-fail run1: state cleaned despite group failure"; fi
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" groups 2> /dev/null || echo MISSING)" \
         "#73 final-fix KBD group-fail run1: group record retained for retry"
-    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD group-fail run1: marker consumed (cleanup verified despite group failure)"
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD group-fail run1: BOTH markers retained (cleanup verified despite group failure, consume is last)"
+    if [ -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD group-fail run1: cleanup sidecar retained until restore completes"; fi
+    if [ -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD group-fail run1: restore sidecar retained until restore completes"; fi
     assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
         "#73 Stage 7-r3 KBD group-fail run1: service retained (Stage 8 gated on group_rc)"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -27758,9 +27838,11 @@ test_uninstall_ownership_keyboard_partial_rollback_marker_retry() {
     # brightness write fault: cleanup is attempted via the durable
     # marker and RETAINED (brightness 0, state+marker+sidecar kept).
     # Run 2 (write fault cleared, hwdb still broken): cleanup runs
-    # from the marker alone (owned now 0), restores+verifies 37 and
-    # consumes the marker, final rc 1 from hwdb only. Run 3 (hwdb
-    # healed with a sole legacy backup): rc 0, original hwdb restored.
+    # from the marker alone (owned now 0), restores+verifies 37, but
+    # BOTH markers/sidecars stay retained (Stage 6 consume-last:
+    # Stage 8 is gated on records_rc), final rc 1 from hwdb only.
+    # Run 3 (hwdb healed with a sole legacy backup): rc 0, original
+    # hwdb restored, deferred service restored, evidence consumed last.
     local sandbox="/tmp/rollback-test-own-kbd7-partial-fault"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
@@ -27777,8 +27859,8 @@ test_uninstall_ownership_keyboard_partial_rollback_marker_retry() {
         "#73 Stage 7 KBD partial run1: brightness retained at 0 (write fault)"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD partial run1: saved state retained"
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD partial run1: cleanup marker retained"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD partial run1: BOTH markers retained (consume last)"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD partial run1: sidecar saved value retained"
     assert_not_contains "Restored kbd backlight" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -27793,9 +27875,10 @@ test_uninstall_ownership_keyboard_partial_rollback_marker_retry() {
         "#73 Stage 7 KBD partial run2: brightness restored via marker despite records_rc=1"
     assert_contains "Restored kbd backlight to 37/100" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 Stage 7 KBD partial run2: verified restore logged"
-    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD partial run2: marker consumed after verified cleanup"
-    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD partial run2: sidecar consumed"; fi
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD partial run2: BOTH markers retained (Stage 8 gated on hwdb records_rc, consume last)"
+    if [ -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD partial run2: cleanup sidecar retained until restore completes"; fi
+    if [ -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD partial run2: restore sidecar retained until restore completes"; fi
     if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage 7 KBD partial run2: state cleaned"; fi
     assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD partial run2: hwdb record still retained"
@@ -27812,16 +27895,21 @@ test_uninstall_ownership_keyboard_partial_rollback_marker_retry() {
         "#73 Stage 7 KBD partial run3: all records consumed"
     assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#73 Stage 7-r3 KBD partial run3: deferred service consumed by restore-only retry"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD partial run3: BOTH markers consumed last"
+    if [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD partial run3: restore sidecar consumed last"; fi
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 Stage 7 KBD partial run3: brightness still at saved value"
 }
 
 test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes() {
-    # Stage 7 variant without a write fault: run 1 cleanup COMPLETES
-    # despite records_rc=1 (real partial hwdb failure) and consumes
-    # the marker; run 2 (hwdb still broken) is precisely rc 1 with
-    # cleanup skipped (owned=0, marker gone) and brightness untouched
-    # at the restored value; run 3 healed is rc 0.
+    # Stage 7 variant without a write fault: run 1 cleanup VERIFIES
+    # despite records_rc=1 (real partial hwdb failure) but BOTH
+    # markers/sidecars are RETAINED (Stage 6 consume-last: Stage 8 is
+    # gated on records_rc); run 2 (hwdb still broken) re-verifies the
+    # cleanup idempotently and stays rc 1 with evidence retained and
+    # brightness untouched at the restored value; run 3 healed is
+    # rc 0 with the service restored and evidence consumed last.
     local sandbox="/tmp/rollback-test-own-kbd7-partial-ok"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
@@ -27832,8 +27920,10 @@ test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes() {
         "#73 Stage 7 KBD partial-ok run1: rc 1 (hwdb only)"
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 Stage 7 KBD partial-ok run1: brightness restored despite records_rc=1"
-    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD partial-ok run1: marker consumed in run 1"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD partial-ok run1: BOTH markers retained in run 1 (consume last)"
+    if [ -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD partial-ok run1: cleanup sidecar retained in run 1"; fi
+    if [ -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD partial-ok run1: restore sidecar retained in run 1"; fi
     assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD partial-ok run1: hwdb record retained"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
@@ -27842,12 +27932,14 @@ test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes() {
 
     _run_kbd_backlight_uninstall "$sandbox" 0 0
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD partial-ok run2: rc 1 precisely (hwdb still broken, marker already consumed)"
+        "#73 Stage 6 KBD partial-ok run2: rc 1 precisely (hwdb still broken, evidence retained)"
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 Stage 7 KBD partial-ok run2: brightness unchanged at restored value"
-    assert_contains "Skipping kbd backlight brightness/state cleanup" \
+    assert_contains "Running kbd backlight brightness/state cleanup from the durable pending cleanup marker" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 Stage 7 KBD partial-ok run2: cleanup correctly skipped once consumed"
+        "#73 Stage 6 KBD partial-ok run2: cleanup re-verified idempotently from retained marker (not skipped)"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD partial-ok run2: BOTH markers still retained (Stage 8 gated on records_rc)"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#73 Stage 7-r3 KBD partial-ok run2: service still retained"
 
@@ -27859,6 +27951,9 @@ test_uninstall_ownership_keyboard_partial_rollback_cleanup_completes() {
         "#73 Stage 7 KBD partial-ok run3: all records consumed"
     assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#73 Stage 7-r3 KBD partial-ok run3: service consumed"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD partial-ok run3: BOTH markers consumed last"
+    if [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD partial-ok run3: restore sidecar consumed last"; fi
 }
 
 test_uninstall_ownership_keyboard_marker_only_retry() {
@@ -28019,8 +28114,8 @@ test_uninstall_ownership_keyboard_brightness_write_failure() {
         "#73 Stage 7 KBD write-fail run1: no restored claim"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD write-fail run1: saved state retained (sole evidence not deleted)"
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD write-fail run1: marker retained"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD write-fail run1: BOTH markers retained (consume last)"
 
     _run_kbd_backlight_uninstall "$sandbox" 0 0
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -28050,8 +28145,8 @@ test_uninstall_ownership_keyboard_readback_mismatch() {
         "#73 Stage 7 KBD readback run1: no restored claim on mismatch"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD readback run1: saved state retained"
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD readback run1: marker retained"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD readback run1: BOTH markers retained (consume last)"
 
     _run_kbd_backlight_uninstall "$sandbox" 0 0
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -28196,8 +28291,8 @@ test_uninstall_ownership_keyboard_state_deletion_failure() {
         "#73 Stage 7 KBD state-rm run1: brightness itself verified restored"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD state-rm run1: state file retained (rm failed)"
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage 7 KBD state-rm run1: marker retained"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD state-rm run1: BOTH markers retained (consume last)"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD state-rm run1: sidecar retained"
 
@@ -28218,6 +28313,8 @@ test_uninstall_ownership_keyboard_owned_dry_run_no_marker() {
     local sandbox="/tmp/rollback-test-own-kbd7-dry-owned"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    local _dry_before=""
+    _dry_before="$(file_hex "$mp")"
     _run_kbd_backlight_uninstall "$sandbox" 0 1
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -28231,6 +28328,9 @@ test_uninstall_ownership_keyboard_owned_dry_run_no_marker() {
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
         "#73 Stage 7 KBD dry-owned: no marker written"
     if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 7 KBD dry-owned: no sidecar written"; fi
+    if [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD dry-owned: no RESTORE sidecar written in dry-run"; fi
+    assert_eq "$_dry_before" "$(file_hex "$mp" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD dry-owned: manifest byte-identical after dry-run (no marker written)"
     assert_contains "Would persist the kbd-backlight-cleanup marker" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 Stage 7 KBD dry-owned: marker preview logged"
@@ -28267,6 +28367,10 @@ _run_kbd_backlight_install() {
             DRY_RUN="$3" STUB_REAL_USER="${4:-testuser}" TMPDIR="$2/tmp"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo "${STUB_REAL_USER:-testuser}"; }
+        # Stage 6 harness alignment: owner capture in
+        # manifest_add_service resolves via _get_real_user_backup
+        # (env), not get_real_user; bind it to the same stub user.
+        _get_real_user_backup() { echo "${STUB_REAL_USER:-testuser}"; }
         rc=0
         _install_keyboard_body || rc=$?
         exit "$rc"
@@ -28333,8 +28437,8 @@ test_uninstall_ownership_keyboard_r3_gate2_reactivation_trips() {
         "#73 Stage7-r3 KBD gate2 run1: per-user state retained"
     assert_eq "37" "$(cat "$sandbox/run/c640-kbd-backlight/state" 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD gate2 run1: root state retained"
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD gate2 run1: marker retained (no consume)"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD gate2 run1: BOTH markers retained (no consume)"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD gate2 run1: sidecar retained"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
@@ -28429,8 +28533,8 @@ test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses() {
         "#73 Stage7-r3 KBD uid run2: root state untouched"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD uid run2: sidecar retained unchanged"
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD uid run2: marker retained"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD uid run2: BOTH markers retained"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD uid run2: service retained"
     assert_contains "rerun the uninstall as the original user" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -28509,6 +28613,42 @@ test_uninstall_ownership_keyboard_r3_install_while_pending_refused() {
         "#73 Stage7-r3 KBD install-orphan: install rc 0 after cleanup"
     assert_not_contains "still pending" "$(cat "$sandbox2/log.txt" 2> /dev/null || echo "")" \
         "#73 Stage7-r3 KBD install-orphan: no pending refusal after cleanup"
+
+    # Stage 6 extension: install while the RESTORE is still pending
+    # (cleanup verified, brightness done, original start failed =>
+    # both markers/sidecars retained under consume-last). Install
+    # rc 1 (and DRY_RUN rc 1) with the manifest unchanged; after the
+    # healed uninstall drains the evidence, install rc 0.
+    local sandbox3="/tmp/rollback-test-own-kbd-r3-install-restore-pending"
+    local mp3="$sandbox3/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox3" owned-active
+    _run_kbd_backlight_uninstall "$sandbox3" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 1
+    assert_eq "1" "$(cat "$sandbox3/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending setup: restore-fail run1 rc 1"
+    assert_eq "2" "$(manifest_count "$mp3" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending setup: BOTH markers retained"
+    local before3=""
+    before3="$(file_hex "$mp3")"
+    _run_kbd_backlight_install "$sandbox3" 0 testuser
+    assert_eq "1" "$(cat "$sandbox3/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending: install rc 1 while restore pending"
+    assert_eq "$before3" "$(file_hex "$mp3" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending: manifest unchanged (zero deployments)"
+    assert_contains "finish the cleanup first" "$(cat "$sandbox3/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD install-restore-pending: finish-cleanup-first guidance logged"
+    assert_contains "kbd-backlight-service-restore" "$(cat "$sandbox3/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD install-restore-pending: restore marker named in refusal"
+    _run_kbd_backlight_install "$sandbox3" 1 testuser
+    assert_eq "1" "$(cat "$sandbox3/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending: DRY_RUN install also refuses rc 1"
+    assert_eq "$before3" "$(file_hex "$mp3" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending: manifest unchanged after dry refusal"
+    _run_kbd_backlight_uninstall "$sandbox3" 0 0
+    assert_eq "0" "$(cat "$sandbox3/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending: healed uninstall rc 0"
+    _run_kbd_backlight_install "$sandbox3" 0 testuser
+    assert_eq "0" "$(cat "$sandbox3/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD install-restore-pending: install rc 0 after healed uninstall"
 }
 
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved() {
@@ -28553,12 +28693,15 @@ test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved() {
 }
 
 test_uninstall_ownership_keyboard_r3_consume_failure_seams() {
-    # (7) Consume pair, ACTION-FIRST: (a) action-remove fails =>
-    # brightness 37, state cleaned, pair+service retained; repoison
-    # state 99, heal restores 37 FROM THE SIDECAR. (b) sidecar rm
-    # fails after the action is gone => orphan sidecar finishes on
-    # the next run. (c) a true orphan (no records at all) is reached
-    # via the stage-0 bypass.
+    # (7) Consume-last seams (Stage 6): (a) cleanup action-remove
+    # fails in the FINAL consume (after Stage 8) => brightness 37,
+    # state cleaned, service already consumed by Stage 8, BOTH
+    # markers/sidecars retained; repoison state 99, heal restores 37
+    # FROM THE SIDECAR and drains the consume sequence. (b) cleanup
+    # sidecar rm fails after the cleanup action is gone => orphan
+    # cleanup sidecar + restore evidence finish on the next run.
+    # (c) a true orphan (no records at all) is reached via the
+    # stage-0 bypass.
     local sandbox="/tmp/rollback-test-own-kbd-r3-consume-action"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
@@ -28568,12 +28711,16 @@ test_uninstall_ownership_keyboard_r3_consume_failure_seams() {
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
         "#73 Stage7-r3 KBD consume-action run1: brightness 37 verified"
     if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage7-r3 KBD consume-action run1: state cleaned before consume"; fi
-    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD consume-action run1: action retained"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD consume-action run1: BOTH actions retained (cleanup remove failed first)"
+    assert_eq "kbd-backlight-cleanup,kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox")" \
+        "#73 Stage 6 KBD consume-action run1: cleanup+restore actions retained (names)"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD consume-action run1: sidecar intact (action-first)"
-    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD consume-action run1: service retained"
+        "#73 Stage 6 KBD consume-action run1: cleanup sidecar intact (action-first within final consume)"
+    assert_eq "scopes=user uid=1000 user=testuser" "$(cat "$(_kbd_restore_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD consume-action run1: restore sidecar intact (remainder retained)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD consume-action run1: service already consumed by Stage 8 (before final consume)"
     mkdir -p "$sandbox/run/user/1000" "$sandbox/run/c640-kbd-backlight"
     printf '99\n' > "$sandbox/run/user/1000/c640-kbd-backlight.state"
     printf '99\n' > "$sandbox/run/c640-kbd-backlight/state"
@@ -28597,12 +28744,16 @@ test_uninstall_ownership_keyboard_r3_consume_failure_seams() {
         "#73 Stage7-r3 KBD consume-orphan run1: rc 1 (sidecar rm failed)"
     assert_eq "37" "$(cat "$sandbox2/leds/chromeos::kbd_backlight/brightness")" \
         "#73 Stage7-r3 KBD consume-orphan run1: brightness 37"
-    assert_eq "0" "$(manifest_count "$mp2" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD consume-orphan run1: action already gone"
+    assert_eq "1" "$(manifest_count "$mp2" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD consume-orphan run1: cleanup action gone, restore action retained"
+    assert_eq "kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox2")" \
+        "#73 Stage 6 KBD consume-orphan run1: only restore action remains (names)"
     assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox2")" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD consume-orphan run1: orphan sidecar retained"
-    assert_eq "1" "$(manifest_count "$mp2" services 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD consume-orphan run1: service retained"
+        "#73 Stage 6 KBD consume-orphan run1: orphan cleanup sidecar retained"
+    assert_eq "scopes=user uid=1000 user=testuser" "$(cat "$(_kbd_restore_sidecar_path "$sandbox2")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD consume-orphan run1: restore sidecar retained (remainder)"
+    assert_eq "0" "$(manifest_count "$mp2" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD consume-orphan run1: service already consumed by Stage 8"
     _run_kbd_backlight_uninstall "$sandbox2" 0 0
     assert_eq "0" "$(cat "$sandbox2/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD consume-orphan run2: rc 0 orphan path"
@@ -28631,35 +28782,143 @@ PY
         "#73 Stage7-r3 KBD orphan-only: brightness 37 from orphan sidecar"
     if [ ! -e "$(_kbd_sidecar_path "$sandbox3")" ]; then ok; else fail "#73 Stage7-r3 KBD orphan-only: sidecar consumed"; fi
     if [ ! -e "$sandbox3/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 Stage7-r3 KBD orphan-only: state cleaned (bound uid)"; fi
+
+    # (d) Stage 6 marker-only tail: ONLY the restore marker remains
+    # (service records consumed by Stage 8 in a prior run, cleanup
+    # evidence already consumed, restore sidecar already removed in
+    # the final consume before a crash). No binding evidence is
+    # needed because no service/cleanup verb remains: the tail must
+    # drain through the consume-last stage rc 0, not ambiguous-refuse.
+    local sandbox4="/tmp/rollback-test-own-kbd-r3-marker-tail"
+    local mp4="$sandbox4/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox4" owned
+    python3 - "$mp4" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["records"], data["services"] = [], []
+data["actions"] = [{"component": "keyboard", "name": "kbd-backlight-service-restore",
+                    "installed_at": "2026-01-01 00:00:00"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_kbd_backlight_uninstall "$sandbox4" 0 0
+    assert_eq "0" "$(cat "$sandbox4/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD marker-tail: rc 0 drains via consume-last"
+    assert_eq "0" "$(manifest_count "$mp4" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD marker-tail: restore marker consumed"
+    assert_contains "consume-last" "$(cat "$sandbox4/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD marker-tail: unbound tail drain logged"
+}
+
+test_uninstall_ownership_keyboard_r3_restore_action_noop_remove_detected() {
+    # Stage 6 follow-up (reviewer REQUEST-CHANGES): the restore-action
+    # remove writer no-op-succeeds (rc 0, manifest untouched, seam
+    # STUB_KBD_RESTORE_REMOVE_NOOP=1). ONLY the per-probe verify-gone
+    # in the final consume can catch the still-present restore
+    # marker — a stale probe rc carried over from the cleanup-action
+    # probe (rc 1) would mask it and falsely report success. Happy
+    # path (owned-active): run1 must FAIL at the final consume with
+    # the restore marker retained, the service record already
+    # consumed by Stage 8, and the earlier consume steps done
+    # (cleanup action+sidecar gone, restore sidecar gone — order).
+    # Disarmed run2 drains the marker-only tail rc 0.
+    local sandbox="/tmp/rollback-test-own-kbd-r3-restore-noop"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned-active
+    # runner args: sandbox rollback0 dry0 gpasswd0 bright"" failmarker0
+    # staterm0 sidetee"" testuser disable0 stop0 react0 stuck0 ln""
+    # actionrm0 siderm0 start0 enable0 sysreload0 userreload0 mode""
+    # restorenoop1
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 "" 1
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-noop run1: rc 1 (verify-gone catches no-op remove)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD restore-noop run1: brightness 37 restored before final consume"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-noop run1: service record already consumed by Stage 8"
+    assert_eq "kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox")" \
+        "#73 Stage 6 KBD restore-noop run1: ONLY restore marker retained (cleanup action consumed)"
+    assert_eq "1" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-noop run1: one action retained"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD restore-noop run1: cleanup sidecar consumed (order)"; fi
+    if [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD restore-noop run1: restore sidecar consumed before restore action (order)"; fi
+    assert_contains "Failed to consume the pending kbd backlight service-restore evidence" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD restore-noop run1: service-restore consume failure logged (not masked)"
+    if [ -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage 6 KBD restore-noop run1: daemon started by Stage 8 before final consume"; fi
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-noop run2: rc 0 seam disarmed, marker-only tail drains"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-noop run2: ALL actions consumed"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-noop run2: services consumed"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD restore-noop run2: both sidecars gone"; fi
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD restore-noop run2: brightness still 37"
 }
 
 test_uninstall_ownership_keyboard_r3_restore_failure_retry() {
-    # (8) Original-active restore fails (start): marker already
-    # consumed, service retained, brightness 37; heal is a
-    # restore-only retry rc 0.
+    # (8) Stage 6 rewrite: original-active restore fails (start) =>
+    # BOTH markers + BOTH sidecars retained (consume-last, INVERTED
+    # from the Stage-7 expectation), brightness 37, service retained,
+    # daemon not started. A retry as a DIFFERENT user is refused with
+    # ZERO backlight verbs and everything retained; the bound user's
+    # healed retry then starts the daemon and drains all evidence.
     local sandbox="/tmp/rollback-test-own-kbd-r3-restore-fail"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned-active
     _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 1
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD restore-fail run1: rc 1"
+        "#73 Stage 6 KBD restore-fail run1: rc 1"
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 Stage7-r3 KBD restore-fail run1: brightness 37"
-    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD restore-fail run1: marker consumed"
-    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage7-r3 KBD restore-fail run1: sidecar consumed"; fi
+        "#73 Stage 6 KBD restore-fail run1: brightness 37"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run1: BOTH markers retained (consume last)"
+    assert_eq "kbd-backlight-cleanup,kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox")" \
+        "#73 Stage 6 KBD restore-fail run1: cleanup+restore markers retained (names)"
+    assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run1: cleanup sidecar retained"
+    assert_eq "scopes=user uid=1000 user=testuser" "$(cat "$(_kbd_restore_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run1: restore sidecar retained (bound testuser/1000)"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD restore-fail run1: service retained"
-    if [ ! -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage7-r3 KBD restore-fail run1: daemon not started (start failed)"; fi
+        "#73 Stage 6 KBD restore-fail run1: service retained"
+    if [ ! -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage 6 KBD restore-fail run1: daemon not started (start failed)"; fi
+
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" otheruser
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run2: rc 1 otheruser refused"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD restore-fail run2: ZERO backlight verbs for otheruser (systemctl log)"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD restore-fail run2: ZERO backlight verbs for otheruser (caller log)"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run2: BOTH markers still retained"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run2: service still retained"
+    assert_eq "saved=37 uid=1000" "$(cat "$(_kbd_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run2: cleanup sidecar retained unchanged"
+    assert_eq "scopes=user uid=1000 user=testuser" "$(cat "$(_kbd_restore_sidecar_path "$sandbox")" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run2: restore sidecar retained unchanged"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD restore-fail run2: brightness untouched at 37"
 
     _run_kbd_backlight_uninstall "$sandbox" 0 0
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD restore-fail run2: rc 0 restore-only retry"
+        "#73 Stage 6 KBD restore-fail run3: rc 0 bound-user retry"
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 Stage7-r3 KBD restore-fail run2: brightness still 37"
+        "#73 Stage 6 KBD restore-fail run3: brightness still 37"
     assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD restore-fail run2: service consumed"
-    if [ -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage7-r3 KBD restore-fail run2: daemon started by retry"; fi
+        "#73 Stage 6 KBD restore-fail run3: service consumed"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD restore-fail run3: BOTH markers consumed last"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD restore-fail run3: cleanup sidecar consumed"; fi
+    if [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD restore-fail run3: restore sidecar consumed"; fi
+    if [ -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage 6 KBD restore-fail run3: daemon started by retry"; fi
 }
 
 test_uninstall_ownership_keyboard_r3_legacy_sidecar_refused() {
@@ -28688,6 +28947,251 @@ test_uninstall_ownership_keyboard_r3_legacy_sidecar_refused() {
         "#73 Stage7-r3 KBD legacy: manual guidance logged"
     assert_contains "invalid/legacy" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 Stage7-r3 KBD legacy: invalid/legacy wording logged"
+}
+
+test_uninstall_ownership_keyboard_r3_legacy_no_owner_ambiguous() {
+    # Stage 6: legacy partial state — a user service record with NO
+    # owner, NO markers/sidecars, and the daemon/service FILE records
+    # already stripped (consumed by a pre-fix partial run). There is
+    # no trustworthy binding evidence, so BOTH the original-looking
+    # user and any other user are refused rc 1 with ZERO backlight
+    # verbs and the recovery diagnostic; annotating the record with
+    # owner_uid/owner_user (validator-legal) unlocks the bound user.
+    local sandbox="/tmp/rollback-test-own-kbd-r3-no-owner"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["records"] = [r for r in data.get("records", [])
+                   if not r.get("target", "").endswith(("c640-kbd-backlight-sync", "c640-kbd-backlight-sync.service"))]
+data["services"] = [s for s in data.get("services", [])]
+for s in data["services"]:
+    s.pop("owner_uid", None)
+    s.pop("owner_user", None)
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD no-owner setup: no sidecars planted"; fi
+    assert_eq "" "$(_kbd_action_names "$sandbox")" \
+        "#73 Stage 6 KBD no-owner setup: no markers planted"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD no-owner testuser: rc 1 ambiguous (never rebind to current)"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner testuser: zero backlight verbs (systemctl log)"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner testuser: zero backlight verbs (caller log)"
+    assert_contains "Ambiguous deferred kbd backlight restore binding" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner testuser: ambiguous refusal logged"
+    assert_contains "owner_uid" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner testuser: owner annotation recovery logged"
+    assert_contains "owner_user" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner testuser: owner_user annotation recovery logged"
+    assert_contains "kbd-backlight-service-restore" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner testuser: stale-marker removal recovery logged"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD no-owner testuser: brightness untouched"
+
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" otheruser
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD no-owner otheruser: rc 1 ambiguous"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner otheruser: zero backlight verbs (systemctl log)"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner otheruser: zero backlight verbs (caller log)"
+    assert_contains "owner_uid" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD no-owner otheruser: recovery diagnostic logged"
+
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data.get("services", []):
+    if s.get("scope") == "user":
+        s["owner_uid"] = 1000
+        s["owner_user"] = "testuser"
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD no-owner annotated: rc 0 as the annotated owner"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD no-owner annotated: service consumed"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD no-owner annotated: markers consumed last"
+}
+
+test_uninstall_ownership_keyboard_r3_daemon_reload_required() {
+    # Stage 6: a required user daemon-reload failure (owned-active)
+    # skips gate-2/brightness/Stage-8/final-consume: brightness 0,
+    # file records consumed, service + BOTH markers retained, NO
+    # start and NO --global enable. Healed run2 reloads BEFORE the
+    # start (log order) and drains everything. Relevance sub-cases:
+    # user-only + system-reload-fail rc 0; system-only +
+    # user-reload-fail rc 0 (only REMAINING scopes reload).
+    local sandbox="/tmp/rollback-test-own-kbd-r3-reload-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned-active
+    # runner args: ... testuser disable0 stop0 react0 stuck0 ln"" actionrm0
+    # siderm0 start0 enable0 sysreload0 userreload1 mode""
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 1 ""
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run1: rc 1"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD reload-fail run1: brightness untouched (gate-2 skipped)"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run1: file records consumed (rollback ran)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run1: service retained (Stage 8 skipped)"
+    assert_eq "2" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run1: BOTH markers retained"
+    if [ -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD reload-fail run1: cleanup sidecar retained"; fi
+    if [ -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD reload-fail run1: restore sidecar retained"; fi
+    assert_not_contains "--user start c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD reload-fail run1: NO start before verified reload"
+    assert_not_contains "--global enable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD reload-fail run1: NO --global enable before verified reload"
+    if [ ! -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage 6 KBD reload-fail run1: daemon not started"; fi
+    assert_contains "Required user daemon-reload" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 6 KBD reload-fail run1: required-reload failure logged"
+
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run2: rc 0 healed"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD reload-fail run2: brightness 37 restored"
+    local _reload_line="" _start_line=""
+    _reload_line="$(grep -n 'daemon-reload' "$sandbox/systemctl.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    _start_line="$(grep -n -- '--user start c640-kbd-backlight-sync' "$sandbox/systemctl.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    if [ -n "$_reload_line" ] && [ -n "$_start_line" ] && [ "$_start_line" -gt "$_reload_line" ]; then
+        ok
+    else
+        fail "#73 Stage 6 KBD reload-fail run2: --user start index ($_start_line) after daemon-reload index ($_reload_line)"
+    fi
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run2: service consumed"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-fail run2: BOTH markers consumed last"
+    if [ -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 Stage 6 KBD reload-fail run2: daemon started after verified reload"; fi
+
+    local sandbox2="/tmp/rollback-test-own-kbd-r3-reload-irrelevant-sys"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox2" user-only
+    _run_kbd_backlight_uninstall "$sandbox2" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 1 0 ""
+    assert_eq "0" "$(cat "$sandbox2/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-relevance user-only: rc 0 despite system-reload fault"
+    assert_eq "0" "$(manifest_count "$sandbox2/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-relevance user-only: service consumed"
+
+    local sandbox3="/tmp/rollback-test-own-kbd-r3-reload-irrelevant-user"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox3" system-only
+    _run_kbd_backlight_uninstall "$sandbox3" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 1 ""
+    assert_eq "0" "$(cat "$sandbox3/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-relevance system-only: rc 0 despite user-reload fault"
+    assert_eq "0" "$(manifest_count "$sandbox3/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD reload-relevance system-only: service consumed"
+}
+
+test_uninstall_ownership_keyboard_r3_quiescence_probe_exact() {
+    # Stage 6 exact quiescence: rc3+activating at gate-1 fails closed
+    # BEFORE any mint (actions=0, records intact); the same unknown
+    # class at gate-2 (activating only after daemon-reload) retains
+    # everything. Heal -> rc 0. Extra modes (deactivating/failed/
+    # garbage) trip gate-1 the same way.
+    local sandbox="/tmp/rollback-test-own-kbd-r3-probe-activating"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 activating
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-activating run1: rc 1 (unknown is not quiescent)"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-activating run1: NO marker minted (pre-mint abort)"
+    assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-activating run1: file records intact"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-activating run1: service intact"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD probe gate1-activating run1: brightness untouched"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage 6 KBD probe gate1-activating run1: no sidecars minted"; fi
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-activating run2: rc 0 healed"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD probe gate1-activating run2: brightness 37 restored"
+
+    local sandbox2="/tmp/rollback-test-own-kbd-r3-probe-gate2"
+    local mp2="$sandbox2/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox2" owned
+    _run_kbd_backlight_uninstall "$sandbox2" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 activating-on-reload
+    assert_eq "1" "$(cat "$sandbox2/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate2-activating run1: rc 1 (unknown at gate-2 fails closed)"
+    assert_eq "0" "$(cat "$sandbox2/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD probe gate2-activating run1: brightness untouched (gate-2 skip)"
+    assert_eq "2" "$(manifest_count "$mp2" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate2-activating run1: BOTH markers retained"
+    assert_eq "1" "$(manifest_count "$mp2" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate2-activating run1: service retained"
+    assert_eq "0" "$(manifest_count "$mp2" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate2-activating run1: file records consumed (rollback ran)"
+    _run_kbd_backlight_uninstall "$sandbox2" 0 0
+    assert_eq "0" "$(cat "$sandbox2/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate2-activating run2: rc 0 healed"
+    assert_eq "37" "$(cat "$sandbox2/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD probe gate2-activating run2: brightness 37 restored"
+    assert_eq "0" "$(manifest_count "$mp2" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate2-activating run2: BOTH markers consumed last"
+
+    # Spec-literal gate-2 seeding: run1 fails at the brightness write
+    # (both markers + service retained), run2 probes activating =>
+    # rc 1 fully retained, heal rc 0.
+    local sandbox4="/tmp/rollback-test-own-kbd-r3-probe-seeded"
+    local mp4="$sandbox4/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox4" owned
+    _run_kbd_backlight_uninstall "$sandbox4" 0 0 0 fail
+    assert_eq "1" "$(cat "$sandbox4/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run1: rc 1 (brightness-fail seed)"
+    assert_eq "2" "$(manifest_count "$mp4" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run1: BOTH markers retained"
+    _run_kbd_backlight_uninstall "$sandbox4" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 activating
+    assert_eq "1" "$(cat "$sandbox4/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run2: rc 1 activating retained"
+    assert_eq "2" "$(manifest_count "$mp4" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run2: BOTH markers still retained"
+    assert_eq "1" "$(manifest_count "$mp4" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run2: service still retained"
+    assert_eq "0" "$(cat "$sandbox4/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD probe seeded run2: brightness untouched"
+    _run_kbd_backlight_uninstall "$sandbox4" 0 0
+    assert_eq "0" "$(cat "$sandbox4/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run3: rc 0 healed"
+    assert_eq "37" "$(cat "$sandbox4/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage 6 KBD probe seeded run3: brightness 37 restored"
+    assert_eq "0" "$(manifest_count "$mp4" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe seeded run3: BOTH markers consumed last"
+
+    local _probe_mode=""
+    for _probe_mode in deactivating failed garbage; do
+        local sandbox3="/tmp/rollback-test-own-kbd-r3-probe-$_probe_mode"
+        local mp3="$sandbox3/manifest/install-manifest.json"
+        _setup_kbd_backlight_uninstall_sandbox "$sandbox3" owned
+        _run_kbd_backlight_uninstall "$sandbox3" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 "$_probe_mode"
+        assert_eq "1" "$(cat "$sandbox3/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#73 Stage 6 KBD probe gate1-$_probe_mode run1: rc 1 (not quiescent)"
+        assert_eq "0" "$(manifest_count "$mp3" actions 2> /dev/null || echo MISSING)" \
+            "#73 Stage 6 KBD probe gate1-$_probe_mode run1: NO marker minted"
+        assert_eq "3" "$(manifest_count "$mp3" records 2> /dev/null || echo MISSING)" \
+            "#73 Stage 6 KBD probe gate1-$_probe_mode run1: file records intact"
+        _run_kbd_backlight_uninstall "$sandbox3" 0 0
+        assert_eq "0" "$(cat "$sandbox3/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#73 Stage 6 KBD probe gate1-$_probe_mode run2: rc 0 healed"
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -30150,8 +30654,12 @@ test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses
 test_uninstall_ownership_keyboard_r3_install_while_pending_refused
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved
 test_uninstall_ownership_keyboard_r3_consume_failure_seams
+test_uninstall_ownership_keyboard_r3_restore_action_noop_remove_detected
 test_uninstall_ownership_keyboard_r3_restore_failure_retry
 test_uninstall_ownership_keyboard_r3_legacy_sidecar_refused
+test_uninstall_ownership_keyboard_r3_legacy_no_owner_ambiguous
+test_uninstall_ownership_keyboard_r3_daemon_reload_required
+test_uninstall_ownership_keyboard_r3_quiescence_probe_exact
 test_uninstall_ownership_fingerprint_configfiles_consumed
 test_uninstall_ownership_fingerprint_dpkg_query_error
 test_uninstall_ownership_fingerprint_half_configured

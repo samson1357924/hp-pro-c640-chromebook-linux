@@ -1446,6 +1446,115 @@ _kbd_write_cleanup_sidecar_once() {
     return "$rc"
 }
 
+# --- Deferred original-service restore evidence (R73-04 Stage 6) -------
+# The restore stage is bound to the SAME user/scope identity as the
+# cleanup stage and is consumed LAST (after the original service
+# state is restored and its record consumed): a distinct pending
+# restore marker + sidecar survives every cleanup-stage failure, so
+# a retry can never rebind the user-scope restore to whoever runs
+# it. The sidecar lives beside the manifest (same derivation as the
+# cleanup sidecar) and holds exactly one line
+# `scopes=<system|user|user,system> uid=<none|uint> user=<none|name>`
+# (0644 regular non-symlink, first-wins publish like the cleanup
+# sidecar). uid=none iff there is no user scope; user=none iff
+# uid=none.
+_kbd_backlight_restore_file() {
+    # shellcheck disable=SC2154 # MANIFEST_FILE/MANIFEST_DIR are defined in lib/backup.sh
+    local dir="${MANIFEST_FILE%/*}"
+    if [ "$dir" = "$MANIFEST_FILE" ]; then
+        dir="${MANIFEST_DIR:-.}"
+    fi
+    printf '%s/kbd-backlight-restore-pending' "$dir"
+}
+
+# Print "<scopes> <uid> <user>" iff the restore sidecar is a regular
+# (non-symlink) file holding exactly one line of the grammar above
+# with the cross-field rules enforced (system-only <=> uid/user
+# none; a user scope <=> a decimal uid and a name). rc 1 = absent,
+# symlink, unreadable, multi-line or otherwise invalid.
+_kbd_restore_evidence_from_sidecar() {
+    local file="" raw="" scopes="" uid="" user=""
+    file="$(_kbd_backlight_restore_file)"
+    if [ -L "$file" ]; then
+        return 1
+    fi
+    if [ ! -f "$file" ]; then
+        return 1
+    fi
+    raw="$(cat "$file" 2> /dev/null || echo "")"
+    case "$raw" in
+        *$'\n'*) return 1 ;;
+    esac
+    if ! [[ "$raw" =~ ^scopes=(user,system|user|system)\ uid=(none|0|[1-9][0-9]*)\ user=(none|[A-Za-z0-9_.+-]+)$ ]]; then
+        return 1
+    fi
+    scopes="${BASH_REMATCH[1]}"
+    uid="${BASH_REMATCH[2]}"
+    user="${BASH_REMATCH[3]}"
+    if [ "$uid" != "none" ] && [ "${#uid}" -gt 10 ]; then
+        return 1
+    fi
+    if [ "$scopes" = "system" ]; then
+        if [ "$uid" != "none" ] || [ "$user" != "none" ]; then
+            return 1
+        fi
+    else
+        if [ "$uid" = "none" ] || [ "$user" = "none" ]; then
+            return 1
+        fi
+    fi
+    printf '%s %s %s' "$scopes" "$uid" "$user"
+}
+
+# Publish ($1=scopes $2=uid $3=user) as the pending-restore sidecar,
+# FIRST-WINS with the same loser-never-unlinked discipline as
+# _kbd_write_cleanup_sidecar_once: a pre-existing VALID sidecar is
+# kept untouched rc 0; a pre-existing INVALID one fails rc 1 without
+# deleting it; a hard-link race loser succeeds only on an exact
+# full-content match and never unlinks the competing winner. Only a
+# file THIS call linked may be unlinked on read-back failure.
+_kbd_write_restore_sidecar_once() {
+    local scopes="$1" bound_uid="$2" bound_user="$3" file="" tmp="" rc=0 got=""
+    local intended="$scopes $bound_uid $bound_user"
+    file="$(_kbd_backlight_restore_file)"
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        if _kbd_restore_evidence_from_sidecar > /dev/null; then
+            return 0
+        fi
+        log_error "Pending kbd backlight restore sidecar $file already exists but is invalid (not exactly 'scopes=<system|user|user,system> uid=<none|uint> user=<none|name>' with uid=none iff no user scope, in a single-line regular non-symlink file); refusing to overwrite or delete it (foreign/unknown evidence preserved) and aborting before rollback — inspect/remove the sidecar manually (remove it plus the kbd-backlight-service-restore marker only if the deferred restore is genuinely not owed), then rerun uninstall."
+        return 1
+    fi
+    tmp="${file}.tmp.$$"
+    sudo rm -f -- "$tmp" > /dev/null 2>&1 || true
+    printf 'scopes=%s uid=%s user=%s\n' "$scopes" "$bound_uid" "$bound_user" | sudo tee "$tmp" > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        sudo chmod 0644 -- "$tmp" 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        if sudo ln -T -- "$tmp" "$file" 2> /dev/null; then
+            got="$(_kbd_restore_evidence_from_sidecar)" || rc=1
+            if [ "$rc" -eq 0 ] && [ "$got" != "$intended" ]; then
+                rc=1
+            fi
+            if [ "$rc" -ne 0 ]; then
+                sudo rm -f -- "$file" > /dev/null 2>&1 || true
+            fi
+        elif [ -e "$file" ] || [ -L "$file" ]; then
+            got="$(_kbd_restore_evidence_from_sidecar)" || rc=1
+            if [ "$rc" -eq 0 ] && [ "$got" = "$intended" ]; then
+                rc=0
+            else
+                log_error "Pending kbd backlight restore sidecar $file was published by a competing writer (hard-link race lost) with content '${got:-invalid/unreadable}' != intended '$intended'; preserving the winner byte-identical (never unlinking a sidecar this call did not publish) and aborting before rollback — inspect/remove the sidecar manually if its scopes/uid/user cannot be verified, then rerun uninstall."
+                rc=1
+            fi
+        else
+            rc=1
+        fi
+    fi
+    sudo rm -f -- "$tmp" > /dev/null 2>&1 || true
+    return "$rc"
+}
+
 # Remove every kbd backlight state file the uninstall cleanup owns.
 # $1 = optional bound uid (Stage 7: the uid captured in the sidecar,
 # so a retry cleans the ORIGINAL user's per-user paths even when it
@@ -1577,18 +1686,38 @@ _kbd_restore_saved_brightness() {
 # --- Stage 7 quiescence / original-state restore helpers (R73-04) -----
 # _KBD_SCOPE_STATE is set by _kbd_scope_active_state on every call:
 # active|inactive|unknown. _KBD_SCOPE_USER/_KBD_SCOPE_UID are set by
-# _kbd_scope_user_bus when the real user's bus directory exists.
+# _kbd_scope_user_bus when the (bound) user's bus directory exists.
+# _KBD_BOUND_USER/_KBD_BOUND_UID are the deferred-restore identity
+# resolved at binding time in _uninstall_keyboard_body (restore
+# sidecar > record owner > cleanup sidecar > fresh current user);
+# when set they take precedence over get_real_user in
+# _kbd_scope_user_bus, so EVERY user-scope verb (probe, quiesce,
+# required reload, Stage-8 restore) targets the originally bound
+# user, never whoever happens to run a retry.
 _KBD_SCOPE_STATE="unknown"
 _KBD_SCOPE_USER=""
 _KBD_SCOPE_UID=""
+_KBD_BOUND_USER=""
+_KBD_BOUND_UID=""
 
 _kbd_scope_user_bus() {
-    _KBD_SCOPE_USER="$(get_real_user)"
-    _KBD_SCOPE_UID=""
+    if [ -n "${_KBD_BOUND_USER:-}" ] || [ -n "${_KBD_BOUND_UID:-}" ]; then
+        _KBD_SCOPE_USER="${_KBD_BOUND_USER:-}"
+        _KBD_SCOPE_UID="${_KBD_BOUND_UID:-}"
+        if [ -z "$_KBD_SCOPE_UID" ]; then
+            _KBD_SCOPE_UID="$(id -u "$_KBD_SCOPE_USER" 2> /dev/null || echo "")"
+        fi
+    else
+        _KBD_SCOPE_USER="$(get_real_user)"
+        _KBD_SCOPE_UID=""
+        if [ -z "$_KBD_SCOPE_USER" ] || [ "$_KBD_SCOPE_USER" = "root" ]; then
+            return 1
+        fi
+        _KBD_SCOPE_UID="$(id -u "$_KBD_SCOPE_USER" 2> /dev/null || echo "")"
+    fi
     if [ -z "$_KBD_SCOPE_USER" ] || [ "$_KBD_SCOPE_USER" = "root" ]; then
         return 1
     fi
-    _KBD_SCOPE_UID="$(id -u "$_KBD_SCOPE_USER" 2> /dev/null || echo "")"
     if ! [[ "$_KBD_SCOPE_UID" =~ ^[0-9]+$ ]]; then
         return 1
     fi
@@ -1599,12 +1728,15 @@ _kbd_scope_user_bus() {
 _kbd_scope_active_state() {
     # $1 = user|system. Read-only is-active probe (user: the same
     # sudo -u env form as the disable; system: plain systemctl).
-    # rc 0+"active" => active; rc 3 => inactive; the exact
-    # could-not-be-found line => inactive (unit absent); anything
-    # else (including other rc 4/"not loaded" texts without that
-    # absent evidence) => unknown, which callers fail closed on.
-    # A user scope with no resolvable user or no bus directory has
-    # no running user instance by construction => inactive.
+    # rc 0+"active" => active; rc 3+"inactive" => inactive; the
+    # exact could-not-be-found line => inactive (unit absent);
+    # anything else (rc 3 activating/deactivating/failed/reloading,
+    # rc 0 non-"active", any other rc) => unknown, which callers
+    # fail closed on: only "active" triggers the single stop in
+    # _kbd_verify_scope_quiesced, and "failed" fails closed
+    # deliberately. A user scope with no resolvable bound user or
+    # no bus directory in the bound user's manager has no running
+    # user instance by construction => inactive.
     local scope="$1" out="" probe_rc=0 uid=""
     _KBD_SCOPE_STATE="unknown"
     case "$scope" in
@@ -1626,7 +1758,7 @@ _kbd_scope_active_state() {
     out="${out%"${out##*[![:space:]]}"}"
     if [ "$probe_rc" -eq 0 ] && [ "$out" = "active" ]; then
         _KBD_SCOPE_STATE="active"
-    elif [ "$probe_rc" -eq 3 ]; then
+    elif [ "$probe_rc" -eq 3 ] && [ "$out" = "inactive" ]; then
         _KBD_SCOPE_STATE="inactive"
     elif [ "$out" = "Unit c640-kbd-backlight-sync.service could not be found." ]; then
         _KBD_SCOPE_STATE="inactive"
@@ -1778,7 +1910,7 @@ _kbd_restore_backlight_orig() {
                     fi
                 fi
             elif [ "$was_active" = "1" ]; then
-                log_error "Cannot restore the original c640-kbd-backlight-sync.service active state: no user bus for the real user (original was_active=1); service record retained for retry (rerun from a graphical session of that user)."
+                log_error "Cannot restore the original c640-kbd-backlight-sync.service active state: no user bus in the bound user's manager (${_KBD_BOUND_USER:-original user}, original was_active=1); service record retained for retry (rerun from a graphical session of the bound user)."
                 return 1
             fi
             ;;
@@ -1824,6 +1956,12 @@ _uninstall_keyboard_body() {
         return 1
     fi
 
+    # The deferred-restore identity is re-resolved from durable
+    # evidence on every invocation (binding resolution below);
+    # never inherit a previous call's binding in this shell.
+    _KBD_BOUND_USER=""
+    _KBD_BOUND_UID=""
+
     # Backfill the component on legacy (v1.0) KEYD_LINK records BEFORE any
     # rollback/placeholder decision. install_keyd_step() only normalizes while
     # the symlink is still present; an earlier install may already have removed
@@ -1853,23 +1991,28 @@ _uninstall_keyboard_body() {
     # no keyboard records, means this project never installed the keyboard
     # component — a no-op (no backlight-service disable, no brightness or
     # state-file changes). Corrupt state already returned 1 above.
-    local kbd_probe_rc=0 orphan_sidecar=0
-    local _kbd_sidecar_probe=""
+    local kbd_probe_rc=0 orphan_sidecar=0 orphan_restore_sidecar=0
+    local _kbd_sidecar_probe="" _kbd_restore_probe=""
     _kbd_sidecar_probe="$(_kbd_backlight_cleanup_file)"
     if [ -e "$_kbd_sidecar_probe" ] || [ -L "$_kbd_sidecar_probe" ]; then
         orphan_sidecar=1
+    fi
+    _kbd_restore_probe="$(_kbd_backlight_restore_file)"
+    if [ -e "$_kbd_restore_probe" ] || [ -L "$_kbd_restore_probe" ]; then
+        orphan_restore_sidecar=1
     fi
     manifest_component_state "keyboard" || kbd_probe_rc=$?
     case "$kbd_probe_rc" in
         0) ;;
         1)
-            if [ "$orphan_sidecar" -eq 1 ] && [ "$(_keyd_legacy_link_pending)" != "1" ]; then
-                # Orphaned pending-cleanup sidecar (the consume pair
-                # lost its action first, or the manifest records are
-                # fully drained): do NOT no-op. Fall through with
-                # cleanup_owed=1 so the uid gate, gate-2 quiesce
-                # re-verify and the sidecar-token restore finish it.
-                log_info "Keyboard component has no manifest records, but a pending kbd backlight cleanup sidecar exists; proceeding to finish the orphaned cleanup."
+            if { [ "$orphan_sidecar" -eq 1 ] || [ "$orphan_restore_sidecar" -eq 1 ]; } && [ "$(_keyd_legacy_link_pending)" != "1" ]; then
+                # Orphaned pending-cleanup and/or pending-restore
+                # sidecar (a consume step lost its action first, or
+                # the manifest records are fully drained): do NOT
+                # no-op. Fall through so the uid gate, binding
+                # resolution, gate-2 quiesce re-verify and the
+                # consume-last stage finish the orphaned evidence.
+                log_info "Keyboard component has no manifest records, but a pending kbd backlight cleanup/restore sidecar exists; proceeding to finish the orphaned cleanup/restore."
             elif [ "${DRY_RUN:-0}" = "1" ] && [ "$(_keyd_legacy_link_pending)" = "1" ]; then
                 # A-m7 DRY_RUN: the backfill above only logged, so the probe
                 # cannot see the legacy record — but a real run would
@@ -1922,23 +2065,31 @@ _uninstall_keyboard_body() {
     # the cleanup marker was consumed re-derives it the same way).
     local svc_deferred_owed=0
     local _orig_rc=0 _orig_out=""
+    # Per-scope original was_active captured at entry: the required
+    # daemon-reload stage needs it to decide the no-bus user case
+    # (was_active=1 with no bound-user manager is a reload failure;
+    # was_active=0 is vacuously fine), so it must be retained here
+    # rather than discarded after the regex validation.
+    local _orig_user_active=0 _orig_system_active=0
     if [ "$backlight_user_rc" -eq 0 ]; then
         svc_deferred_owed=1
         _orig_rc=0
         _orig_out="$(manifest_service_state "c640-kbd-backlight-sync.service" "keyboard" "user")" || _orig_rc=$?
-        if [ "$_orig_rc" -ne 0 ] || ! [[ "$_orig_out" =~ ^[01]\ [01]$ ]]; then
+        if [ "$_orig_rc" -ne 0 ] || ! [[ "$_orig_out" =~ ^([01])\ ([01])$ ]]; then
             log_error "Could not capture the original user-scope state of c640-kbd-backlight-sync.service (rc=$_orig_rc); refusing to change backlight service state during uninstall (no side effects performed, records retained)."
             return 1
         fi
+        _orig_user_active="${BASH_REMATCH[2]}"
     fi
     if [ "$backlight_system_rc" -eq 0 ]; then
         svc_deferred_owed=1
         _orig_rc=0
         _orig_out="$(manifest_service_state "c640-kbd-backlight-sync.service" "keyboard" "system")" || _orig_rc=$?
-        if [ "$_orig_rc" -ne 0 ] || ! [[ "$_orig_out" =~ ^[01]\ [01]$ ]]; then
+        if [ "$_orig_rc" -ne 0 ] || ! [[ "$_orig_out" =~ ^([01])\ ([01])$ ]]; then
             log_error "Could not capture the original system-scope state of c640-kbd-backlight-sync.service (rc=$_orig_rc); refusing to change backlight service state during uninstall (no side effects performed, records retained)."
             return 1
         fi
+        _orig_system_active="${BASH_REMATCH[2]}"
     fi
 
     # Durable cleanup marker (R73-04 Stage 7): brightness/state
@@ -1960,6 +2111,28 @@ _uninstall_keyboard_body() {
     fi
     if [ "$backlight_owned" -eq 1 ] || [ "$cleanup_marker_present" -eq 1 ] || [ "$orphan_sidecar" -eq 1 ]; then
         cleanup_owed=1
+    fi
+
+    # Durable restore marker (Stage 6): the deferred original-service
+    # restore is owed when a user/system service record exists at
+    # entry OR this marker is already present from a previous run
+    # (the marker-only tail after Stage 8 consumed the service
+    # records, or after a crash in the final consume, must still
+    # proceed to the consume-last stage without quiesce — the
+    # per-scope skips there handle the absent records). The marker
+    # is minted at the same pre-rollback mint point as the cleanup
+    # marker whenever a deferred restore is owed, EVEN when
+    # cleanup_owed=0. Corrupt (rc 2) fails closed before any
+    # disable.
+    local restore_marker_rc=0 restore_marker_present=0
+    manifest_has_action "keyboard" "kbd-backlight-service-restore" || restore_marker_rc=$?
+    if [ "$restore_marker_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change kbd backlight service-restore state during uninstall (no side effects performed)."
+        return 1
+    fi
+    if [ "$restore_marker_rc" -eq 0 ]; then
+        restore_marker_present=1
+        svc_deferred_owed=1
     fi
 
     # UID GATE (Stage 7, BEFORE any disable): a pending cleanup
@@ -2012,6 +2185,149 @@ _uninstall_keyboard_body() {
                 cleanup_bound_uid="$_gate_current_uid"
                 log_warn "Pending kbd-backlight-cleanup marker exists without a saved-brightness sidecar; binding this cleanup to the current user uid $cleanup_bound_uid (a new sidecar is captured before rollback)."
             fi
+        fi
+    fi
+
+    # BINDING RESOLUTION (Stage 6, AFTER the uid gate above and
+    # BEFORE gate-1 quiesce): the deferred original-service restore
+    # is bound to ONE user identity for the whole uninstall.
+    # Resolution runs only when a user-scope service record exists
+    # at entry or the restore marker is present. Sources, in
+    # priority order: restore sidecar > record owner
+    # (manifest_service_owner) > cleanup sidecar uid > fresh-current
+    # (no owner, no sidecars, no restore marker, and the daemon +
+    # service file records intact at entry — a production install
+    # writes the file records before the service record under one
+    # lock, so that state is a genuine fresh install bound to the
+    # current user, logged as a warning). EVERY present source must
+    # agree and, for owner/sidecar bindings, the current user must
+    # match; any disagreement, a corrupt/partial owner probe, an
+    # invalid restore sidecar, or no evidence at all (e.g. legacy
+    # file records already consumed by a pre-fix partial run) is
+    # ambiguous rc 1 with ZERO mutations — never derive the user
+    # from the current invoker. The single exception is the
+    # marker-only tail: marker present but every service record and
+    # all cleanup evidence already consumed, which proceeds unbound
+    # (no quiesce/reload/restore verbs remain) to drain in the
+    # consume-last stage. DRY_RUN logs a would-refuse and previews
+    # on, mirroring the uid gate above.
+    local _bind_needed=0 _bind_uid="" _bind_user="" _bind_source=""
+    local _bind_current_uid="" _bind_current_rc=0
+    local _bind_owner_rc=1 _bind_owner_uid="" _bind_owner_user="" _bind_owner_out=""
+    local _bind_restore_exists=0 _bind_restore_rc=0 _bind_r_scopes="" _bind_r_uid="" _bind_r_user=""
+    local _bind_cleanup_uid="" _bind_error="" _bind_mismatch=0 _bind_resolved_uid=""
+    local _bind_restore_path=""
+    _bind_restore_path="$(_kbd_backlight_restore_file)"
+    if [ -e "$_bind_restore_path" ] || [ -L "$_bind_restore_path" ]; then
+        _bind_restore_exists=1
+    fi
+    if [ "$backlight_user_rc" -eq 0 ] || [ "$restore_marker_present" -eq 1 ]; then
+        _bind_needed=1
+    fi
+    if [ "$_bind_needed" -eq 1 ]; then
+        _bind_current_uid="$(_kbd_current_uid)" || _bind_current_rc=$?
+        if [ "$backlight_user_rc" -eq 0 ]; then
+            _bind_owner_rc=0
+            _bind_owner_out="$(manifest_service_owner "c640-kbd-backlight-sync.service" "keyboard" "user")" || _bind_owner_rc=$?
+            if [ "$_bind_owner_rc" -eq 0 ]; then
+                read -r _bind_owner_uid _bind_owner_user <<< "$_bind_owner_out"
+            fi
+        fi
+        if [ "$sidecar_exists" -eq 1 ]; then
+            local _bind_cleanup_evidence="" _bind_cleanup_e_rc=0
+            _bind_cleanup_evidence="$(_kbd_cleanup_evidence_from_sidecar)" || _bind_cleanup_e_rc=$?
+            if [ "$_bind_cleanup_e_rc" -eq 0 ]; then
+                _bind_cleanup_uid="${_bind_cleanup_evidence##* }"
+            fi
+        fi
+        if [ "$_bind_restore_exists" -eq 1 ]; then
+            local _bind_restore_evidence=""
+            _bind_restore_evidence="$(_kbd_restore_evidence_from_sidecar)" || _bind_restore_rc=$?
+            if [ "$_bind_restore_rc" -eq 0 ]; then
+                read -r _bind_r_scopes _bind_r_uid _bind_r_user <<< "$_bind_restore_evidence"
+            fi
+        fi
+        if [ "$backlight_user_rc" -eq 0 ] && [ "$_bind_owner_rc" -eq 2 ]; then
+            _bind_error="the user-scope service record owner probe is corrupt or partial (manifest_service_owner rc=2)"
+        elif [ "$_bind_restore_exists" -eq 1 ] && [ "$_bind_restore_rc" -ne 0 ]; then
+            _bind_error="the pending kbd-backlight-restore sidecar $_bind_restore_path is invalid"
+        elif [ "$_bind_owner_rc" -eq 0 ]; then
+            _bind_uid="$_bind_owner_uid"
+            _bind_user="$_bind_owner_user"
+            _bind_source="record owner"
+            _bind_resolved_uid="$(id -u "$_bind_owner_user" 2> /dev/null || echo "")"
+            if [ "$_bind_current_rc" -ne 0 ] || [ "$_bind_current_uid" != "$_bind_uid" ] || [ "$_bind_resolved_uid" != "$_bind_uid" ]; then
+                _bind_mismatch=1
+                _bind_error="record owner uid $_bind_uid ($_bind_owner_user) does not match the current real user ('${_bind_current_uid:-unresolvable}', id -u $_bind_owner_user='${_bind_resolved_uid:-unresolvable}')"
+            fi
+        elif [ "$_bind_restore_exists" -eq 1 ]; then
+            _bind_uid="$_bind_r_uid"
+            _bind_user="$_bind_r_user"
+            _bind_source="restore sidecar"
+            if [ "$backlight_user_rc" -eq 0 ]; then
+                case "$_bind_r_scopes" in
+                    user | user,system) ;;
+                    *) _bind_error="restore sidecar scopes '$_bind_r_scopes' do not include the user scope still recorded in the manifest" ;;
+                esac
+                if [ -z "$_bind_error" ]; then
+                    _bind_resolved_uid="$(id -u "$_bind_user" 2> /dev/null || echo "")"
+                    if [ "$_bind_current_rc" -ne 0 ] || [ "$_bind_current_uid" != "$_bind_uid" ]; then
+                        _bind_mismatch=1
+                        _bind_error="restore sidecar uid $_bind_uid ($_bind_user) does not match the current real user ('${_bind_current_uid:-unresolvable}')"
+                    elif [[ "$_bind_resolved_uid" =~ ^[0-9]+$ ]] && [ "$_bind_resolved_uid" != "$_bind_uid" ]; then
+                        _bind_mismatch=1
+                        _bind_error="id -u $_bind_user resolves to $_bind_resolved_uid, not the restore sidecar uid $_bind_uid"
+                    fi
+                fi
+            fi
+        elif [ -n "$_bind_cleanup_uid" ]; then
+            _bind_uid="$_bind_cleanup_uid"
+            _bind_source="cleanup sidecar"
+            if [ "$_bind_current_rc" -ne 0 ] || [ "$_bind_current_uid" != "$_bind_uid" ]; then
+                _bind_mismatch=1
+                _bind_error="cleanup sidecar uid $_bind_uid does not match the current real user ('${_bind_current_uid:-unresolvable}')"
+            else
+                _bind_user="$(get_real_user)"
+            fi
+        elif [ "$backlight_user_rc" -eq 0 ] && [ "$_bind_owner_rc" -eq 1 ] && [ "$restore_marker_present" -eq 0 ] && [ "$sidecar_exists" -ne 1 ] && [ "$daemon_file_rc" -eq 0 ] && [ "$service_file_rc" -eq 0 ]; then
+            if [ "$_bind_current_rc" -ne 0 ]; then
+                _bind_error="the current real user uid is unresolvable, so a fresh deferred restore cannot be bound"
+            else
+                _bind_uid="$_bind_current_uid"
+                _bind_user="$(get_real_user)"
+                _bind_source="fresh current user"
+                log_warn "No owner/sidecar evidence for the deferred kbd backlight restore and the daemon/service file records are intact; binding it to the current user $_bind_user (uid $_bind_uid) at mint time (same trust as a fresh cleanup capture)."
+            fi
+        elif [ "$backlight_user_rc" -ne 0 ] && [ "$restore_marker_present" -eq 1 ] && [ "$cleanup_marker_present" -ne 1 ] && [ "$sidecar_exists" -ne 1 ] && [ "$_bind_restore_exists" -ne 1 ]; then
+            _bind_needed=0
+            log_warn "kbd-backlight-service-restore marker remains after its service records and cleanup evidence were consumed; proceeding unbound to drain it in the consume-last stage."
+        else
+            _bind_error="no trustworthy binding evidence (no record owner, no valid restore/cleanup sidecar, and not a fresh install with intact daemon/service file records)"
+        fi
+        if [ -z "$_bind_error" ] && [ -n "$_bind_uid" ] && [ "$_bind_uid" != "none" ]; then
+            if [ -n "$_bind_cleanup_uid" ] && [ "$_bind_cleanup_uid" != "$_bind_uid" ]; then
+                _bind_error="evidence sources disagree: cleanup sidecar uid $_bind_cleanup_uid != $_bind_source uid $_bind_uid"
+            elif [ -n "$cleanup_bound_uid" ] && [ "$cleanup_bound_uid" != "$_bind_uid" ]; then
+                _bind_error="evidence sources disagree: cleanup bound uid $cleanup_bound_uid != restore bound uid $_bind_uid"
+            elif [ "$_bind_owner_rc" -eq 0 ] && [ "$_bind_restore_exists" -eq 1 ] && { [ "$_bind_r_uid" != "$_bind_owner_uid" ] || [ "$_bind_r_user" != "$_bind_owner_user" ]; }; then
+                _bind_error="evidence sources disagree: restore sidecar uid/user ($_bind_r_uid/$_bind_r_user) != record owner ($_bind_owner_uid/$_bind_owner_user)"
+            fi
+        fi
+        if [ -n "$_bind_error" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would REFUSE the uninstall: ambiguous deferred kbd backlight restore binding ($_bind_error); zero service mutations would occur — legacy recovery: verify the original user, then annotate the user-scope record with \"owner_uid\":<int>,\"owner_user\":\"<name>\" or remove the stale kbd-backlight-service-restore marker and kbd-backlight-restore-pending sidecar, then rerun"
+            else
+                if [ "$_bind_mismatch" -eq 1 ]; then
+                    log_error "Deferred kbd backlight restore is bound to uid ${_bind_uid:-unknown} (${_bind_user:-unknown user}) via $_bind_source, but $_bind_error; refusing to uninstall with no side effects (evidence and records retained) — rerun the uninstall as the original user who installed it (e.g. sudo ./keyboard/install-keyboard.sh --uninstall from that account)."
+                else
+                    log_error "Ambiguous deferred kbd backlight restore binding: $_bind_error; refusing to uninstall with no side effects (evidence and records retained). Legacy recovery (no env override): verify the original user who installed the keyboard backlight service, then either annotate the user-scope c640-kbd-backlight-sync.service manifest record with \"owner_uid\":<int>,\"owner_user\":\"<name>\" (validator-legal) and rerun as that user, or remove the stale kbd-backlight-service-restore marker and the kbd-backlight-restore-pending sidecar (only if no deferred restore is genuinely owed) and rerun uninstall. Never rebind by assuming the current invoker."
+                fi
+                return 1
+            fi
+        elif [ "$_bind_needed" -eq 1 ] && [ -n "$_bind_uid" ] && [ "$_bind_uid" != "none" ]; then
+            _KBD_BOUND_UID="$_bind_uid"
+            _KBD_BOUND_USER="$_bind_user"
+            log_info "Deferred kbd backlight restore bound to user ${_bind_user:-unknown} (uid $_bind_uid) via $_bind_source."
         fi
     fi
 
@@ -2099,15 +2415,23 @@ _uninstall_keyboard_body() {
     # Persist AFTER the scoped disables above (the daemon is stopped,
     # so the state files hold their final saved value) and BEFORE
     # _prepare_keyd_link_for_rollback()/rollback_component() can
-    # consume the records that prove ownership: the saved brightness
-    # token first (first-wins sidecar, never overwritten by a later
-    # reading), then the actions[] commit marker. A crash between
-    # the two writes leaves every record untouched and the retry
-    # completes both; any write failure aborts rc 1 here with no
-    # records consumed (the disables are idempotent and rollback
-    # restores the recorded service state on the retry). DRY_RUN
-    # previews only: manifest_add_action is a no-op logger there
-    # and the sidecar writer must not run at all.
+    # consume the records that prove ownership, in this order:
+    # cleanup sidecar (first-wins, never overwritten by a later
+    # reading) -> cleanup marker -> restore sidecar -> restore
+    # marker. The restore evidence is minted whenever a deferred
+    # service restore is owed (a user/system service record at
+    # entry), EVEN when cleanup_owed=0, and binds the scopes and the
+    # user resolved above. A crash between writes leaves every
+    # record untouched and the retry completes the rest (the
+    # writers are first-wins idempotent); any write failure aborts
+    # rc 1 here with nothing consumed (the disables are idempotent
+    # and rollback restores the recorded service state on the
+    # retry). DRY_RUN previews only: manifest_add_action is a no-op
+    # logger there and the sidecar writers must not run at all.
+    local restore_mint_needed=0
+    if { [ "$backlight_user_rc" -eq 0 ] || [ "$backlight_system_rc" -eq 0 ]; } && [ "$restore_marker_present" -ne 1 ]; then
+        restore_mint_needed=1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         if [ "$cleanup_owed" -eq 1 ]; then
             if [ "$cleanup_marker_present" -eq 1 ]; then
@@ -2116,32 +2440,68 @@ _uninstall_keyboard_body() {
                 log_dryrun "Would persist the kbd-backlight-cleanup marker and the daemon-saved brightness (if valid) before rollback, then restore brightness only from that valid saved value (no half-max heuristic); no writes in dry-run"
             fi
         fi
-    elif [ "$cleanup_owed" -eq 1 ]; then
+        if [ "$restore_mint_needed" -eq 1 ]; then
+            log_dryrun "Would persist the kbd-backlight-service-restore marker and its scopes/uid/user sidecar (bound identity above) before rollback, consumed last after the original-service restore; no writes in dry-run"
+        elif [ "$restore_marker_present" -eq 1 ]; then
+            log_dryrun "Would use the pending kbd-backlight-service-restore marker and its scopes/uid/user sidecar (bound identity above); no writes in dry-run"
+        fi
+    elif [ "$cleanup_owed" -eq 1 ] || [ "$restore_mint_needed" -eq 1 ]; then
         local marker_ensure_rc=0 captured_saved=""
-        # Bound uid = the uid AT FIRST CAPTURE: the uid gate above
-        # already bound a pre-existing sidecar/marker to the
-        # current user; a fresh capture binds to the current real
-        # user now (root => 0). Unresolvable aborts rc 1 BEFORE
-        # rollback — never invent a fallback uid for the evidence.
-        if [ -z "$cleanup_bound_uid" ]; then
-            cleanup_bound_uid="$(_kbd_current_uid)" || marker_ensure_rc=$?
+        if [ "$cleanup_owed" -eq 1 ]; then
+            # Bound uid = the uid AT FIRST CAPTURE: the uid gate above
+            # already bound a pre-existing sidecar/marker to the
+            # current user; a fresh capture binds to the current real
+            # user now (root => 0). Unresolvable aborts rc 1 BEFORE
+            # rollback — never invent a fallback uid for the evidence.
+            if [ -z "$cleanup_bound_uid" ]; then
+                cleanup_bound_uid="$(_kbd_current_uid)" || marker_ensure_rc=$?
+                if [ "$marker_ensure_rc" -ne 0 ]; then
+                    log_error "Cannot resolve the current real user uid to bind the kbd backlight cleanup evidence; refusing to consume keyboard records before the marker is durable (records retained for retry)."
+                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                    return 1
+                fi
+            fi
+            captured_saved="$(_kbd_capture_saved_brightness "$cleanup_bound_uid")"
+            _kbd_write_cleanup_sidecar_once "$captured_saved" "$cleanup_bound_uid" || marker_ensure_rc=$?
+            if [ "$marker_ensure_rc" -eq 0 ] && [ "$cleanup_marker_present" -ne 1 ]; then
+                manifest_add_action "keyboard" "kbd-backlight-cleanup" || marker_ensure_rc=$?
+            fi
             if [ "$marker_ensure_rc" -ne 0 ]; then
-                log_error "Cannot resolve the current real user uid to bind the kbd backlight cleanup evidence; refusing to consume keyboard records before the marker is durable (records retained for retry)."
+                log_error "Failed to persist the kbd backlight cleanup marker/saved brightness (rc=$marker_ensure_rc); refusing to consume keyboard records before the marker is durable (records retained for retry; the scoped disables above are idempotent)."
                 log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                 return 1
             fi
+            cleanup_marker_present=1
         fi
-        captured_saved="$(_kbd_capture_saved_brightness "$cleanup_bound_uid")"
-        _kbd_write_cleanup_sidecar_once "$captured_saved" "$cleanup_bound_uid" || marker_ensure_rc=$?
-        if [ "$marker_ensure_rc" -eq 0 ] && [ "$cleanup_marker_present" -ne 1 ]; then
-            manifest_add_action "keyboard" "kbd-backlight-cleanup" || marker_ensure_rc=$?
+        if [ "$restore_mint_needed" -eq 1 ]; then
+            local _restore_scopes_str="" _restore_uid="none" _restore_user="none"
+            if [ "$backlight_user_rc" -eq 0 ] && [ "$backlight_system_rc" -eq 0 ]; then
+                _restore_scopes_str="user,system"
+            elif [ "$backlight_user_rc" -eq 0 ]; then
+                _restore_scopes_str="user"
+            else
+                _restore_scopes_str="system"
+            fi
+            if [ "$backlight_user_rc" -eq 0 ]; then
+                _restore_uid="${_KBD_BOUND_UID:-}"
+                _restore_user="${_KBD_BOUND_USER:-}"
+                if [ -z "$_restore_uid" ] || [ -z "$_restore_user" ]; then
+                    log_error "Cannot bind the kbd backlight service-restore evidence to a user identity; refusing to consume keyboard records before the marker is durable (records retained for retry)."
+                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                    return 1
+                fi
+            fi
+            _kbd_write_restore_sidecar_once "$_restore_scopes_str" "$_restore_uid" "$_restore_user" || marker_ensure_rc=$?
+            if [ "$marker_ensure_rc" -eq 0 ]; then
+                manifest_add_action "keyboard" "kbd-backlight-service-restore" || marker_ensure_rc=$?
+            fi
+            if [ "$marker_ensure_rc" -ne 0 ]; then
+                log_error "Failed to persist the kbd backlight service-restore marker/sidecar (rc=$marker_ensure_rc); refusing to consume keyboard records before the marker is durable (records retained for retry; the scoped disables above are idempotent)."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
+            restore_marker_present=1
         fi
-        if [ "$marker_ensure_rc" -ne 0 ]; then
-            log_error "Failed to persist the kbd backlight cleanup marker/saved brightness (rc=$marker_ensure_rc); refusing to consume keyboard records before the marker is durable (records retained for retry; the scoped disables above are idempotent)."
-            log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-            return 1
-        fi
-        cleanup_marker_present=1
     fi
 
     # The installer deletes our legacy default.conf symlink. Rollback
@@ -2169,7 +2529,7 @@ _uninstall_keyboard_body() {
     # SERVICE records are a different matter: their Stage 8 restore
     # below IS gated on records_rc/group_rc and cleanup success.)
     # All rcs fold into the final rc at the end of the function.
-    local records_rc=0 group_rc=0 rollback_rc=0 brightness_rc=0 cleanup_succeeded=0 service_restore_rc=0
+    local records_rc=0 group_rc=0 rollback_rc=0 brightness_rc=0 cleanup_succeeded=0 service_restore_rc=0 reload_rc=0
     # Stage 5 (files): the backlight service records are DEFERRED
     # with qualified name@scope skip entries (S4 grammar; a bare
     # name would defer every scope): generic rollback restores
@@ -2190,17 +2550,53 @@ _uninstall_keyboard_body() {
         sudo udevadm control --reload-rules 2> /dev/null || true
         sudo udevadm trigger --subsystem-match=input 2> /dev/null || true
         sudo udevadm trigger --subsystem-match=leds 2> /dev/null || true
-        sudo systemctl daemon-reload 2> /dev/null || true
-        local real_user2
-        real_user2="$(get_real_user)"
-        if [ -n "$real_user2" ] && [ "$real_user2" != "root" ]; then
-            local uid2
-            uid2="$(id -u "$real_user2" 2> /dev/null || echo "")"
-            if [ -n "$uid2" ] && [ -d "/run/user/$uid2" ]; then
-                sudo -u "$real_user2" XDG_RUNTIME_DIR="/run/user/$uid2" systemctl --user daemon-reload 2> /dev/null || true
+        # VERIFIED daemon-reload (Stage 6): the hwdb/udev refresh
+        # above stays best-effort (its own policy), but before the
+        # deferred original-service restore the RESTORED unit
+        # definition must be provably loaded in every REMAINING
+        # scope (entry service-record probes; a scope already
+        # consumed by a prior partial run needs no reload). Any
+        # required reload failure sets reload_rc=1: gate-2,
+        # brightness cleanup, Stage 8 and the final consume are
+        # ALL skipped with every marker/sidecar/record retained,
+        # and the retry re-attempts the reload. A user scope with
+        # no bound-user manager (root-bound uid 0/none counts the
+        # same) fails the reload only when the original service was
+        # active; inactive is vacuously fine. With no remaining
+        # backlight scope at all, the generic best-effort system
+        # reload below preserves the plain hwdb/keyd refresh.
+        if [ "$backlight_system_rc" -eq 0 ]; then
+            local _sys_reload_rc=0
+            sudo env LC_ALL=C systemctl daemon-reload > /dev/null 2>&1 || _sys_reload_rc=$?
+            if [ "$_sys_reload_rc" -ne 0 ]; then
+                reload_rc=1
+                log_error "Required system daemon-reload for c640-kbd-backlight-sync.service failed (rc=$_sys_reload_rc); skipping gate-2, brightness/state cleanup and the original-service restore (all evidence retained for retry)."
             fi
         fi
-        log_info "Updated systemd-hwdb, udev and daemon-reload."
+        if [ "$backlight_user_rc" -eq 0 ]; then
+            if [ -z "${_KBD_BOUND_UID:-}" ] || [ "${_KBD_BOUND_UID:-}" = "0" ] || [ -z "${_KBD_BOUND_USER:-}" ] || [ "${_KBD_BOUND_USER:-}" = "root" ]; then
+                if [ "$_orig_user_active" = "1" ]; then
+                    reload_rc=1
+                    log_error "Required user daemon-reload for c640-kbd-backlight-sync.service cannot run: the restore is bound to uid ${_KBD_BOUND_UID:-none} (${_KBD_BOUND_USER:-none}) with no user manager, but the original service was active; skipping gate-2, brightness/state cleanup and the original-service restore (all evidence retained for retry; rerun from a graphical session of the bound user)."
+                fi
+            elif _kbd_scope_user_bus; then
+                local _user_reload_rc=0
+                sudo -u "$_KBD_BOUND_USER" XDG_RUNTIME_DIR="/run/user/$_KBD_BOUND_UID" LC_ALL=C systemctl --user daemon-reload > /dev/null 2>&1 || _user_reload_rc=$?
+                if [ "$_user_reload_rc" -ne 0 ]; then
+                    reload_rc=1
+                    log_error "Required user daemon-reload for c640-kbd-backlight-sync.service (bound user $_KBD_BOUND_USER) failed (rc=$_user_reload_rc); skipping gate-2, brightness/state cleanup and the original-service restore (all evidence retained for retry)."
+                fi
+            elif [ "$_orig_user_active" = "1" ]; then
+                reload_rc=1
+                log_error "Required user daemon-reload for c640-kbd-backlight-sync.service cannot run: no user bus in the bound user's manager ($_KBD_BOUND_USER, uid $_KBD_BOUND_UID), but the original service was active; skipping gate-2, brightness/state cleanup and the original-service restore (all evidence retained for retry; rerun from a graphical session of the bound user)."
+            fi
+        fi
+        if [ "$backlight_system_rc" -ne 0 ] && [ "$backlight_user_rc" -ne 0 ]; then
+            sudo systemctl daemon-reload 2> /dev/null || true
+        fi
+        if [ "$reload_rc" -eq 0 ]; then
+            log_info "Updated systemd-hwdb and udev; required daemon-reload verified where a backlight scope remains."
+        fi
 
         # GATE-2 + brightness/state cleanup (Stage 7): runs when
         # cleanup is owed -- ownership evidence captured before
@@ -2213,10 +2609,15 @@ _uninstall_keyboard_body() {
         # per scope; still active/inconclusive skips brightness,
         # state cleanup and consume with everything retained. The
         # saved brightness always comes from the sidecar token
-        # (never a fresh state read). Consume is ACTION-FIRST then
-        # sidecar rm (verified gone). The hwdb/udev/daemon-reload
-        # refresh above stays ungated.
-        if [ "$cleanup_owed" -ne 1 ]; then
+        # (never a fresh state read). NOTHING is consumed here
+        # (Stage 6 consume-last): gate-2 success only marks the
+        # cleanup verified; the evidence is consumed after the
+        # Stage-8 original-service restore, in the final stage.
+        # A required-reload failure above skips gate-2 entirely.
+        if [ "$reload_rc" -ne 0 ]; then
+            brightness_rc=1
+            log_error "Skipping gate-2 and kbd backlight brightness/state cleanup: the required daemon-reload did not succeed (all evidence and service records retained for retry)."
+        elif [ "$cleanup_owed" -ne 1 ]; then
             cleanup_succeeded=1
             log_info "Skipping kbd backlight brightness/state cleanup: backlight daemon/service is not owned by this project (missing daemon/service file or user-scope service record) and no pending cleanup marker exists; brightness and state files untouched."
         else
@@ -2241,36 +2642,8 @@ _uninstall_keyboard_body() {
                         brightness_rc=1
                         log_error "kbd backlight state cleanup failed; saved state and cleanup marker retained for retry."
                     else
-                        local consume_rc=0 cleanup_sidecar=""
-                        cleanup_sidecar="$(_kbd_backlight_cleanup_file)"
-                        # ACTION-FIRST consume: the durable action goes
-                        # first; the sidecar is removed only once the
-                        # action is verified gone. An action-remove
-                        # failure leaves the sidecar intact (first-wins
-                        # retry reads its token); an action-gone +
-                        # sidecar-rm failure leaves an orphan sidecar
-                        # that the stage-0 bypass finishes next run.
-                        manifest_remove_action "keyboard" "kbd-backlight-cleanup" || consume_rc=$?
-                        if [ "$consume_rc" -eq 0 ]; then
-                            local _consume_probe_rc=0
-                            manifest_has_action "keyboard" "kbd-backlight-cleanup" || _consume_probe_rc=$?
-                            if [ "$_consume_probe_rc" -ne 1 ]; then
-                                consume_rc=1
-                            fi
-                        fi
-                        if [ "$consume_rc" -eq 0 ]; then
-                            sudo rm -f -- "$cleanup_sidecar" 2> /dev/null || consume_rc=$?
-                            if [ "$consume_rc" -eq 0 ] && { [ -e "$cleanup_sidecar" ] || [ -L "$cleanup_sidecar" ]; }; then
-                                consume_rc=1
-                            fi
-                        fi
-                        if [ "$consume_rc" -ne 0 ]; then
-                            brightness_rc=1
-                            log_error "Failed to consume the kbd-backlight-cleanup marker/sidecar pair after verified brightness/state cleanup (rc=$consume_rc); pair retained for retry (cleanup is idempotent; the sidecar token remains the restore source)."
-                        else
-                            cleanup_succeeded=1
-                            log_info "kbd backlight brightness/state cleanup verified complete; pending cleanup marker consumed."
-                        fi
+                        cleanup_succeeded=1
+                        log_info "kbd backlight brightness/state cleanup verified complete; pending evidence retained until the original-service restore completes (consume last)."
                     fi
                 else
                     log_error "kbd backlight brightness cleanup not verified; state files and cleanup marker retained for retry."
@@ -2279,40 +2652,56 @@ _uninstall_keyboard_body() {
         fi
     else
         log_dryrun "Would run: systemd-hwdb update, udevadm trigger, daemon-reload"
+        if [ "$backlight_system_rc" -eq 0 ]; then
+            log_dryrun "Would run required system daemon-reload (sudo env LC_ALL=C systemctl daemon-reload) for c640-kbd-backlight-sync.service and require rc 0 before gate-2 and the original-service restore (failure retains all evidence)"
+        fi
+        if [ "$backlight_user_rc" -eq 0 ]; then
+            log_dryrun "Would run required user daemon-reload for the bound user (\${_KBD_BOUND_USER:-original user}, uid \${_KBD_BOUND_UID:-none}) via sudo -u … systemctl --user daemon-reload and require rc 0 before gate-2 and the original-service restore (failure retains all evidence)"
+        fi
+        if [ "$backlight_system_rc" -ne 0 ] && [ "$backlight_user_rc" -ne 0 ]; then
+            log_dryrun "Would run the best-effort systemctl daemon-reload (no remaining backlight scope; hwdb/udev refresh stays best-effort)"
+        fi
         if [ "$cleanup_owed" -eq 1 ]; then
             if [ "$cleanup_marker_present" -eq 1 ]; then
-                log_dryrun "Would restore brightness only from the pending daemon-saved value if valid (no half-max heuristic; no write when already at the saved value), clean state files only after that verified restore, then consume the kbd-backlight-cleanup marker: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+                log_dryrun "Would restore brightness only from the pending daemon-saved value if valid (no half-max heuristic; no write when already at the saved value), clean state files only after that verified restore, then consume the pending evidence last after the original-service restore: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
             else
-                log_dryrun "Would persist the kbd-backlight-cleanup marker and daemon-saved brightness (if valid) before rollback, then restore brightness only from that valid saved value (no half-max heuristic), clean state files only after the verified restore, then consume the marker: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
+                log_dryrun "Would persist the kbd-backlight-cleanup marker and daemon-saved brightness (if valid) before rollback, then restore brightness only from that valid saved value (no half-max heuristic), clean state files only after the verified restore, then consume the evidence last after the original-service restore: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
             fi
         else
             log_dryrun "Would skip kbd backlight brightness/state cleanup (backlight daemon/service not owned by this project and no pending cleanup marker)"
         fi
         if [ "$cleanup_owed" -eq 1 ]; then
-            log_dryrun "Would re-verify c640-kbd-backlight-sync.service inactive (gate-2, one stop attempt per quiesced scope) before any brightness/state cleanup or marker consume"
+            log_dryrun "Would re-verify c640-kbd-backlight-sync.service inactive (gate-2, one stop attempt per quiesced scope) before any brightness/state cleanup or evidence consume"
         fi
         if [ "$svc_deferred_owed" -eq 1 ]; then
-            log_dryrun "Would restore the original c640-kbd-backlight-sync.service enabled/active state per recorded scope after the verified cleanup (and consume its deferred service record)"
+            log_dryrun "Would restore the original c640-kbd-backlight-sync.service enabled/active state per recorded scope after the verified cleanup and required daemon-reload (and consume its deferred service record), then consume the pending evidence last"
         else
             log_dryrun "Would skip the original c640-kbd-backlight-sync.service state restore (no project service record)"
         fi
+        if [ "$cleanup_owed" -eq 1 ] || [ "$restore_marker_present" -eq 1 ] || [ "$restore_mint_needed" -eq 1 ]; then
+            log_dryrun "Would consume the pending evidence LAST, in order (each verified gone): kbd-backlight-cleanup action, cleanup sidecar, restore sidecar, kbd-backlight-service-restore action"
+        fi
     fi
 
-    # Stage 8 (original-service restore, deferred past rollback and
-    # cleanup): iff the file rollback and group removal succeeded
-    # AND (no cleanup was owed OR the cleanup+consume succeeded),
-    # restore each still-recorded scope's ORIGINAL enable/active
-    # goal against whatever unit the rollback left, then consume
-    # that scope's service record. A restore-only retry (marker
-    # already consumed, service record retained) re-enters here
-    # directly: per-scope re-probe rc 1 = already consumed (skip),
-    # rc 2/corrupt = fail-closed retained, and the user scope
-    # derives its user from the CURRENT get_real_user (an accepted
-    # gap: no state files are deleted in that path). Any failure
-    # folds rc 1 with the record retained. DRY_RUN only previews.
+    # Stage 8 (original-service restore, deferred past rollback,
+    # required daemon-reload and cleanup): iff the file rollback
+    # and group removal succeeded AND the required reload succeeded
+    # AND (no cleanup was owed OR the cleanup verified), restore
+    # each still-recorded scope's ORIGINAL enable/active goal
+    # against whatever unit the rollback left (user verbs target
+    # the BOUND user resolved at binding time, never the current
+    # invoker), then consume that scope's service record. A retry
+    # re-enters here directly: per-scope re-probe rc 1 = already
+    # consumed (skip), rc 2/corrupt = fail-closed retained. Any
+    # failure folds rc 1 with the record AND all pending evidence
+    # retained. DRY_RUN only previews.
+    local stage8_eligible=0
+    if [ "$records_rc" -eq 0 ] && [ "$group_rc" -eq 0 ] && [ "$reload_rc" -eq 0 ] && { [ "$cleanup_owed" -ne 1 ] || [ "$cleanup_succeeded" -eq 1 ]; }; then
+        stage8_eligible=1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         :
-    elif [ "$records_rc" -eq 0 ] && [ "$group_rc" -eq 0 ] && { [ "$cleanup_owed" -ne 1 ] || [ "$cleanup_succeeded" -eq 1 ]; }; then
+    elif [ "$stage8_eligible" -eq 1 ]; then
         local _restore_scope="" _restore_rc=0 _restore_out=""
         local -a _restore_scopes=("user" "system")
         for _restore_scope in "${_restore_scopes[@]}"; do
@@ -2342,7 +2731,80 @@ _uninstall_keyboard_body() {
             fi
         done
     fi
+
+    # FINAL CONSUME (Stage 6, LAST): only now — after the deferred
+    # service records are restored and consumed (or were already
+    # consumed by a prior partial run) — is the pending evidence
+    # consumed, in order: cleanup action -> cleanup sidecar ->
+    # restore sidecar -> restore action, each verified gone, stop
+    # at the first failure with the remainder retained. Until this
+    # point both markers/sidecars (and therefore the bound identity
+    # and the install gate) survive EVERY earlier failure, so a
+    # crash anywhere after mint retries idempotently here; a
+    # marker-only tail (service records already consumed) drains
+    # through this same stage. Skipped entirely when Stage 8 was
+    # not eligible or a scope restore failed.
+    local final_consume_rc=0 evidence_cleanup_pending=0 evidence_restore_pending=0
+    if [ "$cleanup_owed" -eq 1 ]; then
+        evidence_cleanup_pending=1
+    fi
+    if [ "$restore_marker_present" -eq 1 ] || [ "$_bind_restore_exists" -eq 1 ]; then
+        evidence_restore_pending=1
+    fi
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$stage8_eligible" -eq 1 ] && [ "$service_restore_rc" -eq 0 ] && { [ "$evidence_cleanup_pending" -eq 1 ] || [ "$evidence_restore_pending" -eq 1 ]; }; then
+        local _consume_rc=0 _consume_probe_rc=0 _consume_cleanup_sidecar="" _consume_restore_sidecar=""
+        _consume_cleanup_sidecar="$(_kbd_backlight_cleanup_file)"
+        _consume_restore_sidecar="$(_kbd_backlight_restore_file)"
+        if [ "$evidence_cleanup_pending" -eq 1 ]; then
+            _consume_rc=0
+            manifest_remove_action "keyboard" "kbd-backlight-cleanup" || _consume_rc=$?
+            if [ "$_consume_rc" -eq 0 ]; then
+                _consume_probe_rc=0
+                manifest_has_action "keyboard" "kbd-backlight-cleanup" || _consume_probe_rc=$?
+                if [ "$_consume_probe_rc" -ne 1 ]; then
+                    _consume_rc=1
+                fi
+            fi
+            if [ "$_consume_rc" -eq 0 ]; then
+                _consume_rc=0
+                sudo rm -f -- "$_consume_cleanup_sidecar" 2> /dev/null || _consume_rc=$?
+                if [ "$_consume_rc" -eq 0 ] && { [ -e "$_consume_cleanup_sidecar" ] || [ -L "$_consume_cleanup_sidecar" ]; }; then
+                    _consume_rc=1
+                fi
+            fi
+            if [ "$_consume_rc" -ne 0 ]; then
+                final_consume_rc=1
+                log_error "Failed to consume the pending kbd backlight cleanup evidence (rc=$_consume_rc); the remainder (cleanup sidecar if still present, restore sidecar and restore marker) is retained for retry — the retry re-verifies cleanup from the sidecar token and resumes the consume-last sequence."
+            fi
+        fi
+        if [ "$final_consume_rc" -eq 0 ] && [ "$evidence_restore_pending" -eq 1 ]; then
+            _consume_rc=0
+            sudo rm -f -- "$_consume_restore_sidecar" 2> /dev/null || _consume_rc=$?
+            if [ "$_consume_rc" -eq 0 ] && { [ -e "$_consume_restore_sidecar" ] || [ -L "$_consume_restore_sidecar" ]; }; then
+                _consume_rc=1
+            fi
+            if [ "$_consume_rc" -eq 0 ]; then
+                _consume_rc=0
+                manifest_remove_action "keyboard" "kbd-backlight-service-restore" || _consume_rc=$?
+                if [ "$_consume_rc" -eq 0 ]; then
+                    _consume_probe_rc=0
+                    manifest_has_action "keyboard" "kbd-backlight-service-restore" || _consume_probe_rc=$?
+                    if [ "$_consume_probe_rc" -ne 1 ]; then
+                        _consume_rc=1
+                    fi
+                fi
+            fi
+            if [ "$_consume_rc" -ne 0 ]; then
+                final_consume_rc=1
+                log_error "Failed to consume the pending kbd backlight service-restore evidence (rc=$_consume_rc); the restore marker/sidecar remainder is retained for retry."
+            fi
+        fi
+        if [ "$final_consume_rc" -eq 0 ]; then
+            log_info "Pending kbd backlight cleanup/restore evidence consumed last, after the original-service restore."
+        fi
+    fi
     [ "$service_restore_rc" -eq 0 ] || rollback_rc=1
+    [ "$final_consume_rc" -eq 0 ] || rollback_rc=1
     [ "$brightness_rc" -eq 0 ] || rollback_rc=1
     # Only report success when rollback fully succeeded. A failed rollback
     # retains state for a later retry, so a SUCCESS line here
@@ -2375,24 +2837,28 @@ _install_keyboard_body() {
     KEYD_STATE="not-requested"
     KEYD_DEPLOYED=0
 
-    # Pending-cleanup install gate (Stage 7, inside the operation
-    # lock, before log_step 1 / any mutation): while a
-    # kbd-backlight-cleanup uninstall is still pending (the action
-    # marker present, rc 2 corrupt, OR a cleanup sidecar present
-    # including an orphan left by the action-first consume seam),
-    # a fresh install must NOT redeploy over the pending evidence —
-    # finish the uninstall cleanup first. DRY_RUN refuses too: it
-    # is read-only, so refusing costs nothing and previews the
-    # real gate faithfully.
-    local _install_gate_rc=0 _install_sidecar=""
+    # Pending install gate (Stage 7 + Stage 6, inside the operation
+    # lock, before log_step 1 / any mutation): while a kbd backlight
+    # uninstall is still pending — the kbd-backlight-cleanup OR the
+    # kbd-backlight-service-restore marker present (rc 2 corrupt on
+    # either refuses too), OR either sidecar present including an
+    # orphan left by a consume seam — a fresh install must NOT
+    # redeploy over the pending evidence. Because evidence is now
+    # consumed LAST, this gate covers the whole lifecycle including
+    # the cleanup-done -> restore-pending window. Finish the
+    # uninstall first. DRY_RUN refuses too: it is read-only, so
+    # refusing costs nothing and previews the real gate faithfully.
+    local _install_gate_rc=0 _install_restore_gate_rc=0 _install_sidecar="" _install_restore_sidecar=""
     manifest_has_action "keyboard" "kbd-backlight-cleanup" || _install_gate_rc=$?
+    manifest_has_action "keyboard" "kbd-backlight-service-restore" || _install_restore_gate_rc=$?
     _install_sidecar="$(_kbd_backlight_cleanup_file)"
-    if [ "$_install_gate_rc" -gt 1 ]; then
+    _install_restore_sidecar="$(_kbd_backlight_restore_file)"
+    if [ "$_install_gate_rc" -gt 1 ] || [ "$_install_restore_gate_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to install keyboard/backlight (no deployments performed) — repair the manifest first, then retry the install."
         return 1
     fi
-    if [ "$_install_gate_rc" -eq 0 ] || [ -e "$_install_sidecar" ] || [ -L "$_install_sidecar" ]; then
-        log_error "A kbd backlight cleanup uninstall is still pending (kbd-backlight-cleanup marker/sidecar); refusing to install keyboard/backlight over it — finish the cleanup first: run ./keyboard/install-keyboard.sh --uninstall to completion, then retry the install."
+    if [ "$_install_gate_rc" -eq 0 ] || [ "$_install_restore_gate_rc" -eq 0 ] || [ -e "$_install_sidecar" ] || [ -L "$_install_sidecar" ] || [ -e "$_install_restore_sidecar" ] || [ -L "$_install_restore_sidecar" ]; then
+        log_error "A kbd backlight cleanup/restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-service-restore marker/sidecar); refusing to install keyboard/backlight over it — finish the cleanup first: run ./keyboard/install-keyboard.sh --uninstall to completion, then retry the install."
         return 1
     fi
 
