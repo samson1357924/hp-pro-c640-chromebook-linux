@@ -20,7 +20,7 @@ show_help() {
     echo "  --help, -h          Show this help message"
     echo ""
     echo "Notes:"
-    echo "  The ec component is routed through the staged uninstall flow in ec/install-ec.sh (--uninstall), never the generic rollback; 'all' runs that flow first and aborts without any generic rollback if it fails."
+    echo "  The ec and keyboard components are routed through the staged uninstall flows in ec/install-ec.sh (--uninstall) and keyboard/install-keyboard.sh (--uninstall), never the generic rollback; 'all' runs both staged flows first (in that order) and aborts without any generic rollback if either fails, then the generic pass excludes ec and keyboard records."
 }
 
 list_backups() {
@@ -88,7 +88,49 @@ case "${1:-list}" in
                 exit 0
             fi
         fi
-        rollback_component "$comp"
+        # Same staged routing for keyboard (R73-04): the generic
+        # rollback would consume the backlight file/service records
+        # before the cleanup marker exists and restore services
+        # before files, bypassing the staged cleanup/restore
+        # lifecycle. Route keyboard (explicitly, or as part of
+        # "all" after the EC flow) through the staged uninstall;
+        # no manifest lock is held yet (rollback_component below is
+        # the only lock entry), so the subprocess takes its own
+        # run_manifest_operation lock. A keyboard subprocess with
+        # no keyboard records is a stage-0 no-op rc 0.
+        if [ "$comp" = "keyboard" ] || [ "$comp" = "all" ]; then
+            if [ ! -f "$ROOT_DIR/keyboard/install-keyboard.sh" ]; then
+                log_error "Keyboard staged uninstaller not found at $ROOT_DIR/keyboard/install-keyboard.sh; refusing generic rollback for keyboard records. Restore keyboard/install-keyboard.sh from this checkout, then retry: bash $ROOT_DIR/keyboard/install-keyboard.sh --uninstall"
+                exit 1
+            fi
+            keyboard_rc=0
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                bash "$ROOT_DIR/keyboard/install-keyboard.sh" --uninstall --dry-run || keyboard_rc=$?
+            else
+                bash "$ROOT_DIR/keyboard/install-keyboard.sh" --uninstall || keyboard_rc=$?
+            fi
+            if [ "$keyboard_rc" -ne 0 ]; then
+                log_error "Keyboard staged uninstall failed (rc=$keyboard_rc); refusing generic rollback for keyboard records. Fix/retry: bash $ROOT_DIR/keyboard/install-keyboard.sh --uninstall"
+                exit 1
+            fi
+            if [ "$comp" = "keyboard" ]; then
+                exit 0
+            fi
+        fi
+        # Generic pass (only reached for non-staged components, or
+        # for "all" after BOTH staged flows succeeded): exclude
+        # ec+keyboard explicitly. The generic pass re-reads the
+        # manifest under its own lock, so a cooperating install
+        # between a staged subprocess and this pass cannot have a
+        # new ec/keyboard lifecycle consumed here — those records
+        # are retained verbatim by the skip-components channel. In
+        # DRY_RUN this exclusion is a no-op in preview (the dry
+        # return happens pre-lock); it is kept for symmetry.
+        if [ "$comp" = "all" ]; then
+            rollback_component "$comp" "" "ec,keyboard"
+        else
+            rollback_component "$comp"
+        fi
         ;;
     --help | -h)
         show_help

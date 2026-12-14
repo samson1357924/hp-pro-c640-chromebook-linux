@@ -6131,12 +6131,20 @@ rollback_component() {
     # this rollback (their records are retained untouched and no
     # systemctl verb runs for them; Stage 6B EC staged uninstall uses
     # this to defer the battery service restore behind its hardware
-    # reset). The csv travels to the python body via the
-    # CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES env var so the python
-    # argv stays argc=6 (see _rollback_component_body). Default (no
-    # $2) = empty skip set = every service record handled as before.
+    # reset). $3=optional comma-separated components to SKIP entirely
+    # (their service AND file records are retained verbatim, no
+    # systemctl verb, no delete/restore, no problems[] entry for the
+    # skip itself; the public dispatcher uses "ec,keyboard" for its
+    # generic pass after the staged subprocesses). Both csvs travel
+    # to the python body via env vars past `sudo env` so the python
+    # argv stays argc=6 (see _rollback_component_body). Defaults (no
+    # $2 / no $3) = empty skip sets = every record handled as before;
+    # every existing direct caller (power/audio/fingerprint pass no
+    # $2, keyboard/EC pass a $2 but no $3) is unchanged by the $3
+    # default.
     local target_comp="${1:-all}"
     local skip_services="${2:-}"
+    local skip_components="${3:-}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
     # Pre-lock stage (R70-08): only the A4 regular-file check, the
@@ -6170,6 +6178,60 @@ rollback_component() {
     if ! manifest_load; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to roll back $target_comp"
         return 1
+    fi
+
+    # Keyboard pending-evidence guard (R73-04): a staged keyboard
+    # uninstall that is mid-lifecycle owns durable evidence beside
+    # the manifest — the kbd-backlight-cleanup and/or
+    # kbd-backlight-service-restore actions[] markers plus their
+    # sidecars (kbd-backlight-cleanup-pending /
+    # kbd-backlight-restore-pending, the exact filenames the
+    # keyboard helpers _kbd_backlight_cleanup_file /
+    # _kbd_backlight_restore_file derive from ${MANIFEST_FILE%/*}).
+    # A raw rollback_component("keyboard"/"all") here would consume
+    # the backlight file/service records before the cleanup gate or
+    # restore the original service before files, stranding the
+    # staged lifecycle. Refuse rc 1 while ANY pending evidence
+    # exists: a cleanup/restore action present (manifest_has_action
+    # rc 0) or corrupt (rc > 1), or either sidecar present beside
+    # the manifest (including a dangling symlink). The guard sits
+    # BEFORE the DRY_RUN return, so even a preview refuses. Two
+    # exemptions, both guaranteeing the staged evidence cannot be
+    # raw-consumed by this call: (a) the staged internal call, via
+    # its non-empty $2 deferral csv (keyboard/install-keyboard.sh
+    # passes the qualified backlight service names); (b) a $3
+    # skip-components csv containing "keyboard" — the python body
+    # then retains every keyboard record verbatim (no consume, no
+    # verbs), which is exactly the dispatcher's generic "all" pass
+    # after the staged subprocesses. Exemption (b) matters in
+    # DRY_RUN: the staged subprocess preview consumes nothing, so
+    # pending evidence is still present at the generic pass, and
+    # refusing there would false-refuse a preview that already
+    # succeeded. A fresh tracked keyboard WITHOUT pending evidence
+    # is deliberately NOT blocked here (the public dispatcher closes
+    # that path by routing through the staged uninstall; this guard
+    # only stops a raw call from destroying in-flight staged
+    # evidence).
+    local _kbd_skip_components_exempt=0
+    case ",$skip_components," in
+        *",keyboard,"*) _kbd_skip_components_exempt=1 ;;
+    esac
+    if { [ "$target_comp" = "keyboard" ] || [ "$target_comp" = "all" ]; } && [ -z "$skip_services" ] && [ "$_kbd_skip_components_exempt" -eq 0 ]; then
+        local _kbd_cleanup_rc=0 _kbd_restore_rc=0 _kbd_pending_dir="" _kbd_cleanup_sidecar="" _kbd_restore_sidecar=""
+        manifest_has_action "keyboard" "kbd-backlight-cleanup" || _kbd_cleanup_rc=$?
+        manifest_has_action "keyboard" "kbd-backlight-service-restore" || _kbd_restore_rc=$?
+        _kbd_pending_dir="${MANIFEST_FILE%/*}"
+        if [ "$_kbd_pending_dir" = "$MANIFEST_FILE" ]; then
+            _kbd_pending_dir="${MANIFEST_DIR:-.}"
+        fi
+        _kbd_cleanup_sidecar="$_kbd_pending_dir/kbd-backlight-cleanup-pending"
+        _kbd_restore_sidecar="$_kbd_pending_dir/kbd-backlight-restore-pending"
+        if [ "$_kbd_cleanup_rc" -ne 1 ] || [ "$_kbd_restore_rc" -ne 1 ] \
+            || [ -e "$_kbd_cleanup_sidecar" ] || [ -L "$_kbd_cleanup_sidecar" ] \
+            || [ -e "$_kbd_restore_sidecar" ] || [ -L "$_kbd_restore_sidecar" ]; then
+            log_error "Refusing generic rollback for $target_comp: a keyboard backlight cleanup/service-restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-service-restore marker/sidecar present; records retained) — finish via the keyboard uninstall first: bash keyboard/install-keyboard.sh --uninstall"
+            return 1
+        fi
     fi
 
     # DRY_RUN MUST return before taking the lock: no lock file / sudo side
@@ -6214,7 +6276,7 @@ rollback_component() {
         return 0
     fi
     local rc=0
-    _rollback_component_body "$target_comp" "$skip_services" || rc=$?
+    _rollback_component_body "$target_comp" "$skip_services" "$skip_components" || rc=$?
     manifest_unlock # even when python returns non-zero
     [ "$rc" -eq 0 ] && log_success "Rollback for component [$target_comp] finished!"
     return "$rc"
@@ -6223,6 +6285,7 @@ rollback_component() {
 _rollback_component_body() {
     local target_comp="$1"
     local skip_services="${2:-}"
+    local skip_components="${3:-}"
     # Re-read INSIDE the lock: this is the authoritative snapshot the python
     # below consumes, so a concurrent install's record can never be dropped.
     if ! manifest_load; then
@@ -6245,11 +6308,13 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        # The skip-service csv (rollback_component $2) is threaded via
-        # `sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES=…` (the env
-        # assignment must sit past sudo to survive its env_reset), NOT
+        # The skip-service csv (rollback_component $2) and the
+        # skip-component csv (rollback_component $3) are threaded via
+        # `sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES=…
+        # CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS=…` (the env
+        # assignments must sit past sudo to survive its env_reset), NOT
         # via a new argv entry.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
+        if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS="$skip_components" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -6279,6 +6344,18 @@ for _skip_tok in os.environ.get(
         SKIP_SERVICES.add((_skip_parts[0], _skip_parts[1]))
     else:
         SKIP_SERVICES.add((_skip_tok, None))
+
+# Skipped components (rollback_component $3, same env threading):
+# every service/record whose component is listed is retained
+# verbatim — no systemctl verb, no delete/restore, no problems[]
+# entry for the skip itself. actions[]/packages[] are untouched by
+# this rollback either way (existing contract: this body rewrites
+# only records/services). Empty/unset = empty set = legacy behavior.
+SKIP_COMPONENTS = {
+    _skip_comp for _skip_comp in os.environ.get(
+        "CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS", "").split(",")
+    if _skip_comp
+}
 
 def prefix_match(cand, patterns):
     # Boundary-aware mirror of the meson parser prefix_match: literal
@@ -6399,6 +6476,17 @@ consumed_service_ids = set()   # id(), not dict equality: duplicate records must
 
 for svc in services:
     if target_comp != "all" and svc.get("component") != target_comp:
+        remaining_services.append(svc)
+        continue
+    # Skipped component (after the component filter, BEFORE any
+    # name/unverified/bool handling): retain the record verbatim,
+    # run no systemctl verb, record no problem. This is what closes
+    # the dispatcher race where a cooperating install plants a NEW
+    # ec/keyboard record between the staged subprocess and this
+    # generic pass — the record this pass re-reads under its lock is
+    # retained, never consumed.
+    if svc.get("component") in SKIP_COMPONENTS:
+        print("Skipping service restore (component skipped by caller): %s" % svc.get("name"))
         remaining_services.append(svc)
         continue
     name = svc.get("name")
@@ -6618,6 +6706,10 @@ def restore_original(target, backup):
 # scoped records are retained, never processed (a first-wins guess could
 # delete/restore the wrong lifecycle state). Groups containing ONLY
 # other-component records produce no problem and stay untouched.
+# Duplicate-group counting is deliberately UNCHANGED by
+# SKIP_COMPONENTS: a skipped-component record still counts, so a group
+# mixing a skipped record with a processed one is retain-both
+# (conservative: ambiguous ownership is never resolved by guessing).
 dup_groups = {}
 for dup_rec in records:
     dup_target = dup_rec.get("target", "")
@@ -6639,6 +6731,17 @@ for rec in records:
     target = rec.get("target", "")
 
     if target_comp != "all" and comp != target_comp:
+        remaining_records.append(rec)
+        continue
+
+    # Skipped component (after the component filter, before the
+    # duplicate/was_existing/scope handling): retain the record
+    # verbatim, no delete/restore, no problems[] entry for the skip
+    # itself. (A duplicate group it belongs to was already counted
+    # above unchanged, so a co-target processed record is still
+    # retained via the duplicate path — retain-both.)
+    if comp in SKIP_COMPONENTS:
+        print("Skipping file rollback (component skipped by caller): %s" % target)
         remaining_records.append(rec)
         continue
 

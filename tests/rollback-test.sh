@@ -6969,7 +6969,7 @@ case "${1:-}" in
     # `sudo env VAR=… python3 …` (the rollback skip-services channel)
     # is python3-class: not logged, like a bare python3 call. Other
     # env-wrapped commands (e.g. env LC_ALL=C systemctl) still log.
-    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
+    env) _is_py=0; for _a in "$@"; do [ "$_a" = "python3" ] && _is_py=1; done; [ "$_is_py" -eq 1 ] || printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 [ "${1:-}" = "-u" ] && shift 2
@@ -15386,6 +15386,177 @@ test_rollback_skip_services_deferred() {
         "$(cat "$sandbox/rollback4.out")" "R73-03A bare skip: deferral logged for both scopes"
 }
 
+test_rollback_skip_components_retains_ec() {
+    # Stage 7 (R73-03C race): rollback_component <comp> <skip-services>
+    # <skip-components> retains every listed component's service AND
+    # file records verbatim — no systemctl verb, no delete/restore, no
+    # problems[] entry — while sibling components roll back normally.
+    # The csv reaches the python via `sudo env` (argv stays argc=6).
+    # This is the channel the public dispatcher's generic "all" pass
+    # uses to exclude ec+keyboard after their staged subprocesses.
+    local sandbox="/tmp/rollback-test-skip-components"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    mkdir -p "$sandbox/etc"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    printf 'NEW_EC\n' > "$sandbox/etc/ec.conf"
+    printf 'NEW_DEMO\n' > "$sandbox/etc/demo.conf"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true,"scope":"system"},{"name":"other.service","component":"demo","was_enabled":false,"was_active":false,"scope":"system"}]' \
+        "[{\"target\":\"$sandbox/etc/ec.conf\",\"component\":\"ec\",\"was_existing\":false},{\"target\":\"$sandbox/etc/demo.conf\",\"component\":\"demo\",\"was_existing\":false}]"
+    local ec_rec_before="" ec_svc_before="" ec_hex_before=""
+    ec_rec_before="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([r for r in d.get("records",[]) if r.get("component")=="ec"], sort_keys=True))' "$manifest")"
+    ec_svc_before="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([s for s in d.get("services",[]) if s.get("component")=="ec"], sort_keys=True))' "$manifest")"
+    ec_hex_before="$(file_hex "$sandbox/etc/ec.conf")"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "all" "" "ec" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' > "$sandbox/rollback.out" 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 skip-components: rollback all skipping ec rc 0"
+    assert_eq "$ec_rec_before" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([r for r in d.get("records",[]) if r.get("component")=="ec"], sort_keys=True))' "$manifest")" \
+        "Stage 7 skip-components: ec file record retained byte-identical (canonical JSON)"
+    assert_eq "$ec_svc_before" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([s for s in d.get("services",[]) if s.get("component")=="ec"], sort_keys=True))' "$manifest")" \
+        "Stage 7 skip-components: ec service record retained byte-identical (canonical JSON)"
+    assert_eq "1" "$(manifest_count "$manifest" records)" \
+        "Stage 7 skip-components: only the ec file record remains (demo consumed)"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "Stage 7 skip-components: only the ec service record remains (demo consumed)"
+    assert_eq "$ec_hex_before" "$(file_hex "$sandbox/etc/ec.conf")" \
+        "Stage 7 skip-components: ec file bytes untouched"
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then ok; else fail "Stage 7 skip-components: demo file consumed"; fi
+    assert_not_contains "c640-battery-limit" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 7 skip-components: NO systemctl verb for the skipped ec service"
+    assert_contains "disable other.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 7 skip-components: sibling demo service still restored (disable)"
+    assert_contains "stop other.service" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 7 skip-components: sibling demo service still restored (stop)"
+    assert_not_contains "SERVICE_RESTORE_FAILED" "$(cat "$sandbox/rollback.log")" \
+        "Stage 7 skip-components: no service problem entry for the skipped component"
+    assert_not_contains "RECORD_" "$(cat "$sandbox/rollback.log")" \
+        "Stage 7 skip-components: no record problem entry for the skipped component"
+    assert_contains "Skipping service restore (component skipped by caller): c640-battery-limit.service" \
+        "$(cat "$sandbox/rollback.out")" "Stage 7 skip-components: service skip logged"
+    assert_contains "Skipping file rollback (component skipped by caller): $sandbox/etc/ec.conf" \
+        "$(cat "$sandbox/rollback.out")" "Stage 7 skip-components: file skip logged"
+}
+
+test_rollback_keyboard_pending_evidence_guard() {
+    # Stage 7 (R73-04 raw guard): with a staged keyboard cleanup
+    # pending (kbd-backlight-cleanup marker + cleanup sidecar planted
+    # by the existing helper), a direct rollback_component for
+    # keyboard AND for all must refuse rc 1 BEFORE any lock/mutation
+    # and BEFORE the DRY_RUN return (the dry preview refuses too).
+    # Records stay byte-identical and the component still reads
+    # tracked; the diagnostic routes to the keyboard uninstall.
+    local sandbox="/tmp/rollback-test-kbd-pending-guard"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    mkdir -p "$sandbox/etc"
+    printf 'NEW_KBD\n' > "$sandbox/etc/kbd.conf"
+    printf 'NEW_DEMO\n' > "$sandbox/etc/demo.conf"
+    write_demo_services_manifest "$sandbox" '[]' '[]'
+    _kbd_plant_cleanup_marker "$sandbox" 37
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+data = json.load(open(mp))
+data["records"] = [
+    {"target": sb + "/etc/kbd.conf", "component": "keyboard", "was_existing": False},
+    {"target": sb + "/etc/demo.conf", "component": "demo", "was_existing": False},
+]
+data["services"] = [
+    {"name": "c640-kbd-backlight-sync.service", "component": "keyboard",
+     "was_enabled": False, "was_active": False, "scope": "user"},
+]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    : > "$sandbox/systemctl.log"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/guard-kbd.rc"
+        rc=0; rollback_component "all" || rc=$?
+        printf "%s\n" "$rc" > "$2/guard-all.rc"
+        export DRY_RUN=1
+        rc=0; rollback_component "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/guard-dry.rc"
+        rc=0; manifest_component_state "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/guard-state.rc"
+    ' > "$sandbox/guard.out" 2> "$sandbox/guard.log"
+
+    assert_eq "1" "$(cat "$sandbox/guard-kbd.rc" 2> /dev/null || echo MISSING)" \
+        "Stage 7 kbd guard: direct rollback_component keyboard rc 1 while cleanup pending"
+    assert_eq "1" "$(cat "$sandbox/guard-all.rc" 2> /dev/null || echo MISSING)" \
+        "Stage 7 kbd guard: direct rollback_component all rc 1 while cleanup pending"
+    assert_eq "1" "$(cat "$sandbox/guard-dry.rc" 2> /dev/null || echo MISSING)" \
+        "Stage 7 kbd guard: DRY_RUN direct call also rc 1 (guard precedes the dry return)"
+    assert_eq "0" "$(cat "$sandbox/guard-state.rc" 2> /dev/null || echo MISSING)" \
+        "Stage 7 kbd guard: manifest_component_state keyboard still rc 0 tracked"
+    assert_contains "finish via the keyboard uninstall first" "$(cat "$sandbox/guard.log")" \
+        "Stage 7 kbd guard: diagnostic routes to the keyboard uninstall"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 kbd guard: manifest byte-identical (no record consumed, even for all/demo)"
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "Stage 7 kbd guard: keyboard+demo file records intact"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services)" \
+        "Stage 7 kbd guard: keyboard service record intact"
+    if [ -e "$sandbox/etc/kbd.conf" ] && [ -e "$sandbox/etc/demo.conf" ]; then
+        ok
+    else
+        fail "Stage 7 kbd guard: tracked files untouched"
+    fi
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 7 kbd guard: NO systemctl verb ran"
+
+    # Stage 7 follow-up (review item 4): the SAME pending evidence
+    # must NOT refuse a call whose $3 skip-components contains
+    # keyboard — the python body retains keyboard records verbatim,
+    # so raw consumption is impossible and the guard's purpose is
+    # already guaranteed. This is the dispatcher's generic "all"
+    # pass shape ("ec,keyboard"); here "keyboard" alone proves the
+    # exemption is skip-retention, not raw consumption: rc 0, demo
+    # consumed, keyboard record/service/marker/sidecar retained
+    # byte-identical.
+    local kbd_rec_before="" kbd_svc_before="" kbd_actions_before="" kbd_sidecar_before=""
+    kbd_rec_before="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([r for r in d.get("records",[]) if r.get("component")=="keyboard"], sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+    kbd_svc_before="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([s for s in d.get("services",[]) if s.get("component")=="keyboard"], sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+    kbd_actions_before="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d.get("actions",[]), sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+    kbd_sidecar_before="$(file_hex "$(_kbd_sidecar_path "$sandbox")")"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "all" "" "keyboard" || rc=$?
+        printf "%s\n" "$rc" > "$2/guard-skip.rc"
+    ' > "$sandbox/guard-skip.out" 2> "$sandbox/guard-skip.log"
+    assert_eq "0" "$(cat "$sandbox/guard-skip.rc" 2> /dev/null || echo MISSING)" \
+        "Stage 7 kbd guard: rollback_component all with keyboard in skip-components rc 0 (exempt)"
+    assert_eq "$kbd_rec_before" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([r for r in d.get("records",[]) if r.get("component")=="keyboard"], sort_keys=True))' "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 kbd guard: exempt call retains keyboard file record byte-identical"
+    assert_eq "$kbd_svc_before" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([s for s in d.get("services",[]) if s.get("component")=="keyboard"], sort_keys=True))' "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 kbd guard: exempt call retains keyboard service record byte-identical"
+    assert_eq "$kbd_actions_before" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d.get("actions",[]), sort_keys=True))' "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 kbd guard: exempt call retains pending-evidence markers byte-identical"
+    assert_eq "$kbd_sidecar_before" "$(file_hex "$(_kbd_sidecar_path "$sandbox")")" \
+        "Stage 7 kbd guard: exempt call retains cleanup sidecar byte-identical"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" records)" \
+        "Stage 7 kbd guard: exempt call consumes demo, retains only the keyboard record"
+    if [ -e "$sandbox/etc/kbd.conf" ]; then ok; else fail "Stage 7 kbd guard: exempt call leaves keyboard file in place"; fi
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then ok; else fail "Stage 7 kbd guard: exempt call still consumes the non-skipped demo file"; fi
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log")" \
+        "Stage 7 kbd guard: exempt call runs NO keyboard systemctl verb (skip-retention, not raw consumption)"
+}
+
 # ---------------------------------------------------------------------------
 # 45. Re-review #9 finding #1: the global manifest is a shared read-modify-write
 #     resource. T1/T2/T7/T8 use a FIFO barrier + delayed python writers so the
@@ -17235,7 +17406,7 @@ case "${1:-}" in
     # `sudo env VAR=… python3 …` (the rollback skip-services channel)
     # is python3-class: not logged, like a bare python3 call. Other
     # env-wrapped commands (e.g. env LC_ALL=C systemctl) still log.
-    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
+    env) _is_py=0; for _a in "$@"; do [ "$_a" = "python3" ] && _is_py=1; done; [ "$_is_py" -eq 1 ] || printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 [ "${1:-}" = "-u" ] && shift 2
@@ -17382,7 +17553,7 @@ case "${1:-}" in
     python3) ;;
     # `sudo env VAR=… python3 …` (the rollback skip-services channel)
     # is python3-class: not logged, like a bare python3 call.
-    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
+    env) _is_py=0; for _a in "$@"; do [ "$_a" = "python3" ] && _is_py=1; done; [ "$_is_py" -eq 1 ] || printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 [ "${1:-}" = "-u" ] && shift 2
@@ -24026,6 +24197,569 @@ test_backup_restore_entrypoint_ec_dry_run_previews_only() {
     _ec_trust_seams_clear
 }
 
+# ---------------------------------------------------------------------------
+# Stage 7 (R73-03C/R73-04): the public dispatcher must also route
+# keyboard through its staged uninstall, and the generic "all" pass
+# must exclude ec+keyboard so a record planted between a staged
+# subprocess and the generic pass is retained, never consumed raw.
+# Keyboard fixture: the Stage 6 keyboard caller sandbox (stateful
+# backlight systemctl stub, guarded rm/tee/ln/chmod, id stub,
+# sandboxed LED/run paths) plus a fakeroot whose
+# keyboard/install-keyboard.sh is the REAL CLI script sedded with the
+# prepare_keyd_sandbox_script DST list MINUS the CLI strip (and the
+# same /sys//run//tmp rewrites _setup_kbd_backlight_uninstall_sandbox
+# applies), and lib/*.sh + scripts/backup-restore.sh copies so both
+# the dispatcher and the staged subprocess resolve under the
+# fakeroot. The staged subprocess inherits SUDO_USER=testuser (the
+# get_real_user seam in lib/distro.sh) and the id stub (uid 1000),
+# exactly the identities _run_kbd_backlight_uninstall overrides.
+# ---------------------------------------------------------------------------
+_prepare_keyboard_entrypoint_script() {
+    # $1=sandbox $2=fakeroot
+    local sandbox="$1" fakeroot="$2"
+    mkdir -p "$fakeroot/keyboard" "$fakeroot/lib" "$fakeroot/scripts"
+    cp "$REPO_ROOT"/lib/*.sh "$fakeroot/lib/"
+    cp "$REPO_ROOT/scripts/backup-restore.sh" "$fakeroot/scripts/backup-restore.sh"
+    sed \
+        -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$fakeroot/keyboard\"|" \
+        -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$fakeroot\"|" \
+        -e "s|^HWDB_DST=.*|HWDB_DST=\"$sandbox/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb\"|" \
+        -e "s|^UDEV_DST=.*|UDEV_DST=\"$sandbox/etc/udev/rules.d/61-chromeos-kbd-backlight.rules\"|" \
+        -e "s|^DAEMON_DST=.*|DAEMON_DST=\"$sandbox/usr/local/bin/c640-kbd-backlight-sync\"|" \
+        -e "s|^SERVICE_DST=.*|SERVICE_DST=\"$sandbox/etc/systemd/user/c640-kbd-backlight-sync.service\"|" \
+        -e "s|^SLEEP_DST=.*|SLEEP_DST=\"$sandbox/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh\"|" \
+        -e "s|^KEYD_SRC=.*|KEYD_SRC=\"$sandbox/keyd-src/cros.conf\"|" \
+        -e "s|^KEYD_DST=.*|KEYD_DST=\"$sandbox/etc/keyd/cros.conf\"|" \
+        -e "s|^KEYD_LINK=.*|KEYD_LINK=\"$sandbox/etc/keyd/default.conf\"|" \
+        "$REPO_ROOT/keyboard/install-keyboard.sh" > "$fakeroot/keyboard/install-keyboard.sh"
+    sed -i \
+        -e "s|/sys/class/leds/chromeos::kbd_backlight|$sandbox/leds/chromeos::kbd_backlight|g" \
+        -e "s|/run/user|$sandbox/run/user|g" \
+        -e "s|/run/c640-kbd-backlight|$sandbox/run/c640-kbd-backlight|g" \
+        -e "s|/tmp/c640-kbd-|$sandbox/tmp/c640-kbd-|g" \
+        "$fakeroot/keyboard/install-keyboard.sh"
+}
+
+_prepare_ec_entrypoint_script() {
+    # $1=sandbox $2=fakeroot: CLI-preserving EC staged script (the
+    # prepare_caller_sandbox_script rewrites, minus the ACTION strip).
+    local sandbox="$1" fakeroot="$2"
+    mkdir -p "$fakeroot/ec" "$fakeroot/lib" "$fakeroot/scripts"
+    cp "$REPO_ROOT"/lib/*.sh "$fakeroot/lib/"
+    cp "$REPO_ROOT/scripts/backup-restore.sh" "$fakeroot/scripts/backup-restore.sh"
+    sed \
+        -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$fakeroot/ec\"|" \
+        -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$fakeroot\"|" \
+        -e "s|/var/lib/fprint/crfpmoc.key|$sandbox/fp/crfpmoc.key|g" \
+        -e "s|/usr/local/bin/c640-ec-control|$sandbox/ec/c640-ec-control|g" \
+        -e "s|/usr/local/lib/c640-ec|$sandbox/ec-lib|g" \
+        "$REPO_ROOT/ec/install-ec.sh" > "$fakeroot/ec/install-ec.sh"
+}
+
+_setup_entrypoint_keyboard_fixture() {
+    # $1=sandbox $2=backlight manifest variant (default owned-active)
+    local sandbox="$1" variant="${2:-owned-active}"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" "$variant"
+    _prepare_keyboard_entrypoint_script "$sandbox" "$sandbox/fakeroot"
+    _prepare_ec_entrypoint_script "$sandbox" "$sandbox/fakeroot"
+    # Deterministic group path for the CLI subprocess (it cannot
+    # override _group_udev_rule_references like the direct-call
+    # runner does): redirect the production udev scan into an empty
+    # sandbox dir via the established grep-stub seam.
+    mkdir -p "$sandbox/udev"
+    cat > "$sandbox/stub/grep" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-rl" ] && [[ "${2:-}" == GROUP=* ]] && \
+    [ "${3:-}" = "/etc/udev/rules.d/" ]; then
+    exec /usr/bin/grep -rl -- "$2" "${STUB_UDEV_DIR:-/nonexistent-udev}" 2>/dev/null
+fi
+exec /usr/bin/grep "$@"
+EOF
+    chmod +x "$sandbox/stub/grep"
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    rm -f "$sandbox/entry-out.txt" "$sandbox/entry-rc.txt" "$sandbox/ec-marker"
+}
+
+_run_backup_restore_keyboard_entrypoint() {
+    # $1=sandbox $2=component $3=entrypoint script (empty = the
+    # fakeroot copy) $4=DRY_RUN (empty = unset) $5=STUB_KBD_USER_RELOAD_FAIL
+    # $6=STUB_KBD_SYS_RELOAD_FAIL. Mirrors
+    # _run_backup_restore_entrypoint plus the keyboard sandbox env.
+    local sandbox="$1" comp_arg="$2" script="${3:-}" dry="${4:-}" ureload="${5:-0}" sreload="${6:-0}" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_DIR="$2/stub" \
+            STUB_FAIL_ROLLBACK_PY=0 SUDO_USER=testuser \
+            STUB_UDEV_DIR="$2/udev" TMPDIR="$2/tmp" \
+            STUB_KBD_USER_RELOAD_FAIL="${6:-0}" STUB_KBD_SYS_RELOAD_FAIL="${7:-0}" \
+            STUB_EC_MARKER="$2/ec-marker" STUB_EC_RC=0 STUB_EC_BATTERY_RC=0 \
+            CROS_ENABLEMENT_EC_CONTROL_SRC="$2/ec/c640-ec-control.src" \
+            CROS_ENABLEMENT_EC_LIB_DIR="$2/ec-lib" \
+            CROS_ENABLEMENT_EC_UNIT_DST="$2/etc/systemd/system/c640-battery-limit.service" \
+            CROS_ENABLEMENT_EC_UNIT_SRC="$2/ec/c640-battery-limit.service.src"
+        if [ -n "${5:-}" ]; then export DRY_RUN="$5"; fi
+        entry_script="${4:-$2/fakeroot/scripts/backup-restore.sh}"
+        timeout 120 bash "$entry_script" --rollback $3 > "$2/entry-out.txt" 2>&1
+        printf "%s\n" "$?" > "$2/entry-rc.txt"
+        exit 0
+    ' "$comp_arg" "$script" "$dry" "$ureload" "$sreload"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -ne 0 ] && [ ! -e "$sandbox/entry-rc.txt" ]; then
+        printf "%s\n" "$rc" > "$sandbox/entry-rc.txt"
+    fi
+}
+
+_setup_entrypoint_ec_keyboard_fixture() {
+    # $1=sandbox: keyboard fixture (owned-active) PLUS a tracked EC
+    # daemon parked at reset-done, on ONE manifest/stub set. The
+    # backlight systemctl stub is replaced with a merged stub that
+    # also answers the EC battery probes (show/is-active/flags) and
+    # logs to both systemctl.log and caller.log.
+    local sandbox="$1"
+    _setup_entrypoint_keyboard_fixture "$sandbox" owned-active
+    _setup_ec_control_stub "$sandbox"
+    _ec_trust_seams "$sandbox"
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+data = json.load(open(mp))
+data["records"].append({"target": sb + "/etc/ec.conf", "component": "ec",
+                        "was_existing": False})
+data.setdefault("groups", []).append(
+    {"group": "plugdev", "user": "testuser", "component": "ec",
+     "was_member": False})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _add_ec_target_records "$sandbox" 1 1 "uninstall-quiesced,uninstall-reset-done"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_CROS_SANDBOX=%q\n' "$sandbox"
+        cat << 'EOF'
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:?}"
+printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *is-active*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-active-on" ] || [ -e "$_CROS_SANDBOX/daemon-started-on" ]; then
+            printf 'active\n'
+            exit 0
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-unknown-on" ]; then
+            printf 'stub: is-active probe failed unexpectedly\n' >&2
+            exit 1
+        fi
+        printf 'inactive\n'
+        exit 3
+        ;;
+    *show*c640-battery-limit.service*)
+        _bin="$_CROS_SANDBOX/ec/c640-ec-control"
+        printf 'FragmentPath=%s/etc/systemd/system/c640-battery-limit.service\n' "$_CROS_SANDBOX"
+        printf 'DropInPaths=\n'
+        printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        exit 0
+        ;;
+    *disable*c640-battery-limit.service*|*stop*c640-battery-limit.service*)
+        rm -f "$_CROS_SANDBOX/daemon-active-on" "$_CROS_SANDBOX/daemon-started-on"
+        exit 0
+        ;;
+esac
+case "$*" in
+    *"is-enabled keyd"* | *"is-enabled --quiet keyd"*) [ "${STUB_SVC_ENABLED:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *"is-active keyd"* | *"is-active --quiet keyd"*) [ "${STUB_SVC_ACTIVE:-1}" = "1" ] && exit 0 || exit 3 ;;
+esac
+if [ -n "${STUB_SYSTEMCTL_FAIL_CMD:-}" ] && [[ "$*" == *"$STUB_SYSTEMCTL_FAIL_CMD"* ]]; then
+    exit "${STUB_SYSTEMCTL_FAIL_RC:-1}"
+fi
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+esac
+case "$*" in
+    *daemon-reload*)
+        case "$*" in
+            *"--user"*)
+                if [ "${STUB_KBD_USER_RELOAD_FAIL:-0}" = "1" ]; then exit 1; fi
+                ;;
+            *)
+                if [ "${STUB_KBD_SYS_RELOAD_FAIL:-0}" = "1" ]; then exit 1; fi
+                ;;
+        esac
+        exit 0
+        ;;
+    *c640-kbd-backlight-sync.service*)
+        _scope="system"
+        case "$*" in
+            *"--user"*) _scope="user" ;;
+            *"--global"*) _scope="global" ;;
+        esac
+        _verb=""
+        for _a in "$@"; do
+            case "$_a" in
+                enable | disable | start | stop | restart | is-active | is-enabled) _verb="$_a"; break ;;
+            esac
+        done
+        _flag="$_CROS_SANDBOX/kbd-active-$_scope"
+        case "$_verb" in
+            is-active)
+                if [ -e "$_flag" ]; then
+                    printf 'active\n'
+                    exit 0
+                fi
+                printf 'inactive\n'
+                exit 3
+                ;;
+            disable | stop)
+                if [ "$_scope" != "global" ]; then rm -f "$_flag"; fi
+                exit 0
+                ;;
+            start | restart)
+                if [ "$_scope" != "global" ]; then : > "$_flag"; fi
+                exit 0
+                ;;
+            enable) exit 0 ;;
+        esac
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    rm -f "$sandbox/ec-marker" "$sandbox/daemon-active-on" "$sandbox/daemon-started-on"
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+}
+
+test_backup_restore_entrypoint_keyboard_routes_staged() {
+    local sandbox="/tmp/rollback-test-entry-kbd"
+    _setup_entrypoint_keyboard_fixture "$sandbox" owned-active
+    _add_demo_file_record "$sandbox"
+    local demo_before=""
+    demo_before="$(_demo_record_json "$sandbox")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox" keyboard ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")$(cat "$sandbox/log.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard: rc 0 via staged subprocess"
+    assert_contains "Keyboard mapping uninstallation completed." "$out" \
+        "Stage 7 entrypoint keyboard: staged success line present"
+    assert_eq "1" "$(grep -c 'Rollback for component \[keyboard\] finished!' "$sandbox/entry-out.txt" 2> /dev/null || true)" \
+        "Stage 7 entrypoint keyboard: exactly one internal staged finished line (no top-level generic keyboard rollback)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "Stage 7 entrypoint keyboard: brightness restored to daemon-saved 37 by the staged flow"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard: markers drained"
+    assert_eq "0" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len([r for r in d.get("records",[]) if r.get("component")=="keyboard"]))' "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint keyboard: keyboard file records drained"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then
+        ok
+    else
+        fail "Stage 7 entrypoint keyboard: sidecars consumed last"
+    fi
+    assert_eq "$demo_before" "$(_demo_record_json "$sandbox")" \
+        "Stage 7 entrypoint keyboard: demo record untouched (keyboard exits before any generic pass)"
+    if [ -e "$sandbox/etc/demo.conf" ]; then ok; else fail "Stage 7 entrypoint keyboard: demo file retained"; fi
+}
+
+test_backup_restore_entrypoint_keyboard_reload_failure_refuses_generic() {
+    local sandbox="/tmp/rollback-test-entry-kbd-reloadfail"
+    _setup_entrypoint_keyboard_fixture "$sandbox" owned-active
+    _add_demo_file_record "$sandbox"
+    local demo_before="" demo_hex_before=""
+    demo_before="$(_demo_record_json "$sandbox")"
+    demo_hex_before="$(file_hex "$sandbox/etc/demo.conf")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox" keyboard "" "" 1
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")$(cat "$sandbox/log.txt" 2> /dev/null || echo "")"
+
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard (reload-fail): rc 1"
+    assert_contains "Required user daemon-reload" "$out" \
+        "Stage 7 entrypoint keyboard (reload-fail): staged required-reload failure logged"
+    assert_contains "Keyboard staged uninstall failed (rc=1); refusing generic rollback for keyboard records" "$out" \
+        "Stage 7 entrypoint keyboard (reload-fail): routing refusal guidance present"
+    assert_not_contains "Keyboard mapping uninstallation completed." "$out" \
+        "Stage 7 entrypoint keyboard (reload-fail): no staged success claim"
+    assert_eq "kbd-backlight-cleanup,kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox")" \
+        "Stage 7 entrypoint keyboard (reload-fail): BOTH markers retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard (reload-fail): service record retained"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "Stage 7 entrypoint keyboard (reload-fail): brightness untouched (reload gate)"
+    assert_eq "$demo_before" "$(_demo_record_json "$sandbox")" \
+        "Stage 7 entrypoint keyboard (reload-fail): demo record byte-identical"
+    assert_eq "$demo_hex_before" "$(file_hex "$sandbox/etc/demo.conf")" \
+        "Stage 7 entrypoint keyboard (reload-fail): demo file bytes untouched"
+}
+
+test_backup_restore_entrypoint_all_staged_ec_keyboard_then_generic() {
+    local sandbox="/tmp/rollback-test-entry-all-staged"
+    _setup_entrypoint_ec_keyboard_fixture "$sandbox"
+    _add_demo_file_record "$sandbox"
+    _run_backup_restore_keyboard_entrypoint "$sandbox" all ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all staged: rc 0"
+    assert_contains "EC utilities removed." "$out" \
+        "Stage 7 entrypoint all staged: staged EC success present"
+    assert_contains "Keyboard mapping uninstallation completed." "$out" \
+        "Stage 7 entrypoint all staged: staged keyboard success present"
+    assert_contains "Rollback for component [all] finished!" "$out" \
+        "Stage 7 entrypoint all staged: generic all ran last"
+    assert_eq "1" "$(grep -c 'Rollback for component \[ec\] finished!' "$sandbox/entry-out.txt" 2> /dev/null || true)" \
+        "Stage 7 entrypoint all staged: exactly one internal [ec] finished line"
+    assert_eq "1" "$(grep -c 'Rollback for component \[keyboard\] finished!' "$sandbox/entry-out.txt" 2> /dev/null || true)" \
+        "Stage 7 entrypoint all staged: exactly one internal [keyboard] finished line"
+    local ec_at="" kbd_at="" all_at=""
+    ec_at="$(grep -n 'EC utilities removed\.' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    kbd_at="$(grep -n 'Keyboard mapping uninstallation completed\.' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    all_at="$(grep -n 'Rollback for component \[all\] finished!' "$sandbox/entry-out.txt" 2> /dev/null | head -1 | cut -d: -f1 || true)"
+    if [ -n "$ec_at" ] && [ -n "$kbd_at" ] && [ -n "$all_at" ] && [ "$kbd_at" -gt "$ec_at" ] && [ "$all_at" -gt "$kbd_at" ]; then
+        ok
+    else
+        fail "Stage 7 entrypoint all staged: order EC($ec_at) -> keyboard($kbd_at) -> generic all($all_at) violated"
+    fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all staged: ec+keyboard+demo file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all staged: all service records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all staged: all stage markers drained"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "Stage 7 entrypoint all staged: brightness 37 restored by the keyboard stage"
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then ok; else fail "Stage 7 entrypoint all staged: demo file consumed by the generic pass"; fi
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage 7 entrypoint all staged: ec file consumed by the EC stage"; fi
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage 7 entrypoint all staged: ZERO additional ec-control executions (reset-done entry)"; fi
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_all_keyboard_failure_leaves_demo_untouched() {
+    local sandbox="/tmp/rollback-test-entry-all-kbd-reloadfail"
+    _setup_entrypoint_keyboard_fixture "$sandbox" owned-active
+    _add_demo_file_record "$sandbox"
+    local demo_before="" demo_hex_before=""
+    demo_before="$(_demo_record_json "$sandbox")"
+    demo_hex_before="$(file_hex "$sandbox/etc/demo.conf")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox" all "" "" 1
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")$(cat "$sandbox/log.txt" 2> /dev/null || echo "")"
+
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all (keyboard reload-fail): rc 1"
+    assert_contains "Keyboard staged uninstall failed (rc=1); refusing generic rollback for keyboard records" "$out" \
+        "Stage 7 entrypoint all (keyboard reload-fail): routing refusal guidance present"
+    assert_not_contains "Rollback for component [all] finished!" "$out" \
+        "Stage 7 entrypoint all (keyboard reload-fail): no generic all finished claim (generic pass never ran)"
+    assert_eq "$demo_before" "$(_demo_record_json "$sandbox")" \
+        "Stage 7 entrypoint all (keyboard reload-fail): demo record byte-identical"
+    assert_eq "$demo_hex_before" "$(file_hex "$sandbox/etc/demo.conf")" \
+        "Stage 7 entrypoint all (keyboard reload-fail): demo file bytes untouched"
+    assert_eq "kbd-backlight-cleanup,kbd-backlight-service-restore" "$(_kbd_action_names "$sandbox")" \
+        "Stage 7 entrypoint all (keyboard reload-fail): keyboard markers retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all (keyboard reload-fail): keyboard service record retained"
+}
+
+test_backup_restore_entrypoint_all_ec_record_after_subprocess_retained() {
+    # Stage 7 race closure (R73-03C): the fake EC staged subprocess
+    # plants a NEW ec file+service record and exits 0; the keyboard
+    # subprocess is a stage-0 no-op; the generic pass then re-reads
+    # the manifest under its own lock and must RETAIN the planted ec
+    # lifecycle verbatim (skip-components) while consuming demo.
+    local sandbox="/tmp/rollback-test-entry-all-ec-race"
+    _setup_entrypoint_ec_fixture "$sandbox" default
+    _add_demo_file_record "$sandbox"
+    local fakeroot="$sandbox/fakeroot"
+    mkdir -p "$fakeroot/scripts" "$fakeroot/lib" "$fakeroot/ec" "$fakeroot/keyboard"
+    cp "$REPO_ROOT/scripts/backup-restore.sh" "$fakeroot/scripts/backup-restore.sh"
+    cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/backup.sh" "$fakeroot/lib/"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_sb=%q\n' "$sandbox"
+        cat << 'EOF'
+printf 'PLANTED_EC\n' > "$_sb/etc/ec-planted.conf"
+python3 - "$_sb/manifest/install-manifest.json" "$_sb/etc/ec-planted.conf" << 'PY'
+import json, sys
+mp, target = sys.argv[1:3]
+data = json.load(open(mp))
+data.setdefault("records", []).append(
+    {"target": target, "component": "ec", "was_existing": False})
+data.setdefault("services", []).append(
+    {"name": "planted-ec.service", "component": "ec",
+     "was_enabled": True, "was_active": True, "scope": "system"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+exit 0
+EOF
+    } > "$fakeroot/ec/install-ec.sh"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$fakeroot/keyboard/install-keyboard.sh"
+    _run_backup_restore_entrypoint "$sandbox" all "$fakeroot/scripts/backup-restore.sh"
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all ec-race: rc 0"
+    assert_contains "Rollback for component [all] finished!" "$out" \
+        "Stage 7 entrypoint all ec-race: generic all ran"
+    assert_eq "[]" "$(_demo_record_json "$sandbox")" \
+        "Stage 7 entrypoint all ec-race: demo record consumed by the generic pass"
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then ok; else fail "Stage 7 entrypoint all ec-race: demo file consumed"; fi
+    assert_eq \
+        "[{\"component\": \"ec\", \"target\": \"$sandbox/etc/ec-planted.conf\", \"was_existing\": false}]" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([r for r in d.get("records",[]) if r.get("target","").endswith("ec-planted.conf")], sort_keys=True))' "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint all ec-race: planted ec file record retained verbatim"
+    assert_eq \
+        "[{\"component\": \"ec\", \"name\": \"planted-ec.service\", \"scope\": \"system\", \"was_active\": true, \"was_enabled\": true}]" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([s for s in d.get("services",[]) if s.get("name")=="planted-ec.service"], sort_keys=True))' "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint all ec-race: planted ec service record retained verbatim"
+    assert_eq "PLANTED_EC" "$(cat "$sandbox/etc/ec-planted.conf" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all ec-race: planted ec file untouched"
+    assert_not_contains "planted-ec" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage 7 entrypoint all ec-race: ZERO ec verbs from the generic pass (caller log)"
+    assert_not_contains "planted-ec" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "Stage 7 entrypoint all ec-race: ZERO ec verbs from the generic pass (systemctl log)"
+    _ec_trust_seams_clear
+}
+
+test_backup_restore_entrypoint_missing_keyboard_installer_fails_closed() {
+    local sandbox="/tmp/rollback-test-entry-kbd-missing"
+    _setup_entrypoint_keyboard_fixture "$sandbox" owned-active
+    rm -f "$sandbox/fakeroot/keyboard/install-keyboard.sh"
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox" keyboard ""
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")"
+
+    assert_eq "1" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint missing keyboard installer: rc 1 (fail closed)"
+    assert_contains "Keyboard staged uninstaller not found" "$out" \
+        "Stage 7 entrypoint missing keyboard installer: guidance present"
+    assert_contains "refusing generic rollback for keyboard records" "$out" \
+        "Stage 7 entrypoint missing keyboard installer: refusal stated"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint missing keyboard installer: manifest byte-identical (no mutation)"
+    assert_not_contains "Rollback for component" "$out" \
+        "Stage 7 entrypoint missing keyboard installer: no rollback ran"
+}
+
+test_backup_restore_entrypoint_keyboard_dry_run_previews_only() {
+    # DRY_RUN=1 must reach BOTH staged subprocesses as --dry-run and
+    # the generic pass must stay a preview: byte-identical manifest,
+    # no marker minted, brightness untouched.
+    local sandbox="/tmp/rollback-test-entry-kbd-dry"
+    _setup_entrypoint_keyboard_fixture "$sandbox" owned-active
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox" keyboard "" 1
+    local out=""
+    out="$(cat "$sandbox/entry-out.txt" 2> /dev/null || echo "")$(cat "$sandbox/log.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard dry-run: rc 0"
+    assert_contains "Would persist the kbd-backlight-cleanup marker" "$out" \
+        "Stage 7 entrypoint keyboard dry-run: staged preview present"
+    assert_not_contains "Restored kbd backlight" "$out" \
+        "Stage 7 entrypoint keyboard dry-run: no restored claim for a preview"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint keyboard dry-run: manifest byte-identical (no marker minted)"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint keyboard dry-run: no actions minted"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "Stage 7 entrypoint keyboard dry-run: brightness untouched"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then
+        ok
+    else
+        fail "Stage 7 entrypoint keyboard dry-run: no sidecars minted"
+    fi
+
+    local sandbox2="/tmp/rollback-test-entry-all-dry"
+    _setup_entrypoint_ec_keyboard_fixture "$sandbox2"
+    manifest_before="$(file_hex "$sandbox2/manifest/install-manifest.json")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox2" all "" 1
+    out="$(cat "$sandbox2/entry-out.txt" 2> /dev/null || echo "")$(cat "$sandbox2/log.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox2/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all dry-run: rc 0"
+    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+        "Stage 7 entrypoint all dry-run: EC staged preview present"
+    assert_contains "Would persist the kbd-backlight-cleanup marker" "$out" \
+        "Stage 7 entrypoint all dry-run: keyboard staged preview present"
+    assert_not_contains "EC utilities removed." "$out" \
+        "Stage 7 entrypoint all dry-run: no EC success claim for a preview"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox2/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint all dry-run: manifest byte-identical (no marker minted)"
+    assert_eq "uninstall-quiesced uninstall-reset-done" \
+        "$(manifest_names "$sandbox2/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all dry-run: planted EC markers retained, none minted for keyboard"
+    assert_eq "0" "$(cat "$sandbox2/leds/chromeos::kbd_backlight/brightness")" \
+        "Stage 7 entrypoint all dry-run: brightness untouched"
+    if [ ! -e "$sandbox2/ec-marker" ]; then ok; else fail "Stage 7 entrypoint all dry-run: ZERO ec-control executions"; fi
+
+    # Stage 7 follow-up (review item 4): combined dry `all` with
+    # keyboard pending evidence ALREADY planted. The keyboard dry
+    # subprocess previews rc 0 (pending marker used, nothing
+    # consumed), so the evidence is still present when the generic
+    # pass runs — it must NOT false-refuse rc 1 (the $3
+    # skip-components exemption). Plant via the existing helper
+    # (which resets records/services/actions to the retry shape),
+    # then re-add keyboard/demo records and the EC reset-done
+    # entry so both staged previews are exercised.
+    local sandbox3="/tmp/rollback-test-entry-all-dry-pending"
+    _setup_entrypoint_ec_keyboard_fixture "$sandbox3"
+    _kbd_plant_cleanup_marker "$sandbox3" 37
+    printf 'NEW_KBD\n' > "$sandbox3/etc/kbd.conf"
+    python3 - "$sandbox3/manifest/install-manifest.json" "$sandbox3" << 'PY'
+import json, sys
+mp, sb = sys.argv[1:3]
+data = json.load(open(mp))
+data["records"] = [
+    {"target": sb + "/etc/kbd.conf", "component": "keyboard", "was_existing": False},
+]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _add_demo_file_record "$sandbox3"
+    _add_ec_target_records "$sandbox3" 1 1 "uninstall-quiesced,uninstall-reset-done"
+    manifest_before="$(file_hex "$sandbox3/manifest/install-manifest.json")"
+    local sidecar_before=""
+    sidecar_before="$(file_hex "$(_kbd_sidecar_path "$sandbox3")")"
+    _run_backup_restore_keyboard_entrypoint "$sandbox3" all "" 1
+    out="$(cat "$sandbox3/entry-out.txt" 2> /dev/null || echo "")$(cat "$sandbox3/log.txt" 2> /dev/null || echo "")"
+
+    assert_eq "0" "$(cat "$sandbox3/entry-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all dry-run pending: rc 0 (no false refusal at the generic pass)"
+    assert_contains "Would use the pending kbd-backlight-cleanup marker" "$out" \
+        "Stage 7 entrypoint all dry-run pending: keyboard pending-evidence preview present"
+    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+        "Stage 7 entrypoint all dry-run pending: EC staged preview present"
+    assert_not_contains "Refusing generic rollback for all" "$out" \
+        "Stage 7 entrypoint all dry-run pending: no guard false-refusal diagnostic"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox3/manifest/install-manifest.json")" \
+        "Stage 7 entrypoint all dry-run pending: manifest byte-identical (no mint, nothing consumed)"
+    assert_eq "kbd-backlight-cleanup uninstall-quiesced uninstall-reset-done" \
+        "$(manifest_names "$sandbox3/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage 7 entrypoint all dry-run pending: planted markers retained, no restore marker minted"
+    assert_eq "$sidecar_before" "$(file_hex "$(_kbd_sidecar_path "$sandbox3")")" \
+        "Stage 7 entrypoint all dry-run pending: cleanup sidecar byte-identical"
+    assert_eq "0" "$(cat "$sandbox3/leds/chromeos::kbd_backlight/brightness")" \
+        "Stage 7 entrypoint all dry-run pending: brightness untouched"
+    if [ ! -e "$sandbox3/ec-marker" ]; then ok; else fail "Stage 7 entrypoint all dry-run pending: ZERO ec-control executions"; fi
+    _ec_trust_seams_clear
+}
+
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
     # Stage 6b (R73-03) replaces the old fold-and-consume behavior: a
     # failed required battery reset aborts BEFORE rollback consumes
@@ -27252,7 +27986,7 @@ EOF
 #!/usr/bin/env bash
 case "${1:-}" in
     python3) ;;
-    env) case "${3:-}" in python3) ;; *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;; esac ;;
+    env) _is_py=0; for _a in "$@"; do [ "$_a" = "python3" ] && _is_py=1; done; [ "$_is_py" -eq 1 ] || printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
     *) printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}" ;;
 esac
 if [ "${1:-}" = "-u" ]; then shift 2; fi
@@ -30548,6 +31282,8 @@ test_rollback_user_scope_start_failure_keeps_record
 test_rollback_systemctl_spawn_failure_keeps_record
 test_rollback_all_success_consumes_services_and_records
 test_rollback_skip_services_deferred
+test_rollback_skip_components_retains_ec
+test_rollback_keyboard_pending_evidence_guard
 # Non-keyboard uninstall callers: propagate rollback rc without skipping cleanup
 test_caller_uninstall_rollback_failure fingerprint uninstall_fp "udevadm control --reload-rules" caller.log "Fingerprint driver uninstallation finished."
 test_caller_uninstall_rollback_failure ec uninstall_ec_tools "systemctl daemon-reload" caller.log "EC utilities removed."
@@ -30621,6 +31357,13 @@ test_backup_restore_entrypoint_all_default_routes_then_generic
 test_backup_restore_entrypoint_all_ec_failure_leaves_others_untouched
 test_backup_restore_entrypoint_missing_installer_fails_closed
 test_backup_restore_entrypoint_ec_dry_run_previews_only
+test_backup_restore_entrypoint_keyboard_routes_staged
+test_backup_restore_entrypoint_keyboard_reload_failure_refuses_generic
+test_backup_restore_entrypoint_all_staged_ec_keyboard_then_generic
+test_backup_restore_entrypoint_all_keyboard_failure_leaves_demo_untouched
+test_backup_restore_entrypoint_all_ec_record_after_subprocess_retained
+test_backup_restore_entrypoint_missing_keyboard_installer_fails_closed
+test_backup_restore_entrypoint_keyboard_dry_run_previews_only
 test_ec_control_installed_layout_lib_pinning
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest
