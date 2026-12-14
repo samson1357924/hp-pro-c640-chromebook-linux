@@ -221,13 +221,23 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   manager 移除該 package，再重跑 uninstall，讓嚴格 absence 查詢消耗過期紀錄。這僅證明
   目前安裝的是相同 evra／arch：package 資料庫無法區分身分相同的外部重裝。對已擁有
   package 的重裝，僅當舊完整身分同時與初始及 pre-candidate 即時身分相符時才更新紀錄
-  身分；否則移除過期紀錄，package 保持安裝且無自動移除權。Arch 以外，移除前先模擬
-  交易作為 advisory pre-check，其計畫必須恰為 `libfprint-crfpmoc`（不得有其他移除或
-  安裝）；計畫不明或較大時不移除任何套件，紀錄保留，並指引檢查 reverse dependencies
-  （例如原廠 `fprintd` 的使用端）後再透過 package manager 手動移除。模擬不能證明實際
-  執行的交易：apt／dnf／zypper 的真實移除會以互動方式執行（不加 `-y`／
-  `--assumeyes`，stdin 保持繼承），因此實際執行的那次呼叫會以自身 prompt 顯示實際
-  計畫並要求確認。非 TTY 執行會拒絕自動移除，保留紀錄，並印出確切的手動移除指令。
+  身分。連續性無法證明時，過期紀錄會在 candidate 交易執行**之前**撤銷——事先 durable
+  移除，如此 candidate 即使重裝回紀錄的身分，也絕不會悄悄重新授權自動移除——package
+  保持安裝且無自動移除權。若該撤銷無法 persist，candidate 安裝會直接被拒（rc 3，
+  `revoke-failed` 指引）：candidate 交易絕不會被嘗試，package 維持在 pre-candidate
+  快照的狀態。Arch 以外，移除前先模擬交易作為 advisory pre-check，其計畫必須恰為
+  `libfprint-crfpmoc`（不得有其他移除或安裝；apt summary 接受**任何** `not upgraded`
+  數字，無害的 `apt autoremove` advisory 區塊——token 驗證後捨棄、絕不執行——不會
+  使計畫被拒；zypper parser 接受 `will be REMOVED` 與 `is/are going to be REMOVED`
+  兩種 header）；計畫不明或較大時不移除任何套件，紀錄保留，並指引檢查 reverse
+  dependencies（例如原廠 `fprintd` 的使用端）後再透過 package manager 手動移除。模擬
+  不能證明實際執行的交易：apt／dnf／zypper 的真實移除會以互動方式執行（stdin 保持
+  繼承，且**明確停用 manager auto-confirm**：`apt-get -o
+  APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false`；`dnf
+  --setopt=assumeyes=False --setopt=defaultyes=False
+  --setopt=assumeno=False`；zypper 沒有 auto-confirm 的設定機制，且絕不傳入
+  `--non-interactive`），因此本機的 manager 設定無法繞過 prompt：實際執行的那次呼叫
+  會以自身 prompt 顯示實際計畫並要求確認。非 TTY 執行會拒絕自動移除，保留紀錄，並印出確切的手動移除指令。
   Arch 不需模擬或 TTY：`pacman -R --noconfirm` 是單一自動交易，且未加 `-s`／`-u` 時
   會拒絕破壞相依而非連鎖移除。只有移除與 package-manager absence 檢查都成功後才消耗
   該紀錄。在**未知發行版系列**下，
@@ -244,8 +254,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   driver 前，安裝器會記錄 `/var/lib/fprint/crfpmoc.key` 是否原本就存在（既有種子會
   被備份、絕不覆寫）。種子不存在時，該第一筆紀錄僅為 intent（`was_existing=false`
   且無 `added_by_project` flag）——安裝開始時不存在並不能證明後續種子必由本次生命
-  週期建立。它只有在部署完成後（PAM／service configure 成功，且該步驟前種子仍不
-  存在）才成為可消耗的 created 歸屬。因此未完成的安裝在 uninstall 時會保留種子：
+  週期建立。它只有在部署完成**且同一執行中已驗證 fprintd 啟動**後（`fprintd` restart
+  與 `fprintd-list` probe 皆成功，且 PAM／service configure 前種子仍不存在）才成為
+  可消耗的 created 歸屬。啟動未驗證本身**不會**讓安裝失敗，但 intent 會保留，種子
+  在 uninstall 時也會被保留。因此未完成的安裝在 uninstall 時會保留種子：
   intent 紀錄被剝除、種子保留，日誌並給出手動清除指引（`sudo rm
   /var/lib/fprint/crfpmoc.key`，如需再重新註冊）。Uninstall 同樣只對完成安裝的
   created 紀錄刪除種子、從安裝時備份還原既有種子，並**保留** legacy／未追蹤種子。
@@ -258,37 +270,76 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   安裝在啟用 `c640-battery-limit.service` *之前*先寫入 durable 的
   `battery-full-pending` intent（寫入失敗即不啟用 service），service 已成功啟用後
   再記錄 `battery-full` 授權（`actions[]`）；任一 marker 都授權 uninstall 重置。
+  Service 紀錄帶有**明確 scope**：`manifest_add_service` 要求呼叫者明示 `system`／
+  `user`，絕不由另一 scope 的同名 unit 推論而來（dedup key 為 name＋component＋scope，
+  rollback deferral 亦為 scope-specific，例如
+  `c640-battery-limit.service@system`）。在 EC 的 enable 與 uninstall 入口，單一
+  legacy user-scope battery 紀錄會自動遷移為 system scope（其 `was_*` 狀態保留）；
+  manifest 若同時帶有**兩個 scope**（或重複紀錄），會拒絕並給出復原指引（手動移除
+  過期的 user-scope 紀錄、保留 system 紀錄，再重試），且 manifest 維持 byte-identical。
+  EC uninstall 成功時**不會**留下任何 scope 的 EC service 紀錄，也不會留下 EC
+  `actions[]` marker：只要 user-scope battery 紀錄尚存，success 即不可達。
   僅有 battery service 紀錄亦要求顯性已驗證重置（legacy svc_owned-only 安裝亦同）：
   daemon 可能已改變充電狀態，且已 inactive 的 service 不能假設其 `ExecStop` 已執行。
+  EC uninstall 仍 pending（保留任一 uninstall stage marker）時，安裝或啟用 EC 工具
+  會被拒——請先完成 uninstall，因為在 uninstall 進行中重新部署，會在過期的 stage
+  marker 下復活 daemon／檔案；安裝期的 `battery-full`／`battery-full-pending` 授權
+  本身**不會**觸發此 gate，故 crashed-install 的重試仍可進行。
   Uninstall 分階段執行——quiesce（disable）→已驗證重置→artifact rollback（battery
   service 遞延）→daemon-reload→在 rollback 後的 unit 上還原原 enabled／active
   狀態——部分失敗時保留 stage markers，重試只執行尚未完成的階段，包括 binary／unit
   已經消耗之後（已驗證的重置絕不重跑，原 active service 僅在 rollback 與 reload
-  完成後於還原的 unit 上重啟）。只要後續階段仍會執行已安裝 binary 或其 unit 的
+  完成後於還原的 unit 上重啟）。重試時也會驗證**即時** quiescence（`systemctl
+  is-active`），因為保留下來的 stage marker 只證明 daemon 在寫入當下已被 quiesce，
+  不證明它現在仍是：在 files-done 階段若 daemon 已重新 active，會以停用 service 的
+  指引拒絕（markers／紀錄保留——受信任的 binary／unit 已 rollback，本次執行既無法
+  重新 disable 也無法重新 reset）；在 files 階段之前，daemon 若重新 active，僅在
+  完整的 trust preflight 通過**之後**才會重新 disable 並重新 reset，若檢查失敗，
+  保留下來的 reset 證據會完整保留（請手動停止 service，之後重試會經已驗證的 reset
+  bypass 排空）。probe 結果不明時同樣拒絕，所有證據保留。只要後續階段仍會執行已安裝 binary 或其 unit 的
   `ExecStop`，信任即在 pre-disable 之前證明：已安裝 `c640-ec-control` 必須有其 ec
   紀錄且與 uninstall 所用 checkout 位元組一致（binary 與 runtime libs 都比對），已
   安裝的副本僅能從釘住的 `/usr/local/lib/c640-ec` 解析 runtime libs（絕不使用
   `/usr/local/lib` 的同名檔案）；service 為本專案所有時，另以 `systemctl show` 驗證
   effective unit（`FragmentPath`、`DropInPaths`、`ExecStart`、`ExecStop`），且保留
-  磁碟上 unit 的 byte-compare。Drop-in override 會拒絕並給出復原指引（移除 drop-ins／
-  重新部署後再重試）。重置驗證前任何重置或信任失敗都會保留 binary 與紀錄供重試；
-  要完成 uninstall 仍須部署相符的 binary（重新執行該 checkout 的 EC 安裝步驟），讓
-  retry 時的檢查能通過。從相符的 checkout 手動執行
+  磁碟上 unit 的 byte-compare。Drop-in override 會拒絕並給出復原指引（移除 drop-ins、
+  還原／重新部署相符的 artifact 後再重試）。重置驗證前任何重置或信任失敗都會保留
+  binary 與紀錄供重試；要完成 uninstall 仍須部署相符的 binary，讓 retry 時的檢查能
+  通過——尚無任何 stage marker 保留時可經該 checkout 的 EC 安裝步驟重新部署；
+  EC uninstall 已 pending 時則須手動還原相符的 binary／unit 檔案（上方安裝的
+  pending gate 會拒絕 `install-ec.sh`，直到該 uninstall 完成）。從相符的 checkout 手動執行
   `scripts/c640-ec-control.sh battery-full` 只會重置充電狀態；它本身不會部署 binary，
   因此在完成部署前，retry 仍會被同一個信任 gate 擋下。未經證明的重置絕不回報為已完成。
-* **鍵盤背光清理 scope 精確且需歸屬證據。** user／global 與 system 的
+* **通用 backup-restore 入口絕不直接 rollback EC。**
+  `scripts/backup-restore.sh --rollback ec`——以及預設／`all` rollback——會**先**把 EC
+  路由到分階段 EC uninstall 子行程；失敗時該入口以非成功結束，**且不會執行任何 generic
+  rollback**，其他元件保持不變，也不會宣稱 `all` 已還原／`finished!`（缺少
+  `ec/install-ec.sh` 時同樣 fail closed）。只有分階段 uninstall 成功後，generic
+  rollback 才會執行於其餘元件；明確指定 `--rollback ec` 時，成功後直接結束，不執行
+  generic rollback。
+* **鍵盤背光清理 scope 精確、需歸屬證據且受 quiescence 把關。** user／global 與 system 的
   `c640-kbd-backlight-sync.service` disable 各自需要其自身 scope 的 manifest service
-  紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：先對有紀錄的 scope
-  執行 quiesce（`disable --now` 並驗證 inactive——gate-1 未通過時不會消耗任何證據），再
-  持久化 `kbd-backlight-cleanup` marker 與綁定擷取者 uid 的 daemon 所存亮度
-  （manifest 旁的 `saved=<token> uid=<uid>`，first-wins），因此背光紀錄已被部分 rollback
-  消耗、但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行，但由不同使用者
-  重試時會被拒絕。檔案 rollback 與 hwdb/udev 刷新後，gate-2 會再次驗證 quiescence 才進行
-  亮度/state 清理；亮度僅能從 sidecar token 還原（絕不用 half-max heuristic），並在寫入後
-  讀回 sysfs 節點驗證；無有效存檔值時亮度維持不變並提示手動設定方式。marker 與 sidecar
-  僅在還原已驗證且 state 檔確實刪除後以 action-first 順序消耗；任何寫入／讀回、刪除或消耗
-  失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試。原始 service 的 enabled/active
-  狀態最後才還原，之後才消耗延遲的 service 紀錄。清理尚未完成時安裝會被拒絕——請先完成卸載。
+  紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：pending 的清理會先
+  綁定到擷取它的使用者 uid——由不同使用者重試、或 sidecar 為 invalid／legacy 時，
+  會在**任何 disable 之前**拒絕且零副作用（證據保留）；只有「有 marker 但無 sidecar」
+  的情況會以警告方式綁定到目前使用者。接著先對有紀錄的 scope 執行 quiesce
+  （`disable --now` 並驗證 inactive——gate-1 未通過時，不會持久化新的 marker、不會消耗
+  或 rollback 任何紀錄，既有的 marker 亦保留），再持久化
+  `kbd-backlight-cleanup` marker 與綁定該 uid 的 daemon 所存亮度
+  （manifest 旁的 `saved=<token> uid=<uid>`，first-wins），因此背光檔案紀錄已被部分
+  rollback 消耗、但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行。檔案
+  rollback 之後，hwdb/udev/daemon-reload 刷新以 best-effort 執行且**絕不 gate 清理**
+  ——即使檔案 rollback（或該刷新）失敗，亮度/state 清理仍會執行；而下方延遲的 service
+  還原**會**受 rollback／group 結果的 gate。gate-2 接著對每個已 quiesce 的 scope
+  再次驗證 quiescence（一次 stop 嘗試再驗證）才進行亮度/state 清理；scope 仍 active
+  或 probe 不明時，清理與消耗都會跳過，marker 與 sidecar 保留供重試。亮度僅能從
+  sidecar token 還原（絕不用 half-max heuristic），並在寫入後讀回 sysfs 節點驗證；
+  無有效存檔值時亮度維持不變並提示手動設定方式。marker 與 sidecar 僅在還原已驗證且
+  state 檔確實刪除後以 **action-first** 順序消耗（先確認 action 已消失，再移除 sidecar
+  並確認已消失）；任何寫入／讀回、刪除或消耗失敗都會回報為未完成（絕不宣稱「已還原」）
+  並保留供重試。背光 service 紀錄會以 scope-qualified 方式遞延於 rollback 之外，原始
+  service 的 enabled/active 狀態最後才還原——僅在檔案 rollback 與 group 移除成功、且
+  清理（如有）成功之後——之後才消耗延遲的 service 紀錄。清理尚未完成時安裝會被拒絕——請先完成卸載。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、
@@ -372,8 +423,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   > 且僅在有 daemon＋service 檔案＋user-service 歸屬證據時，才在有效時以讀回驗證的
   > 方式還原至 daemon 所存亮度（無效時維持亮度不變並提示手動設定）、清除
   > `/run/c640-kbd-backlight/state` 與
-  > `/run/user/$UID/c640-kbd-backlight.state`；rollback 前已持久化的清理 marker 會讓
-  > 這些清理在 rollback 失敗時仍可重試。
+  > `/run/user/$UID/c640-kbd-backlight.state`；gate-1 quiesce disable 之後、rollback
+  > 之前持久化的 uid-bound 清理 marker／sidecar 會讓這些清理在 rollback 失敗時仍可
+  > 重試——不同使用者重試時會在任何 disable 前被拒絕，gate-2 會在清理前再次驗證
+  > quiescence，清理 pending 時安裝亦會被拒（見上方鍵盤項目）。
   > 並移除安裝器新增的 `plugdev`
   > 成員（歸屬由所有元件共同判定、保留原本已存在的成員；`gpasswd -d`
   > 失敗會回 rc 1）。

@@ -282,16 +282,32 @@ above).` instead:
   via the package databases. On a reinstall over an already-owned
   package, the recorded identity is refreshed only when the old full
   identity matches both the initial and the pre-candidate live
-  identities; otherwise the stale record is removed and the package
-  stays installed with no automatic-removal right. Except on Arch, the
+  identities. When continuity cannot be proven, the stale record is
+  revoked **before** the candidate transaction runs — durably removed
+  up front, so a candidate reinstalling the recorded identity can
+  never silently re-authorize automatic removal — and the package
+  stays installed with no automatic-removal right. If that revocation
+  cannot be persisted, the candidate install is refused outright
+  (rc 3, `revoke-failed` guidance): the candidate transaction is never
+  attempted and the package is left exactly at its pre-candidate
+  snapshot. Except on Arch, the
   transaction is first simulated as an advisory pre-check whose plan
-  must be exactly `libfprint-crfpmoc` (no other removals or installs);
+  must be exactly `libfprint-crfpmoc` (no other removals or installs;
+  the apt summary accepts **any** `not upgraded` count, and a harmless
+  `apt autoremove` advisory block — token-validated, then discarded,
+  never executed — does not reject the plan; the zypper parser accepts
+  both `will be REMOVED` and `is/are going to be REMOVED` headers);
   an unknown or larger plan removes nothing, retains the record, and
   directs you to inspect reverse dependencies (for example stock
   `fprintd` consumers) and remove manually via your package manager if
   desired. The simulate does not prove the executing transaction: the
-  real apt/dnf/zypper removal runs interactively without `-y`/
-  `--assumeyes`, with stdin inherited, so the executing manager's own
+  real apt/dnf/zypper removal runs interactively with stdin inherited
+  **and manager auto-confirm explicitly disabled** (`apt-get -o
+  APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false`; `dnf
+  --setopt=assumeyes=False --setopt=defaultyes=False
+  --setopt=assumeno=False`; zypper has no auto-confirm config
+  mechanism, and `--non-interactive` is never passed), so local manager
+  configuration cannot bypass the prompt: the executing manager's own
   prompt shows the executing plan and requires confirmation. A non-TTY
   run refuses automated removal, retains the record, and prints the
   exact manual removal command. Arch needs neither simulation nor a
@@ -321,8 +337,12 @@ above).` instead:
   absent seed that first record is only an intent (`was_existing=false`
   with no `added_by_project` flag) — absence at install start is not
   proof this lifecycle created a later seed. It becomes consumable
-  created-ownership only after the deployment completes (PAM/service
-  configure succeeds with the seed still absent just before it). An
+  created-ownership only after the deployment completes **and fprintd
+  activation is verified in that same run** (the `fprintd` restart and
+  the `fprintd-list` probe both succeed, with the seed still absent
+  just before PAM/service configure). Unverified activation alone does
+  **not** fail the install, but the intent is retained and the seed
+  will be kept on uninstall. An
   incomplete install therefore keeps its seed on uninstall: the intent
   record is stripped, the seed stays, and the log gives manual-removal
   guidance (`sudo rm /var/lib/fprint/crfpmoc.key`, then re-enroll if
@@ -343,11 +363,30 @@ above).` instead:
   enabling `c640-battery-limit.service` (if that write fails, the
   service is never enabled), then records the `battery-full`
   authorization (`actions[]`) after the service was successfully
-  enabled; either marker authorizes the uninstall reset. A recorded
+  enabled; either marker authorizes the uninstall reset. Service
+  records carry an **explicit scope**: `manifest_add_service` requires
+  the caller to state `system`/`user` and never infers scope from a
+  same-name unit in the other scope (the dedup key is
+  name+component+scope, and rollback deferral is scope-specific, e.g.
+  `c640-battery-limit.service@system`). At the EC enable and uninstall
+  entries, a lone legacy user-scope battery record is auto-migrated to
+  system scope (its `was_*` state preserved); a manifest carrying
+  **both** scopes (or duplicates) refuses with recovery guidance
+  (manually remove the stale user-scope record, keep the system
+  record, then retry) and is left byte-identical. A successful EC
+  uninstall leaves **no** EC service records in any scope and no EC
+  `actions[]` markers: success is unreachable while a user-scope
+  battery record survives. A recorded
   battery service record alone also requires the explicit verified
   reset (legacy svc_owned-only installs included): the daemon may
   have changed charging state, and an already-inactive service's
-  `ExecStop` cannot be relied on to have run. Uninstall is staged —
+  `ExecStop` cannot be relied on to have run. Installing or enabling
+  EC utilities is refused while an EC uninstall is still pending (any
+  retained uninstall stage marker; the install-time
+  `battery-full`/`battery-full-pending` authorizations alone do **not**
+  gate, so a crashed-install retry stays possible) — finish the
+  uninstall first, since redeploying mid-uninstall would resurrect the
+  daemon/files under stale stage markers. Uninstall is staged —
   quiesce (disable) → verified reset → artifact rollback (with the
   battery service deferred) → daemon-reload → original enabled/active
   state restored on the rolled-back unit — and a partial failure
@@ -355,7 +394,18 @@ above).` instead:
   stages, including after the binary/unit have already been consumed
   (an already-verified reset is never re-executed, and the original
   active service is restarted only after the rollback and reload, on
-  the restored unit). Whenever a later stage would still execute the
+  the restored unit). Retries also verify **live** quiescence
+  (`systemctl is-active`), because retained stage markers prove the
+  daemon was quiesced when written, not that it still is: at the
+  files-done stage an active daemon refuses with stop-the-service
+  guidance (markers/records retained — the trusted binary/unit are
+  already rolled back, so this run can neither re-disable nor
+  re-reset); before the files stage, a reactivated daemon is
+  re-disabled and re-reset **only after** the full trust preflight
+  passes, and if that check fails the retained reset evidence is kept
+  intact (stop the service manually, then the retry drains via the
+  verified-reset bypass). An inconclusive probe likewise refuses with
+  all evidence retained. Whenever a later stage would still execute the
   installed binary or its unit's `ExecStop`, trust is proven first,
   before the pre-disable: the installed `c640-ec-control` must be
   under its ec record and byte-identical (binary and runtime libs) to
@@ -365,38 +415,69 @@ above).` instead:
   effective systemd unit verified via `systemctl show`
   (`FragmentPath`, `DropInPaths`, `ExecStart`, `ExecStop`) must match,
   with the on-disk unit byte-compare retained. Drop-in overrides
-  refuse with recovery guidance (remove the drop-ins/redeploy, then
-  retry). Any reset or trust failure before the reset is verified
+  refuse with recovery guidance (remove the drop-ins and
+  restore/redeploy the matching artifacts, then retry). Any reset or
+  trust failure before the reset is verified
   retains the binary and its records for retry; finishing the
   uninstall then still requires redeploying the matching binary
-  (re-run that checkout's EC install step) so the checks pass on
-  retry. Running `scripts/c640-ec-control.sh battery-full` manually
+  so the checks pass on retry — via this checkout's EC install step
+  when no stage marker is retained yet, or by manually restoring the
+  matching binary/unit files when an EC uninstall is already pending
+  (the install pending-gate above refuses `install-ec.sh` until it
+  finishes). Running `scripts/c640-ec-control.sh battery-full` manually
   from a matching checkout resets charging state only; by itself it
   does not redeploy the binary, so the retry still fails the same
   trust gate until the redeploy happens. A reset never claimed
   successful without its proven result is never reported as done.
-* **Keyboard backlight cleanup is scope-exact and ownership-gated.** The
+* **The generic backup-restore entry point never rolls back EC
+  directly.** `scripts/backup-restore.sh --rollback ec` — and the
+  default/`all` rollback — route EC through the staged EC uninstall
+  subprocess **first**; on failure the entry point exits non-success
+  **before any generic rollback runs**, so other components stay
+  untouched and no `all`-restored/`finished!` claim is made (a missing
+  `ec/install-ec.sh` fails closed the same way). Only after the staged
+  uninstall succeeds does the generic rollback run for the remaining
+  components; an explicit `--rollback ec` then exits without running
+  the generic rollback at all.
+* **Keyboard backlight cleanup is scope-exact, ownership-gated and
+  quiescence-gated.** The
   user/global and system `c640-kbd-backlight-sync.service` disables each
   require their own scoped manifest service record; a foreign same-name
-  unit in any scope is left untouched. The uninstall is staged: it first
-  quiesces each recorded scope (`disable --now`, verified inactive —
-  gate-1 aborts before anything is consumed), then persists a durable
+  unit in any scope is left untouched. The uninstall is staged: a
+  pending cleanup is first bound to its capturing user's uid — a retry
+  under a different user, or with an invalid/legacy sidecar, is refused
+  **before any disable** with zero side effects (evidence retained);
+  only a marker with no sidecar binds to the current user (with a
+  warning). It then quiesces each recorded scope (`disable --now`,
+  verified inactive — gate-1 failure aborts before any new marker is
+  persisted, before any record is consumed or rolled back, retaining
+  any pre-existing marker), then persists a durable
   `kbd-backlight-cleanup` marker plus the daemon-saved brightness bound
-  to the capturing user's uid (`saved=<token> uid=<uid>` beside the
+  to that uid (`saved=<token> uid=<uid>` beside the
   manifest, first-wins), so a partial rollback that consumes the backlight
-  records while an unrelated record fails cannot strand the cleanup: the
-  retry still runs it from the marker, but a retry under a different user
-  is refused. After the file rollback and the hwdb/udev refresh, gate-2
-  re-verifies quiescence before any brightness/state cleanup; brightness
+  file records while an unrelated record fails cannot strand the cleanup: the
+  retry still runs it from the marker. After the file rollback, the
+  hwdb/udev/daemon-reload refresh runs best-effort and **never gates
+  the cleanup** — the brightness/state cleanup still runs even when the
+  file rollback (or that refresh) failed, while the deferred service
+  restore below **is** gated on the rollback/group outcome. Gate-2
+  then re-verifies quiescence for each quiesced scope (one stop attempt
+  plus re-verify) before any brightness/state cleanup; if a scope is
+  still active or the probe is inconclusive, cleanup and consume are
+  skipped with the marker and sidecar retained for retry. Brightness
   is restored only from the sidecar token (never a half-max heuristic),
   verified by reading the sysfs node back after the write; with no valid
   saved value the brightness is left unchanged with manual-setting
-  guidance. The marker and sidecar are consumed action-first only after
-  the restore is verified and the state files are actually gone; any
-  write/read-back, deletion or consume failure is reported as incomplete
-  (never as "restored") and retained for retry. The original service
-  enabled/active state is restored last, after the cleanup, and only then
-  is the deferred service record consumed. Installing while a cleanup is
+  guidance. The marker and sidecar are consumed **action-first** (the
+  action verified gone, then the sidecar removed and verified gone)
+  only after the restore is verified and the state files are actually
+  gone; any write/read-back, deletion or consume failure is reported
+  as incomplete (never as "restored") and retained for retry. The
+  backlight service records are deferred through the rollback
+  (scope-qualified) and their original enabled/active state is restored
+  last — only after the file rollback and group removal succeeded and
+  the cleanup (if owed) succeeded — and only then is each deferred
+  service record consumed. Installing while a cleanup is
   still pending is refused — finish the uninstall first.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
@@ -502,7 +583,11 @@ above).` instead:
   > guidance) and cleans
   > `/run/c640-kbd-backlight/state`
   > and `/run/user/$UID/c640-kbd-backlight.state`; these cleanups are
-  > retained for retry via the cleanup marker persisted before rollback.
+  > retained for retry via the uid-bound cleanup marker/sidecar persisted
+  > after the gate-1 quiesce disable and before rollback — a retry under
+  > a different user is refused before any disable, gate-2 re-verifies
+  > quiescence before cleanup, and installing while the cleanup is
+  > pending is refused (see the keyboard bullet above).
   > It also drops installer-added
   > `plugdev` membership (ownership decided across all components;
   > pre-existing memberships kept; a `gpasswd -d` failure returns rc 1).
