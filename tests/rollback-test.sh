@@ -8588,6 +8588,291 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 11e. R73-04 owner binding capture: a user-scope service record binds
+#     owner_uid (int) + owner_user to the user resolved at capture time
+#     (SUDO_USER + `id -u`), a system-scope record carries NEITHER field,
+#     an unresolvable user records WITHOUT owner fields (rc 0), and
+#     first-wins means a reinstall by a different user never rebinds.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_owner_binding_capture() {
+    local sandbox="/tmp/rollback-test-svc-owner-capture"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*|*is-active*) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    "-u testuser") echo 1000 ;;
+    "-u otheruser") echo 1001 ;;
+    *) exec /usr/bin/id "$@" ;;
+esac
+EOF
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/systemctl" "$sandbox/stub/id" "$sandbox/stub/sudo"
+    local manifest="$sandbox/manifest/install-manifest.json"
+
+    # Bound capture: SUDO_USER=testuser resolves (id stub uid 1000);
+    # the user-scope record must carry the binding, the system-scope
+    # record must carry neither field (even under the same SUDO_USER).
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" SUDO_USER=testuser
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/user.rc"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/system.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/user.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner capture: bound user-scope add rc 0"
+    assert_eq "0" "$(cat "$sandbox/system.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner capture: system-scope add rc 0"
+    local bound system_owners
+    bound="$(python3 -c 'import json,sys; s=[x for x in json.load(open(sys.argv[1]))["services"] if x.get("scope") == "user"][0]; print("%s:%s:%s" % (s.get("owner_uid"), s.get("owner_user"), type(s.get("owner_uid")).__name__))' "$manifest")"
+    assert_eq "1000:testuser:int" "$bound" \
+        "R73-04 owner capture: user record binds owner_uid=1000 (int) + owner_user=testuser"
+    system_owners="$(python3 -c 'import json,sys; s=[x for x in json.load(open(sys.argv[1]))["services"] if x.get("scope") == "system"][0]; print("owner_uid" in s, "owner_user" in s)' "$manifest")"
+    assert_eq "False False" "$system_owners" \
+        "R73-04 owner capture: system record carries NEITHER owner field"
+
+    # First-wins: a reinstall as a DIFFERENT user must not rebind.
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" SUDO_USER=otheruser
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/rebind.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/rebind.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner capture: reinstall-by-otheruser add rc 0"
+    bound="$(python3 -c 'import json,sys; s=[x for x in json.load(open(sys.argv[1]))["services"] if x.get("scope") == "user"][0]; print("%s:%s:%s" % (s.get("owner_uid"), s.get("owner_user"), type(s.get("owner_uid")).__name__))' "$manifest")"
+    assert_eq "1000:testuser:int" "$bound" \
+        "R73-04 owner capture: first-wins — reinstall by otheruser does not rebind"
+    assert_eq "2" "$(manifest_count "$manifest" services)" \
+        "R73-04 owner capture: still exactly one record per scope after reinstall"
+
+    # Resolution failure: no SUDO_USER / USER (root-only env) -> the
+    # record is still written (rc 0) WITHOUT owner fields.
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        unset SUDO_USER
+        USER=""
+        export USER
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo2.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/unbound.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/unbound.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner capture: unresolved-user add still rc 0"
+    local unbound_owners
+    unbound_owners="$(python3 -c 'import json,sys; s=[x for x in json.load(open(sys.argv[1]))["services"] if x.get("name") == "demo2.service"][0]; print("owner_uid" in s, "owner_user" in s)' "$manifest")"
+    assert_eq "False False" "$unbound_owners" \
+        "R73-04 owner capture: unresolved user omits BOTH owner fields"
+}
+
+# ---------------------------------------------------------------------------
+# 11f. R73-04 owner fields in the validator: owner_uid must be a genuine
+#     non-negative int (bool trap: true is invalid; the string "1000" is
+#     invalid; 0 is valid) and owner_user must be a non-empty string.
+#     Absent fields (legacy) and partial fields load fine — the probe,
+#     not the validator, rejects a half-bound record.
+# ---------------------------------------------------------------------------
+test_manifest_service_owner_validator() {
+    local sandbox="/tmp/rollback-test-svc-owner-validator"
+    local case_name payload expected
+    for case_name in uid_string uid_bool uid_negative uid_float user_empty \
+        user_not_string uid_zero bound_pair legacy_absent partial_uid_only \
+        partial_user_only; do
+        rm -rf "$sandbox"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest"
+        case "$case_name" in
+            uid_string)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":"1000","owner_user":"testuser"}],"groups":[]}'
+                expected=1
+                ;;
+            uid_bool)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":true,"owner_user":"testuser"}],"groups":[]}'
+                expected=1
+                ;;
+            uid_negative)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":-1,"owner_user":"testuser"}],"groups":[]}'
+                expected=1
+                ;;
+            uid_float)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":1000.5,"owner_user":"testuser"}],"groups":[]}'
+                expected=1
+                ;;
+            user_empty)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":1000,"owner_user":""}],"groups":[]}'
+                expected=1
+                ;;
+            user_not_string)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":1000,"owner_user":1000}],"groups":[]}'
+                expected=1
+                ;;
+            uid_zero)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":0,"owner_user":"root"}],"groups":[]}'
+                expected=0
+                ;;
+            bound_pair)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":1000,"owner_user":"testuser"}],"groups":[]}'
+                expected=0
+                ;;
+            legacy_absent)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user"}],"groups":[]}'
+                expected=0
+                ;;
+            partial_uid_only)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_uid":1000}],"groups":[]}'
+                expected=0
+                ;;
+            partial_user_only)
+                payload='{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false,"scope":"user","owner_user":"testuser"}],"groups":[]}'
+                expected=0
+                ;;
+        esac
+        printf '%s' "$payload" > "$sandbox/manifest/install-manifest.json"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
+        '
+        assert_eq "$expected" "$(cat "$sandbox/load-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-04 owner validator: $case_name manifest_load rc $expected"
+        if [ "$expected" = "1" ]; then
+            assert_contains "MANIFEST_INVALID" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "R73-04 owner validator: $case_name logs MANIFEST_INVALID"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 11g. R73-04 manifest_service_owner probe (tristate, modelled on
+#     manifest_service_state): rc 0 + "<uid> <user>" for a uniquely bound
+#     record; rc 1 for absent or legacy-unbound; rc 2 for duplicates,
+#     corrupt manifests, wrong-typed owner fields — and for a PARTIAL
+#     owner (exactly one field), which the validator loads fine but the
+#     probe refuses fail-closed (see the probe comment in lib/backup.sh).
+# ---------------------------------------------------------------------------
+test_manifest_service_owner_probe() {
+    local sandbox="/tmp/rollback-test-svc-owner-probe"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [], "services": [
+    {"name": "bound.service", "component": "keyboard", "was_enabled": True,
+     "was_active": False, "scope": "user",
+     "owner_uid": 1000, "owner_user": "testuser"},
+    {"name": "legacy.service", "component": "keyboard", "was_enabled": False,
+     "was_active": True, "scope": "user"},
+    {"name": "noscope.service", "component": "keyboard", "was_enabled": False,
+     "was_active": False},
+    {"name": "partial-uid.service", "component": "keyboard",
+     "was_enabled": True, "was_active": True, "scope": "user",
+     "owner_uid": 1000},
+    {"name": "partial-user.service", "component": "keyboard",
+     "was_enabled": True, "was_active": True, "scope": "user",
+     "owner_user": "testuser"},
+]}, open(sys.argv[1], "w"), indent=2)
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_owner "bound.service" "keyboard" "user" > "$2/bound-user.out" || rc=$?; printf "%s\n" "$rc" > "$2/bound-user.rc"
+        rc=0; manifest_service_owner "bound.service" "keyboard" > "$2/bound-any.out" || rc=$?; printf "%s\n" "$rc" > "$2/bound-any.rc"
+        rc=0; manifest_service_owner "bound.service" "keyboard" "system" > "$2/bound-system.out" || rc=$?; printf "%s\n" "$rc" > "$2/bound-system.rc"
+        rc=0; manifest_service_owner "bound.service" "ec" "user" > "$2/bound-wrongcomp.out" || rc=$?; printf "%s\n" "$rc" > "$2/bound-wrongcomp.rc"
+        rc=0; manifest_service_owner "legacy.service" "keyboard" "user" > "$2/legacy.out" || rc=$?; printf "%s\n" "$rc" > "$2/legacy.rc"
+        rc=0; manifest_service_owner "noscope.service" "keyboard" "system" > "$2/noscope-sys.out" || rc=$?; printf "%s\n" "$rc" > "$2/noscope-sys.rc"
+        rc=0; manifest_service_owner "noscope.service" "keyboard" "user" > "$2/noscope-user.out" || rc=$?; printf "%s\n" "$rc" > "$2/noscope-user.rc"
+        rc=0; manifest_service_owner "absent.service" "keyboard" "user" > "$2/absent.out" || rc=$?; printf "%s\n" "$rc" > "$2/absent.rc"
+        rc=0; manifest_service_owner "partial-uid.service" "keyboard" "user" > "$2/partial-uid.out" || rc=$?; printf "%s\n" "$rc" > "$2/partial-uid.rc"
+        rc=0; manifest_service_owner "partial-user.service" "keyboard" "user" > "$2/partial-user.out" || rc=$?; printf "%s\n" "$rc" > "$2/partial-user.rc"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-partial.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/bound-user.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: bound record rc 0"
+    assert_eq "1000 testuser" "$(cat "$sandbox/bound-user.out" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: bound record prints '<uid> <user>'"
+    assert_eq "0" "$(cat "$sandbox/bound-any.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: empty scope arg keeps any-scope semantics (rc 0)"
+    assert_eq "1" "$(cat "$sandbox/bound-system.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: user record does not match system probe (rc 1)"
+    assert_eq "1" "$(cat "$sandbox/bound-wrongcomp.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: wrong component rc 1"
+    assert_eq "1" "$(cat "$sandbox/legacy.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: legacy unbound record rc 1"
+    assert_eq "" "$(cat "$sandbox/legacy.out" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: legacy unbound record prints nothing"
+    assert_eq "1" "$(cat "$sandbox/noscope-sys.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: missing scope reads as system (unbound rc 1)"
+    assert_eq "1" "$(cat "$sandbox/noscope-user.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: missing-scope record does not match user probe (rc 1)"
+    assert_eq "1" "$(cat "$sandbox/absent.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: absent record rc 1"
+    assert_eq "2" "$(cat "$sandbox/partial-uid.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: partial owner (uid only) rc 2 (fail-closed corrupt)"
+    assert_eq "" "$(cat "$sandbox/partial-uid.out" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: partial owner prints nothing"
+    assert_eq "2" "$(cat "$sandbox/partial-user.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: partial owner (user only) rc 2 (fail-closed corrupt)"
+    assert_eq "0" "$(cat "$sandbox/load-partial.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: partial-owner manifest still loads (validator tolerates; probe refuses)"
+
+    # Duplicate bound records: corrupt (2), never a guessed binding.
+    python3 - "$manifest" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "bound.service", "component": "keyboard",
+                         "was_enabled": False, "was_active": False,
+                         "scope": "user", "owner_uid": 1001,
+                         "owner_user": "otheruser"})
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_owner "bound.service" "keyboard" "user" > "$2/dup.out" || rc=$?; printf "%s\n" "$rc" > "$2/dup.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/dup.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: duplicate matches rc 2 (corrupt)"
+    assert_eq "" "$(cat "$sandbox/dup.out" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: duplicate prints nothing"
+
+    # Wrong-typed owner_uid: the validator rejects the manifest at load,
+    # so the probe reads corrupt (2), never absent.
+    python3 - "$manifest" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [{"name": "bound.service", "component": "keyboard",
+                     "was_enabled": True, "was_active": False, "scope": "user",
+                     "owner_uid": "1000", "owner_user": "testuser"}]
+json.dump(data, open(mp, "w"))
+PY
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_owner "bound.service" "keyboard" "user" > "$2/baduid.out" || rc=$?; printf "%s\n" "$rc" > "$2/baduid.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/baduid.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: string owner_uid rc 2 (validator-invalid manifest)"
+
+    # Corrupt JSON: rc 2, never absent.
+    printf '{not json' > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_owner "bound.service" "keyboard" "user" > "$2/corrupt.out" || rc=$?; printf "%s\n" "$rc" > "$2/corrupt.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/corrupt.rc" 2> /dev/null || echo MISSING)" \
+        "R73-04 owner probe: corrupt JSON rc 2, never absent"
+}
+
+# ---------------------------------------------------------------------------
 # 12. gpasswd failure keeps the manifest record (so a later uninstall can
 #     retry the removal)
 # ---------------------------------------------------------------------------
@@ -29623,6 +29908,9 @@ test_service_reinstall_first_wins
 test_manifest_add_service_requires_explicit_scope
 test_manifest_add_service_scope_coexistence
 test_manifest_add_service_cat_query_error_vs_absent
+test_manifest_add_service_owner_binding_capture
+test_manifest_service_owner_validator
+test_manifest_service_owner_probe
 test_group_remove_keeps_record_on_failure
 # Finding #4: record membership before changing /etc/group; roll back on failure
 test_ensure_group_manifest_write_failure_no_membership_change

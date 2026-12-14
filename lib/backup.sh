@@ -897,6 +897,12 @@ def check(obj, key, kind, where, required=False):
         ok = isinstance(value, str)
     elif kind == "bool":
         ok = isinstance(value, bool)
+    elif kind == "uid":
+        # bool is a subclass of int: isinstance(True, int) is True, so
+        # the bool trap needs the explicit isinstance(..., bool) exclusion
+        # (a literal `not bool(value)` would reject every nonzero uid).
+        ok = (isinstance(value, int) and not isinstance(value, bool)
+              and value >= 0)
     elif kind == "abspath":
         # isinstance first: os.path.isabs(12) raises TypeError (traceback
         # instead of a MANIFEST_INVALID diagnostic). Reject embedded NULs
@@ -910,6 +916,7 @@ def check(obj, key, kind, where, required=False):
         invalid("%s.%s must be %s (got %s)" %
                 (where, key,
                  {"str": "a string", "bool": "a boolean",
+                  "uid": "a non-negative integer uid",
                   "abspath": "an absolute path string"}[kind],
                  repr(value)[:80]))
 
@@ -963,7 +970,12 @@ if "version" in data:
 # here, but an old reader ignores it and would treat the record as legacy.
 # The same applies to "scope_migrated_unverified" (R73-03A1): a present
 # non-bool is invalid here, but an old reader ignores it and would treat
-# the migrated was_* values as verified original state.
+# the migrated was_* values as verified original state. The same applies
+# to the service owner binding "owner_uid"/"owner_user" (R73-04): a
+# present wrong-typed value is invalid here, but an old reader ignores
+# both keys and would treat the record as legacy/unbound (deriving the
+# user from the CURRENT invoker instead of the captured owner). Do not
+# downgrade between install and uninstall of a bound lifecycle.
 for i, rec in enumerate(data["records"]):
     where = "records[%d]" % i
     check(rec, "target",       "abspath", where, required=True)
@@ -999,6 +1011,22 @@ for i, svc in enumerate(data.get("services", [])):
     check(svc, "was_active",  "bool", where, required=True)
     check(svc, "scope",       "str",  where)       # optional: user scope added later
     check(svc, "scope_migrated_unverified", "bool", where)  # optional: legacy scope migration (R73-03A1)
+    # owner_uid/owner_user (optional, R73-04): the user captured at
+    # service-state time for a user-scope record. Absent = legacy unbound
+    # record (valid here; the owner probe answers rc 1). Present with the
+    # wrong type = whole manifest invalid (fail closed). Each field is
+    # checked independently, so a half-bound record (exactly one field)
+    # loads fine here and is rejected as corrupt by the owner probe.
+    check(svc, "owner_uid",   "uid",  where)       # optional: captured owner uid (non-negative int)
+    check(svc, "owner_user",  "str",  where)       # optional: captured owner username
+    # Targeted empty rejection for owner_user ONLY: the "str" kind accepts
+    # "" (other legacy string fields tolerate empty at load and fail
+    # closed per-field at their action sites), but an empty owner name is
+    # a useless binding half — no writer emits it, and undefining it here
+    # keeps the legacy tolerance of every other field untouched.
+    if "owner_user" in svc and not svc["owner_user"]:
+        invalid("%s.owner_user must be a non-empty string (got %s)" %
+                (where, repr(svc["owner_user"])[:80]))
     # Scope enum: writers emit only "system"/"user" (_manifest_add_service_body
     # assigns exactly those two), so any other present value (including "")
     # is an invalid manifest. Other empty-string fields are tolerated at
@@ -4360,7 +4388,7 @@ _manifest_add_service_body() {
             return 1
         fi
     fi
-    local enabled active
+    local enabled active owner_uid="" owner_user=""
     if [ "$is_user" = "1" ]; then
         systemctl --global is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
         local real_user
@@ -4368,6 +4396,20 @@ _manifest_add_service_body() {
         if [ -n "$real_user" ] && [ "$real_user" != "root" ] && id -u "$real_user" > /dev/null 2>&1; then
             local uid
             uid="$(id -u "$real_user" 2> /dev/null || echo "")"
+            # R73-04 owner binding: _get_real_user_backup yields only the
+            # NAME, so resolve the uid with the same `id -u` probe the
+            # is-active capture below uses. Bind owner_uid/owner_user
+            # ONLY when both halves are usable (non-empty user + all-
+            # digit uid); any failure omits BOTH fields (legacy unbound
+            # record), never a half-bound one. System-scope records
+            # never reach this branch and never carry owner fields.
+            case "$uid" in
+                '' | *[!0-9]*) ;;
+                *)
+                    owner_uid="$uid"
+                    owner_user="$real_user"
+                    ;;
+            esac
             if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
                 sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$1" > /dev/null 2>&1 && active=1 || active=0
             else
@@ -4383,8 +4425,13 @@ _manifest_add_service_body() {
     sudo mkdir -p "$MANIFEST_DIR"
     local write_rc=0
     # argv is UNCHANGED (argc=8): the helper is part of the -c script, not an
-    # extra argument, so the existing python stubs keep matching.
-    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+    # extra argument, so the existing python stubs keep matching. The
+    # R73-04 owner pair likewise travels via `sudo env
+    # CROS_ENABLEMENT_SERVICE_OWNER_UID=… CROS_ENABLEMENT_SERVICE_OWNER_USER=…`
+    # (past sudo so it survives env_reset; the skip-services precedent),
+    # NOT via a new argv entry. Both vars are always passed (empty when
+    # unbound / system scope) so a stray inherited value can never bind.
+    printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_SERVICE_OWNER_UID="$owner_uid" CROS_ENABLEMENT_SERVICE_OWNER_USER="$owner_user" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
 mp, name, comp, enabled, active, scope = sys.argv[1:7]
 data = json.load(sys.stdin)
 data.setdefault("version", "2.0")
@@ -4393,11 +4440,24 @@ data.setdefault("services", [])
 data.setdefault("groups", [])
 if not any(s.get("name") == name and s.get("component") == comp
         and s.get("scope", "system") == scope for s in data["services"]):
-    data["services"].append({
+    record = {
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1",
         "scope": scope
-    })
+    }
+    # R73-04 owner binding: emit owner_uid/owner_user ONLY for a
+    # user-scope record whose env pair is complete and well-formed
+    # (non-empty user + all-digit uid). Anything else (system scope,
+    # unresolved user, malformed pair) omits BOTH fields — a writer
+    # never emits a half-bound record. First-wins dedup above is
+    # unchanged, so a reinstall by another user never rebinds.
+    _owner_uid = os.environ.get("CROS_ENABLEMENT_SERVICE_OWNER_UID", "")
+    _owner_user = os.environ.get("CROS_ENABLEMENT_SERVICE_OWNER_USER", "")
+    if (scope == "user" and _owner_user and _owner_uid
+            and _owner_uid.isascii() and _owner_uid.isdigit()):
+        record["owner_uid"] = int(_owner_uid)
+        record["owner_user"] = _owner_user
+    data["services"].append(record)
 atomic_write_json(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$scope" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
@@ -5381,6 +5441,86 @@ except Exception:
 ' "$1" "$2" "${3:-}" 2> /dev/null || rc=$?
     case "$rc" in
         0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_service_owner() {
+    # $1=name $2=component [$3=scope]; prints the recorded owner binding
+    # as "<uid> <user>" (e.g. "1000 testuser"). Tristate like
+    # manifest_service_state: 0=exactly one matching record carries BOTH
+    # owner_uid and owner_user (binding printed), 1=no matching record
+    # OR the single match is legacy-unbound (both owner fields absent),
+    # 2=corrupt (missing/unreadable manifest, duplicate matches, a
+    # wrong-typed/empty owner field — the validator already rejects the
+    # last at load; the predicates are belt-and-braces). PARTIAL owner
+    # evidence (exactly one of owner_uid/owner_user present) is ALSO
+    # rc 2, deliberately: the validator tolerates each field
+    # independently, but a half-bound record can only come from a
+    # tampered or buggy writer, and reading it as rc 1 (unbound) would
+    # invite a caller to rebind by assuming the current invoker — the
+    # exact R73-04 failure this binding exists to prevent. Failing
+    # closed (2) forces refusal instead. Same sentinel discipline and
+    # effective-scope rule as manifest_service_state (a missing scope
+    # field reads as "system"; the empty $3 keeps any-scope semantics).
+    # Probe-class: read-only, no lock, DRY_RUN-safe. Callers fail
+    # closed on 2; a crash of the python probe reads as corrupt (2)
+    # via the R73-09 sentinel, never as absent.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=bound, 10=absent/unbound, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_OWNER
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and (not scope or s.get("scope", "system") == scope):
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            if "owner_uid" in s and (not isinstance(s["owner_uid"], int)
+                    or isinstance(s["owner_uid"], bool)
+                    or s["owner_uid"] < 0):
+                sys.exit(20)
+            if "owner_user" in s and (not isinstance(s["owner_user"], str)
+                    or not s["owner_user"]):
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1:
+        s = matches[0]
+        _has_uid = "owner_uid" in s
+        _has_user = "owner_user" in s
+        if _has_uid and _has_user:
+            print("%d %s" % (s["owner_uid"], s["owner_user"]))
+            sys.exit(0)
+        if _has_uid or _has_user:
+            sys.exit(20)
+        sys.exit(10)
+    if not matches:
+        sys.exit(10)
+    sys.exit(20)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
         10) return 1 ;;
         *) return 2 ;;
     esac
