@@ -148,7 +148,8 @@ push 會再被 CI 覆蓋。本機 rollback 於 HEAD `4caed70` + this fix pending
 實機執行，與所有 stub 測試不同，不可混為一談。
 
 **出處：**上述四個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。於
-HEAD `4caed70` + this fix pending（CI combined-input capture commit `4caed70`，加上未提交的 simulate-stderr fix）在本台不可 traversal 的
+HEAD `4caed70` + 本次修正待提交（CI combined-input capture commit `4caed70`，加上未提交的
+simulate-stderr fix）在本台不可 traversal 的
 `0750` 家目錄上，rollback suite 回報
 **7550/3（共 7553）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
 （state／selection／byte copies）失敗，因為 uid 65534 無法 traversal `0750` 家目錄以
