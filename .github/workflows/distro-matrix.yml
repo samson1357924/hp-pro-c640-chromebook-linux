@@ -157,8 +157,23 @@ jobs:
       # is anchored to observed output, not modeled text or grep-only
       # anchors. Captures are non-mutating simulates (apt -s / dnf
       # --assumeno / zypper --dry-run) with stdout and stderr saved
-      # to SEPARATE files, mirroring production (the parser input is
-      # stdout only; see _fp_guarded_remove_package). The parser
+      # to SEPARATE files for display/shape asserts. The parser is
+      # fed the COMBINED stream (stdout file followed by stderr
+      # file, the terminal-equivalent merged output): dnf5 emits
+      # its anchored "Operation aborted by the user." line on
+      # STDERR, so stdout-only input left the dnf generation
+      # undecidable before _fp_plan_parse_dnf could run (the anchor
+      # check itself is generation-wide over the whole input — see
+      # the case pattern in _fp_guarded_remove_package — and the
+      # parser ignores those post-summary lines, so appending
+      # stderr after stdout does not disturb its summary logic).
+      # Production (_fp_guarded_remove_package) captures stderr
+      # separately into a file and only parses stdout when that
+      # file is empty; this step exercises the parsers themselves
+      # against the full simulate output, so it feeds the combined
+      # stream for all three managers uniformly. The anchored
+      # Operation-aborted requirement is NOT weakened: the combined
+      # input must still contain that exact anchored line. The parser
       # runs in a subshell (like the Fedora Phase A subshell below)
       # over a sandbox copy of the installer with the CLI dispatcher
       # stripped at the ACTION= marker; the copy's SCRIPT_DIR is
@@ -199,7 +214,9 @@ jobs:
           echo "--- apt simulate stderr (collateral capture) ---"
           cat /tmp/apt-plan-collateral.err
           grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' /tmp/apt-plan-collateral.txt
-          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-collateral.txt > /tmp/apt-plan-collateral-renamed.txt
+          # Parser input = combined stdout+stderr (see header comment).
+          cat /tmp/apt-plan-collateral.txt /tmp/apt-plan-collateral.err > /tmp/apt-plan-collateral-combined.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-collateral-combined.txt > /tmp/apt-plan-collateral-renamed.txt
           (
             set +u
             sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
@@ -227,7 +244,8 @@ jobs:
           echo "--- apt simulate stderr (clean capture) ---"
           cat /tmp/apt-plan-clean.err
           grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' /tmp/apt-plan-clean.txt
-          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-clean.txt > /tmp/apt-plan-clean-renamed.txt
+          cat /tmp/apt-plan-clean.txt /tmp/apt-plan-clean.err > /tmp/apt-plan-clean-combined.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-clean-combined.txt > /tmp/apt-plan-clean-renamed.txt
           (
             set +u
             sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
@@ -258,7 +276,12 @@ jobs:
           echo "--- dnf simulate stderr (collateral capture) ---"
           cat /tmp/dnf-plan-collateral.err
           grep -Eq 'Removing:[[:space:]]+[0-9]+ packages' /tmp/dnf-plan-collateral.txt
-          sed -E 's/^([[:space:]]*)libfprint([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-collateral.txt > /tmp/dnf-plan-collateral-renamed.txt
+          # Parser input = combined stdout+stderr: dnf5 puts the
+          # anchored "Operation aborted by the user." line on stderr
+          # (see header comment), so stdout-only input starved the
+          # generation anchor check above the parser itself.
+          cat /tmp/dnf-plan-collateral.txt /tmp/dnf-plan-collateral.err > /tmp/dnf-plan-collateral-combined.txt
+          sed -E 's/^([[:space:]]*)libfprint([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-collateral-combined.txt > /tmp/dnf-plan-collateral-renamed.txt
           (
             set +u
             sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
@@ -302,7 +325,8 @@ jobs:
           echo "--- dnf simulate stderr (clean capture) ---"
           cat /tmp/dnf-plan-clean.err
           grep -Eq 'Removing:[[:space:]]+[0-9]+ packages' /tmp/dnf-plan-clean.txt
-          sed -E 's/^([[:space:]]*)sl([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-clean.txt > /tmp/dnf-plan-clean-renamed.txt
+          cat /tmp/dnf-plan-clean.txt /tmp/dnf-plan-clean.err > /tmp/dnf-plan-clean-combined.txt
+          sed -E 's/^([[:space:]]*)sl([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-clean-combined.txt > /tmp/dnf-plan-clean-renamed.txt
           (
             set +u
             sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
@@ -381,7 +405,9 @@ jobs:
           echo "--- zypper simulate stderr (clean capture) ---"
           cat /tmp/zypper-plan-clean.err
           grep -Eq '(will be|is going to be|are going to be) REMOVED:' /tmp/zypper-plan-clean.txt
-          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/zypper-plan-clean.txt > /tmp/zypper-plan-clean-renamed.txt
+          # Parser input = combined stdout+stderr (see header comment).
+          cat /tmp/zypper-plan-clean.txt /tmp/zypper-plan-clean.err > /tmp/zypper-plan-clean-combined.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/zypper-plan-clean-combined.txt > /tmp/zypper-plan-clean-renamed.txt
           (
             set +u
             sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
@@ -404,7 +430,7 @@ jobs:
           sed -e 's/libfprint-2-2/libfprint-crfpmoc/g' \
               -e 's/^The following package is going to be REMOVED:/The following packages are going to be REMOVED:/' \
               -e '/^  libfprint-crfpmoc$/a\  fprintd' \
-              /tmp/zypper-plan-clean.txt > /tmp/zypper-plan-collateral-renamed.txt
+              /tmp/zypper-plan-clean-combined.txt > /tmp/zypper-plan-collateral-renamed.txt
           echo "--- zypper collateral derivative (sed-inserted fprintd) ---"
           cat /tmp/zypper-plan-collateral-renamed.txt
           (
@@ -452,9 +478,20 @@ jobs:
           # library's unconditional `sudo` calls — including Phase A's
           # baseline capture below — fail PAM account validation
           # ('account validation failure, is your account locked?'); there
-          # is no CROS_ENABLEMENT_SUDO seam to route around sudo. Unlock
-          # root + NOPASSWD first (before Phase A) and fail fast.
-          passwd -d root || usermod -p '' root
+          # is no CROS_ENABLEMENT_SUDO seam to route around sudo. Set a
+          # throwaway root password + NOPASSWD first (before Phase A)
+          # and fail fast. Empty/locked root (`passwd -d`) still fails
+          # the PAM account phase (pam_unix account rejects locked/
+          # empty passwords without nullok, and NOPASSWD does not skip
+          # the account phase; observed on Leap as `sudo: account
+          # validation failure, is your account locked?` despite a
+          # parsed NOPASSWD sudoers entry). A real throwaway password
+          # hash (chpasswd, else openssl-fallback usermod) leaves the
+          # account unlocked and unexpired so the account phase
+          # passes. Throwaway container only — never on a real host.
+          if ! printf 'root:ci-root-password\n' | chpasswd; then
+            usermod -p "$(openssl passwd -6 -salt ci2026 'ci-root-password')" root
+          fi
           printf '%s\n' 'root ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ci-root-nopasswd
           chmod 0440 /etc/sudoers.d/ci-root-nopasswd
           visudo -cf /etc/sudoers.d/ci-root-nopasswd
@@ -603,9 +640,20 @@ jobs:
 
           # Same throwaway-root-container unlock as the Fedora step: the
           # root account is locked and has no NOPASSWD entry, while the
-          # library calls `sudo` unconditionally (no seam), so unlock
-          # root + grant NOPASSWD and fail fast if sudo still refuses.
-          passwd -d root || usermod -p '' root
+          # library calls `sudo` unconditionally (no seam), so set a
+          # throwaway root password + grant NOPASSWD and fail fast if
+          # sudo still refuses. Empty/locked root (`passwd -d`) fails
+          # the PAM account phase on Leap despite NOPASSWD (pam_unix
+          # account rejects locked/empty passwords without nullok, and
+          # NOPASSWD does not skip the account phase; observed as
+          # `sudo: account validation failure, is your account locked?`
+          # after the sudoers entry parsed OK). Use a real throwaway
+          # password hash (chpasswd, else openssl-fallback usermod),
+          # leaving the account unlocked and unexpired so the account
+          # phase passes. Throwaway container only — never on a host.
+          if ! printf 'root:ci-root-password\n' | chpasswd; then
+            usermod -p "$(openssl passwd -6 -salt ci2026 'ci-root-password')" root
+          fi
           printf '%s\n' 'root ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ci-root-nopasswd
           chmod 0440 /etc/sudoers.d/ci-root-nopasswd
           visudo -cf /etc/sudoers.d/ci-root-nopasswd
