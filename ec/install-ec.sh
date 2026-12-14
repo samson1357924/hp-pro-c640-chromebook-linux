@@ -563,7 +563,7 @@ _uninstall_ec_tools_body() {
     # (single record, was_* preserved). An ambiguous migration
     # (user+system both present, or duplicates) refuses rc 1 here
     # with zero mutations performed.
-    local user_svc_probe_rc=0
+    local user_svc_probe_rc=0 dry_svc_migrated=0
     manifest_has_service "c640-battery-limit.service" "ec" "user" || user_svc_probe_rc=$?
     if [ "$user_svc_probe_rc" -eq 0 ]; then
         local svc_migrate_rc=0
@@ -573,7 +573,14 @@ _uninstall_ec_tools_body() {
             log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
             return 1
         fi
-        if [ "${DRY_RUN:-0}" != "1" ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            # The dry migration previews the rewrite without mutating
+            # the manifest, so the system-scope probes below cannot
+            # see the would-be migrated record; remember the preview
+            # so the dry previews further down can still model the
+            # real (post-migration) system-owned flow.
+            dry_svc_migrated=1
+        else
             log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE."
         fi
     fi
@@ -600,6 +607,16 @@ _uninstall_ec_tools_body() {
     local quiesced=0 reset_done=0 files_done=0
     if [ "$reset_probe_rc" -eq 0 ] || [ "$intent_probe_rc" -eq 0 ]; then reset_auth=1; fi
     if [ "$svc_probe_rc" -eq 0 ]; then svc_owned=1; fi
+    if [ "$dry_svc_migrated" -eq 1 ] && [ "$svc_owned" -eq 0 ]; then
+        # DRY_RUN only (dry_svc_migrated is set nowhere else): the
+        # previewed migration above leaves the record in user scope,
+        # so the system probe missed it. Model the real
+        # post-migration ownership for the previews below (trust,
+        # pre-disable, reset, original-state restore); the original
+        # state itself is read from the still-user-scope record in
+        # the orig-state block.
+        svc_owned=1
+    fi
     if [ "$pending_probe_rc" -eq 0 ]; then pending_retry=1; fi
     if [ "$quiesced_probe_rc" -eq 0 ]; then quiesced=1; fi
     if [ "$reset_done_probe_rc" -eq 0 ]; then reset_done=1; fi
@@ -624,8 +641,10 @@ _uninstall_ec_tools_body() {
     # just matched must yield exactly one state here — anything else
     # is inconsistent/corrupt and fails closed before side effects.
     local orig_enabled=0 orig_active=0 orig_state_rc=0 orig_state_out=""
+    local orig_scope="system"
+    if [ "$dry_svc_migrated" -eq 1 ]; then orig_scope="user"; fi
     if [ "$svc_owned" -eq 1 ]; then
-        orig_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "system")" || orig_state_rc=$?
+        orig_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "$orig_scope")" || orig_state_rc=$?
         if [ "$orig_state_rc" -ne 0 ]; then
             log_error "Manifest service record for c640-battery-limit.service could not be read as exactly one original state (rc=$orig_state_rc); refusing to uninstall EC utilities (no side effects performed)."
             return 1
@@ -823,7 +842,15 @@ _uninstall_ec_tools_body() {
         if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
             log_dryrun "Would REFUSE to disable c640-battery-limit.service or execute $ec_binary (untrusted artifacts: ${trust_reason}); nothing would execute"
             if [ "$ec_eff_detail" = "dropin" ]; then
-                log_dryrun "Would refuse because of systemd drop-in override(s): remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* and redeploy via ./ec/install-ec.sh, then retry"
+                # Mirror the real-path recovery split below: with a
+                # retained uninstall stage marker the install
+                # pending-gate blocks ./ec/install-ec.sh redeploys, so
+                # the artifacts must be restored manually instead.
+                if [ "$quiesced" -eq 1 ] || [ "$pending_retry" -eq 1 ] || [ "$files_done" -eq 1 ]; then
+                    log_dryrun "Would refuse because of systemd drop-in override(s): remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/*, daemon-reload, manually restore the matching binary/unit files from this checkout, then retry the EC uninstall"
+                else
+                    log_dryrun "Would refuse because of systemd drop-in override(s): remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* and redeploy via ./ec/install-ec.sh, then retry"
+                fi
             fi
         elif [ "$reset_done" -eq 1 ] || [ "$files_done" -eq 1 ]; then
             log_dryrun "Would skip c640-battery-limit.service pre-disable (staged uninstall already past quiesce/reset; uninstall-reset-done recorded)"

@@ -5650,7 +5650,9 @@ manifest_migrate_service_scope() {
     # scope repair). Idempotent rc 0 when no record matches or the
     # manifest is absent; rc 1 (no write) when the migration would be
     # ambiguous. Callers must treat rc 1 as a refusal, never as a
-    # partial success.
+    # partial success. DRY_RUN evaluates the same predicate read-only
+    # and previews exactly that verdict (rc 0 migrate/no-op preview,
+    # rc 1 refusal preview), never mutating.
     local name="${1:-}" component="${2:-}" from_scope="${3:-}" to_scope="${4:-}"
     if [ -z "$name" ] || [ -z "$component" ]; then
         log_error "manifest_migrate_service_scope requires a non-empty service name and component"
@@ -5671,8 +5673,68 @@ manifest_migrate_service_scope() {
             ;;
     esac
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope"
-        return 0
+        # Evaluate the migration read-only (probe-class: manifest_load
+        # + a python count of the effective-scope from/to records,
+        # the same matching predicate as the writer body) so the dry
+        # preview cannot bless a call the real writer would refuse:
+        # exactly one from-scope record and zero to-scope records
+        # previews the migration (rc 0); zero from-scope matches is
+        # an rc 0 no-op preview; duplicate from-scope records or an
+        # existing to-scope record is a refusal preview (log_error,
+        # rc 1), exactly like the real writer. No lock, no write.
+        if ! manifest_load; then
+            log_error "Would REFUSE to migrate service record scope: [$component] $name scope=$from_scope->$to_scope (manifest at $MANIFEST_FILE is corrupt/invalid)"
+            return 1
+        fi
+        if [ "$MANIFEST_CREATED" = "1" ]; then
+            log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope (no matching record; no-op)"
+            return 0
+        fi
+        local dry_rc=0
+        # R73-09 sentinel (see manifest_has_target): 0=would-migrate,
+        # 10=no-match, 11=would-refuse, 20=corrupt (any other rc,
+        # incl. a missing python3, also maps to the refusal below).
+        printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_MIGRATE_SERVICE_SCOPE_DRY
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, from_scope, to_scope = sys.argv[1:5]
+    services = data.get("services", []) or []
+    matches = sum(1 for s in services
+                  if isinstance(s, dict) and s.get("name") == name
+                  and s.get("component") == comp
+                  and s.get("scope", "system") == from_scope)
+    targets = sum(1 for s in services
+                  if isinstance(s, dict) and s.get("name") == name
+                  and s.get("component") == comp
+                  and s.get("scope", "system") == to_scope)
+    if not matches:
+        sys.exit(10)
+    if matches == 1 and not targets:
+        sys.exit(0)
+    sys.exit(11)
+except Exception:
+    sys.exit(20)
+' "$name" "$component" "$from_scope" "$to_scope" 2> /dev/null || dry_rc=$?
+        case "$dry_rc" in
+            0)
+                log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope"
+                return 0
+                ;;
+            10)
+                log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope (no matching record; no-op)"
+                return 0
+                ;;
+            11)
+                log_error "Would REFUSE to migrate service record scope: [$component] $name scope=$from_scope->$to_scope (ambiguous migration: duplicate from-scope records or a to-scope record already exists)"
+                return 1
+                ;;
+            *)
+                log_error "Would REFUSE to migrate service record scope: [$component] $name scope=$from_scope->$to_scope (could not evaluate the migration against the manifest)"
+                return 1
+                ;;
+        esac
     fi
     [ -f "$MANIFEST_FILE" ] || return 0
     manifest_lock || return 1

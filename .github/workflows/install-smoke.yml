@@ -55,13 +55,23 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
-          # systemctl: is-enabled/is-active must FAIL like on a fresh system
-          # (unit not yet enabled/started), so manifest service records are
-          # truthful; --global cat must also FAIL here (EC job only: the
-          # planner's scope detection treats a successful --global cat as
-          # a system-scope unit, which would mis-record this user unit);
-          # everything else (incl. daemon-reload) is a no-op.
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *--global*cat*|*is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          # systemctl stub modelling a fresh system with NO user unit:
+          # --global cat FAILS (no user-scope unit exists), while the
+          # plain/system cat succeeds via the catch-all below;
+          # is-enabled/is-active FAIL like on a fresh system (unit not
+          # yet enabled/started), so manifest service records are
+          # truthful. `show` for the battery unit returns the installed
+          # system unit verbatim (the EC uninstall trust check parses
+          # it: FragmentPath must be the system unit path, DropInPaths
+          # empty, and ExecStart/ExecStop must carry the
+          # /usr/local/bin/c640-ec-control argv the installer deployed);
+          # everything else (incl. daemon-reload) is a no-op success.
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' \
+            '  *show*c640-battery-limit.service*)' \
+            '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
+            '  *--global*cat*|*is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' \
+            '  *) exit 0;;' \
+            'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm

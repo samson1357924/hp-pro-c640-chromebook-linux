@@ -18473,20 +18473,71 @@ PY
     assert_eq "$before" "$(file_hex "$manifest")" \
         "R73-03A migrate: target-exists refusal writes nothing"
 
-    # DRY_RUN: rc 0, no mutation.
+    # DRY_RUN user-only: rc 0 migrate-preview (evaluated read-only),
+    # no mutation, preview logged.
     _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"}]'
     before="$(file_hex "$manifest")"
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         rc=0; DRY_RUN=1 manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry.rc"
-    '
+    ' > "$sandbox/dry.log" 2>&1
     assert_eq "0" "$(cat "$sandbox/dry.rc" 2> /dev/null || echo MISSING)" \
-        "R73-03A migrate: DRY_RUN rc 0"
+        "R73-03A migrate: DRY_RUN user-only rc 0"
     assert_eq "$before" "$(file_hex "$manifest")" \
-        "R73-03A migrate: DRY_RUN does not mutate"
+        "R73-03A migrate: DRY_RUN user-only does not mutate"
     assert_eq "user" \
         "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("scope"))' "$manifest")" \
-        "R73-03A migrate: DRY_RUN record still user scope"
+        "R73-03A migrate: DRY_RUN user-only record still user scope"
+    assert_contains "Would migrate service record scope: [ec] svc-a.service scope=user->system" \
+        "$(cat "$sandbox/dry.log" 2> /dev/null || echo "")" \
+        "R73-03A migrate: DRY_RUN user-only migrate-preview logged"
+
+    # DRY_RUN both scopes present: the real writer would refuse, so
+    # the preview refuses rc 1 (log_error) with no mutation.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":false,"scope":"system"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry-both.rc"
+    ' > "$sandbox/dry-both.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/dry-both.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: DRY_RUN both-exist rc 1 (preview refusal)"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: DRY_RUN both-exist does not mutate"
+    assert_contains "Would REFUSE to migrate service record scope: [ec] svc-a.service scope=user->system" \
+        "$(cat "$sandbox/dry-both.log" 2> /dev/null || echo "")" \
+        "R73-03A migrate: DRY_RUN both-exist refusal preview logged"
+
+    # DRY_RUN duplicate from-scope records: preview refusal rc 1.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":true,"scope":"user"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry-dup.rc"
+    ' > "$sandbox/dry-dup.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/dry-dup.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: DRY_RUN duplicate rc 1 (preview refusal)"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: DRY_RUN duplicate does not mutate"
+    assert_contains "Would REFUSE to migrate service record scope" \
+        "$(cat "$sandbox/dry-dup.log" 2> /dev/null || echo "")" \
+        "R73-03A migrate: DRY_RUN duplicate refusal preview logged"
+
+    # DRY_RUN no from-scope match (a to-scope record alone does not
+    # refuse): rc 0 no-op preview, byte-identical.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"system"}]'
+    before="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_migrate_service_scope "svc-a.service" "ec" "user" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry-nomatch.rc"
+    ' > "$sandbox/dry-nomatch.log" 2>&1
+    assert_eq "0" "$(cat "$sandbox/dry-nomatch.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A migrate: DRY_RUN no-match rc 0"
+    assert_eq "$before" "$(file_hex "$manifest")" \
+        "R73-03A migrate: DRY_RUN no-match does not mutate"
+    assert_contains "(no matching record; no-op)" \
+        "$(cat "$sandbox/dry-nomatch.log" 2> /dev/null || echo "")" \
+        "R73-03A migrate: DRY_RUN no-match no-op preview logged"
 
     # Corrupt manifest: rc 1, byte-identical.
     printf '{not json' > "$manifest"
@@ -23889,6 +23940,70 @@ test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
         "#73 6b EC effective dry-run: manifest bytes unchanged (records retained)"
     if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC effective dry-run: tracked file untouched"; fi
     _ec_trust_seams_clear
+
+    # Drop-in dry preview, NO retained stage markers: mirrors the
+    # real-path redeploy recovery (the install pending-gate is not
+    # engaged, so ./ec/install-ec.sh may redeploy).
+    sandbox="/tmp/rollback-test-own-ec-eff-dry-dropin"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-dropin
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC effective dry-run(dropin): preview rc 0"
+    assert_contains "Would refuse because of systemd drop-in override(s): remove" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run(dropin): drop-in refusal preview logged"
+    assert_contains "redeploy via ./ec/install-ec.sh" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run(dropin): no-marker preview keeps the redeploy recovery"
+    assert_not_contains "manually restore the matching binary/unit files" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run(dropin): no manual-restore wording without retained markers"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC effective dry-run(dropin): ec binary must NEVER execute"; fi
+    _ec_trust_seams_clear
+
+    # Drop-in dry preview WITH a retained stage marker
+    # (uninstall-quiesced): the install pending-gate blocks redeploy
+    # until the uninstall finishes, so the preview must mirror the
+    # real-path manual-restore recovery instead.
+    sandbox="/tmp/rollback-test-own-ec-eff-dry-dropin-marker"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full,uninstall-quiesced"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-dropin
+    before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 6b EC effective dry-run(dropin+marker): preview rc 0"
+    assert_contains "Would refuse because of systemd drop-in override(s): remove" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run(dropin+marker): drop-in refusal preview logged"
+    assert_contains "manually restore the matching binary/unit files from this checkout" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run(dropin+marker): retained-marker preview uses manual-restore wording"
+    assert_not_contains "redeploy via ./ec/install-ec.sh" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run(dropin+marker): no redeploy wording while stage markers retained"
+    assert_eq "$before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "#73 6b EC effective dry-run(dropin+marker): manifest bytes unchanged"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC effective dry-run(dropin+marker): ec binary must NEVER execute"; fi
+    _ec_trust_seams_clear
 }
 
 _setup_ec_enable_install_sandbox() {
@@ -24409,6 +24524,29 @@ PY
     _ec_trust_seams "$sandbox"
     export STUB_EC_BATTERY_RC=0
     rm -f "$sandbox/ec-marker"
+    # DRY_RUN first: the previewed user->system migration must model
+    # the real post-migration system-owned flow (disable preview for
+    # the migrated record, not the no-service-record skip), rc 0,
+    # manifest byte-identical, binary never executes.
+    local before_dry
+    before_dry="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A EC legacy-user dry: rc 0 (would-migrate preview)"
+    assert_contains "Would migrate service record scope: [ec] c640-battery-limit.service scope=user->system" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC legacy-user dry: migration preview logged"
+    assert_contains "Would disable --now c640-battery-limit.service (project ec system-scope service record" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC legacy-user dry: migrated record previews the pre-disable (svc_owned modelled)"
+    assert_not_contains "Would skip c640-battery-limit.service pre-disable (no project service record)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A EC legacy-user dry: no no-service-record skip preview"
+    assert_eq "$before_dry" "$(file_hex "$mp")" \
+        "R73-03A EC legacy-user dry: manifest byte-identical (dry migration does not mutate)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A EC legacy-user dry: ec binary must NEVER execute"; fi
     : > "$sandbox/caller.log"
     : > "$sandbox/log.txt"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
