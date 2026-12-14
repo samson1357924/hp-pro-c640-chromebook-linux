@@ -18595,11 +18595,13 @@ PY
 }
 
 test_manifest_migrate_service_scope_writer() {
-    # R73-03A: manifest_migrate_service_scope rewrites ONLY the
+    # R73-03A/A1: manifest_migrate_service_scope rewrites ONLY the
     # unambiguous case (exactly one from-scope record, zero to-scope
-    # records; was_* verbatim). Zero matches and an absent manifest
-    # are rc 0 no-ops; duplicates, an existing target, invalid
-    # scopes and a corrupt manifest are rc 1 with NO write.
+    # records; was_* verbatim, scope_migrated_unverified=true set —
+    # the values came from the wrong manager). Zero matches and an
+    # absent manifest are rc 0 no-ops; duplicates, an existing
+    # target, invalid scopes and a corrupt manifest are rc 1 with
+    # NO write. The dry preview carries the unverified wording.
     local sandbox="/tmp/rollback-test-svc-scope-migrate"
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
@@ -18638,6 +18640,7 @@ PY
         "R73-03A migrate: zero matches leaves manifest byte-identical"
 
     # Exactly one match, zero targets: scope rewritten, was_* verbatim,
+    # scope_migrated_unverified=true set on the migrated record only,
     # other-component record untouched.
     _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"keyboard","was_enabled":false,"was_active":true,"scope":"user"}]'
     run_sandboxed "$sandbox" '
@@ -18646,9 +18649,9 @@ PY
     '
     assert_eq "0" "$(cat "$sandbox/ok.rc" 2> /dev/null || echo MISSING)" \
         "R73-03A migrate: single match rc 0"
-    dump="$(python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("%s:%s:%s:%s" % (x["component"], x.get("scope"), x["was_enabled"], x["was_active"]) for x in ss))' "$manifest")"
-    assert_eq "ec:system:True:False keyboard:user:False:True" "$dump" \
-        "R73-03A migrate: ec record rewritten to system with was_* preserved; keyboard record untouched"
+    dump="$(python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("%s:%s:%s:%s:%s" % (x["component"], x.get("scope"), x["was_enabled"], x["was_active"], x.get("scope_migrated_unverified")) for x in ss))' "$manifest")"
+    assert_eq "ec:system:True:False:True keyboard:user:False:True:None" "$dump" \
+        "R73-03A migrate: ec record rewritten to system, marker set, was_* preserved; keyboard record untouched"
 
     # Duplicate from-scope records: rc 1, no write.
     _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"user"},{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":true,"scope":"user"}]'
@@ -18692,6 +18695,9 @@ PY
     assert_contains "Would migrate service record scope: [ec] svc-a.service scope=user->system" \
         "$(cat "$sandbox/dry.log" 2> /dev/null || echo "")" \
         "R73-03A migrate: DRY_RUN user-only migrate-preview logged"
+    assert_contains "original enabled/active state unverified — operator confirmation required before restore" \
+        "$(cat "$sandbox/dry.log" 2> /dev/null || echo "")" \
+        "R73-03A1 migrate: DRY_RUN preview warns the original state is unverified"
 
     # DRY_RUN both scopes present: the real writer would refuse, so
     # the preview refuses rc 1 (log_error) with no mutation.
@@ -18761,9 +18767,83 @@ PY
     '
     assert_eq "0" "$(cat "$sandbox/legacy.rc" 2> /dev/null || echo MISSING)" \
         "R73-03A migrate: legacy no-scope record migrates from effective system"
-    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"]))' "$manifest")"
-    assert_eq "user:False:True" "$dump" \
-        "R73-03A migrate: legacy record rewritten to user scope with was_* preserved"
+    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"], s.get("scope_migrated_unverified")))' "$manifest")"
+    assert_eq "user:False:True:True" "$dump" \
+        "R73-03A migrate: legacy record rewritten to user scope, marker set, was_* preserved"
+
+    # R73-03A1 probe (manifest_service_state_unverified): the record
+    # just migrated above (user scope, marker true) probes present (0)
+    # in its new scope and absent (1) in the old one.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state_unverified "svc-a.service" "ec" "user" || rc=$?; printf "%s\n" "$rc" > "$2/probe-user.rc"
+        rc=0; manifest_service_state_unverified "svc-a.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/probe-system.rc"
+        rc=0; manifest_service_state_unverified "svc-missing.service" "ec" "user" || rc=$?; printf "%s\n" "$rc" > "$2/probe-absent.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/probe-user.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 probe: migrated record present in its new (user) scope"
+    assert_eq "1" "$(cat "$sandbox/probe-system.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 probe: no marked record in the old (system) scope"
+    assert_eq "1" "$(cat "$sandbox/probe-absent.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 probe: absent name rc 1"
+
+    # No marker on a single record: rc 1 (absent-or-unmarked).
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"system"}]'
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state_unverified "svc-a.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/probe-nomarker.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/probe-nomarker.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 probe: single unmarked record rc 1"
+
+    # Duplicate marked records: corrupt (2), never present/absent.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"system","scope_migrated_unverified":true},{"name":"svc-a.service","component":"ec","was_enabled":false,"was_active":true,"scope":"system","scope_migrated_unverified":true}]'
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state_unverified "svc-a.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/probe-dup.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/probe-dup.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 probe: duplicate marked records rc 2 (corrupt)"
+
+    # Non-bool marker: the validator rejects the manifest at load, so
+    # the probe reads corrupt (2) — same posture as added_by_project.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":false,"scope":"system","scope_migrated_unverified":"yes"}]'
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_service_state_unverified "svc-a.service" "ec" "system" || rc=$?; printf "%s\n" "$rc" > "$2/probe-nonbool.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/probe-nonbool.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 probe: non-bool marker rc 2 (validator-invalid manifest)"
+
+    # R73-03A1 generic rollback (defense-in-depth): a direct
+    # rollback_component on a marked record bypasses the EC gates but
+    # must still refuse — SERVICE_STATE_UNKNOWN problem, record
+    # retained, and no systemctl verb for the marked service.
+    _plant_migrate_fixture '[{"name":"svc-a.service","component":"ec","was_enabled":true,"was_active":true,"scope":"system","scope_migrated_unverified":true}]'
+    mkdir -p "$sandbox/stub"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:?}"
+exit 0
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "ec" || rc=$?; printf "%s\n" "$rc" > "$2/rollback-marker.rc"
+    ' > "$sandbox/rollback-marker.log" 2>&1
+    assert_eq "1" "$(cat "$sandbox/rollback-marker.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 generic rollback: marked record rc 1"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03A1 generic rollback: marked record retained"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/rollback-marker.log" 2> /dev/null || echo "")" \
+        "R73-03A1 generic rollback: SERVICE_STATE_UNKNOWN problem logged"
+    if grep -qE 'enable|disable|start|stop' "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "R73-03A1 generic rollback: no systemctl verb may run for a marked record"
+    else
+        ok
+    fi
 }
 
 test_manifest_load_nonregular_and_probe_sentinel() {
@@ -24467,7 +24547,8 @@ test_ec_enable_battery_install_scope_coexistence() {
     # user scope) yields exactly one system-scope record (the body
     # installs the unit before the add, so the plain cat succeeds).
     # A pre-planted legacy user-only record is migrated at the enable
-    # entry (was_* preserved through the deduped system add); a
+    # entry and flagged scope_migrated_unverified (R73-03A1), and the
+    # unverified gate then refuses rc 1 BEFORE any deploy; a
     # both-scopes plant refuses rc 1 before any write.
     local sandbox="/tmp/rollback-test-ec-enable-scope"
     local mp="$sandbox/manifest/install-manifest.json"
@@ -24493,12 +24574,17 @@ EOF
     assert_eq "system" \
         "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("scope"))' "$mp")" \
         "R73-03A EC enable coexistence: the single record is system scope"
+    assert_eq "None" \
+        "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("scope_migrated_unverified"))' "$mp")" \
+        "R73-03A1 EC enable fresh install: explicit-scope record carries NO unverified marker"
     enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "R73-03A EC enable coexistence: enable --now called exactly once"
 
-    # Legacy user-only record: migrated at enable entry, was_*
-    # (True/False, distinct from the stub capture False/False)
-    # preserved through the deduped system add.
+    # Legacy user-only record (R73-03A1): migrated at the enable entry
+    # and flagged scope_migrated_unverified (was_* verbatim True/False,
+    # captured from the USER manager), then the unverified gate refuses
+    # rc 1 BEFORE any deploy — zero enable --now, record retained
+    # system+marker for the operator-confirmation retry.
     _setup_ec_enable_install_sandbox "$sandbox"
     python3 - "$mp" << 'PY'
 import json, sys
@@ -24510,16 +24596,55 @@ data["services"].append({"name": "c640-battery-limit.service",
 json.dump(data, open(mp, "w"), indent=2)
 PY
     _run_ec_enable_install "$sandbox" ""
-    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
-        "R73-03A EC enable migrate: user-only legacy record rc 0"
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 EC enable migrate: user-only legacy record refuses rc 1 at the unverified gate"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "R73-03A EC enable migrate: exactly one service record after migration"
-    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"]))' "$mp")"
-    assert_eq "system:True:False" "$dump" \
-        "R73-03A EC enable migrate: record is system scope with was_* preserved"
+        "R73-03A1 EC enable migrate: exactly one service record after migration"
+    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"], s.get("scope_migrated_unverified")))' "$mp")"
+    assert_eq "system:True:False:True" "$dump" \
+        "R73-03A1 EC enable migrate: record retained system scope + marker, was_* verbatim"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03A1 EC enable migrate: enable --now NEVER called (gate precedes deploy)"
     assert_contains "Migrated legacy user-scope c640-battery-limit.service record to system scope" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03A EC enable migrate: migration logged loudly"
+        "R73-03A1 EC enable migrate: migration logged loudly"
+    assert_contains "remove scope_migrated_unverified from the record" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A1 EC enable migrate: operator-confirmation recovery logged"
+
+    # DRY_RUN legacy segment: the would-flip record counts as
+    # unverified-present in the preview, so enable refuses rc 1 (dry
+    # too, consistent with the migration-refusal rc) and the manifest
+    # stays byte-identical (still user scope, no marker written).
+    _setup_ec_enable_install_sandbox "$sandbox"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({"name": "c640-battery-limit.service",
+                         "component": "ec", "was_enabled": True,
+                         "was_active": False, "scope": "user"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" DRY_RUN=1
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; enable_battery_service || rc=$?; printf "%s\n" "$rc" > "$2/enable-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03A1 EC enable migrate dry: would-flip record refuses rc 1 in preview too"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "R73-03A1 EC enable migrate dry: manifest byte-identical (no mutation)"
+    assert_not_contains "enable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03A1 EC enable migrate dry: enable --now never called"
+    assert_contains "remove scope_migrated_unverified from the record" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03A1 EC enable migrate dry: operator-confirmation recovery logged"
 
     # Both scopes planted: refuse rc 1 before any write — manifest
     # byte-identical, no install/enable verbs, guidance logged.
@@ -24858,79 +24983,162 @@ test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset() {
     _ec_trust_seams_clear
 }
 
-test_uninstall_ownership_ec_legacy_user_scope_migrates() {
-    # R73-03A (5): legacy shape — the battery service record exists
-    # ONLY in user scope (pre-explicit-scope writer) plus the binary
-    # record and a battery-full action. The uninstall entry migrates
-    # it user->system BEFORE the probe block, so the staged flow sees
-    # a normal system-owned service: pre-disable --now runs, the
-    # verified reset executes exactly once, and everything is
-    # consumed (services 0, actions 0) with no wrong-scope record
-    # stranded behind a success line.
-    local sandbox="/tmp/rollback-test-own-ec-legacy-user"
-    local mp="$sandbox/manifest/install-manifest.json"
-    setup_caller_uninstall_sandbox "$sandbox" ec
-    mkdir -p "$sandbox/etc"
-    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
-    _setup_ec_control_stub "$sandbox"
-    _write_ownership_manifest "$sandbox" ec tracked
-    _add_ec_target_records "$sandbox" 1 0 "battery-full"
-    python3 - "$mp" << 'PY'
+test_uninstall_ownership_ec_legacy_user_scope_unverified_refuses_then_confirm_drains() {
+    # R73-03A1 (5, rewritten): legacy shape — the battery service
+    # record exists ONLY in user scope (pre-explicit-scope writer;
+    # was_* captured from the USER manager) plus the binary record
+    # and a battery-full action. The uninstall entry migrates it
+    # user->system flagged scope_migrated_unverified, then REFUSES
+    # rc 1 before any mutation beyond the migration: the preserved
+    # was_* values must not be trusted as the pre-install SYSTEM
+    # state. Both opposite-state combinations are exercised:
+    #   tt: user true/true, true system 0/0 — dry would-refuse rc 0,
+    #       real refusal retains system+marker verbatim, operator
+    #       confirms 0/0 and drops the marker, retry drains with the
+    #       reset once and Stage-7 disable+stop.
+    #   ff: user false/false, true system 1/1 (foreign unit planted)
+    #       — same refusal; after confirming 1/1 the retry drains
+    #       with enable+start post-reload against the foreign unit.
+    local variant sandbox mp before_dry dump
+    local user_enabled="" user_active="" confirm_enabled="" confirm_active=""
+    local expect_verb1="" expect_verb2=""
+    for variant in tt ff; do
+        sandbox="/tmp/rollback-test-own-ec-legacy-user-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        if [ "$variant" = "tt" ]; then
+            user_enabled="True"
+            user_active="True"
+            confirm_enabled="False"
+            confirm_active="False"
+            expect_verb1="disable"
+            expect_verb2="stop"
+        else
+            user_enabled="False"
+            user_active="False"
+            confirm_enabled="True"
+            confirm_active="True"
+            expect_verb1="enable"
+            expect_verb2="start"
+        fi
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 0 "battery-full"
+        if [ "$variant" = "ff" ]; then
+            _add_ec_foreign_unit_record "$sandbox"
+        fi
+        python3 - "$mp" "$user_enabled" "$user_active" << 'PY'
 import json, sys
 mp = sys.argv[1]
 data = json.load(open(mp))
 data["services"].append({"name": "c640-battery-limit.service",
-                         "component": "ec", "was_enabled": False,
-                         "was_active": False, "scope": "user"})
+                         "component": "ec",
+                         "was_enabled": sys.argv[2] == "True",
+                         "was_active": sys.argv[3] == "True",
+                         "scope": "user"})
 json.dump(data, open(mp, "w"), indent=2)
 PY
-    _ec_trust_seams "$sandbox"
-    export STUB_EC_BATTERY_RC=0
-    rm -f "$sandbox/ec-marker"
-    # DRY_RUN first: the previewed user->system migration must model
-    # the real post-migration system-owned flow (disable preview for
-    # the migrated record, not the no-service-record skip), rc 0,
-    # manifest byte-identical, binary never executes.
-    local before_dry
-    before_dry="$(file_hex "$mp")"
-    : > "$sandbox/caller.log"
-    : > "$sandbox/log.txt"
-    _run_ec_ownership_uninstall_dryrun "$sandbox"
-    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "R73-03A EC legacy-user dry: rc 0 (would-migrate preview)"
-    assert_contains "Would migrate service record scope: [ec] c640-battery-limit.service scope=user->system" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03A EC legacy-user dry: migration preview logged"
-    assert_contains "Would disable --now c640-battery-limit.service (project ec system-scope service record" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03A EC legacy-user dry: migrated record previews the pre-disable (svc_owned modelled)"
-    assert_not_contains "Would skip c640-battery-limit.service pre-disable (no project service record)" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03A EC legacy-user dry: no no-service-record skip preview"
-    assert_eq "$before_dry" "$(file_hex "$mp")" \
-        "R73-03A EC legacy-user dry: manifest byte-identical (dry migration does not mutate)"
-    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A EC legacy-user dry: ec binary must NEVER execute"; fi
-    : > "$sandbox/caller.log"
-    : > "$sandbox/log.txt"
-    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        export STUB_EC_BATTERY_RC=0
+        rm -f "$sandbox/ec-marker"
+        # DRY_RUN first: rc 0 would-refuse preview (the real flip
+        # would set the marker), manifest byte-identical, binary
+        # never executes, and no owned-flow previews past the gate.
+        before_dry="$(file_hex "$mp")"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        _run_ec_ownership_uninstall_dryrun "$sandbox"
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-03A1 EC legacy-user($variant) dry: rc 0 (would-refuse preview)"
+        assert_contains "Would migrate service record scope: [ec] c640-battery-limit.service scope=user->system" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant) dry: migration preview logged"
+        assert_contains "Would REFUSE to uninstall EC utilities" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant) dry: would-refuse preview logged"
+        assert_contains "remove scope_migrated_unverified" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant) dry: operator-confirmation guidance logged"
+        assert_not_contains "Would disable --now c640-battery-limit.service" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant) dry: no owned-flow pre-disable preview past the gate"
+        assert_eq "$before_dry" "$(file_hex "$mp")" \
+            "R73-03A1 EC legacy-user($variant) dry: manifest byte-identical (dry does not mutate)"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A1 EC legacy-user($variant) dry: ec binary must NEVER execute"; fi
 
-    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "R73-03A EC legacy-user: rc 0 after entry migration"
-    assert_contains "Migrated legacy user-scope c640-battery-limit.service record to system scope" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03A EC legacy-user: migration logged loudly"
-    assert_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "R73-03A EC legacy-user: pre-disable --now ran for the migrated record"
-    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A EC legacy-user: ec-marker present (reset executed)"; fi
-    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
-        "R73-03A EC legacy-user: battery-full executed exactly once"
-    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "R73-03A EC legacy-user: services 0 after uninstall (no stranded wrong-scope record)"
-    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "R73-03A EC legacy-user: actions 0 after uninstall"
-    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
-        "R73-03A EC legacy-user: file records consumed"
-    _ec_trust_seams_clear
+        # Real run 1: migration flips+marks, gate refuses rc 1 — zero
+        # systemctl verbs, zero ec executions, record retained
+        # system+marker with the (wrong-manager) bools verbatim.
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-03A1 EC legacy-user($variant): real run rc 1 (unverified refusal)"
+        dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print("%s:%s:%s:%s" % (s.get("scope"), s["was_enabled"], s["was_active"], s.get("scope_migrated_unverified")))' "$mp")"
+        assert_eq "system:$user_enabled:$user_active:True" "$dump" \
+            "R73-03A1 EC legacy-user($variant): record retained system+marker, was_* verbatim"
+        assert_not_contains "systemctl" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): zero systemctl verbs on the refusal run"
+        assert_not_contains "ec-control" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): zero ec-control executions on the refusal run"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03A1 EC legacy-user($variant): ec binary must NEVER execute on the refusal run"; fi
+        assert_contains "Migrated legacy user-scope c640-battery-limit.service record to system scope" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): migration logged loudly"
+        assert_contains "remove scope_migrated_unverified from the record" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): operator-confirmation recovery logged"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): no success claim on the refusal run"
+
+        # Operator confirmation: set was_* to the verified pre-install
+        # SYSTEM values and remove the marker, then retry.
+        python3 - "$mp" "$confirm_enabled" "$confirm_active" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data["services"]:
+    if s.get("name") == "c640-battery-limit.service" and s.get("component") == "ec":
+        s["was_enabled"] = sys.argv[2] == "True"
+        s["was_active"] = sys.argv[3] == "True"
+        s.pop("scope_migrated_unverified", None)
+json.dump(data, open(mp, "w"), indent=2)
+PY
+        rm -f "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R73-03A1 EC legacy-user($variant): confirmed retry rc 0"
+        assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "R73-03A1 EC legacy-user($variant): verified reset executed exactly once on the retry"
+        assert_contains "$expect_verb1 c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): Stage-7 $expect_verb1 ran for the confirmed state"
+        assert_contains "$expect_verb2 c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): Stage-7 $expect_verb2 ran for the confirmed state"
+        if [ "$variant" = "ff" ]; then
+            assert_contains "start-snapshot unit-present" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                "R73-03A1 EC legacy-user(ff): start ran against the restored foreign unit"
+            assert_eq "FOREIGN-ORIGINAL-UNIT" \
+                "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+                "R73-03A1 EC legacy-user(ff): final unit bytes are the foreign original"
+        fi
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "R73-03A1 EC legacy-user($variant): services 0 after the confirmed retry"
+        assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+            "R73-03A1 EC legacy-user($variant): actions 0 after the confirmed retry"
+        assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "R73-03A1 EC legacy-user($variant): file records consumed"
+        assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R73-03A1 EC legacy-user($variant): success line after confirmation"
+        _ec_trust_seams_clear
+    done
 }
 
 test_uninstall_ownership_ec_scope_both_exist_refuses() {
@@ -29099,7 +29307,7 @@ test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
 test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset
-test_uninstall_ownership_ec_legacy_user_scope_migrates
+test_uninstall_ownership_ec_legacy_user_scope_unverified_refuses_then_confirm_drains
 test_uninstall_ownership_ec_scope_both_exist_refuses
 test_uninstall_ownership_ec_foreign_keyboard_user_record_untouched
 test_uninstall_ownership_ec_reset_done_entry_tampered

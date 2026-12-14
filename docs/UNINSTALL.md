@@ -369,11 +369,22 @@ above).` instead:
   same-name unit in the other scope (the dedup key is
   name+component+scope, and rollback deferral is scope-specific, e.g.
   `c640-battery-limit.service@system`). At the EC enable and uninstall
-  entries, a lone legacy user-scope battery record is auto-migrated to
-  system scope (its `was_*` state preserved); a manifest carrying
-  **both** scopes (or duplicates) refuses with recovery guidance
-  (manually remove the stale user-scope record, keep the system
-  record, then retry) and is left byte-identical. A successful EC
+  entries, a lone legacy wrong-scope battery record is migrated to
+  system scope and flagged `scope_migrated_unverified`: its `was_*`
+  values were captured from the wrong manager, so they are preserved
+  verbatim but **not** trusted as the pre-install system-scope state.
+  Enable and uninstall therefore refuse (leaving the flagged record
+  for retry) until an operator verifies that `was_enabled`/`was_active`
+  are the verified pre-install **system**-scope values, corrects them
+  if needed, and removes `scope_migrated_unverified` from the record
+  in the manifest, then retries. A manifest carrying **both** scopes
+  (or duplicates) refuses with recovery guidance (manually remove the
+  stale user-scope record, keep the system record, then retry) and is
+  left byte-identical. Known limitation: a record already migrated to
+  system scope by an earlier (pre-fix) build carries no marker and is
+  indistinguishable from a record captured correctly in system scope;
+  if such a legacy migration is suspected, audit its `was_*` values
+  manually against the pre-install system unit before uninstalling. A successful EC
   uninstall leaves **no** EC service records in any scope and no EC
   `actions[]` markers: success is unreachable while a user-scope
   battery record survives. A recorded

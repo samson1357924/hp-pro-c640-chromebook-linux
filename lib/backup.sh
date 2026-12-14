@@ -961,6 +961,9 @@ if "version" in data:
 # between install and uninstall of a bound lifecycle. The same applies to
 # "added_by_project" (R73-02 seed provenance): a present non-bool is invalid
 # here, but an old reader ignores it and would treat the record as legacy.
+# The same applies to "scope_migrated_unverified" (R73-03A1): a present
+# non-bool is invalid here, but an old reader ignores it and would treat
+# the migrated was_* values as verified original state.
 for i, rec in enumerate(data["records"]):
     where = "records[%d]" % i
     check(rec, "target",       "abspath", where, required=True)
@@ -995,6 +998,7 @@ for i, svc in enumerate(data.get("services", [])):
     check(svc, "was_enabled", "bool", where, required=True)
     check(svc, "was_active",  "bool", where, required=True)
     check(svc, "scope",       "str",  where)       # optional: user scope added later
+    check(svc, "scope_migrated_unverified", "bool", where)  # optional: legacy scope migration (R73-03A1)
     # Scope enum: writers emit only "system"/"user" (_manifest_add_service_body
     # assigns exactly those two), so any other present value (including "")
     # is an invalid manifest. Other empty-string fields are tolerated at
@@ -5319,6 +5323,69 @@ except Exception:
     esac
 }
 
+manifest_service_state_unverified() {
+    # $1=name $2=component [$3=scope]; tristate probe for the
+    # scope_migrated_unverified marker (R73-03A1): 0=exactly one
+    # matching record carries the marker true, 1=no matching
+    # record or the marker is absent/false on the single
+    # match, 2=corrupt (missing/unreadable manifest, duplicate
+    # matches, or a non-bool was_*/marker field — the validator
+    # already rejects the last at load; the predicate is
+    # belt-and-braces mirroring manifest_service_state). Same
+    # sentinel discipline and effective-scope rule as
+    # manifest_service_state (a missing scope field reads as
+    # "system"; the empty $3 keeps any-scope semantics). This is a
+    # SEPARATE probe on purpose: manifest_service_state's output is
+    # parsed by keyboard callers as exactly two tokens and must
+    # never grow a third. Probe-class: read-only, no lock,
+    # DRY_RUN-safe. Callers fail closed on 2.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=one marked match,
+    # 10=absent/unmarked, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_STATE_UNVERIFIED
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and (not scope or s.get("scope", "system") == scope):
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            if "scope_migrated_unverified" in s \
+                    and not isinstance(s.get("scope_migrated_unverified"), bool):
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1 and matches[0].get("scope_migrated_unverified") is True:
+        sys.exit(0)
+    if not matches:
+        sys.exit(10)
+    if len(matches) > 1:
+        sys.exit(20)
+    sys.exit(10)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
 # systemctl_stderr_unit_absent <unit> <stderr-text> [verb] — shell-side
 # mirror of the rollback python's _systemctl_unit_absent (R73-11): rc 0
 # iff <text> is EXACTLY ONE non-empty line fully matching one of the
@@ -5650,7 +5717,10 @@ _manifest_migrate_service_scope_body() {
     # file under the lock and rewrites NOTHING unless the migration is
     # unambiguous: zero from-scope matches is an idempotent no-op (rc
     # 0); exactly one match and zero to-scope records rewrites that
-    # record's scope (was_enabled/was_active verbatim); anything else
+    # record's scope and sets scope_migrated_unverified=true
+    # (was_enabled/was_active verbatim — they were captured from the
+    # WRONG manager, so they are flagged untrusted, never trusted as
+    # the to-scope original state; R73-03A1); anything else
     # (duplicate from-scope records, or a to-scope record already
     # present) is rc 1 with no write.
     if ! manifest_load; then
@@ -5676,6 +5746,7 @@ if not matches:
     sys.exit(0)
 if len(matches) == 1 and not targets:
     matches[0]["scope"] = to_scope
+    matches[0]["scope_migrated_unverified"] = True
     atomic_write_json(mp, d)
     sys.exit(0)
 sys.exit(1)
@@ -5685,7 +5756,10 @@ sys.exit(1)
 manifest_migrate_service_scope() {
     # $1=name $2=component $3=from-scope $4=to-scope — rewrite the
     # single from-scope service record to the to-scope (R73-03A legacy
-    # scope repair). Idempotent rc 0 when no record matches or the
+    # scope repair), flagging it scope_migrated_unverified=true: the
+    # preserved was_* values came from the wrong manager and must not
+    # be trusted as the to-scope original state (R73-03A1). Idempotent
+    # rc 0 when no record matches or the
     # manifest is absent; rc 1 (no write) when the migration would be
     # ambiguous. Callers must treat rc 1 as a refusal, never as a
     # partial success. DRY_RUN evaluates the same predicate read-only
@@ -5757,7 +5831,7 @@ except Exception:
 ' "$name" "$component" "$from_scope" "$to_scope" 2> /dev/null || dry_rc=$?
         case "$dry_rc" in
             0)
-                log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope"
+                log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope; original enabled/active state unverified — operator confirmation required before restore"
                 return 0
                 ;;
             10)
@@ -6203,6 +6277,19 @@ for svc in services:
     scope = svc.get("scope", "system")
     if (name, scope) in SKIP_SERVICES or (name, None) in SKIP_SERVICES:
         print("Skipping service restore (deferred by caller): %s" % name)
+        remaining_services.append(svc)
+        continue
+
+    # R73-03A1 defense-in-depth: the was_* values of a migrated record
+    # were captured from the wrong manager and are flagged unverified.
+    # Refuse to restore from them here too (before any bool handling),
+    # so a direct rollback_component ec/all bypassing the EC gates
+    # cannot act on untrusted state. The operator must verify/correct
+    # was_enabled/was_active and remove the marker, then retry.
+    if svc.get("scope_migrated_unverified") is True:
+        problem("SERVICE_STATE_UNKNOWN",
+                "UNKNOWN ORIGINAL STATE name=%s scope_migrated_unverified=true; "
+                "skipping ALL state changes, record kept" % name)
         remaining_services.append(svc)
         continue
 

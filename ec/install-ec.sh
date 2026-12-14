@@ -172,12 +172,16 @@ _enable_battery_service_body() {
     # R73-03A legacy scope repair, BEFORE any write in this entry: a
     # pre-explicit-scope install may have recorded the battery service
     # in user scope. Migrate that single record to system scope so the
-    # system-scoped add below dedups against it (was_* preserved) and
-    # uninstall's system probe can own it. A corrupt manifest fails
-    # closed; an ambiguous migration (user+system both present, or
-    # duplicates) refuses rc 1 before any write, with the stale
-    # user-scope record left for manual removal.
-    local user_svc_probe_rc=0
+    # system-scoped add below dedups against it and uninstall's system
+    # probe can own it. The migration preserves was_* verbatim but
+    # flags the record scope_migrated_unverified=true (R73-03A1): those
+    # values were captured from the USER manager and are NOT usable as
+    # the pre-install SYSTEM state, so the unverified gate below
+    # refuses to enable until an operator confirms them. A corrupt
+    # manifest fails closed; an ambiguous migration (user+system both
+    # present, or duplicates) refuses rc 1 before any write, with the
+    # stale user-scope record left for manual removal.
+    local user_svc_probe_rc=0 svc_migrated=0
     manifest_has_service "c640-battery-limit.service" "ec" "user" || user_svc_probe_rc=$?
     if [ "$user_svc_probe_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to enable c640-battery-limit.service (no writes performed)."
@@ -190,9 +194,43 @@ _enable_battery_service_body() {
             log_error "Refusing to enable c640-battery-limit.service: the legacy user-scope service record cannot be migrated unambiguously (rc=$svc_migrate_rc). Recovery: manually remove the stale user-scope c640-battery-limit.service record from $MANIFEST_FILE and keep the system-scope record, then retry."
             return 1
         fi
+        svc_migrated=1
         if [ "${DRY_RUN:-0}" != "1" ]; then
-            log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE."
+            log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE (scope_migrated_unverified set; original enabled/active state unverified)."
         fi
+    fi
+
+    # R73-03A1 unverified gate, BEFORE any deploy (sleep hook, unit
+    # file, battery-full-pending intent, daemon-reload, enable --now):
+    # a scope-migrated record's was_* values cannot be trusted as the
+    # pre-install SYSTEM-scope state, so enabling on top of them would
+    # strand uninstall with no verified original state to restore.
+    # Real runs probe the system-scope record (the migration above
+    # just flipped and marked it; on a retry the record is already
+    # system-scope and the marker is still caught). In DRY_RUN the
+    # previewed migration does not mutate, so a would-flip record
+    # (svc_migrated=1: user probe present + migration preview rc 0,
+    # exactly the dry modelling the uninstall dry path used) counts
+    # as unverified-present without needing the marker on disk yet;
+    # otherwise the system scope is probed as usual. Present refuses
+    # rc 1 in dry preview too, consistent with the migration-refusal
+    # rc above; a corrupt probe (rc 2) fails closed the same way.
+    local unverified_rc=0 unverified_present=0
+    if [ "${DRY_RUN:-0}" = "1" ] && [ "$svc_migrated" -eq 1 ]; then
+        unverified_present=1
+    else
+        manifest_service_state_unverified "c640-battery-limit.service" "ec" "system" || unverified_rc=$?
+        if [ "$unverified_rc" -gt 1 ]; then
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to enable c640-battery-limit.service (no writes performed)."
+            return 1
+        fi
+        if [ "$unverified_rc" -eq 0 ]; then
+            unverified_present=1
+        fi
+    fi
+    if [ "$unverified_present" -eq 1 ]; then
+        log_error "Refusing to enable c640-battery-limit.service: its service record is flagged scope_migrated_unverified (a legacy wrong-scope migration preserved was_enabled/was_active captured from the wrong manager, so the original pre-install SYSTEM-scope enabled/active state is unverified). Recovery: verify the record in $MANIFEST_FILE, set was_enabled/was_active to the verified pre-install SYSTEM-scope values, and remove scope_migrated_unverified from the record, then retry."
+        return 1
     fi
 
     # Deploy system-sleep hook for instant resume protection
@@ -554,8 +592,13 @@ _uninstall_ec_tools_body() {
     # is restored LAST, after the rollback and daemon-reload, against
     # whatever unit file the rollback left (or restored): enable or
     # disable, then start or stop. Only then is the service record
-    # consumed. Trust (Stage 5): whenever a later stage would still
-    # execute the installed binary or its unit's ExecStop (pre-disable
+    # consumed. A legacy scope-migrated record is flagged
+    # scope_migrated_unverified (R73-03A1): its was_* values came from
+    # the wrong manager, so the gate right after the migration below
+    # refuses the uninstall (before any other mutation) until an
+    # operator confirms them as the verified pre-install SYSTEM values
+    # and removes the marker. Trust (Stage 5): whenever a later stage
+    # would still execute the installed binary or its unit's ExecStop (pre-disable
     # or explicit reset), the record/-x/byte-compare/effective-unit
     # checks gate it BEFORE the disable; effective-absent waives only
     # the on-disk unit compare.
@@ -574,12 +617,15 @@ _uninstall_ec_tools_body() {
     esac
     # R73-03A legacy scope repair, BEFORE the probe block below (so a
     # migrated record is seen by the system-scope probe) and before
-    # any mutation: a pre-explicit-scope install may have recorded
-    # the battery service in user scope. rc 2 (corrupt) is folded
-    # into the existing >1 refusal below; rc 0 migrates user->system
-    # (single record, was_* preserved). An ambiguous migration
-    # (user+system both present, or duplicates) refuses rc 1 here
-    # with zero mutations performed.
+    # any other mutation: a pre-explicit-scope install may have
+    # recorded the battery service in user scope. rc 2 (corrupt) is
+    # folded into the existing >1 refusal below; rc 0 migrates
+    # user->system (single record, was_* preserved verbatim but
+    # flagged scope_migrated_unverified=true — R73-03A1: the values
+    # were captured from the USER manager and are not usable as the
+    # pre-install SYSTEM state). An ambiguous migration (user+system
+    # both present, or duplicates) refuses rc 1 here with zero
+    # mutations performed.
     local user_svc_probe_rc=0 dry_svc_migrated=0
     manifest_has_service "c640-battery-limit.service" "ec" "user" || user_svc_probe_rc=$?
     if [ "$user_svc_probe_rc" -eq 0 ]; then
@@ -594,12 +640,51 @@ _uninstall_ec_tools_body() {
             # The dry migration previews the rewrite without mutating
             # the manifest, so the system-scope probes below cannot
             # see the would-be migrated record; remember the preview
-            # so the dry previews further down can still model the
-            # real (post-migration) system-owned flow.
+            # for the unverified gate right below (the real flip
+            # would set the marker, so the dry preview refuses on
+            # the would-be-migrated record instead of modelling a
+            # post-migration owned flow past the gate).
             dry_svc_migrated=1
         else
-            log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE."
+            log_info "Migrated legacy user-scope c640-battery-limit.service record to system scope in $MANIFEST_FILE (scope_migrated_unverified set; original enabled/active state unverified)."
         fi
+    fi
+    # R73-03A1 unverified gate, after the migration and BEFORE the
+    # probe block: a scope-migrated record's was_* values cannot be
+    # trusted as the pre-install SYSTEM-scope state, and this
+    # uninstall would eventually restore them verbatim (Stage 7).
+    # Real runs probe the system-scope record (the migration above
+    # just flipped and marked it; on a retry the record is already
+    # system-scope and the marker is still caught) and refuse rc 1
+    # before any mutation beyond the migration itself. DRY_RUN
+    # previews the same refusal (rc 0, no mutation): a would-flip
+    # record (dry_svc_migrated=1) counts as unverified-present
+    # because the real flip would mark it, and an already-migrated
+    # system record is caught by the system probe. A corrupt probe
+    # (rc 2) fails closed rc 1 like every other probe here (the
+    # user-probe >1 fold below is unreachable past this gate when the
+    # manifest itself is corrupt, since the marker probe loads it too).
+    local unverified_rc=0 unverified_present=0
+    if [ "${DRY_RUN:-0}" = "1" ] && [ "$dry_svc_migrated" -eq 1 ]; then
+        unverified_present=1
+    else
+        manifest_service_state_unverified "c640-battery-limit.service" "ec" "system" || unverified_rc=$?
+        if [ "$unverified_rc" -gt 1 ]; then
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall EC utilities (no side effects performed)."
+            return 1
+        fi
+        if [ "$unverified_rc" -eq 0 ]; then
+            unverified_present=1
+        fi
+    fi
+    if [ "$unverified_present" -eq 1 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would REFUSE to uninstall EC utilities: the c640-battery-limit.service record is flagged scope_migrated_unverified (a legacy wrong-scope migration preserved was_enabled/was_active captured from the wrong manager, so the original pre-install SYSTEM-scope enabled/active state is unverified); verify the record in $MANIFEST_FILE, set was_enabled/was_active to the verified pre-install SYSTEM-scope values and remove scope_migrated_unverified, then retry the uninstall"
+            return 0
+        fi
+        log_error "Refusing to uninstall EC utilities: the c640-battery-limit.service record is flagged scope_migrated_unverified (a legacy wrong-scope migration preserved was_enabled/was_active captured from the wrong manager, so the original pre-install SYSTEM-scope enabled/active state is unverified). Recovery: verify the record in $MANIFEST_FILE, set was_enabled/was_active to the verified pre-install SYSTEM-scope values, and remove scope_migrated_unverified from the record, then retry the uninstall."
+        log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+        return 1
     fi
     local ec_binary="/usr/local/bin/c640-ec-control"
     local reset_probe_rc=0 intent_probe_rc=0 svc_probe_rc=0 pending_probe_rc=0
@@ -624,16 +709,10 @@ _uninstall_ec_tools_body() {
     local quiesced=0 reset_done=0 files_done=0
     if [ "$reset_probe_rc" -eq 0 ] || [ "$intent_probe_rc" -eq 0 ]; then reset_auth=1; fi
     if [ "$svc_probe_rc" -eq 0 ]; then svc_owned=1; fi
-    if [ "$dry_svc_migrated" -eq 1 ] && [ "$svc_owned" -eq 0 ]; then
-        # DRY_RUN only (dry_svc_migrated is set nowhere else): the
-        # previewed migration above leaves the record in user scope,
-        # so the system probe missed it. Model the real
-        # post-migration ownership for the previews below (trust,
-        # pre-disable, reset, original-state restore); the original
-        # state itself is read from the still-user-scope record in
-        # the orig-state block.
-        svc_owned=1
-    fi
+    # (No dry modelled-owned special case here: a dry would-flip sets
+    # dry_svc_migrated, which the unverified gate above already
+    # would-refused and returned on, so past that gate svc_owned is
+    # only ever read from the real system probe — in DRY_RUN too.)
     if [ "$pending_probe_rc" -eq 0 ]; then pending_retry=1; fi
     if [ "$quiesced_probe_rc" -eq 0 ]; then quiesced=1; fi
     if [ "$reset_done_probe_rc" -eq 0 ]; then reset_done=1; fi
@@ -657,11 +736,12 @@ _uninstall_ec_tools_body() {
     # authoritatively). A service record that manifest_has_service
     # just matched must yield exactly one state here — anything else
     # is inconsistent/corrupt and fails closed before side effects.
+    # (No dry user-scope read here either: the dry would-flip case
+    # returned at the unverified gate above, so the only record this
+    # can ever read is the system-scope one, in DRY_RUN too.)
     local orig_enabled=0 orig_active=0 orig_state_rc=0 orig_state_out=""
-    local orig_scope="system"
-    if [ "$dry_svc_migrated" -eq 1 ]; then orig_scope="user"; fi
     if [ "$svc_owned" -eq 1 ]; then
-        orig_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "$orig_scope")" || orig_state_rc=$?
+        orig_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "system")" || orig_state_rc=$?
         if [ "$orig_state_rc" -ne 0 ]; then
             log_error "Manifest service record for c640-battery-limit.service could not be read as exactly one original state (rc=$orig_state_rc); refusing to uninstall EC utilities (no side effects performed)."
             return 1

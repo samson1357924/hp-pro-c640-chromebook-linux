@@ -274,9 +274,16 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `user`，絕不由另一 scope 的同名 unit 推論而來（dedup key 為 name＋component＋scope，
   rollback deferral 亦為 scope-specific，例如
   `c640-battery-limit.service@system`）。在 EC 的 enable 與 uninstall 入口，單一
-  legacy user-scope battery 紀錄會自動遷移為 system scope（其 `was_*` 狀態保留）；
-  manifest 若同時帶有**兩個 scope**（或重複紀錄），會拒絕並給出復原指引（手動移除
-  過期的 user-scope 紀錄、保留 system 紀錄，再重試），且 manifest 維持 byte-identical。
+  legacy 誤 scope 的 battery 紀錄會遷移為 system scope 並標記
+  `scope_migrated_unverified`：其 `was_*` 值是從錯誤的 manager 擷取，因此原樣保留但
+  **不**被信任為安裝前的 system-scope 原始狀態。Enable 與 uninstall 遂拒絕執行（保留
+  標記紀錄供重試），直到操作者確認 `was_enabled`／`was_active` 為經核實的安裝前
+  **system**-scope 值（必要時更正），並自 manifest 紀錄中移除
+  `scope_migrated_unverified`，再重試。manifest 若同時帶有**兩個 scope**（或重複紀錄），
+  會拒絕並給出復原指引（手動移除過期的 user-scope 紀錄、保留 system 紀錄，再重試），
+  且 manifest 維持 byte-identical。已知限制：先前（pre-fix）build 已遷移為 system scope
+  的紀錄未帶 marker，與正確擷取的 system-scope 紀錄無從區分；若懷疑曾發生此類 legacy
+  遷移，請在 uninstall 前手動核對其 `was_*` 值是否與安裝前的 system unit 相符。
   EC uninstall 成功時**不會**留下任何 scope 的 EC service 紀錄，也不會留下 EC
   `actions[]` marker：只要 user-scope battery 紀錄尚存，success 即不可達。
   僅有 battery service 紀錄亦要求顯性已驗證重置（legacy svc_owned-only 安裝亦同）：
