@@ -86,7 +86,7 @@ REPORTER_NEXT_STEPS
   - `./scripts/detect-hardware.sh`
   - `./audio/diagnose-audio.sh`
   - `./scripts/check-s0ix.sh` (info mode; exit codes 0 pass/assessable, 1 fail, 2 partial, 3 unavailable, 64 usage/config error; `--test-suspend` requires sudo and debugfs and intentionally suspends)
-  - `./scripts/sysreport.sh` (generates pattern-redacted, best-effort `c640-diagnostic-*.tar.gz`; fail-closed: non-zero exit and no archive on redaction/listing/publish failure; review before sharing)
+  - `./scripts/sysreport.sh` (generates pattern-redacted, best-effort `c640-diagnostic-*.tar.gz`; fail-closed: non-zero exit, no archive on redaction/listing/definite publish failure; unverifiable post-rename outcome is reported as unverified and may leave an archive at the destination; review before sharing)
 
 MAINTAINER_NEXT_STEPS
 - Short actionable checklist for maintainers. No auto-close without verification.

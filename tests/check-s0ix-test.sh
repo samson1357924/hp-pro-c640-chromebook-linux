@@ -21,9 +21,14 @@
 #     actual path being missing/locked never blocks a privileged read.
 #   - Stubs live in PATH:
 #       sudo     logs "$*" to sudo.log; maps C640_PMC_DIR -> C640_PRIV_PMC_DIR;
-#                supports markers in the case dir:
+#                prepends <case>/privbin to PATH when present (models sudo's
+#                privileged PATH/secure_path differing from the invoking user's
+#                PATH); supports markers in the case dir:
 #                  sudo.deny            fail every sudo invocation
 #                  sudo.deny.after      fail all sudo only after rtcwake.done
+#                  sudo.sh.fail         fail privileged `sh -c` probes
+#                  sudo.sh.unexpected   make privileged `sh -c` probes print
+#                                       unexpected output (exit 0)
 #                  sudo.test-e.fail     fail all `test -e` calls (incl sentinel)
 #                  sudo.test-f.fail     fail all `test -f` calls (incl sentinel)
 #                  sudo.cat.fail        fail `sudo cat` reads
@@ -42,9 +47,12 @@
 #                delegates all other invocations to REAL_CAT, preserving args
 #   - C640_S0IX_MOUNTS_FILE points at a per-case mounts fixture (default
 #     /proc/mounts in production). Customized C640_PMC_DIR must never mount.
-#   - The missing-rtcwake and missing-sudo regression tests build a restricted
-#     PATH containing only required coreutils/stubs/bash (no host rtcwake or
-#     sudo leak) and invoke the script with an absolute bash path.
+#   - The missing-rtcwake, privileged-only-rtcwake and missing-sudo
+#     regression tests build a restricted PATH containing only required
+#     coreutils/stubs/bash/sh (no host rtcwake or sudo leak) and invoke the
+#     script with an absolute bash path. The privileged-only fixture places
+#     the rtcwake stub in <case>/privbin, which only the sudo stub adds to
+#     PATH (models sbin-only/secure_path divergence).
 #   - Locale tests exercise ASCII-only validation under C and an available
 #     non-C UTF-8 locale when present. The sandbox is created under a
 #     normalized TMPDIR (trailing slashes stripped) and cleanup warns loudly
@@ -248,6 +256,17 @@ if [ "${1:-}" = "test" ] && [ -n "${STUB_CASE_DIR:-}" ]; then
     fi
 fi
 
+if [ "${1:-}" = "sh" ] && [ -n "${STUB_CASE_DIR:-}" ] \
+    && [ -f "$STUB_CASE_DIR/sudo.sh.fail" ]; then
+    exit 1
+fi
+
+if [ "${1:-}" = "sh" ] && [ -n "${STUB_CASE_DIR:-}" ] \
+    && [ -f "$STUB_CASE_DIR/sudo.sh.unexpected" ]; then
+    printf 'unexpected-probe-result\n'
+    exit 0
+fi
+
 if [ "${1:-}" = "cat" ] && [ -n "${STUB_CASE_DIR:-}" ]; then
     if [ -f "$STUB_CASE_DIR/sudo.cat.fail" ]; then
         exit 1
@@ -255,6 +274,11 @@ if [ "${1:-}" = "cat" ] && [ -n "${STUB_CASE_DIR:-}" ]; then
     if [ -f "$STUB_CASE_DIR/sudo.cat.fail.after" ] && [ -f "$STUB_CASE_DIR/rtcwake.done" ]; then
         exit 1
     fi
+fi
+
+if [ -n "${STUB_CASE_DIR:-}" ] && [ -d "$STUB_CASE_DIR/privbin" ]; then
+    PATH="$STUB_CASE_DIR/privbin:$PATH"
+    export PATH
 fi
 
 exec "$@"
@@ -474,7 +498,7 @@ build_restricted_path_without() {
     local excluded=" $* "
     local missing_tool=""
     mkdir -p -- "$rbin" || die "failed to create restricted bin dir for $case_dir"
-    for tool in bash env dirname date mkdir id true test rm grep head; do
+    for tool in bash sh env dirname date mkdir id true test rm grep head; do
         target="$(type -P "$tool" 2> /dev/null)" \
             || die "required host tool not found for restricted PATH: $tool"
         ln -s -- "$target" "$rbin/$tool" \
@@ -1172,6 +1196,70 @@ test_missing_rtcwake_restricted_path() {
     assert_file_empty "$CASE_DIR/mount.log" "missing rtcwake: mount never invoked"
 }
 
+test_rtcwake_available_only_in_sudo_path() {
+    new_case rtcwake-privileged-path
+    set_counter "$CASE_DIR" "1000000" "9000000"
+    local restricted_bin=""
+    restricted_bin="$(build_restricted_path_without "$CASE_DIR" rtcwake)" \
+        || die "failed to build restricted PATH without rtcwake for privileged-path case"
+    mkdir -p -- "$CASE_DIR/privbin" \
+        || die "failed to create privileged bin dir for rtcwake-privileged-path"
+    cp "$TEMPLATE_STUB/rtcwake" "$CASE_DIR/privbin/rtcwake" \
+        || die "failed to copy rtcwake stub into privileged bin dir"
+    chmod +x "$CASE_DIR/privbin/rtcwake" \
+        || die "failed to mark privileged rtcwake stub executable"
+    INVOKE_PATH="$restricted_bin"
+    INVOKE_BASH="$BASH_BIN"
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "0" "$LAST_RC" "privileged-path rtcwake: rc 0 when only sudo PATH has rtcwake"
+    assert_contains "PASSED" "$LAST_OUT" "privileged-path rtcwake: PASSED summary printed"
+    assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
+        "privileged-path rtcwake: rtcwake invoked exactly once with expected args"
+    assert_file_contains_literal "$CASE_DIR/sudo.log" "rtcwake -m freeze -s 10" \
+        "privileged-path rtcwake: rtcwake executed through sudo"
+    assert_file_contains_literal "$CASE_DIR/sudo.log" "sh -c" \
+        "privileged-path rtcwake: availability probed via privileged sh"
+    assert_file_empty "$CASE_DIR/mount.log" "privileged-path rtcwake: mount never invoked"
+}
+
+test_rtcwake_probe_sudo_failure_unavailable() {
+    new_case rtcwake-probe-sudo-fail
+    set_counter "$CASE_DIR" "1000000" "9000000"
+    : > "$CASE_DIR/sudo.sh.fail" || die "failed to create sudo.sh.fail marker"
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "3" "$LAST_RC" "rtcwake probe sudo/sh failure: rc 3 unavailable"
+    assert_contains "UNAVAILABLE" "$LAST_OUT" \
+        "rtcwake probe sudo/sh failure: unavailable summary printed"
+    assert_contains "could not probe rtcwake" "$LAST_OUT" \
+        "rtcwake probe sudo/sh failure: distinguished from missing rtcwake"
+    assert_not_contains "rtcwake command not found" "$LAST_OUT" \
+        "rtcwake probe sudo/sh failure: not misreported as missing rtcwake"
+    assert_file_empty "$CASE_DIR/rtcwake.log" "rtcwake probe sudo/sh failure: rtcwake never invoked"
+    assert_file_empty "$CASE_DIR/sleep.log" "rtcwake probe sudo/sh failure: sleep never invoked"
+    assert_file_empty "$CASE_DIR/mount.log" "rtcwake probe sudo/sh failure: mount never invoked"
+}
+
+test_rtcwake_probe_unexpected_output_unavailable() {
+    new_case rtcwake-probe-unexpected
+    set_counter "$CASE_DIR" "1000000" "9000000"
+    : > "$CASE_DIR/sudo.sh.unexpected" || die "failed to create sudo.sh.unexpected marker"
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "3" "$LAST_RC" "rtcwake probe unexpected output: rc 3 unavailable"
+    assert_contains "UNAVAILABLE" "$LAST_OUT" \
+        "rtcwake probe unexpected output: unavailable summary printed"
+    assert_contains "unexpected privileged rtcwake availability probe result" "$LAST_OUT" \
+        "rtcwake probe unexpected output: explicit unexpected-result reason"
+    assert_not_contains "rtcwake command not found" "$LAST_OUT" \
+        "rtcwake probe unexpected output: not misreported as missing rtcwake"
+    assert_not_contains "could not probe rtcwake" "$LAST_OUT" \
+        "rtcwake probe unexpected output: not misreported as probe command failure"
+    assert_file_contains_literal "$CASE_DIR/sudo.log" "sh -c" \
+        "rtcwake probe unexpected output: availability probed via privileged sh"
+    assert_file_empty "$CASE_DIR/rtcwake.log" "rtcwake probe unexpected output: rtcwake never invoked"
+    assert_file_empty "$CASE_DIR/sleep.log" "rtcwake probe unexpected output: sleep never invoked"
+    assert_file_empty "$CASE_DIR/mount.log" "rtcwake probe unexpected output: mount never invoked"
+}
+
 test_sudo_absent_restricted_path() {
     new_case missing-sudo
     set_counter "$CASE_DIR" "1000000" "9000000"
@@ -1329,6 +1417,15 @@ test_invalid_durations() {
     run_invalid_duration_case invalid-suspend-huge suspend "999999999999999999999999" C640_S0IX_SUSPEND_SECONDS
     run_invalid_duration_case invalid-post-nonnumeric post "2s" C640_S0IX_POST_SLEEP_SECONDS
     run_invalid_duration_case invalid-post-too-large post "86401" C640_S0IX_POST_SLEEP_SECONDS
+    run_invalid_duration_case invalid-pre-space-leading pre " 3" C640_S0IX_PRE_SLEEP_SECONDS
+    run_invalid_duration_case invalid-pre-space-trailing pre "3 " C640_S0IX_PRE_SLEEP_SECONDS
+    run_invalid_duration_case invalid-pre-tab-leading pre $'\t3' C640_S0IX_PRE_SLEEP_SECONDS
+    run_invalid_duration_case invalid-suspend-space-leading suspend " 3" C640_S0IX_SUSPEND_SECONDS
+    run_invalid_duration_case invalid-suspend-space-trailing suspend "3 " C640_S0IX_SUSPEND_SECONDS
+    run_invalid_duration_case invalid-suspend-tab-leading suspend $'\t3' C640_S0IX_SUSPEND_SECONDS
+    run_invalid_duration_case invalid-post-space-leading post " 3" C640_S0IX_POST_SLEEP_SECONDS
+    run_invalid_duration_case invalid-post-space-trailing post "3 " C640_S0IX_POST_SLEEP_SECONDS
+    run_invalid_duration_case invalid-post-tab-leading post $'\t3' C640_S0IX_POST_SLEEP_SECONDS
 }
 
 test_locale_unicode_validation() {
@@ -1581,6 +1678,9 @@ test_duration_leading_zeros_normalized
 test_delta_negative_reset
 test_rtcwake_failure
 test_missing_rtcwake_restricted_path
+test_rtcwake_available_only_in_sudo_path
+test_rtcwake_probe_sudo_failure_unavailable
+test_rtcwake_probe_unexpected_output_unavailable
 test_sudo_absent_restricted_path
 test_after_missing
 test_after_readfail

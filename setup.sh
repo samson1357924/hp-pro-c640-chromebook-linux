@@ -62,7 +62,7 @@ show_help() {
     echo "  --power, -p          Install power management & S0ix modern standby tuning"
     echo "  --ec                 Install ChromeOS EC control utility (c640-ec-control)"
     echo "  --check, -c          Run full hardware diagnostic check"
-    echo "  --sysreport          Generate fail-closed, best-effort pattern-redacted diagnostic archive (not guaranteed anonymization; review before sharing)"
+    echo "  --sysreport          Generate best-effort pattern-redacted diagnostic archive (not guaranteed anonymization; fail-closed: non-zero exit, no archive on definite failure, unverifiable post-rename outcome reported as unverified and may leave archive; review before sharing)"
     echo "  --uninstall          Uninstall all installed components and restore configs"
     echo "  --dry-run, -n        Preview all actions without modifying the system"
     echo "  --help, -h           Show this help message"

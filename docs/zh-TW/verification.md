@@ -1045,8 +1045,9 @@ cat /sys/power/mem_sleep
 
 `sysreport.sh` 行為：
 
-* **Fail-closed**：去敏、列出檔案或發佈封存檔任一失敗都會以非零結束且不留下
-  封存檔——絕不發佈未去敏的診斷資料。
+* **Fail-closed**：去敏、列出檔案或發佈封存檔任一失敗都會以非零結束；確定失敗
+  時不會發佈封存檔，重新命名後若無法驗證身分則會誠實回報為未驗證（目的地可能
+  留有封存檔並會保留）——絕不發佈未去敏的診斷資料。
 * **權限/位置**：封存檔權限為 `0600`；預設輸出至 repo 根目錄，可用
   `C640_SYSREPORT_OUTPUT_DIR` 覆寫目的地。
 * **收集器警告僅為警告**：缺少選用工具、來源不存在，或收集器輸出為空／不完整時，
@@ -1057,8 +1058,8 @@ cat /sys/power/mem_sleep
 `check-s0ix.sh` 在 info 模式可評估 S0ix（韌體支援 s2idle 且 PMC 計數器可讀）或
 休眠測試通過時回傳 `0`；`1` 失敗、`2` 部分、`3` 無法使用、`64` 用法／設定錯誤。
 兩種模式皆需要 `sudo` 以探測／讀取 PMC 計數器（對預設 PMC 路徑可能自動掛載
-debugfs）；`--test-suspend` 另外需要 debugfs 存取並會透過 `rtcwake` 真的讓機器
-休眠——完整退出碼、門檻、環境變數與權限模型請見
+debugfs）；`--test-suspend` 另外需要 `rtcwake`（於 sudo 特權環境中檢查可用性）
+並會透過 `rtcwake` 真的讓機器休眠——完整退出碼、門檻、環境變數與權限模型請見
 [power-and-suspend.md](deep-dive/power-and-suspend.md)。
 
 > [!NOTE]

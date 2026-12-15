@@ -19,7 +19,9 @@
 #        configured suspend window).
 #   3  unavailable
 #        --test-suspend pre-suspend: mem_sleep unreadable/empty, s2idle not
-#        advertised, or PMC SLP_S0 counter unavailable before suspend.
+#        advertised, PMC SLP_S0 counter unavailable before suspend, or the
+#        privileged rtcwake availability probe itself could not run (sudo/shell
+#        probe failure; a missing rtcwake executable is exit 1).
 #        --test-suspend post-suspend: PMC SLP_S0 counter unavailable after
 #        suspend, or delta < 0 (counter reset/wrap: measurement invalid and
 #        not comparable).
@@ -28,16 +30,22 @@
 #        probes unavailable), path missing (debugfs not mounted /
 #        intel_pmc_core not loaded), non-regular path, privileged read
 #        failure, or invalid counter value (non-numeric or > signed 64-bit
-#        max 9223372036854775807). Counter and duration validation accepts
-#        ASCII decimal digits only regardless of locale.
+#        max 9223372036854775807). Counter validation accepts ASCII decimal
+#        digits with optional surrounding ASCII whitespace (trimmed);
+#        duration env values require ASCII decimal digits only (no
+#        whitespace), regardless of locale.
 #        Counter probes use the same privilege as the read (sudo), never
-#        an unprivileged path gate. A failed read is never treated as 0.
+#        an unprivileged path gate. rtcwake availability is probed with the
+#        same privileged sudo environment used to execute it (missing
+#        rtcwake is exit 1; failed sudo/shell probe is exit 3). A failed read
+#        is never treated as 0.
 #        info mode: s2idle absent, mem_sleep unavailable, and/or PMC
 #        unavailable also returns 3: the diagnostic cannot assess S0ix.
 #   64 usage/config error
 #        unknown option or extra positional argument, or invalid
-#        C640_S0IX_*_SECONDS value (unsigned ASCII decimal integers:
-#        SUSPEND 1..86400, PRE/POST 0..86400; leading zeros normalized).
+#        C640_S0IX_*_SECONDS value (unsigned ASCII decimal integers with no
+#        surrounding whitespace: SUSPEND 1..86400, PRE/POST 0..86400;
+#        leading zeros normalized).
 #        No suspend/rtcwake is run.
 #
 # Env seams (used by tests; production defaults preserved):
@@ -79,17 +87,20 @@ Exit codes:
      i.e. SUSPEND_SECONDS * 700000 us; default 10s => 7000000 us;
      info: s2idle advertised and PMC readable/numeric)
   1  fail (test: delta == 0 / SLP_S0 counter did not increase /
-     no residency measured; or rtcwake missing/non-zero)
+     no residency measured; or rtcwake missing in the privileged sudo
+     environment / non-zero)
   2  partial (test: 0 < delta < 70% of configured suspend window)
   3  unavailable (mem_sleep unreadable/empty, s2idle not advertised;
      PMC counter unavailable at BEFORE/AFTER read: privilege/sudo
      failure, missing path/debugfs not mounted/module not loaded,
-     non-regular path, read failure, non-numeric/out-of-range value;
-     delta < 0 counter reset/wrap => invalid/not-comparable measurement;
-     info mode also when s2idle/mem_sleep/PMC unavailable)
+     non-regular path, read failure, non-numeric/out-of-range value
+     (counter accepts ASCII digits with optional surrounding ASCII
+     whitespace, trimmed); delta < 0 counter reset/wrap => invalid/
+     not-comparable measurement; privileged rtcwake availability probe
+     failure; info mode also when s2idle/mem_sleep/PMC unavailable)
  64  usage/config error (unknown option, extra argument, or invalid
-     C640_S0IX_*_SECONDS value: ASCII decimal integers only; no suspend
-     or rtcwake is run)
+     C640_S0IX_*_SECONDS value: ASCII decimal digits only, no
+     surrounding whitespace; no suspend or rtcwake is run)
 
 Env seams (production defaults preserved):
   C640_PMC_DIR                  default /sys/kernel/debug/pmc_core
@@ -356,10 +367,30 @@ if [ "$MODE" = "test" ]; then
         exit 3
     fi
     BEFORE_SLP="$PMC_VALUE"
-    if ! command -v rtcwake > /dev/null 2>&1; then
-        log_error "rtcwake command not found. Please install util-linux."
-        exit 1
+    # Probe rtcwake in the same privileged sudo environment used to execute
+    # it (sudo may use a secure_path that differs from the invoking user's
+    # PATH). Distinguish a missing rtcwake (exit 1) from a failed sudo/shell
+    # probe (exit 3, unavailable).
+    RTCWAKE_PROBE=""
+    if ! RTCWAKE_PROBE="$(sudo sh -c 'if command -v -- rtcwake > /dev/null 2>&1; then printf "found"; else printf "missing"; fi' 2> /dev/null)"; then
+        if ! sudo true > /dev/null 2>&1; then
+            log_error "S0ix Test UNAVAILABLE: privileged access failure while checking for rtcwake (sudo unavailable, denied, or authentication failed); cannot run suspend test."
+            exit 3
+        fi
+        log_error "S0ix Test UNAVAILABLE: could not probe rtcwake in the privileged sudo environment; cannot run suspend test."
+        exit 3
     fi
+    case "$RTCWAKE_PROBE" in
+        found) ;;
+        missing)
+            log_error "rtcwake command not found in the privileged sudo environment. Please install util-linux."
+            exit 1
+            ;;
+        *)
+            log_error "S0ix Test UNAVAILABLE: unexpected privileged rtcwake availability probe result; cannot run suspend test."
+            exit 3
+            ;;
+    esac
 
     log_info "Going to sleep in ${PRE_SLEEP_SECONDS} seconds... System will automatically wake up after ${SUSPEND_SECONDS}s."
     sleep "$PRE_SLEEP_SECONDS"

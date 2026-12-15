@@ -1225,7 +1225,10 @@ cat /sys/power/mem_sleep
 `sysreport.sh` behavior:
 
 * **Fail-closed**: any redaction, file-listing, or archive publish failure exits
-  non-zero and leaves no archive — unredacted diagnostic data is never published.
+  non-zero; definite failures publish no archive, while an unverifiable
+  post-rename outcome is reported honestly as unverified (an archive may exist
+  at the destination and is preserved) — unredacted diagnostic data is never
+  published.
 * **Permissions/location**: the archive is mode `0600`; by default it is written
   to the repo root, and `C640_SYSREPORT_OUTPUT_DIR` overrides the destination.
 * **Collector warnings are warn-only**: missing optional tools, absent sources,
@@ -1239,8 +1242,8 @@ cat /sys/power/mem_sleep
 the PMC counter readable) or the suspend test passes; `1` fail, `2` partial,
 `3` unavailable, and `64` usage/config error. Both modes use `sudo` to probe and
 read the PMC counter (and may auto-mount debugfs for the default PMC path);
-`--test-suspend` additionally requires debugfs access and actually suspends the
-machine via `rtcwake` — see
+`--test-suspend` additionally requires `rtcwake` (checked in the privileged
+sudo environment) and actually suspends the machine via `rtcwake` — see
 [power-and-suspend.md](deep-dive/power-and-suspend.md)
 for the full exit-code, threshold, environment seam, and privilege model.
 

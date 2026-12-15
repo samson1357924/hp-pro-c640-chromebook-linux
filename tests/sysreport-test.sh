@@ -133,16 +133,19 @@ export REAL_CAT REAL_SED REAL_FIND REAL_DATE REAL_MKTEMP REAL_MV REAL_TAR \
 #   sed.fail                               -> per-file redaction sed
 #   find.fail / find.empty.success
 #   mktemp.staging.fail / mktemp.filelist.fail
-#   mktemp.redact.fail / mktemp.archive.fail
+#   mktemp.redact.fail / mktemp.archive.fail (archive mktemp -d)
+#   mktemp.sgid.swap (replace created archive temp dir with symlink to victim dir)
 #   mkdir.staging.fail
-#   stat.archive.fail
+#   stat.archive.fail (temp archive path identity)
+#   stat.archive.race.symlink (after first temp stat, swap path to victim symlink)
+#   stat.published.fail (published destination identity verification)
 #   rm.cleanup.slow (writes rm.started then sleeps on staging rm)
 #   mv.redact.fail / mv.redact.hang (writes mv.redact.pid then sleeps)
 #   mv.publish.fail / mv.race.dir
 #   mv.recreate.temp / mv.race.regular.once / mv.publish.replace.fail
 #   mv.publish.hang (publishes, writes mv.pid, then hangs)
 #   tar.fail / tar.hang (writes tar.pid then sleeps)
-#   chmod.fail
+#   chmod.fail (archive chmod 600) / chmod.sgid.fail (temp dir chmod g-s)
 #   uname.fail / uname.empty / uname.partial
 #   lspci.adjacent
 # ---------------------------------------------------------------------------
@@ -336,6 +339,15 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
                 printf 'stub mktemp: forced archive temp failure\n' >&2
                 exit 1
             fi
+            if [ -f "$STUB_CASE_DIR/mktemp.sgid.swap" ] \
+                && [ ! -f "$STUB_CASE_DIR/mktemp.sgid.swap.done" ]; then
+                real_dir="$("${REAL_MKTEMP:-/usr/bin/mktemp}" "$@")" || exit $?
+                : > "$STUB_CASE_DIR/mktemp.sgid.swap.done"
+                rm -rf -- "$real_dir"
+                ln -s -- "$STUB_CASE_DIR/victim-dir" "$real_dir"
+                printf '%s\n' "$real_dir"
+                exit 0
+            fi
             ;;
         *c640-sysreport-XXXXXX)
             if [ -f "$STUB_CASE_DIR/mktemp.staging.fail" ]; then
@@ -375,7 +387,7 @@ done
 src="${operands[0]:-}"
 dst="${operands[1]:-}"
 if [ -n "${STUB_CASE_DIR:-}" ]; then
-    case "${src##*/}" in
+    case "$src" in
         *.redact.*)
             if [ -f "$STUB_CASE_DIR/mv.redact.fail" ]; then
                 printf 'stub mv: forced redacted-file replacement failure\n' >&2
@@ -386,7 +398,7 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
                 exec "${REAL_SLEEP:-/usr/bin/sleep}" 30
             fi
             ;;
-        .c640-diagnostic-*)
+        */.c640-diagnostic-*/archive.tar.gz)
             if [ -f "$STUB_CASE_DIR/mv.publish.fail" ]; then
                 printf 'stub mv: forced publish failure\n' >&2
                 exit 1
@@ -450,18 +462,21 @@ for arg in "$@"; do
         --file=*) archive="${arg#--file=}" ;;
     esac
 done
+emit_partial() {
+    if [ -n "$archive" ]; then
+        printf 'partial-tar-bytes' > "$archive"
+    else
+        printf 'partial-tar-bytes'
+    fi
+}
 if [ -n "${STUB_CASE_DIR:-}" ]; then
     if [ -f "$STUB_CASE_DIR/tar.hang" ]; then
-        if [ -n "$archive" ]; then
-            printf 'partial-tar-bytes' > "$archive"
-        fi
+        emit_partial
         printf '%s\n' "$$" > "$STUB_CASE_DIR/tar.pid"
         exec "${REAL_SLEEP:-/usr/bin/sleep}" 30
     fi
     if [ -f "$STUB_CASE_DIR/tar.fail" ]; then
-        if [ -n "$archive" ]; then
-            printf 'partial-tar-bytes' > "$archive"
-        fi
+        emit_partial
         printf 'stub tar: forced failure\n' >&2
         exit 1
     fi
@@ -471,9 +486,22 @@ EOF
 
 cat > "$TEMPLATE_STUB/chmod" << 'EOF'
 #!/usr/bin/env bash
-if [ -n "${STUB_CASE_DIR:-}" ] && [ -f "$STUB_CASE_DIR/chmod.fail" ]; then
-    printf 'stub chmod: forced failure\n' >&2
-    exit 1
+is_sgid_clear=0
+for arg in "$@"; do
+    if [ "$arg" = "g-s" ]; then
+        is_sgid_clear=1
+        break
+    fi
+done
+if [ -n "${STUB_CASE_DIR:-}" ]; then
+    if [ "$is_sgid_clear" -eq 1 ] && [ -f "$STUB_CASE_DIR/chmod.sgid.fail" ]; then
+        printf 'stub chmod: forced setgid-clear failure\n' >&2
+        exit 1
+    fi
+    if [ "$is_sgid_clear" -eq 0 ] && [ -f "$STUB_CASE_DIR/chmod.fail" ]; then
+        printf 'stub chmod: forced failure\n' >&2
+        exit 1
+    fi
 fi
 exec "${REAL_CHMOD:-/usr/bin/chmod}" "$@"
 EOF
@@ -512,12 +540,30 @@ EOF
 
 cat > "$TEMPLATE_STUB/stat" << 'EOF'
 #!/usr/bin/env bash
-if [ -n "${STUB_CASE_DIR:-}" ] && [ -f "$STUB_CASE_DIR/stat.archive.fail" ]; then
+if [ -n "${STUB_CASE_DIR:-}" ]; then
     for arg in "$@"; do
         case "$arg" in
-            *.c640-diagnostic-*)
-                printf 'stub stat: forced archive identity failure\n' >&2
-                exit 1
+            */.c640-diagnostic-*/archive.tar.gz)
+                if [ -f "$STUB_CASE_DIR/stat.archive.fail" ]; then
+                    printf 'stub stat: forced archive identity failure\n' >&2
+                    exit 1
+                fi
+                if [ -f "$STUB_CASE_DIR/stat.archive.race.symlink" ] \
+                    && [ ! -f "$STUB_CASE_DIR/stat.archive.race.done" ]; then
+                    out="$("${REAL_STAT:-/usr/bin/stat}" "$@")"
+                    rc=$?
+                    : > "$STUB_CASE_DIR/stat.archive.race.done"
+                    rm -f -- "$arg"
+                    ln -s -- "$STUB_CASE_DIR/victim.txt" "$arg"
+                    printf '%s\n' "$out"
+                    exit "$rc"
+                fi
+                ;;
+            */c640-diagnostic-*.tar.gz)
+                if [ -f "$STUB_CASE_DIR/stat.published.fail" ]; then
+                    printf 'stub stat: forced published archive identity failure\n' >&2
+                    exit 1
+                fi
                 ;;
         esac
     done
@@ -540,7 +586,7 @@ create_restricted_bin() {
     local bin_dir="$1"
     local tool real
     mkdir -p -- "$bin_dir"
-    for tool in bash dirname gzip id sleep; do
+    for tool in bash dirname gzip id sleep ln; do
         real="$(command -v "$tool")"
         ln -s -- "$real" "$bin_dir/$tool"
     done
@@ -1643,8 +1689,9 @@ test_missing_cat_and_ls_tools_warn() {
     done
 }
 
-# (y) mv stub recreates the vacated temporary path after real mv -> real
-# archive published at base, rc0, no _1, attacker temp not moved/deleted.
+# (y) mv stub recreates the vacated temporary path inside the private temp
+# directory after real mv -> real archive published at base, rc0, no _1,
+# private temp directory (and recreated entry inside it) cleaned safely.
 test_publish_temp_recreated_after_mv() {
     new_case publish-recreate-temp
     : > "$CASE_DIR/mv.recreate.temp"
@@ -1661,16 +1708,20 @@ test_publish_temp_recreated_after_mv() {
     fi
     local attacker_path=""
     attacker_path="$(cat "$CASE_DIR/attacker.temp.path" 2> /dev/null || true)"
-    if [ -n "$attacker_path" ] && [ -f "$attacker_path" ] && [ ! -L "$attacker_path" ]; then
+    case "$attacker_path" in
+        */.c640-diagnostic-*/archive.tar.gz)
+            ok
+            ;;
+        *)
+            fail "publish-recreate-temp: recreated path was inside private temp dir (got: '$attacker_path')"
+            ;;
+    esac
+    if [ ! -e "$attacker_path" ] && [ ! -L "$attacker_path" ]; then
         ok
     else
-        fail "publish-recreate-temp: attacker temp file preserved at recreated path"
-        return
+        fail "publish-recreate-temp: recreated entry removed with private temp dir"
     fi
-    assert_eq "attacker-replacement" "$(cat "$attacker_path")" "publish-recreate-temp: attacker temp contents unchanged"
-    local hidden_paths=""
-    hidden_paths="$(find "$CASE_OUT_DIR" -name '.c640-diagnostic-*' 2> /dev/null || true)"
-    assert_eq "$attacker_path" "$hidden_paths" "publish-recreate-temp: attacker file not moved/deleted and only it remains hidden"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "publish-recreate-temp"
     assert_contains "generated successfully: $archive_path" "$LAST_STDERR" "publish-recreate-temp: success line logs base path on stderr"
     assert_contains "community assistance: $archive_path" "$LAST_STDOUT" "publish-recreate-temp: attachment line logs base path on stdout"
     assert_no_staging_left "$CASE_DIR" "publish-recreate-temp"
@@ -1748,9 +1799,10 @@ test_publish_existing_broken_symlink_collision() {
     assert_no_staging_left "$CASE_DIR" "publish-broken-symlink"
 }
 
-# (ac) Publish mv failure that replaces the source path with a different
-# inode -> fail closed without moving attacker file; cleanup must not delete
-# the attacker-planted replacement.
+# (ac) Publish mv failure that replaces the source path inside the private
+# temp dir with a different inode -> fail closed without moving attacker
+# file or publishing an archive; cleanup removes the private temp workspace
+# safely without leaking hidden temp entries.
 test_publish_source_replaced_fail_closed() {
     new_case publish-source-replaced
     : > "$CASE_DIR/mv.publish.replace.fail"
@@ -1764,16 +1816,20 @@ test_publish_source_replaced_fail_closed() {
     assert_no_published_archive_files "$CASE_DIR" "publish-source-replaced"
     local attacker_path=""
     attacker_path="$(cat "$CASE_DIR/attacker.temp.path" 2> /dev/null || true)"
-    if [ -n "$attacker_path" ] && [ -f "$attacker_path" ] && [ ! -L "$attacker_path" ]; then
+    case "$attacker_path" in
+        */.c640-diagnostic-*/archive.tar.gz)
+            ok
+            ;;
+        *)
+            fail "publish-source-replaced: replaced path was inside private temp dir (got: '$attacker_path')"
+            ;;
+    esac
+    if [ ! -e "$attacker_path" ] && [ ! -L "$attacker_path" ]; then
         ok
     else
-        fail "publish-source-replaced: cleanup preserved attacker replacement file"
-        return
+        fail "publish-source-replaced: private temp dir cleanup removed replacement entry"
     fi
-    assert_eq "attacker-replacement" "$(cat "$attacker_path")" "publish-source-replaced: attacker replacement contents untouched"
-    local hidden_paths=""
-    hidden_paths="$(find "$CASE_OUT_DIR" -name '.c640-diagnostic-*' 2> /dev/null || true)"
-    assert_eq "$attacker_path" "$hidden_paths" "publish-source-replaced: attacker replacement not moved or deleted"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "publish-source-replaced"
     assert_no_staging_left "$CASE_DIR" "publish-source-replaced"
 }
 
@@ -1983,6 +2039,187 @@ test_archive_identity_stat_failure_aborts() {
     assert_no_staging_left "$CASE_DIR" "archive-stat-fail"
 }
 
+# (ah) Temp archive path swapped to a symlink pointing at a victim file right
+# after the initial identity stat -> tar and chmod use the already-open fd so
+# the victim is untouched, identity recheck aborts fail-closed, no archive is
+# published, and the private temp dir is cleaned without following symlinks.
+test_archive_temp_symlink_race_untouched() {
+    new_case archive-race-symlink
+    printf 'victim-bytes-do-not-touch\n' > "$CASE_DIR/victim.txt"
+    chmod 644 -- "$CASE_DIR/victim.txt"
+    local victim_mode_before=""
+    victim_mode_before="$(stat -c '%a' -- "$CASE_DIR/victim.txt" 2> /dev/null || true)"
+    assert_eq "644" "$victim_mode_before" "archive-race-symlink: victim mode fixture normalized to 644"
+    : > "$CASE_DIR/stat.archive.race.symlink"
+
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "archive-race-symlink: rc 1 when temp path is swapped to symlink"
+    assert_contains "temporary archive identity changed or disappeared" "$LAST_STDERR" \
+        "archive-race-symlink: fail-closed identity error on stderr"
+    assert_not_contains "temporary archive identity changed or disappeared" "$LAST_STDOUT" \
+        "archive-race-symlink: error not on stdout"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "archive-race-symlink"
+    assert_eq "victim-bytes-do-not-touch" "$(cat "$CASE_DIR/victim.txt" 2> /dev/null || true)" \
+        "archive-race-symlink: symlink victim bytes untouched"
+    if [ -f "$CASE_DIR/victim.txt" ] && [ ! -L "$CASE_DIR/victim.txt" ]; then
+        ok
+    else
+        fail "archive-race-symlink: victim remains a regular non-symlink file"
+    fi
+    assert_eq "$victim_mode_before" \
+        "$(stat -c '%a' -- "$CASE_DIR/victim.txt" 2> /dev/null || true)" \
+        "archive-race-symlink: symlink victim mode unchanged (chmod used fd, not path)"
+    if [ -f "$CASE_DIR/stat.archive.race.done" ]; then
+        ok
+    else
+        fail "archive-race-symlink: race fixture swapped temp path during identity check"
+    fi
+    assert_no_archive_anywhere "$CASE_DIR" "archive-race-symlink"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "archive-race-symlink"
+    assert_no_staging_left "$CASE_DIR" "archive-race-symlink"
+}
+
+# (ai) Destination identity stat fails after a successful rename -> exit
+# nonzero with honest unverified wording (not claiming no archive), preserve
+# the archive now at the destination, and clean temp/staging.
+test_publish_after_rename_stat_failure_honest() {
+    new_case publish-stat-fail
+    : > "$CASE_DIR/stat.published.fail"
+
+    invoke_sysreport "$CASE_DIR"
+    local archive_path="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    assert_eq "1" "$LAST_RC" "publish-stat-fail: rc 1 when published identity verification fails"
+    assert_contains "Failed to verify published archive at $archive_path" "$LAST_STDERR" \
+        "publish-stat-fail: verification failure names destination on stderr"
+    assert_contains "unverified" "$LAST_STDERR" \
+        "publish-stat-fail: reports publish outcome as unverified"
+    assert_contains "may exist at the destination" "$LAST_STDERR" \
+        "publish-stat-fail: notes archive may exist at destination"
+    assert_not_contains "Failed to verify published archive" "$LAST_STDOUT" \
+        "publish-stat-fail: verification error not on stdout"
+    assert_not_contains "without publishing an archive" "$LAST_STDERR" \
+        "publish-stat-fail: does not claim no archive after successful rename"
+    assert_not_contains "no archive was published" "$LAST_STDERR" \
+        "publish-stat-fail: does not falsely claim no archive published"
+    assert_not_contains "temporary archive was replaced or disappeared" "$LAST_STDERR" \
+        "publish-stat-fail: not misreported as temp replacement failure"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "publish-stat-fail"
+    assert_valid_archive_0600 "$archive_path" "publish-stat-fail"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "publish-stat-fail"
+    assert_no_staging_left "$CASE_DIR" "publish-stat-fail"
+}
+
+# (aj) Setgid OUTPUT_DIR makes mktemp -d inherit SGID (mode 2700); the
+# script clears g-s explicitly and publishes a regular 0600 archive while
+# cleaning the private subdirectory.
+test_sgid_output_dir_succeeds() {
+    new_case sgid-output-dir
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-output-dir: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    local out_mode=""
+    out_mode="$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)"
+    case "$out_mode" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-output-dir: setgid bit not effective (mode '$out_mode')" >&2
+            return
+            ;;
+    esac
+
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "sgid-output-dir: rc 0 under SGID output dir"
+    local archive_path="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    assert_valid_archive_0600 "$archive_path" "sgid-output-dir"
+    assert_contains "generated successfully: $archive_path" "$LAST_STDERR" \
+        "sgid-output-dir: success line on stderr"
+    assert_contains "community assistance: $archive_path" "$LAST_STDOUT" \
+        "sgid-output-dir: attachment line on stdout"
+    assert_eq "$out_mode" "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" \
+        "sgid-output-dir: output dir mode/SGID unchanged"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-output-dir"
+    local leftover_dirs=""
+    leftover_dirs="$(find "$CASE_OUT_DIR" -mindepth 1 -maxdepth 1 -type d 2> /dev/null || true)"
+    assert_eq "" "$leftover_dirs" "sgid-output-dir: private temp subdir cleaned"
+    assert_no_staging_left "$CASE_DIR" "sgid-output-dir"
+}
+
+# (ak) Failure to clear the inherited SGID bit fails closed before archive
+# creation/redaction publishing, with explicit error and cleanup.
+test_archive_sgid_clear_failure_aborts() {
+    new_case archive-sgid-chmod-fail
+    : > "$CASE_DIR/chmod.sgid.fail"
+
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "sgid-chmod-fail: rc 1 when clearing inherited SGID fails"
+    assert_contains "Failed to clear inherited setgid bit on temporary archive directory" \
+        "$LAST_STDERR" "sgid-chmod-fail: explicit setgid-clear error on stderr"
+    assert_not_contains "Failed to clear inherited setgid bit" "$LAST_STDOUT" \
+        "sgid-chmod-fail: error not on stdout"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-chmod-fail"
+    assert_no_archive_anywhere "$CASE_DIR" "sgid-chmod-fail"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-chmod-fail"
+    assert_no_staging_left "$CASE_DIR" "sgid-chmod-fail"
+}
+
+# (al) Temp archive dir path swapped to a symlink pointing at a 2755 victim
+# directory between mktemp -d and chmod g-s -> no-dereference chmod -h leaves
+# the victim mode/SGID and contents untouched, directory validation rejects
+# the symlink, cleanup unlinks only the symlink, and nothing is published.
+test_sgid_swap_symlink_victim_untouched() {
+    new_case archive-sgid-swap-symlink
+    local victim_dir="$CASE_DIR/victim-dir"
+    mkdir -p -- "$victim_dir"
+    printf 'victim-dir-sentinel\n' > "$victim_dir/sentinel"
+    if ! chmod 2755 -- "$victim_dir" 2> /dev/null; then
+        echo "SKIP: archive-sgid-swap-symlink: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    local victim_mode_before=""
+    victim_mode_before="$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)"
+    case "$victim_mode_before" in
+        27*) ;;
+        *)
+            echo "SKIP: archive-sgid-swap-symlink: setgid bit not effective (mode '$victim_mode_before')" >&2
+            return
+            ;;
+    esac
+    : > "$CASE_DIR/mktemp.sgid.swap"
+
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "sgid-swap-symlink: rc 1 after temp dir path is swapped to symlink"
+    assert_contains "Failed to verify temporary archive directory is a private non-symlink directory" \
+        "$LAST_STDERR" "sgid-swap-symlink: non-symlink validation failure on stderr"
+    assert_not_contains "Failed to verify temporary archive directory" "$LAST_STDOUT" \
+        "sgid-swap-symlink: validation error not on stdout"
+    assert_not_contains "Failed to clear inherited setgid bit" "$LAST_STDERR" \
+        "sgid-swap-symlink: no-dereference chmod -h did not fail on symlink path"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-swap-symlink"
+    if [ -d "$victim_dir" ] && [ ! -L "$victim_dir" ]; then
+        ok
+    else
+        fail "sgid-swap-symlink: victim directory remains a real non-symlink directory"
+    fi
+    assert_eq "$victim_mode_before" \
+        "$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)" \
+        "sgid-swap-symlink: victim directory mode/SGID unchanged (no-dereference chmod)"
+    assert_eq "victim-dir-sentinel" \
+        "$(cat "$victim_dir/sentinel" 2> /dev/null || true)" \
+        "sgid-swap-symlink: victim directory contents untouched"
+    if [ -f "$CASE_DIR/mktemp.sgid.swap.done" ]; then
+        ok
+    else
+        fail "sgid-swap-symlink: mktemp fixture swapped temp dir path before chmod"
+    fi
+    assert_no_archive_anywhere "$CASE_DIR" "sgid-swap-symlink"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-swap-symlink"
+    assert_no_staging_left "$CASE_DIR" "sgid-swap-symlink"
+}
+
 test_redaction_failure_aborts
 test_success_redacts
 test_archive_metadata_normalized
@@ -2023,6 +2260,11 @@ test_relative_and_leading_dash_paths_succeed
 test_cleanup_ignores_second_signal
 test_redaction_replace_mv_signal_cleanup
 test_archive_identity_stat_failure_aborts
+test_archive_temp_symlink_race_untouched
+test_publish_after_rename_stat_failure_honest
+test_sgid_output_dir_succeeds
+test_archive_sgid_clear_failure_aborts
+test_sgid_swap_symlink_victim_untouched
 
 echo "sysreport-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

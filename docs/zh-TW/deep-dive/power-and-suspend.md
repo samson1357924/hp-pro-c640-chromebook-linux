@@ -59,17 +59,18 @@ residency 計數器與 PCIe ASPM 狀態；對預設 PMC 路徑可能自動掛載
 PMC 探測／讀取皆透過 sudo 執行，並可能寫入自身的診斷日誌。PMC substate
 requirements 僅在 `--test-suspend` 模式且量得 delta 為 0 時才會印出。
 `--test-suspend`（別名 `-t`）會先檢查休眠前閘門（已宣告 s2idle 且 BEFORE
-計數器有效），再執行 `sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"`
-並比較 BEFORE/AFTER 計數器。`--help`/`-h` 會印出用法並以 `0` 結束。
+計數器有效），並在實際執行所用的同一個 `sudo` 特權環境中探測 `rtcwake` 是否
+可用，再執行 `sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"` 並比較
+BEFORE/AFTER 計數器。`--help`/`-h` 會印出用法並以 `0` 結束。
 
 ### 退出碼
 
 | 代碼 | 意義 |
 | :--- | :--- |
 | `0` | 通過／可評估：info 模式確認支援 s2idle 且 PMC 計數器可讀、為數值（未執行休眠）；測試模式量得 delta >= 門檻 |
-| `1` | 失敗：測試模式 delta == 0（計數器未增加，未量得 SLP_S0 residency——誠實回報，不宣稱特定裝置阻擋），或 `rtcwake` 不存在／非零結束 |
+| `1` | 失敗：測試模式 delta == 0（計數器未增加，未量得 SLP_S0 residency——誠實回報，不宣稱特定裝置阻擋），或 `rtcwake` 在 sudo 特權環境中不存在／非零結束 |
 | `2` | 部分：測試模式 `0 < delta < 門檻` |
-| `3` | 無法使用：`mem_sleep` 不可讀／空白、未宣告 s2idle、PMC 計數器不可用／無效、delta < 0（計數器重置／回繞＝無效且不可比較的量測），或 info 模式無法評估 S0ix |
+| `3` | 無法使用：`mem_sleep` 不可讀／空白、未宣告 s2idle、PMC 計數器不可用／無效、sudo 特權 `rtcwake` 可用性探測失敗（sudo／shell 探測無法執行）、delta < 0（計數器重置／回繞＝無效且不可比較的量測），或 info 模式無法評估 S0ix |
 | `64` | 用法／設定錯誤：未知選項、多餘位置參數，或 `C640_S0IX_*_SECONDS` 值無效；不會執行休眠／`rtcwake` |
 
 通過門檻 = 所設定休眠時間的 70%：
@@ -86,6 +87,10 @@ requirements 僅在 `--test-suspend` 模式且量得 delta 為 0 時才會印出
 
 * PMC 探測（`sudo test -e`/`-f`）與計數器讀取（`sudo cat --`）皆透過 `sudo`
   以相同權限執行；不信任未提權的路徑檢查。
+* `rtcwake` 可用性會在實際執行所用的同一個 `sudo` 特權環境中探測
+  （`sudo sh -c 'command -v -- rtcwake'`），因此使用者／sudo 的 PATH 差異
+  （例如僅位於 sbin 的工具或 sudo `secure_path`）不會造成誤報「找不到」。
+  缺少 `rtcwake` 會以 `1` 結束；sudo／shell 特權探測失敗則以 `3` 結束。
 * Debugfs 通常僅 root 可存取（`0700`）：腳本從不放寬其權限或變更擁有者。
 * 對預設 PMC 路徑，腳本會檢查 `/proc/mounts`（可由 `C640_S0IX_MOUNTS_FILE`
   覆寫）中 `/sys/kernel/debug` 是否已掛載 `debugfs`，僅在缺少時嘗試
@@ -103,8 +108,9 @@ requirements 僅在 `--test-suspend` 模式且量得 delta 為 0 時才會印出
 | `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII 十進位整數 `0..86400` |
 | `C640_S0IX_MOUNTS_FILE` | `/proc/mounts` | 用於偵測 debugfs 掛載的掛載表 |
 
-計數器與時間長度驗證僅接受 ASCII 數字（不論 locale）。無效的時間長度值會以
-`64` 結束，且不觸碰硬體。
+計數器驗證接受 ASCII 十進位數字，並容許前後 ASCII 空白（會去除）；時間長度
+環境變數值僅接受 ASCII 十進位數字（不可含空白）。所有驗證皆僅接受 ASCII、不受
+locale 影響。無效的時間長度值會以 `64` 結束，且不觸碰硬體。
 
 > [!WARNING]
 > `--test-suspend` 會執行真實的休眠／喚醒週期。實際休眠行為與 SLP_S0

@@ -14,22 +14,36 @@
 # Blocking operations (collectors, redaction sed, tar, publish mv) run in
 # the background and are awaited interruptibly so TERM/INT/HUP terminate the
 # active child promptly; the EXIT trap removes the staging directory, the
-# file list, and any partial temporary archive on every exit path, including
-# termination (which exits with conventional 128+signal status). The archive
-# is built under umask 077 with normalized tar metadata (owner/group 0,
-# numeric owner, empty user/group names), chmod 600, then published
-# atomically with GNU mv -T -n -- (no clobber). The temporary archive's
-# dev:inode identity is recorded and verified before and after each publish
-# attempt; only a matching regular non-symlink destination is accepted. A
+# file list, and the private temporary archive directory on every exit path,
+# including termination (which exits with conventional 128+signal status).
+# The archive is built under umask 077 with normalized tar metadata
+# (owner/group 0, numeric owner, empty user/group names) inside a private
+# mode-0700 directory created with mktemp -d under OUTPUT_DIR. An inherited
+# SGID bit is cleared with no-dereference chmod -h before validating the
+# directory (a symlink substituted at the temp path is never followed). The temporary
+# archive file is created there with an O_EXCL/noclobber redirection and its
+# file descriptor is kept open: tar writes compressed output to that already
+# open descriptor and chmod operates through /proc/self/fd/<fd>, so replacing
+# the temporary path with a symlink cannot redirect truncation or chmod to
+# another file. The temporary archive's dev:inode identity is recorded
+# (cross-checked against the open descriptor) and verified before and after
+# each publish attempt, then published atomically with GNU mv -T -n -- (no
+# clobber); only a matching regular non-symlink destination is accepted. A
 # collision gets a unique _N suffix; a directory at the destination
-# (including a race) aborts without touching it.
+# (including a race) aborts without touching it. The private temp directory
+# is removed recursively without following symlinks. If the destination
+# identity cannot be read after rename, the script reports that the publish
+# outcome is unverified (an archive may exist at the destination), exits
+# nonzero, and preserves the destination rather than claiming nothing was
+# published.
 #
 # Optional collector issues warn per section with distinct categories
 # (missing tool, nonzero exit with partial output, nonzero exit with empty
 # output, success with empty output, absent optional source) and are listed
 # in a final summary; they do not fail an otherwise fully redacted bundle.
-# Redaction and tar/publish failures always abort nonzero without publishing
-# an archive.
+# Definite redaction and tar/publish failures always abort nonzero without
+# publishing an archive; an unverifiable post-rename outcome is reported
+# honestly as unverified and never described as no archive published.
 #
 # Env seams:
 #   C640_SYSREPORT_OUTPUT_DIR  - archive destination (default: repo root)
@@ -46,26 +60,119 @@ source "$ROOT_DIR/lib/logger.sh"
 
 REPORT_DIR=""
 FILE_LIST=""
+TMP_ARCHIVE_DIR=""
+TMP_ARCHIVE_DIR_META=""
 TMP_ARCHIVE=""
 TMP_ARCHIVE_ID=""
+TAR_FD=""
 ACTIVE_PID=""
 PUBLISH_IN_FLIGHT=0
 PUBLISHED_ARCHIVE=""
+PUBLISH_UNVERIFIED=""
+
+file_identity_status() {
+    # $1=path; print dev:inode for a regular non-symlink file and return:
+    #   0 ok, 1 missing, 2 symlink/non-regular, 3 stat failed/no identity.
+    local path="$1"
+    local id=""
+    if [ -L "$path" ]; then
+        return 2
+    fi
+    if [ ! -e "$path" ]; then
+        return 1
+    fi
+    if [ ! -f "$path" ]; then
+        return 2
+    fi
+    if ! id="$(stat -c '%d:%i' -- "$path" 2> /dev/null)"; then
+        return 3
+    fi
+    if [ -z "$id" ]; then
+        return 3
+    fi
+    printf '%s\n' "$id"
+    return 0
+}
 
 file_identity() {
     # $1=path; print dev:inode only for a regular non-symlink file.
     local path="$1"
     local id=""
-    if [ ! -f "$path" ] || [ -L "$path" ]; then
-        return 1
-    fi
-    if ! id="$(stat -c '%d:%i' -- "$path" 2> /dev/null)"; then
+    if ! id="$(file_identity_status "$path" 2> /dev/null)"; then
         return 1
     fi
     if [ -z "$id" ]; then
         return 1
     fi
     printf '%s\n' "$id"
+}
+
+fd_identity() {
+    # $1=open file descriptor; print dev:inode of the already-open inode.
+    local fd="$1"
+    local id=""
+    if [ -z "$fd" ]; then
+        return 1
+    fi
+    if [ ! -f "/proc/self/fd/$fd" ]; then
+        return 1
+    fi
+    if ! id="$(stat -L -c '%d:%i' -- "/proc/self/fd/$fd" 2> /dev/null)"; then
+        return 1
+    fi
+    if [ -z "$id" ]; then
+        return 1
+    fi
+    printf '%s\n' "$id"
+}
+
+directory_identity() {
+    # $1=path; print owner:mode:dev:inode for a non-symlink directory owned
+    # by the current effective user.
+    local path="$1"
+    local meta=""
+    if [ -L "$path" ] || [ ! -d "$path" ] || [ ! -O "$path" ]; then
+        return 1
+    fi
+    if ! meta="$(stat -c '%u:%a:%d:%i' -- "$path" 2> /dev/null)"; then
+        return 1
+    fi
+    if [ -z "$meta" ]; then
+        return 1
+    fi
+    printf '%s\n' "$meta"
+}
+
+close_archive_fd() {
+    if [ -n "${TAR_FD:-}" ]; then
+        { exec {TAR_FD}>&-; } 2> /dev/null || true
+        TAR_FD=""
+    fi
+}
+
+remove_private_archive_dir() {
+    local dir="${TMP_ARCHIVE_DIR:-}"
+    local meta=""
+    if [ -z "$dir" ]; then
+        return 0
+    fi
+    if [ -L "$dir" ]; then
+        # Unlink a substituted symlink itself (never follow it to a target).
+        rm -f -- "$dir" || true
+    else
+        meta="$(directory_identity "$dir" 2> /dev/null || true)"
+        if [ -n "$meta" ] && [ -n "${TMP_ARCHIVE_DIR_META:-}" ] \
+            && [ "$meta" = "$TMP_ARCHIVE_DIR_META" ]; then
+            rm -rf -- "$dir" || true
+        elif [ -z "${TMP_ARCHIVE_DIR_META:-}" ] && [ -d "$dir" ] \
+            && [ -O "$dir" ]; then
+            rm -rf -- "$dir" || true
+        fi
+    fi
+    TMP_ARCHIVE_DIR=""
+    TMP_ARCHIVE_DIR_META=""
+    TMP_ARCHIVE=""
+    TMP_ARCHIVE_ID=""
 }
 
 terminate_active_child() {
@@ -88,12 +195,15 @@ reconcile_published_archive() {
         return 0
     fi
     local dst_id=""
-    dst_id="$(file_identity "$FINAL_ARCHIVE" 2> /dev/null || true)"
-    if [ -n "$dst_id" ] && [ "$dst_id" = "$TMP_ARCHIVE_ID" ]; then
+    local dst_rc=0
+    dst_id="$(file_identity_status "$FINAL_ARCHIVE" 2> /dev/null)" || dst_rc=$?
+    if [ "$dst_rc" -eq 0 ] && [ -n "$dst_id" ] && [ "$dst_id" = "$TMP_ARCHIVE_ID" ]; then
         PUBLISHED_ARCHIVE="$FINAL_ARCHIVE"
         PUBLISH_IN_FLIGHT=0
         TMP_ARCHIVE=""
         TMP_ARCHIVE_ID=""
+    elif [ "$dst_rc" -eq 3 ]; then
+        PUBLISH_UNVERIFIED="$FINAL_ARCHIVE"
     fi
 }
 
@@ -104,31 +214,17 @@ cleanup() {
     # signal cannot kill the shell and leak staging/file-list/temp files.
     trap '' TERM INT HUP
     terminate_active_child || true
+    close_archive_fd || true
     if [ -n "${REPORT_DIR:-}" ] && [ -d "$REPORT_DIR" ]; then
         rm -rf -- "$REPORT_DIR" || true
     fi
     if [ -n "${FILE_LIST:-}" ] && [ -f "$FILE_LIST" ]; then
         rm -f -- "$FILE_LIST" || true
     fi
-    # Remove the temporary archive only if it is still the exact inode we
-    # created; an attacker-planted replacement at the same path is preserved.
-    # If identity was never recorded (stat failure or signal right after
-    # mktemp), only remove a regular non-symlink temp created before publish.
-    if [ -n "${TMP_ARCHIVE:-}" ]; then
-        if [ -n "${TMP_ARCHIVE_ID:-}" ]; then
-            if [ -f "$TMP_ARCHIVE" ] && [ ! -L "$TMP_ARCHIVE" ]; then
-                local current_id=""
-                current_id="$(stat -c '%d:%i' -- "$TMP_ARCHIVE" 2> /dev/null || true)"
-                if [ "$current_id" = "$TMP_ARCHIVE_ID" ]; then
-                    rm -f -- "$TMP_ARCHIVE" || true
-                fi
-            fi
-        elif [ "${PUBLISH_IN_FLIGHT:-0}" -eq 0 ] \
-            && [ -f "$TMP_ARCHIVE" ] && [ ! -L "$TMP_ARCHIVE" ]; then
-            rm -f -- "$TMP_ARCHIVE" || true
-            TMP_ARCHIVE=""
-        fi
-    fi
+    # Remove the private temp archive directory (and any partial archive or
+    # attacker-replaced entry inside it) without following symlinks. The
+    # recorded directory identity prevents deleting a substituted directory.
+    remove_private_archive_dir || true
     exit "$status"
 }
 
@@ -140,6 +236,8 @@ handle_signal() {
     reconcile_published_archive || true
     if [ -n "${PUBLISHED_ARCHIVE:-}" ]; then
         log_warn "Diagnostic report interrupted by SIG${sig}; archive already published: ${PUBLISHED_ARCHIVE}; cleaning up remaining temporary files." || true
+    elif [ -n "${PUBLISH_UNVERIFIED:-}" ]; then
+        log_warn "Diagnostic report interrupted by SIG${sig}; publish outcome for ${PUBLISH_UNVERIFIED} is unverified (an archive may exist at the destination); cleaning up remaining temporary files." || true
     else
         log_warn "Diagnostic report interrupted by SIG${sig}; cleaning up partial output (no archive published)." || true
     fi
@@ -476,11 +574,13 @@ if [ "$REDACTION_FAILED" -ne 0 ]; then
     exit 1
 fi
 
-# Compress into tar.gz. Build to a temporary name under umask 077, normalize
-# tar ownership metadata so the invoking username/group is not stored, chmod
-# 600, then publish atomically with no-clobber; the EXIT trap removes only
-# the temp name when it still holds our original inode, so a finished archive
-# survives the trap while a partial one does not.
+# Compress into tar.gz inside a private mode-0700 directory created with
+# mktemp -d under OUTPUT_DIR. The archive file is created with O_EXCL
+# (noclobber) under umask 077 and kept open on TAR_FD: tar writes to that
+# already-open descriptor and chmod uses /proc/self/fd, so a path/symlink
+# swap cannot redirect truncation or chmod to another file. Normalized tar
+# ownership metadata avoids storing the invoking username/group. The EXIT
+# trap removes the private directory recursively without following symlinks.
 TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
 collision_index=0
 FINAL_ARCHIVE="$OUTPUT_DIR/c640-diagnostic-${TIMESTAMP}.tar.gz"
@@ -492,37 +592,73 @@ while [ -f "$FINAL_ARCHIVE" ] && [ ! -L "$FINAL_ARCHIVE" ]; do
     FINAL_ARCHIVE="$OUTPUT_DIR/c640-diagnostic-${TIMESTAMP}_${collision_index}.tar.gz"
 done
 log_info "Compressing redacted report into $FINAL_ARCHIVE..."
-# The output directory is trusted to the invoking user's account, but a
-# predictable temporary name in it could still be pre-planted as a symlink
-# (e.g. by a concurrent local process). mktemp creates an unpredictable
-# O_EXCL regular file (mode 0600), so tar can never be steered into
-# truncating a planted symlink target; tar truncating this mktemp-owned
-# file itself is safe. A mktemp failure aborts nonzero and the EXIT trap
-# cleans up, publishing nothing.
-if ! TMP_ARCHIVE="$(mktemp -- "$OUTPUT_DIR/.c640-diagnostic-XXXXXX" 2> /dev/null)"; then
-    TMP_ARCHIVE=""
+if ! TMP_ARCHIVE_DIR="$(mktemp -d -- "$OUTPUT_DIR/.c640-diagnostic-XXXXXX" 2> /dev/null)"; then
+    TMP_ARCHIVE_DIR=""
+    log_error "Failed to create temporary archive directory in $OUTPUT_DIR; aborting without publishing an archive."
+    exit 1
+fi
+# A setgid OUTPUT_DIR can cause mktemp -d to inherit the SGID bit (mode
+# 2700). Clear it explicitly with no-dereference chmod -h so a symlink
+# substituted at the temp path cannot chmod its target; the private archive
+# directory must be a non-symlink mode 0700 directory (validated below).
+# Fail closed if the inherited bit cannot be cleared.
+if ! chmod -h g-s -- "$TMP_ARCHIVE_DIR" 2> /dev/null; then
+    log_error "Failed to clear inherited setgid bit on temporary archive directory; aborting without publishing an archive."
+    exit 1
+fi
+TMP_ARCHIVE_DIR_META="$(directory_identity "$TMP_ARCHIVE_DIR" 2> /dev/null || true)"
+if [ -z "$TMP_ARCHIVE_DIR_META" ]; then
+    log_error "Failed to verify temporary archive directory is a private non-symlink directory owned by the current user; aborting without publishing an archive."
+    exit 1
+fi
+case "$TMP_ARCHIVE_DIR_META" in
+    "${EUID:-$UID}:700:"*) ;;
+    *)
+        log_error "Temporary archive directory is not mode 0700 and owned by the current user; aborting without publishing an archive."
+        exit 1
+        ;;
+esac
+TMP_ARCHIVE="$TMP_ARCHIVE_DIR/archive.tar.gz"
+SAVED_UMASK="$(umask)"
+umask 077
+set -C
+ARCHIVE_OPENED=0
+if { exec {TAR_FD}> "$TMP_ARCHIVE"; } 2> /dev/null; then
+    ARCHIVE_OPENED=1
+fi
+set +C
+umask "$SAVED_UMASK"
+if [ "$ARCHIVE_OPENED" -ne 1 ]; then
+    TAR_FD=""
     log_error "Failed to create temporary archive in $OUTPUT_DIR; aborting without publishing an archive."
+    exit 1
+fi
+# Confirm the directory path still identifies the private directory we
+# created, and that the already-open descriptor matches the path identity.
+CURRENT_DIR_META="$(directory_identity "$TMP_ARCHIVE_DIR" 2> /dev/null || true)"
+if [ -z "$CURRENT_DIR_META" ] || [ "$CURRENT_DIR_META" != "$TMP_ARCHIVE_DIR_META" ]; then
+    log_error "Temporary archive directory changed during setup; aborting without publishing an archive."
     exit 1
 fi
 if ! TMP_ARCHIVE_ID="$(file_identity "$TMP_ARCHIVE" 2> /dev/null)"; then
     TMP_ARCHIVE_ID=""
     log_error "Failed to verify temporary archive is a regular non-symlink file with a recorded identity; aborting without publishing an archive."
-    if [ -f "$TMP_ARCHIVE" ] && [ ! -L "$TMP_ARCHIVE" ]; then
-        if rm -f -- "$TMP_ARCHIVE" 2> /dev/null; then
-            TMP_ARCHIVE=""
-        fi
-    fi
+    exit 1
+fi
+TMP_ARCHIVE_FD_ID="$(fd_identity "$TAR_FD" 2> /dev/null || true)"
+if [ -z "$TMP_ARCHIVE_FD_ID" ] || [ "$TMP_ARCHIVE_FD_ID" != "$TMP_ARCHIVE_ID" ]; then
+    log_error "Failed to verify temporary archive identity matches the open file descriptor; aborting without publishing an archive."
     exit 1
 fi
 create_diagnostic_tar() {
     umask 077
-    exec tar --owner=0 --group=0 --numeric-owner -cz --file="$TMP_ARCHIVE" -C "$REPORT_DIR" -- .
+    exec tar --owner=0 --group=0 --numeric-owner -cz -C "$REPORT_DIR" -- . >&"$TAR_FD"
 }
 if ! run_blocking create_diagnostic_tar; then
     log_error "Failed to create diagnostic archive; aborting without publishing an archive."
     exit 1
 fi
-if ! chmod 600 -- "$TMP_ARCHIVE"; then
+if ! chmod 600 -- "/proc/self/fd/$TAR_FD"; then
     log_error "Failed to set restrictive permissions (0600) on diagnostic archive; aborting without publishing an archive."
     exit 1
 fi
@@ -531,6 +667,7 @@ if [ -z "$current_archive_id" ] || [ "$current_archive_id" != "$TMP_ARCHIVE_ID" 
     log_error "Failed to publish diagnostic archive: temporary archive identity changed or disappeared before publish; aborting without publishing an archive."
     exit 1
 fi
+close_archive_fd || true
 
 # Publish with GNU mv -T -n (single-file, no-clobber). GNU mv -n returns 0
 # when it skips an existing destination, so success is verified strictly by
@@ -546,19 +683,27 @@ while :; do
         exit 1
     fi
     run_publish_mv || true
-    dst_id="$(file_identity "$FINAL_ARCHIVE" 2> /dev/null || true)"
-    if [ -n "$dst_id" ] && [ "$dst_id" = "$TMP_ARCHIVE_ID" ]; then
+    dst_rc=0
+    dst_id="$(file_identity_status "$FINAL_ARCHIVE" 2> /dev/null)" || dst_rc=$?
+    if [ "$dst_rc" -eq 0 ] && [ -n "$dst_id" ] && [ "$dst_id" = "$TMP_ARCHIVE_ID" ]; then
         PUBLISHED_ARCHIVE="$FINAL_ARCHIVE"
         PUBLISH_IN_FLIGHT=0
         TMP_ARCHIVE=""
         TMP_ARCHIVE_ID=""
         break
     fi
-    if [ -d "$FINAL_ARCHIVE" ] && [ ! -L "$FINAL_ARCHIVE" ]; then
+    if [ "$dst_rc" -eq 3 ]; then
+        PUBLISH_UNVERIFIED="$FINAL_ARCHIVE"
+        PUBLISH_IN_FLIGHT=0
+        log_error "Failed to verify published archive at $FINAL_ARCHIVE after rename: publish outcome is unverified (an archive may exist at the destination); aborting."
+        exit 1
+    fi
+    if [ "$dst_rc" -eq 2 ] && [ -d "$FINAL_ARCHIVE" ] && [ ! -L "$FINAL_ARCHIVE" ]; then
         log_error "Destination archive path is a directory: $FINAL_ARCHIVE; aborting without publishing an archive."
         exit 1
     fi
-    if [ -e "$FINAL_ARCHIVE" ] || [ -L "$FINAL_ARCHIVE" ]; then
+    if [ "$dst_rc" -eq 0 ] || [ "$dst_rc" -eq 2 ] \
+        || [ -e "$FINAL_ARCHIVE" ] || [ -L "$FINAL_ARCHIVE" ]; then
         src_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"
         if [ -z "$src_id" ] || [ "$src_id" != "$TMP_ARCHIVE_ID" ]; then
             log_error "Failed to publish diagnostic archive to $FINAL_ARCHIVE: temporary archive was replaced or disappeared before retrying; aborting without publishing an archive."

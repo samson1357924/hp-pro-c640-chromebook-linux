@@ -73,7 +73,8 @@ status; it may auto-mount debugfs for the default PMC path, performs all PMC
 probes/reads via sudo, and may write its diagnostic log. PMC substate
 requirements are printed only in `--test-suspend` mode when the measured delta
 is 0. `--test-suspend` (alias `-t`) checks the pre-suspend gates (s2idle
-advertised and a valid BEFORE counter), then runs
+advertised and a valid BEFORE counter), probes `rtcwake` availability in the
+same privileged `sudo` environment used for execution, then runs
 `sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"` and compares the
 BEFORE/AFTER counters. `--help`/`-h` prints usage and exits `0`.
 
@@ -82,9 +83,9 @@ BEFORE/AFTER counters. `--help`/`-h` prints usage and exits `0`.
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Pass/assessable: info mode found s2idle advertised and a readable numeric PMC counter (no suspend run); test mode measured delta >= threshold |
-| `1` | Fail: test mode delta == 0 (counter did not increase; no SLP_S0 residency was measured — reported honestly without claiming a specific blocking device), or `rtcwake` is missing/exits non-zero |
+| `1` | Fail: test mode delta == 0 (counter did not increase; no SLP_S0 residency was measured — reported honestly without claiming a specific blocking device), or `rtcwake` is missing in the privileged sudo environment/exits non-zero |
 | `2` | Partial: test mode `0 < delta < threshold` |
-| `3` | Unavailable: `mem_sleep` unreadable/empty, s2idle not advertised, PMC counter unavailable/invalid, delta < 0 (counter reset/wrap = invalid, not-comparable measurement), or info mode cannot assess S0ix |
+| `3` | Unavailable: `mem_sleep` unreadable/empty, s2idle not advertised, PMC counter unavailable/invalid, privileged `rtcwake` availability probe failure (sudo/shell probe could not run), delta < 0 (counter reset/wrap = invalid, not-comparable measurement), or info mode cannot assess S0ix |
 | `64` | Usage/config error: unknown option, extra positional argument, or invalid `C640_S0IX_*_SECONDS` value; no suspend/`rtcwake` runs |
 
 Pass threshold = 70% of the configured suspend window:
@@ -102,6 +103,11 @@ and never invokes `rtcwake`.
 
 * PMC probes (`sudo test -e`/`-f`) and counter reads (`sudo cat --`) run through
   `sudo` with the same privilege; no unprivileged path check is trusted.
+* `rtcwake` availability is probed in the same privileged `sudo` environment
+  used to execute it (`sudo sh -c 'command -v -- rtcwake'`), so user/sudo
+  PATH divergence (for example sbin-only tools or sudo `secure_path`) cannot
+  cause a false "not found". A missing `rtcwake` exits `1`; a failed
+  privileged sudo/shell probe exits `3`.
 * Debugfs is typically root-only (`0700`): the script never relaxes its
   permissions or changes ownership.
 * For the default PMC path, the script checks `/proc/mounts` (override seam
@@ -120,8 +126,10 @@ and never invokes `rtcwake`.
 | `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII decimal integer `0..86400` |
 | `C640_S0IX_MOUNTS_FILE` | `/proc/mounts` | Mount table used for debugfs detection |
 
-Counter and duration validation is ASCII-only (decimal digits regardless of
-locale). Invalid duration values exit `64` without touching hardware.
+Counter validation accepts ASCII decimal digits with optional surrounding
+ASCII whitespace (trimmed). Duration environment values require ASCII decimal
+digits only (no whitespace). All validation is ASCII-only regardless of
+locale. Invalid duration values exit `64` without touching hardware.
 
 > [!WARNING]
 > `--test-suspend` performs a real suspend/resume cycle. Actual suspend
