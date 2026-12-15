@@ -977,6 +977,9 @@ if "version" in data:
 # The same applies to "scope_migrated_unverified" (R73-03A1): a present
 # non-bool is invalid here, but an old reader ignores it and would treat
 # the migrated was_* values as verified original state. The same applies
+# to "was_present"/"project_mutated" (#64): a present non-bool is invalid
+# here, but an old reader ignores both and would treat an unpromoted
+# power record as legacy proven state. The same applies
 # to the service owner binding "owner_uid"/"owner_user" (R73-04): a
 # present wrong-typed value is invalid here, but an old reader ignores
 # both keys and would treat the record as legacy/unbound (deriving the
@@ -1016,6 +1019,12 @@ for i, svc in enumerate(data.get("services", [])):
     check(svc, "component",   "str",  where, required=True)
     check(svc, "was_enabled", "bool", where, required=True)
     check(svc, "was_active",  "bool", where, required=True)
+    # was_present/project_mutated (#64, power pre-install baseline):
+    # optional provenance added by the service writer. Absent = legacy
+    # record (was_present reads as present, project_mutated reads as
+    # proven=true by rollback). Present non-bool = invalid manifest.
+    check(svc, "was_present", "bool", where)
+    check(svc, "project_mutated", "bool", where)
     check(svc, "scope",       "str",  where)       # optional: user scope added later
     check(svc, "scope_migrated_unverified", "bool", where)  # optional: legacy scope migration (R73-03A1)
     # owner_uid/owner_user (optional, R73-04): the user captured at
@@ -4411,6 +4420,131 @@ _manifest_probe_service_is_active() {
     esac
 }
 
+_manifest_probe_service_cat() {
+    # $1=scope $2=unit — strict existence classification shared by the
+    # service writer (_manifest_add_service_body) and the live-state
+    # probe (_manifest_service_state), so the cat dialect lives in
+    # exactly one place. Return codes: 0 = present, 10 = CONFIRMED
+    # absent (rc!=0 with exactly one of the exact single-line absent
+    # messages, verbatim or ".service"-normalized), 1 = unknown
+    # (any other rc/text, embedded newlines, or rc 0 with empty
+    # output; log_error-ed like the writer's refusal). For user
+    # scope a unit file in a standard user unit path proves presence
+    # without a cat probe (the writer's long-standing rule); otherwise
+    # --global cat is used. On unknown this logs the writer's exact
+    # refusal line, which callers treat as a plain rc 1 failure.
+    local scope="$1" unit="$2"
+    local is_user=0
+    if [ "$scope" = "user" ]; then
+        is_user=1
+        if [ -f "/etc/systemd/user/$unit" ] || [ -f "/usr/lib/systemd/user/$unit" ]; then
+            return 0
+        fi
+    fi
+    local cat_out="" cat_rc=0 unit_norm="$unit"
+    case "$unit" in
+        *.*) ;;
+        *) unit_norm="$unit.service" ;;
+    esac
+    if [ "$is_user" = "1" ]; then
+        cat_out="$(LC_ALL=C systemctl --global cat "$unit" 2>&1)" || cat_rc=$?
+    else
+        cat_out="$(LC_ALL=C systemctl cat "$unit" 2>&1)" || cat_rc=$?
+    fi
+    # Trim trailing whitespace/newlines only; an embedded newline
+    # survives and so can never equal an absent message below.
+    while [ -n "$cat_out" ]; do
+        case "$cat_out" in
+            *' ' | *$'\t' | *$'\r' | *$'\n') cat_out="${cat_out%?}" ;;
+            *) break ;;
+        esac
+    done
+    if [ "$cat_rc" -eq 0 ] && [ -n "$cat_out" ]; then
+        return 0
+    fi
+    if [ "$cat_rc" -ne 0 ] && { [ "$cat_out" = "No files found for $unit." ] \
+        || [ "$cat_out" = "Unit $unit could not be found." ] \
+        || [ "$cat_out" = "No files found for $unit_norm." ] \
+        || [ "$cat_out" = "Unit $unit_norm could not be found." ]; }; then
+        return 10
+    fi
+    log_error "Failed to query $scope-scope unit $unit via systemctl cat (rc=$cat_rc); refusing to record its service state"
+    return 1
+}
+
+_manifest_service_state() {
+    # $1=scope $2=unit — LIVE service-state probe for install-time
+    # reconcile/verify (power, #64). Prints exactly one of:
+    #   absent                  (confirmed-absent cat forms only)
+    #   present:<enabled>:<active>   (each 0/1, strict classifiers)
+    # and returns 0. Any unknown answer returns 1 and prints nothing
+    # (the strict underlying probes log the refusal), so callers must
+    # treat rc!=0 as "state unknown", never as absent/inactive.
+    # NOTE the argument order/scope difference from the RECORDED-state
+    # reader manifest_service_state <name> <component> [scope] and
+    # _manifest_service_record_state: this helper reads the live
+    # manager, those read the manifest. Existence/enablement/activity
+    # dialect is shared with the writer via _manifest_probe_service_cat
+    # and _manifest_probe_service_is_enabled/_is_active.
+    local scope="${1:-}" unit="${2:-}"
+    case "$scope" in
+        system | user) ;;
+        *)
+            log_error "_manifest_service_state requires an explicit scope of 'system' or 'user' (got '${scope}')"
+            return 1
+            ;;
+    esac
+    if [ -z "$unit" ]; then
+        log_error "_manifest_service_state requires a non-empty unit name"
+        return 1
+    fi
+    local cat_rc=0
+    _manifest_probe_service_cat "$scope" "$unit" || cat_rc=$?
+    case "$cat_rc" in
+        10)
+            printf 'absent\n'
+            return 0
+            ;;
+        0) ;;
+        *) return 1 ;;
+    esac
+    local enabled="" active=""
+    if [ "$scope" = "user" ]; then
+        _manifest_probe_service_is_enabled user "$unit" is-enabled systemctl --global is-enabled "$unit" || return 1
+        enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
+        # Mirror the writer's no-bus rule: unresolved owner or a
+        # proven uid with no /run/user/<uid> manager means the unit
+        # cannot be active; a resolved owner whose uid cannot be
+        # queried is unknown (rc 1), never a guessed inactive.
+        local real_user="" uid="" uid_rc=0
+        real_user="$(_get_real_user_backup)"
+        if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
+            uid="$(id -u "$real_user" 2> /dev/null)" || uid_rc=$?
+            case "$uid_rc:$uid" in
+                0:*[!0-9]* | 0: | [1-9]*)
+                    log_error "Failed to query uid for user-scope unit $unit owner $real_user via id -u (rc=$uid_rc); refusing to report its service state"
+                    return 1
+                    ;;
+            esac
+            if [ -d "/run/user/$uid" ]; then
+                _manifest_probe_service_is_active user "$unit" is-active sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" LC_ALL=C systemctl --user is-active "$unit" || return 1
+                active="$_MANIFEST_SERVICE_PROBE_VALUE"
+            else
+                active=0
+            fi
+        else
+            active=0
+        fi
+    else
+        _manifest_probe_service_is_enabled system "$unit" is-enabled systemctl is-enabled "$unit" || return 1
+        enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
+        _manifest_probe_service_is_active system "$unit" is-active systemctl is-active "$unit" || return 1
+        active="$_MANIFEST_SERVICE_PROBE_VALUE"
+    fi
+    printf 'present:%s:%s\n' "$enabled" "$active"
+    return 0
+}
+
 _manifest_add_service_body() {
     # Ratified inside the manifest lock: manifest_load() re-reads the latest
     # bytes so the first-wins check in python operates on a fresh snapshot.
@@ -4420,6 +4554,30 @@ _manifest_add_service_body() {
     fi
     local is_user=0
     local scope="${3:-}"
+    # $4 (record_absent, #64): optional, validated by the wrapper;
+    # re-checked here so a direct body call cannot smuggle an invalid
+    # value past the probes. `${4-0}` (not `${4:-0}`) distinguishes an
+    # UNSET $4 (3-arg legacy callers default to 0; safe under set -u)
+    # from an explicitly EMPTY $4, which must hit the rejection below.
+    # The flag travels to the python writer via
+    # env (below), never via a new argv entry. emit_project_mutated is
+    # set when $4 was EXPLICITLY passed (any valid value): power always
+    # passes 1 and is the only provenance-aware caller, so its records
+    # (present or absent) carry project_mutated=false until a verified
+    # mutation promotes them. Callers that pass no $4 (EC/keyboard)
+    # mint legacy records with NO project_mutated field, preserving
+    # their proven=true rollback semantics untouched.
+    local record_absent="${4-0}" emit_project_mutated=0
+    if [ "$#" -ge 4 ]; then
+        emit_project_mutated=1
+        case "$record_absent" in
+            0 | 1) ;;
+            *)
+                log_error "manifest_add_service record_absent must be 0 or 1 for ${1:-} (got '${record_absent}')"
+                return 1
+                ;;
+        esac
+    fi
     # Dedup-first (R73-03): an already-valid record for this exact
     # name+component+scope triple wins WITHOUT re-probing cat or
     # is-enabled/is-active, so a reinstall can never re-capture (or
@@ -4428,7 +4586,11 @@ _manifest_add_service_body() {
     # which the EC gate handles) is preserved verbatim. rc 2 (probe
     # failure on a loadable manifest) refuses rather than falling
     # through to a re-probe; rc 1 (no record) proceeds to capture.
-    # The python writer's dedup remains as a backstop.
+    # The python writer's dedup remains as a backstop. First-wins is
+    # verbatim even for a $4-opt-in retry: a legacy record minted
+    # without project_mutated stays legacy-proven (power's own records
+    # carry the field from their first mint, so power retries are
+    # unaffected).
     local dedup_rc=0
     manifest_has_service "$1" "$2" "$scope" || dedup_rc=$?
     case "$dedup_rc" in
@@ -4446,56 +4608,39 @@ _manifest_add_service_body() {
     # --global cat; system -> plain cat.
     # R73-03A2: a failed probe is NOT the same as a confirmed-absent
     # unit. Only an exact single-line absent message ("No files found
-    # for <unit>." / "Unit <unit> could not be found.") is rc 0 with
-    # no record (load-bearing for absent units); any other probe
-    # failure — another rc/text, embedded newlines, or rc 0 with empty
-    # output — is rc 1 with no record, so a transient query error can
-    # never masquerade as "no original service to restore". Real
-    # systemctl reports the ".service"-normalized name for bare unit
-    # arguments (mirroring systemctl_stderr_unit_absent below), so
-    # both the verbatim and normalized forms count as the exact text.
-    local cat_out="" cat_rc=0 probe_needed=0
-    local unit_norm="$1"
-    case "$1" in
-        *.*) ;;
-        *) unit_norm="$1.service" ;;
-    esac
+    # for <unit>." / "Unit <unit> could not be found.") is confirmed
+    # absent; any other probe failure — another rc/text, embedded
+    # newlines, or rc 0 with empty output — is rc 1 with no record, so
+    # a transient query error can never masquerade as "no original
+    # service to restore". The classification itself lives in
+    # _manifest_probe_service_cat (shared with _manifest_service_state):
+    # 0=present, 10=confirmed absent, 1=unknown (already log_error-ed
+    # with the writer's refusal line there).
     if [ "$scope" = "user" ]; then
         is_user=1
-        if ! { [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ]; }; then
-            probe_needed=1
-        fi
-    else
-        probe_needed=1
     fi
-    if [ "$probe_needed" = "1" ]; then
-        if [ "$is_user" = "1" ]; then
-            cat_out="$(LC_ALL=C systemctl --global cat "$1" 2>&1)" || cat_rc=$?
-        else
-            cat_out="$(LC_ALL=C systemctl cat "$1" 2>&1)" || cat_rc=$?
-        fi
-        # Trim trailing whitespace/newlines only; an embedded newline
-        # survives and so can never equal an absent message below.
-        while [ -n "$cat_out" ]; do
-            case "$cat_out" in
-                *' ' | *$'\t' | *$'\r' | *$'\n') cat_out="${cat_out%?}" ;;
-                *) break ;;
-            esac
-        done
-        if [ "$cat_rc" -eq 0 ] && [ -n "$cat_out" ]; then
-            :
-        elif [ "$cat_rc" -ne 0 ] && { [ "$cat_out" = "No files found for $1." ] \
-            || [ "$cat_out" = "Unit $1 could not be found." ] \
-            || [ "$cat_out" = "No files found for $unit_norm." ] \
-            || [ "$cat_out" = "Unit $unit_norm could not be found." ]; }; then
-            return 0
-        else
-            log_error "Failed to query $scope-scope unit $1 via systemctl cat (rc=$cat_rc); refusing to record its service state"
-            return 1
-        fi
-    fi
-    local enabled active owner_uid="" owner_user=""
-    if [ "$is_user" = "1" ]; then
+    local cat_rc=0
+    _manifest_probe_service_cat "$scope" "$1" || cat_rc=$?
+    local was_present=1 enabled=0 active=0 owner_uid="" owner_user=""
+    case "$cat_rc" in
+        0) ;;
+        10)
+            # Confirmed absent. Legacy callers (record_absent=0) keep
+            # today's semantics exactly: rc 0, no record. Opt-in
+            # callers (power, record_absent=1) mint the #64 baseline
+            # record below: was_present=false with was_enabled/
+            # was_active false and is-enabled/is-active NOT probed
+            # (an absent unit has no such state to query).
+            if [ "$record_absent" != "1" ]; then
+                return 0
+            fi
+            was_present=0
+            ;;
+        *) return 1 ;;
+    esac
+    if [ "$was_present" = "0" ]; then
+        :
+    elif [ "$is_user" = "1" ]; then
         _manifest_probe_service_is_enabled user "$1" is-enabled systemctl --global is-enabled "$1" || return 1
         enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
         local real_user
@@ -4562,7 +4707,11 @@ _manifest_add_service_body() {
     # (past sudo so it survives env_reset; the skip-services precedent),
     # NOT via a new argv entry. Both vars are always passed (empty when
     # unbound / system scope) so a stray inherited value can never bind.
-    printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_SERVICE_OWNER_UID="$owner_uid" CROS_ENABLEMENT_SERVICE_OWNER_USER="$owner_user" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+    # The #64 provenance pair travels the same way (always passed, so a
+    # stray inherited value can never bind): WAS_PRESENT is 0 only for
+    # the confirmed-absent opt-in mint, and EMIT_PROJECT_MUTATED is 1
+    # exactly when the caller explicitly passed $4 (see the body head).
+    printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_SERVICE_OWNER_UID="$owner_uid" CROS_ENABLEMENT_SERVICE_OWNER_USER="$owner_user" CROS_ENABLEMENT_SERVICE_WAS_PRESENT="$was_present" CROS_ENABLEMENT_SERVICE_EMIT_PROJECT_MUTATED="$emit_project_mutated" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
 mp, name, comp, enabled, active, scope = sys.argv[1:7]
 data = json.load(sys.stdin)
 data.setdefault("version", "2.0")
@@ -4573,9 +4722,15 @@ if not any(s.get("name") == name and s.get("component") == comp
         and s.get("scope", "system") == scope for s in data["services"]):
     record = {
         "name": name, "component": comp,
+        "was_present": os.environ.get("CROS_ENABLEMENT_SERVICE_WAS_PRESENT", "1") == "1",
         "was_enabled": enabled == "1", "was_active": active == "1",
         "scope": scope
     }
+    # #64: only an explicitly $4-opt-in mint (power) carries the
+    # unpromoted provenance field; legacy callers mint no field at
+    # all, so rollback keeps their proven=true verb semantics.
+    if os.environ.get("CROS_ENABLEMENT_SERVICE_EMIT_PROJECT_MUTATED", "0") == "1":
+        record["project_mutated"] = False
     # R73-04 owner binding: emit owner_uid/owner_user ONLY for a
     # user-scope record whose env pair is complete and well-formed
     # (non-empty user + all-digit uid). Anything else (system scope,
@@ -4596,25 +4751,42 @@ atomic_write_json(mp, data)
 }
 
 manifest_add_service() {
-    # $1=unit $2=component $3=scope — record the enable/active state of a
-    # systemd unit at install time so rollback can restore it on
-    # uninstall. Scope is REQUIRED and explicit (R73-03A): the caller
-    # states the intended scope ("system"/"user") and the writer never
-    # infers it from same-name units in the other scope. First record
-    # wins PER name+component+scope triple: a reinstall must not
-    # overwrite the state captured at the original install, or rollback
-    # would undo installer-created state, while the same name in the
-    # other scope is a distinct record.
-    # Scope is validated BEFORE the DRY_RUN return so a dry run cannot
-    # bless a call the real writer would refuse.
+    # $1=unit $2=component $3=scope [$4=record_absent] — record the
+    # enable/active state of a systemd unit at install time so rollback
+    # can restore it on uninstall. Scope is REQUIRED and explicit
+    # (R73-03A): the caller states the intended scope ("system"/"user")
+    # and the writer never infers it from same-name units in the other
+    # scope. First record wins PER name+component+scope triple: a
+    # reinstall must not overwrite the state captured at the original
+    # install, or rollback would undo installer-created state, while
+    # the same name in the other scope is a distinct record.
+    # $4=record_absent (#64) is OPTIONAL and ∈ {0,1} (default 0): with
+    # 1, a CONFIRMED-absent unit mints {was_present:false,
+    # was_enabled:false, was_active:false, project_mutated:false}
+    # instead of rc0/no-record; explicitly passing $4 at all (either
+    # value, present or absent unit) opts the record into the
+    # project_mutated provenance field. Omitting $4 keeps the exact
+    # legacy shape (was_present:true is still emitted for present
+    # units; no project_mutated field). See the body for details.
+    # Scope (and $4) are validated BEFORE the DRY_RUN return so a dry
+    # run cannot bless a call the real writer would refuse.
     # DRY_RUN returns BEFORE the lock so no lock file/sudo call is made.
     case "${3:-}" in
         system | user) ;;
         *)
-            log_error "manifest_add_service requires an explicit scope of 'system' or 'user' for $1 (got '${3:-}')"
+            log_error "manifest_add_service requires an explicit scope of 'system' or 'user' for ${1:-} (got '${3:-}')"
             return 1
             ;;
     esac
+    if [ "$#" -ge 4 ]; then
+        case "${4:-}" in
+            0 | 1) ;;
+            *)
+                log_error "manifest_add_service record_absent must be 0 or 1 for ${1:-} (got '${4:-}')"
+                return 1
+                ;;
+        esac
+    fi
     [ "${DRY_RUN:-0}" = "1" ] && {
         log_dryrun "Would record service state: $1 scope=$3"
         return 0
@@ -5577,6 +5749,94 @@ except Exception:
     esac
 }
 
+_manifest_service_record_state() {
+    # $1=unit $2=component $3=scope — RECORDED pre-install state reader
+    # for install-time reconcile (#64 power). Prints exactly one of:
+    #   absent                       (record carries was_present=false)
+    #   present:<enabled>:<active>   (each 0/1 from was_enabled/was_active;
+    #                                 a legacy record with no was_present
+    #                                 field reads as present)
+    # rc 0 only on exactly one matching name+component+effective-scope
+    # record with bool was_* (and bool was_present/project_mutated when
+    # present). rc 1 = unknown: no match, duplicates, a non-bool field,
+    # a scope_migrated_unverified=true record (rollback's exact
+    # `is True` predicate; its was_* values are untrusted), an
+    # inconsistent was_present=false with a true was_*, an invalid
+    # scope argument, or a corrupt/unloadable manifest (manifest_load
+    # already log_error-ed that case). Callers treat rc 1 as "baseline
+    # unreadable" and must not guess. Read-only, no lock, DRY_RUN-safe
+    # in the same sense as manifest_service_state (it only reads; a
+    # dry caller simply has no minted record to read). This is a
+    # SEPARATE probe from manifest_service_state on purpose: that
+    # probe's two-token "was_enabled was_active" output is parsed by
+    # keyboard callers and must never grow fields.
+    local name="${1:-}" comp="${2:-}" scope="${3:-}"
+    case "$scope" in
+        system | user) ;;
+        *)
+            log_error "_manifest_service_record_state requires an explicit scope of 'system' or 'user' (got '${scope}')"
+            return 1
+            ;;
+    esac
+    if [ -z "$name" ] || [ -z "$comp" ]; then
+        log_error "_manifest_service_record_state requires a non-empty unit and component"
+        return 1
+    fi
+    if ! manifest_load; then
+        return 1
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=one match, 10=absent, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_RECORD_STATE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and s.get("scope", "system") == scope:
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            if "was_present" in s and not isinstance(s.get("was_present"), bool):
+                sys.exit(20)
+            if "project_mutated" in s and not isinstance(s.get("project_mutated"), bool):
+                sys.exit(20)
+            if s.get("scope_migrated_unverified") is True:
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1:
+        s = matches[0]
+        if s.get("was_present") is False:
+            if s["was_enabled"] or s["was_active"]:
+                sys.exit(20)
+            print("absent")
+        else:
+            print("present:%d:%d" % (1 if s["was_enabled"] else 0,
+                                     1 if s["was_active"] else 0))
+        sys.exit(0)
+    if not matches:
+        sys.exit(10)
+    sys.exit(20)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$name" "$comp" "$scope" 2> /dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return 1
+    fi
+    printf '%s\n' "$out"
+    return 0
+}
+
 manifest_service_owner() {
     # $1=name $2=component [$3=scope]; prints the recorded owner binding
     # as "<uid> <user>" (e.g. "1000 testuser"). Tristate like
@@ -6274,6 +6534,104 @@ manifest_mark_record_added() {
     return "$rc"
 }
 
+_manifest_mark_service_mutated_body() {
+    # $1=unit $2=component $3=scope — held under the reentrant manifest
+    # lock, with manifest_load() as the fail-closed gate exactly like
+    # _manifest_mark_record_added_body. The python re-reads the file
+    # under the lock and promotes ONLY the single exact
+    # name+component+effective-scope record: project_mutated is set to
+    # true when it is currently false OR absent (a legacy record gains
+    # the field; promotion is monotonic and never demotes).
+    # already-true is an idempotent rc0 with no write; missing/
+    # duplicate/non-bool/corrupt matches refuse rc1 with NO write.
+    # Fail-closed BEFORE the idempotent exit: a
+    # scope_migrated_unverified=true record (rollback's exact
+    # `is True` predicate; its was_* values are untrusted) or an
+    # inconsistent was_present=false record (a true was_enabled/
+    # was_active) refuses rc1 even when already-true.
+    # was_present/was_enabled/was_active are never touched (the only
+    # mutation is the project_mutated key itself).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to mark service $1 as project_mutated"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_SERVICE_MUTATED
+import json, sys, os
+mp, name, comp, scope = sys.argv[1:5]
+try:
+    if not os.path.isfile(mp):
+        sys.exit(1)
+    d = json.load(open(mp))
+    services = d.get("services", [])
+    if not isinstance(services, list):
+        sys.exit(1)
+    matches = [s for s in services
+               if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+               and s.get("scope", "system") == scope]
+    if len(matches) != 1:
+        sys.exit(1)
+    rec = matches[0]
+    if not isinstance(rec.get("was_enabled"), bool) \
+            or not isinstance(rec.get("was_active"), bool):
+        sys.exit(1)
+    if "was_present" in rec and not isinstance(rec.get("was_present"), bool):
+        sys.exit(1)
+    if "project_mutated" in rec and not isinstance(rec.get("project_mutated"), bool):
+        sys.exit(1)
+    if rec.get("scope_migrated_unverified") is True:
+        sys.exit(1)
+    if rec.get("was_present") is False and (rec.get("was_enabled") or rec.get("was_active")):
+        sys.exit(1)
+    if rec.get("project_mutated") is True:
+        sys.exit(0)
+    rec["project_mutated"] = True
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2" "$3"
+}
+
+manifest_mark_service_mutated() {
+    # $1=unit $2=component $3=scope — promote the exact service record
+    # to project_mutated=true (#64 two-phase power provenance): Phase 1
+    # (pre-package capture) mints the record unpromoted
+    # (project_mutated=false); this writer is called only after a
+    # verified project mutation (package-time state change vs the
+    # baseline, or a successful enable --now verified enabled+active).
+    # Rollback consumes an unpromoted (false) record with NO systemctl
+    # verbs and acts on a promoted/absent-field record exactly as the
+    # legacy paths do. Downgrade-safe note: pre-field readers ignore
+    # the key and treat the record as legacy proven (see the validator
+    # downgrade note); do not downgrade between install and uninstall.
+    local unit="${1:-}" component="${2:-}" scope="${3:-}"
+    if [ -z "$unit" ] || [ -z "$component" ]; then
+        log_error "manifest_mark_service_mutated requires a non-empty unit and component"
+        return 1
+    fi
+    case "$scope" in
+        system | user) ;;
+        *)
+            log_error "manifest_mark_service_mutated requires an explicit scope of 'system' or 'user' for $unit (got '${scope}')"
+            return 1
+            ;;
+    esac
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would mark service in manifest as project_mutated: [$component] $unit scope=$scope"
+        return 0
+    fi
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        log_error "Manifest at $MANIFEST_FILE is missing; refusing to mark service $unit as project_mutated (no record to promote)"
+        return 1
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_mark_service_mutated_body "$unit" "$component" "$scope" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
 rollback_component() {
     # $1=component $2=optional comma-separated service names to SKIP in
     # this rollback (their records are retained untouched and no
@@ -6685,6 +7043,28 @@ for svc in services:
                 "UNKNOWN ORIGINAL STATE name=%s scope_migrated_unverified=true; "
                 "skipping ALL state changes, record kept" % name)
         remaining_services.append(svc)
+        continue
+
+    # #64 unpromoted provenance: a record minted by the power
+    # pre-install capture (project_mutated=false) whose install never
+    # verifiably mutated the unit is consumed with NO systemctl verbs
+    # — whatever state the unit is in now did not come from this project
+    # (e.g. an admin installed/enabled it after a failed install), so
+    # disabling/stopping it would undo non-project state. `is False`
+    # is load-bearing: an ABSENT field is a legacy record (proven) and
+    # keeps the verbatim legacy path below; a present non-bool field
+    # never reaches here (the validator rejected the manifest), and
+    # would not satisfy `is False` either. Placed after the
+    # skip/unverified fail-closed handling above, before any was_*
+    # handling, so skipped/deferred/unverified records are retained
+    # exactly as before. Accepted residual (#64): a first-wins
+    # baseline cannot tell a postinst flip during the install from an
+    # admin install between a failed attempt and a retry;
+    # diff-promotion (needed for the partial-postinst heal path) may
+    # therefore treat an externally installed unit as project-owned.
+    if svc.get("project_mutated") is False:
+        print("Consuming service record without systemctl verbs (project_mutated=false; this project never mutated %s): %s" % (name, name))
+        consumed_service_ids.add(id(svc))
         continue
 
     was_enabled = svc.get("was_enabled", UNKNOWN)

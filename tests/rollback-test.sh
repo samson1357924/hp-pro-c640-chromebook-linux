@@ -9076,6 +9076,227 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# 11e-bis2. #64 service provenance: manifest_add_service $4=record_absent
+#     opt-in mints confirmed-absent baselines, was_present is emitted on
+#     every newly minted record, project_mutated=false is emitted ONLY
+#     when $4 was explicitly passed, invalid $4 refuses (also in
+#     DRY_RUN), manifest_mark_service_mutated promotes exactly one
+#     triple monotonically (dry = no-op rc0, missing rc1), and the
+#     _manifest_service_state / _manifest_service_record_state probes
+#     print absent | present:<e>:<a> with rc1 on unknown.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_record_absent_project_mutated_provenance() {
+    local sandbox="/tmp/rollback-test-svc-record-absent"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+
+    # Phase A: present unit, enabled=1 active=0 canonical forms.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "present-legacy.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/legacy.rc"
+        rc=0; manifest_add_service "present-optin.service" "demo" "system" 1 || rc=$?; printf "%s\n" "$rc" > "$2/optin.rc"
+        rc=0; manifest_add_service "present-explicit0.service" "demo" "system" 0 || rc=$?; printf "%s\n" "$rc" > "$2/explicit0.rc"
+        rc=0; live_state="$(_manifest_service_state system "present-legacy.service")" || rc=$?; printf "%s|%s\n" "$rc" "$live_state" > "$2/live-present.txt"
+        rc=0; rec_state="$(_manifest_service_record_state "present-optin.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-present.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: legacy present mint rc 0"
+    assert_eq "0" "$(cat "$sandbox/optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: opt-in present mint rc 0"
+    assert_eq "0" "$(cat "$sandbox/explicit0.rc" 2> /dev/null || echo MISSING)" "#64 provenance: explicit-0 present mint rc 0"
+    assert_eq "present-legacy.service:true:true:false:none present-optin.service:true:true:false:false present-explicit0.service:true:true:false:false" "$(_power_service_dump "$manifest")" \
+        "#64 provenance: was_present everywhere; project_mutated only on explicit \$4 mints"
+    assert_eq "0|present:1:0" "$(cat "$sandbox/live-present.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: live probe prints present:1:0"
+    assert_eq "0|present:1:0" "$(cat "$sandbox/rec-present.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: record-state probe echoes the minted baseline"
+
+    # Phase B: confirmed-absent unit (exact normalized cat form). The
+    # is-enabled/is-active arms must never be consulted for a mint.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) printf 'Unit %s could not be found.\n' "${@: -1}" >&2; exit 1 ;;
+    *) printf 'stub: must not probe absent unit state\n' >&2; exit 99 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "absent-legacy.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/absent-legacy.rc"
+        rc=0; manifest_add_service "absent-explicit0.service" "demo" "system" 0 || rc=$?; printf "%s\n" "$rc" > "$2/absent-explicit0.rc"
+        rc=0; manifest_add_service "absent-optin.service" "demo" "system" 1 || rc=$?; printf "%s\n" "$rc" > "$2/absent-optin.rc"
+        rc=0; live_state="$(_manifest_service_state system "absent-optin.service")" || rc=$?; printf "%s|%s\n" "$rc" "$live_state" > "$2/live-absent.txt"
+        rc=0; rec_state="$(_manifest_service_record_state "absent-optin.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-absent.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent-legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent legacy mint rc 0 (no record)"
+    assert_eq "0" "$(cat "$sandbox/absent-explicit0.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent explicit-0 mint rc 0 (no record)"
+    assert_eq "0" "$(cat "$sandbox/absent-optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent opt-in mint rc 0"
+    assert_eq "present-legacy.service:true:true:false:none present-optin.service:true:true:false:false present-explicit0.service:true:true:false:false absent-optin.service:false:false:false:false" "$(_power_service_dump "$manifest")" \
+        "#64 provenance: only the opt-in absent baseline was minted"
+    assert_eq "0|absent" "$(cat "$sandbox/live-absent.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: live probe prints absent"
+    assert_eq "0|absent" "$(cat "$sandbox/rec-absent.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: record-state probe prints absent for was_present=false"
+
+    # Phase C: present stub again — invalid $4 (also dry), dry mints,
+    # promotion semantics (legacy gains the field, idempotent,
+    # dry no-op, missing rc1, invalid scope rc1), validator accepts
+    # the minted bool provenance fields on load.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "bad-yes.service" "demo" "system" yes || rc=$?; printf "%s\n" "$rc" > "$2/bad-yes.rc"
+        rc=0; manifest_add_service "bad-two.service" "demo" "system" 2 || rc=$?; printf "%s\n" "$rc" > "$2/bad-two.rc"
+        rc=0; manifest_add_service "bad-empty.service" "demo" "system" "" || rc=$?; printf "%s\n" "$rc" > "$2/bad-empty.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "bad-dry.service" "demo" "system" 2 || rc=$?; printf "%s\n" "$rc" > "$2/bad-dry.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "dry-optin.service" "demo" "system" 1 || rc=$?; printf "%s\n" "$rc" > "$2/dry-optin.rc"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load.rc"
+        rc=0; manifest_mark_service_mutated "nope.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-missing.rc"
+        rc=0; manifest_mark_service_mutated "present-legacy.service" "demo" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/mark-badscope.rc"
+        rc=0; manifest_mark_service_mutated "present-legacy.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-legacy.rc"
+        rc=0; manifest_mark_service_mutated "present-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-optin1.rc"
+        rc=0; manifest_mark_service_mutated "present-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-optin2.rc"
+        rc=0; DRY_RUN=1 manifest_mark_service_mutated "absent-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-dry.rc"
+        rc=0; mid_state="$(_manifest_service_record_state "absent-optin.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$mid_state" > "$2/rec-midabsent.txt"
+        rc=0; manifest_mark_service_mutated "absent-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-absent.rc"
+        rc=0; rec_state="$(_manifest_service_record_state "present-legacy.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-legacy.txt"
+        rc=0; rec_state="$(_manifest_service_record_state "nope.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-nope.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/bad-yes.rc" 2> /dev/null || echo MISSING)" "#64 provenance: record_absent=yes rc 1"
+    assert_eq "1" "$(cat "$sandbox/bad-two.rc" 2> /dev/null || echo MISSING)" "#64 provenance: record_absent=2 rc 1"
+    assert_eq "1" "$(cat "$sandbox/bad-empty.rc" 2> /dev/null || echo MISSING)" "#64 provenance: record_absent='' rc 1"
+    assert_eq "1" "$(cat "$sandbox/bad-dry.rc" 2> /dev/null || echo MISSING)" "#64 provenance: invalid record_absent rc 1 even in DRY_RUN"
+    assert_eq "0" "$(cat "$sandbox/dry-optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: valid opt-in rc 0 in DRY_RUN"
+    assert_eq "0" "$(cat "$sandbox/load.rc" 2> /dev/null || echo MISSING)" "#64 provenance: minted provenance fields validate on load"
+    assert_eq "1" "$(cat "$sandbox/mark-missing.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark on a missing record rc 1"
+    assert_eq "1" "$(cat "$sandbox/mark-badscope.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark with a bogus scope rc 1"
+    assert_eq "0" "$(cat "$sandbox/mark-legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark promotes a legacy (field-less) record"
+    assert_eq "0" "$(cat "$sandbox/mark-optin1.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark promotes an opt-in record"
+    assert_eq "0" "$(cat "$sandbox/mark-optin2.rc" 2> /dev/null || echo MISSING)" "#64 provenance: re-mark is an idempotent rc 0"
+    assert_eq "0" "$(cat "$sandbox/mark-dry.rc" 2> /dev/null || echo MISSING)" "#64 provenance: dry mark rc 0"
+    assert_eq "0|absent" "$(cat "$sandbox/rec-midabsent.txt" 2> /dev/null || echo MISSING)" "#64 provenance: dry mark changed nothing (still absent baseline)"
+    assert_eq "0" "$(cat "$sandbox/mark-absent.rc" 2> /dev/null || echo MISSING)" "#64 provenance: real mark on the absent record rc 0"
+    assert_eq "0|present:1:0" "$(cat "$sandbox/rec-legacy.txt" 2> /dev/null || echo MISSING)" "#64 provenance: record-state probe after promotion"
+    assert_eq "1|" "$(cat "$sandbox/rec-nope.txt" 2> /dev/null || echo MISSING)" "#64 provenance: record-state probe rc 1 with no output for a missing record"
+    assert_eq "present-legacy.service:true:true:false:true present-optin.service:true:true:false:true present-explicit0.service:true:true:false:false absent-optin.service:false:false:false:true" "$(_power_service_dump "$manifest")" \
+        "#64 provenance: promotions applied exactly (legacy gained the field, explicit0 untouched, no bad/dry records)"
+
+    # Phase D: unknown live state (garbage cat) is rc1 with no output,
+    # never a guessed absent/present.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf 'stub: garbage cat answer\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; live_state="$(_manifest_service_state system "present-legacy.service")" || rc=$?; printf "%s|%s\n" "$rc" "$live_state" > "$2/live-unknown.txt"
+    '
+    assert_eq "1|" "$(cat "$sandbox/live-unknown.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: live probe rc 1 with no output on an unknown cat answer"
+
+    # Phase E (P3 hardening): a DIRECT body call with an explicitly
+    # empty $4 refuses rc1 (unset $4 still mints the legacy shape);
+    # record-state and mark fail closed rc1 (no write) on a
+    # scope_migrated_unverified=true record and on an inconsistent
+    # was_present=false record — including already-true records, where
+    # fail-closed takes precedence over the idempotent rc0.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    python3 - "$manifest" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({
+    "name": "unverified.service", "component": "demo",
+    "was_present": True, "was_enabled": True, "was_active": False,
+    "project_mutated": True, "scope": "system",
+    "scope_migrated_unverified": True})
+data["services"].append({
+    "name": "inconsistent.service", "component": "demo",
+    "was_present": False, "was_enabled": True, "was_active": False,
+    "project_mutated": True, "scope": "system"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    local before_e
+    before_e="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; _manifest_add_service_body "body-empty.service" "demo" "system" "" || rc=$?; printf "%s\n" "$rc" > "$2/body-empty.rc"
+        rc=0; _manifest_add_service_body "body-unset.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/body-unset.rc"
+        rc=0; rec_state="$(_manifest_service_record_state "unverified.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-unverified.txt"
+        rc=0; manifest_mark_service_mutated "unverified.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-unverified.rc"
+        rc=0; rec_state="$(_manifest_service_record_state "inconsistent.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-inconsistent.txt"
+        rc=0; manifest_mark_service_mutated "inconsistent.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-inconsistent.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/body-empty.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: direct body call with empty \$4 rc 1"
+    assert_eq "0" "$(cat "$sandbox/body-unset.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: direct body call with unset \$4 rc 0 (legacy mint)"
+    assert_eq "1|" "$(cat "$sandbox/rec-unverified.txt" 2> /dev/null || echo MISSING)" \
+        "#64 P3: record-state rc 1 with no output on an unverified record"
+    assert_eq "1" "$(cat "$sandbox/mark-unverified.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: mark rc 1 on an unverified already-true record (fail-closed precedence)"
+    assert_eq "1|" "$(cat "$sandbox/rec-inconsistent.txt" 2> /dev/null || echo MISSING)" \
+        "#64 P3: record-state rc 1 on an inconsistent was_present=false record"
+    assert_eq "1" "$(cat "$sandbox/mark-inconsistent.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: mark rc 1 on an inconsistent already-true record"
+    assert_eq "present-legacy.service:true:true:false:true present-optin.service:true:true:false:true present-explicit0.service:true:true:false:false absent-optin.service:false:false:false:true unverified.service:true:true:false:true inconsistent.service:false:true:false:true body-unset.service:true:true:false:none" "$(_power_service_dump "$manifest")" \
+        "#64 P3: empty-\$4 mint refused; unset-\$4 legacy mint; unverified/inconsistent records untouched"
+    local after_e
+    after_e="$(file_hex "$manifest")"
+    # The only legitimate Phase-E write is the body-unset mint above;
+    # snapshot the post-mint bytes and prove a further mark attempt on
+    # each fail-closed record is byte-identical (no write).
+    before_e="$after_e"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_service_mutated "unverified.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-unverified2.rc"
+        rc=0; manifest_mark_service_mutated "inconsistent.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-inconsistent2.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/mark-unverified2.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: repeated mark on unverified record rc 1"
+    assert_eq "1" "$(cat "$sandbox/mark-inconsistent2.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: repeated mark on inconsistent record rc 1"
+    assert_eq "$before_e" "$(file_hex "$manifest")" \
+        "#64 P3: fail-closed marks leave the manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
 # 11f. R73-04 owner fields in the validator: owner_uid must be a genuine
 #     non-negative int (bool trap: true is invalid; the string "1000" is
 #     invalid; 0 is valid) and owner_user must be a non-empty string.
@@ -13485,7 +13706,8 @@ test_keyd_managed_by_us_fail_safe() {
     for case_name in no_manifest corrupt no_services_key null_services \
         wrong_component keyd_service_name user_scope managed \
         keyd_service_name_missing_flags managed_missing_flags non_bool_flags \
-        keyd_service_name_with_flags managed_with_flags; do
+        keyd_service_name_with_flags managed_with_flags \
+        was_present_false was_present_true; do
         setup_keyd_uninstall_sandbox "$sandbox"
         manifest="$sandbox/manifest/install-manifest.json"
         case "$case_name" in
@@ -13543,6 +13765,16 @@ test_keyd_managed_by_us_fail_safe() {
                 ;;
             managed_with_flags)
                 write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"scope":"system"}]'
+                expected=1
+                ;;
+            was_present_false)
+                # #64: a confirmed-absent baseline record never
+                # authorizes disabling/stopping keyd.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":false,"was_active":false,"was_present":false,"scope":"system"}]'
+                expected=0
+                ;;
+            was_present_true)
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"scope":"system"}]'
                 expected=1
                 ;;
         esac
@@ -13930,6 +14162,7 @@ test_manifest_field_type_payloads_fail_closed() {
         string_false_was_existing int_was_existing component_not_string \
         installed_at_not_string version_not_string service_name_not_string \
         service_component_not_string service_was_enabled_not_bool \
+        service_was_present_not_bool service_project_mutated_not_bool \
         service_scope_not_string group_name_not_string \
         group_was_member_not_bool record_missing_was_existing \
         service_missing_was_enabled service_missing_was_active \
@@ -13979,6 +14212,12 @@ test_manifest_field_type_payloads_fail_closed() {
                 ;;
             service_was_enabled_not_bool)
                 payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":"true","was_active":true}],"groups":[]}'
+                ;;
+            service_was_present_not_bool)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"was_present":"yes"}],"groups":[]}'
+                ;;
+            service_project_mutated_not_bool)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":1}],"groups":[]}'
                 ;;
             service_scope_not_string)
                 payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"scope":7}],"groups":[]}'
@@ -27233,16 +27472,196 @@ EOF
         "R73-03 EC enable enabled-runtime: enable refusal logged"
 }
 
-_run_power_install() {
-    # $1=sandbox. Runs the REAL install_power wrapper under the
-    # sandbox copy (setup_caller_uninstall_sandbox power) with the
-    # package/DMI seams stubbed; config sources are absent under the
-    # sandbox SCRIPT_DIR, so those deploy branches skip. rc lands in
-    # $sandbox/install-rc.txt. The `|| rc=$?` dispatch deliberately
-    # suppresses errexit inside the body (the harness class that hid
-    # the bare manifest_add_service calls): the guard must refuse
-    # explicitly, not rely on `set -e`.
+_power_stub_unit() {
+    # $1=sandbox $2=unit $3=present $4=enabled $5=active (0/1 each):
+    # (re)seed one unit's state files for the stateful stub below.
+    local sandbox="$1" unit="$2"
+    mkdir -p "$sandbox/units"
+    rm -f "$sandbox/units/$unit.present" "$sandbox/units/$unit.enabled" "$sandbox/units/$unit.active"
+    if [ "$3" = "1" ]; then : > "$sandbox/units/$unit.present"; fi
+    if [ "$4" = "1" ]; then : > "$sandbox/units/$unit.enabled"; fi
+    if [ "$5" = "1" ]; then : > "$sandbox/units/$unit.active"; fi
+}
+
+_write_power_stateful_systemctl_stub() {
+    # $1=sandbox — stateful systemctl stub for the #64 power tests.
+    # Per-unit state lives in $sandbox/units/<unit>.{present,enabled,active}
+    # (seed via _power_stub_unit; a package postinst flip is modelled
+    # by _write_power_pkg_stub flipping those files). Uses the BASE
+    # strict forms only: cat present rc0 / exact absent text rc1,
+    # is-enabled enabled rc0 / disabled rc1 (absent rc4),
+    # is-active active rc0 / inactive rc3 (absent rc4), enable/disable
+    # exact absent rc1, stop exact absent ("not loaded") rc5, start
+    # exact absent ("not found") rc5. Every invocation logs one
+    # "systemctl-stub ..." line to STUB_CALL_LOG (the sudo stub adds
+    # its own "systemctl ..." line for sudo-wrapped verbs, so counts
+    # anchor on the stub prefix). Failure knobs (space-separated unit
+    # lists in the environment): STUB_POWER_ENABLE_FAIL_UNITS makes
+    # enable fail rc1 with generic text and no state change;
+    # STUB_POWER_DISABLE_FAIL_UNITS makes disable fail rc1 with
+    # GENERIC text (never the exact-absent form) and no state change.
     local sandbox="$1"
+    mkdir -p "$sandbox/units" "$sandbox/stub"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_CROS_SANDBOX=%q\n' "$sandbox"
+        cat << 'EOF'
+printf 'systemctl-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+_unit=""
+for _a in "$@"; do _unit="$_a"; done
+case "$_unit" in
+    *.service) _unit="${_unit%.service}" ;;
+esac
+_state="$_CROS_SANDBOX/units/$_unit"
+_present=0
+if [ -e "$_state.present" ]; then _present=1; fi
+_in_list() {
+    case " $1 " in
+        *" $_unit "*) return 0 ;;
+    esac
+    return 1
+}
+_verb=""
+for _a in "$@"; do
+    case "$_a" in
+        cat | is-enabled | is-active | enable | disable | start | stop)
+            _verb="$_a"
+            break
+            ;;
+    esac
+done
+case "$_verb" in
+    cat)
+        if [ "$_present" = "1" ]; then
+            printf '[Unit]\nDescription=%s stub\n' "$_unit"
+            exit 0
+        fi
+        printf 'Unit %s.service could not be found.\n' "$_unit" >&2
+        exit 1
+        ;;
+    is-enabled)
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to get unit file state for %s.service: No such file or directory\n' "$_unit" >&2
+            exit 4
+        fi
+        if [ -e "$_state.enabled" ]; then
+            echo enabled
+            exit 0
+        fi
+        echo disabled
+        exit 1
+        ;;
+    is-active)
+        if [ "$_present" != "1" ]; then
+            printf 'Unit %s.service could not be found.\n' "$_unit" >&2
+            exit 4
+        fi
+        if [ -e "$_state.active" ]; then
+            echo active
+            exit 0
+        fi
+        echo inactive
+        exit 3
+        ;;
+    enable)
+        if _in_list "${STUB_POWER_ENABLE_FAIL_UNITS:-}"; then
+            printf 'stub: forced enable failure for %s\n' "$_unit" >&2
+            exit 1
+        fi
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to enable unit: Unit file /etc/systemd/system/%s.service does not exist.\n' "$_unit" >&2
+            exit 1
+        fi
+        : > "$_state.enabled"
+        case "$*" in
+            *--now*) : > "$_state.active" ;;
+        esac
+        exit 0
+        ;;
+    disable)
+        if _in_list "${STUB_POWER_DISABLE_FAIL_UNITS:-}"; then
+            printf 'stub: generic disable failure for %s\n' "$_unit" >&2
+            exit 1
+        fi
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to disable unit: Unit file /etc/systemd/system/%s.service does not exist.\n' "$_unit" >&2
+            exit 1
+        fi
+        rm -f "$_state.enabled"
+        exit 0
+        ;;
+    start)
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to start %s.service: Unit %s.service not found.\n' "$_unit" "$_unit" >&2
+            exit 5
+        fi
+        : > "$_state.active"
+        exit 0
+        ;;
+    stop)
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to stop %s.service: Unit %s.service not loaded.\n' "$_unit" "$_unit" >&2
+            exit 5
+        fi
+        rm -f "$_state.active"
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+}
+
+_write_power_pkg_stub() {
+    # $1=sandbox — writes $sandbox/pkg-stub.sh defining an
+    # install_packages() override (sourced by _run_power_install
+    # after its default): logs one "install_packages ..." line, flips
+    # each unit in $STUB_POWER_POSTINST_FLIP to
+    # present+enabled+active (the package-postinst simulation), and
+    # returns ${STUB_POWER_PKG_RC:-0}.
+    local sandbox="$1"
+    cat > "$sandbox/pkg-stub.sh" << 'EOF'
+install_packages() {
+    printf 'install_packages %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+    local _u _sb="${STUB_DIR%/stub}"
+    mkdir -p "$_sb/units"
+    for _u in ${STUB_POWER_POSTINST_FLIP:-}; do
+        : > "$_sb/units/$_u.present"
+        : > "$_sb/units/$_u.enabled"
+        : > "$_sb/units/$_u.active"
+    done
+    return "${STUB_POWER_PKG_RC:-0}"
+}
+EOF
+}
+
+_power_service_dump() {
+    # $1=manifest path — prints per service record
+    # "<name>:<was_present>:<was_enabled>:<was_active>:<project_mutated>"
+    # (JSON booleans lower-cased via Python str(); a missing
+    # project_mutated field prints "None"), space-separated, in
+    # manifest order.
+    python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}:{}:{}:{}".format(s["name"], str(s.get("was_present")).lower(), str(s["was_enabled"]).lower(), str(s["was_active"]).lower(), str(s.get("project_mutated")).lower()) for s in ss))' "$1" 2> /dev/null || echo MISSING
+}
+
+_run_power_install() {
+    # $1=sandbox [$2=DISTRO_FAMILY override, default debian]. Runs
+    # the REAL install_power wrapper under the sandbox copy
+    # (setup_caller_uninstall_sandbox power) with the package/DMI
+    # seams stubbed; config sources are absent under the sandbox
+    # SCRIPT_DIR (unless a test plants them), so those deploy
+    # branches skip. If $sandbox/pkg-stub.sh exists it is sourced
+    # after the default install_packages definition (see
+    # _write_power_pkg_stub). STUB_POWER_* knob variables exported
+    # by the caller are inherited by the sandbox shell and by the
+    # systemctl/pkg stubs. rc lands in $sandbox/install-rc.txt. The
+    # `|| rc=$?` dispatch deliberately suppresses errexit inside the
+    # body (the harness class that hid the bare manifest_add_service
+    # calls): the flow must refuse explicitly, not rely on `set -e`.
+    local sandbox="$1" distro_family="${2:-debian}"
     : > "$sandbox/caller.log"
     : > "$sandbox/log.txt"
     if run_sandboxed "$sandbox" '
@@ -27252,17 +27671,40 @@ _run_power_install() {
         get_real_user() { echo "testuser"; }
         check_dmi_board() { return 0; }
         install_packages() { return 0; }
-        DISTRO_FAMILY=debian
+        if [ -f "$2/pkg-stub.sh" ]; then source "$2/pkg-stub.sh"; fi
+        DISTRO_FAMILY="$3"
         # Capture stdout/stderr: the success banner is a log_section
         # (terminal-only, never LOG_FILE), so banner assertions read
         # install.stdout, while log_error lines also land in log.txt.
         rc=0; install_power > "$2/install.stdout" 2>&1 || rc=$?
         printf "%s\n" "$rc" > "$2/install-rc.txt"
-    ' "$2"; then
+    ' "$distro_family"; then
         :
     else
         :
     fi
+}
+
+_run_power_uninstall() {
+    # $1=sandbox. Runs the REAL uninstall_power wrapper (plain call,
+    # errexit preserved) capturing combined output to
+    # $sandbox/uninstall.stdout (rollback python prints land there);
+    # rc lands in $sandbox/uninstall-rc.txt. STUB_POWER_* knobs
+    # exported by the caller reach the systemctl stub.
+    local sandbox="$1" rc=0
+    : > "$sandbox/caller.log"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        uninstall_power > "$2/uninstall.stdout" 2>&1
+    '; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
 }
 
 test_power_install_enabled_runtime_service_record_failure_refuses_enable() {
@@ -27274,7 +27716,9 @@ test_power_install_enabled_runtime_service_record_failure_refuses_enable() {
     # pre-fix code: the classifier accepted enabled-runtime as
     # was_enabled=1 AND the bare calls let the enables run regardless.
     # Positive twin: canonical disabled/inactive wording mints both
-    # records, enables each unit exactly once, rc 0 with the banner.
+    # records, enables each unit exactly once, rc 0 with the banner
+    # (now before any enable). The pre-package capture also precedes
+    # install_packages, which the logging pkg stub proves never runs.
     local sandbox="/tmp/rollback-test-power-enabled-runtime"
     local mp="$sandbox/manifest/install-manifest.json"
     local enable_count
@@ -27290,9 +27734,12 @@ case "$*" in
 esac
 EOF
     chmod +x "$sandbox/stub/systemctl"
+    _write_power_pkg_stub "$sandbox"
     _run_power_install "$sandbox"
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime: install rc 1 when the thermald service record is refused"
+    assert_not_contains "install_packages" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: install_packages NEVER called (capture precedes packages)"
     enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "0" "$enable_count" "R73-03 power enabled-runtime: enable --now thermald NEVER called"
     enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
@@ -27309,63 +27756,59 @@ EOF
     assert_contains "Failed to record the thermald system-scope service state; refusing to enable thermald" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-03 power enabled-runtime: enable refusal logged"
+    assert_contains "Refusing to install power packages: a pre-install service baseline could not be captured" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: package refusal logged"
 
-    # Positive canonical twin: disabled rc 1 + inactive rc 3 mint
-    # false/false records for both units and enable each once.
+    # Positive canonical twin: present disabled/inactive units (the
+    # stateful stub flips them on enable --now, so the post-enable
+    # verification can genuinely pass) mint false/false records,
+    # enable each unit exactly once, promote both records on the
+    # verified enable, and finish rc 0 with the banner.
     setup_caller_uninstall_sandbox "$sandbox" power
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
     _run_power_install "$sandbox"
     assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: install rc 0"
-    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "R73-03 power enabled-runtime positive twin: enable --now thermald exactly once"
-    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "R73-03 power enabled-runtime positive twin: enable --now tlp exactly once"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: both power service records written"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: thermald+tlp records"
+    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+        "R73-03 power enabled-runtime positive twin: present records promoted by the verified enables"
     assert_contains "Power optimizations installed successfully!" \
         "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "R73-03 power enabled-runtime positive twin: success banner logged"
 }
 
 test_power_install_enable_failure_no_success_banner() {
-    # Stage-4 enable-failure honesty: a failed `enable --now` (e.g.
-    # masked/absent unit) must NOT be swallowed by `|| true` into a
-    # success banner. Both enables are attempted (no fail-fast), each
-    # failure is log_error-ed by unit, the install returns 1 before
-    # the banner/follow-up echoes, and both pre-enable records
-    # (false/false, captured before any enable) are retained for
-    # uninstall/retry. Symmetric tlp-fail sub-case swaps the unit.
-    # Positive twin (both succeed rc 0 + banner) is the Stage1 test
-    # above and must keep passing.
+    # Stage-4 enable-failure honesty (now stateful, #64): a failed
+    # `enable --now` (e.g. masked/absent unit) must NOT be swallowed
+    # into a success banner. Both enables are attempted (no
+    # fail-fast), each failure is log_error-ed by unit, the install
+    # returns 1 before the banner/follow-up echoes, and both
+    # pre-package records (false/false, captured before packages) are
+    # retained for uninstall/retry. The successfully enabled unit is
+    # promoted (verified enable); the failed unit, whose state still
+    # equals its baseline, stays unpromoted. Symmetric tlp-fail
+    # sub-case swaps the unit. Positive twin above must keep passing.
     local sandbox="/tmp/rollback-test-power-enable-fail"
     local mp="$sandbox/manifest/install-manifest.json"
     local enable_count dump
 
     setup_caller_uninstall_sandbox "$sandbox" power
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *"enable --now thermald"*) printf 'stub: forced thermald enable failure\n' >&2; exit 1 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_FAIL_UNITS=thermald
     _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_FAIL_UNITS
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald): install rc 1 (errexit-suppressed dispatch)"
     assert_contains "Failed to enable thermald (rc=1)" \
@@ -27374,35 +27817,32 @@ EOF
     assert_not_contains "Failed to enable tlp" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(thermald): no tlp failure logged (tlp enable succeeded)"
+    assert_not_contains "Failed to verify tlp" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): tlp verified enabled+active"
+    assert_contains "Failed to verify thermald after enable (state=present:0:0" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): thermald verification failure logged with observed state"
     assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(thermald): NO success banner in install.stdout"
     assert_not_contains "To test your S0ix Modern Standby health" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(thermald): no follow-up echo after failure"
-    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(thermald): enable --now thermald attempted exactly once"
-    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(thermald): enable --now tlp attempted exactly once (no fail-fast)"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "Stage4 power enable-fail(thermald): both service records retained (capture precedes enable)"
+        "Stage4 power enable-fail(thermald): both service records retained (capture precedes packages)"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald): thermald+tlp records retained"
-    dump="$(python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}/{}".format(s["name"], str(s["was_enabled"]).lower(), str(s["was_active"]).lower()) for s in ss))' "$mp" 2> /dev/null || echo MISSING)"
-    assert_eq "thermald:false/false tlp:false/false" "$dump" \
-        "Stage4 power enable-fail(thermald): records are false/false (pre-enable capture)"
+    assert_eq "thermald:true:false:false:false tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+        "Stage4 power enable-fail(thermald): false/false baselines retained; only verified tlp promoted"
 
-    # Heal sub-case (same sandbox): stub swapped to canonical success,
-    # rerun converges rc 0 with the banner, and the first-wins records
-    # stay exactly two (no duplicates, originals preserved).
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    # Heal sub-case (same sandbox): enable failure knob cleared, the
+    # stateful stub now flips thermald on enable; rerun converges
+    # rc 0 with the banner, both records promoted, and the
+    # first-wins baselines stay exactly two records (no duplicates,
+    # originals preserved).
     _run_power_install "$sandbox"
     assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald) heal: install rc 0 in same sandbox"
@@ -27413,21 +27853,17 @@ EOF
         "Stage4 power enable-fail(thermald) heal: still exactly 2 service records (first-wins)"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald) heal: thermald+tlp records preserved"
+    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+        "Stage4 power enable-fail(thermald) heal: both records promoted, baselines preserved"
 
     # Symmetric sub-case: tlp fails, thermald succeeds.
     setup_caller_uninstall_sandbox "$sandbox" power
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *"enable --now tlp"*) printf 'stub: forced tlp enable failure\n' >&2; exit 1 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_FAIL_UNITS=tlp
     _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_FAIL_UNITS
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): install rc 1"
     assert_contains "Failed to enable tlp (rc=1)" \
@@ -27435,14 +27871,378 @@ EOF
         "Stage4 power enable-fail(tlp): log_error names the failed tlp enable"
     assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(tlp): NO success banner in install.stdout"
-    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(tlp): enable --now thermald attempted exactly once"
-    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(tlp): enable --now tlp attempted exactly once"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): both service records retained"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): thermald+tlp records retained"
+    assert_eq "thermald:true:false:false:true tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+        "Stage4 power enable-fail(tlp): only verified thermald promoted"
+}
+
+test_power_postinst_flip_absent_baseline_promotes_and_uninstall_disables() {
+    # #64 core: both units are confirmed-absent before packages; the
+    # package postinst flips both to present+enabled+active. The
+    # pre-package capture must record absent baselines (was_present=
+    # false), the reconcile must promote both records, install must
+    # succeed with the banner, and uninstall must run the rollback
+    # verbs (disable+stop) and consume both records.
+    local sandbox="/tmp/rollback-test-power-postinst-flip"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 postinst-flip: install rc 0"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 postinst-flip: success banner"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 postinst-flip: packages installed after capture"
+    assert_eq "thermald:false:false:false:true tlp:false:false:false:true" "$(_power_service_dump "$mp")" \
+        "#64 postinst-flip: absent baselines promoted by the postinst reconcile"
+    assert_contains "Detected a thermald state change from its pre-install baseline (absent -> present:1:1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 postinst-flip: thermald reconcile logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 postinst-flip: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 postinst-flip: both records consumed by uninstall"
+    local _u
+    for _u in thermald tlp; do
+        verb_count="$(grep -c "^systemctl-stub disable $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 postinst-flip: uninstall disables $_u exactly once"
+        verb_count="$(grep -c "^systemctl-stub stop $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 postinst-flip: uninstall stops $_u exactly once"
+        if [ -e "$sandbox/units/$_u.enabled" ] || [ -e "$sandbox/units/$_u.active" ]; then
+            fail "#64 postinst-flip: $_u back at the disabled+inactive absent goal"
+        else
+            ok
+        fi
+        assert_contains "[RESTORED SERVICE] $_u" \
+            "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+            "#64 postinst-flip: $_u restored marker logged"
+    done
+}
+
+test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs() {
+    # Partial postinst flip: only thermald appears during packages;
+    # tlp stays absent and its enable fails with the exact absent
+    # form, so install rc 1 with no banner. thermald is promoted
+    # (uninstall disables/stops it); tlp stays unpromoted (uninstall
+    # consumes its record with NO systemctl verbs at all).
+    local sandbox="/tmp/rollback-test-power-partial-flip"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_POSTINST_FLIP=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 partial-flip: install rc 1 (tlp enable fails on the absent unit)"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 partial-flip: no success banner"
+    assert_contains "Failed to enable tlp (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 partial-flip: tlp enable failure logged"
+    assert_eq "thermald:false:false:false:true tlp:false:false:false:false" "$(_power_service_dump "$mp")" \
+        "#64 partial-flip: thermald promoted, tlp unpromoted"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 partial-flip: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 partial-flip: both records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "#64 partial-flip: uninstall disables promoted thermald"
+    verb_count="$(grep -c '^systemctl-stub stop thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "#64 partial-flip: uninstall stops promoted thermald"
+    verb_count="$(grep -c 'systemctl-stub .*tlp' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 partial-flip: uninstall runs NO systemctl verb for unpromoted tlp"
+    assert_contains "Consuming service record without systemctl verbs (project_mutated=false; this project never mutated tlp): tlp" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 partial-flip: verb-less consume of tlp logged"
+    if [ -e "$sandbox/units/thermald.enabled" ] || [ -e "$sandbox/units/thermald.active" ]; then
+        fail "#64 partial-flip: thermald disabled+inactive after uninstall"
+    else
+        ok
+    fi
+}
+
+test_power_pkg_failure_before_mutation_admin_state_untouched() {
+    # Package failure before any mutation (no postinst flip): install
+    # rc 1 under the suppressed dispatch, NO config backup/deploy and
+    # NO enables are attempted (config sources are planted so a
+    # fall-through would mint file records), and both absent records
+    # stay unpromoted. An admin then installs+enables thermald
+    # externally; uninstall must consume both records with no verbs
+    # and leave the admin state untouched.
+    local sandbox="/tmp/rollback-test-power-pkg-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    mkdir -p "$sandbox/power/tlp" "$sandbox/power/modprobe.d" \
+        "$sandbox/power/systemd/logind.conf.d" "$sandbox/power/wireplumber"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    printf 'MODPROBE_CONF\n' > "$sandbox/power/modprobe.d/99-hp-c640-power.conf"
+    printf 'LOGIND_CONF\n' > "$sandbox/power/systemd/logind.conf.d/99-hp-c640-lid.conf"
+    printf 'WP_CONF\n' > "$sandbox/power/wireplumber/50-disable-suspend.conf"
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: install rc 1"
+    assert_contains "Failed to install thermald/tlp packages (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: package failure logged"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: no success banner"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: package stub invoked once"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: no config deploy attempted"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 pkg-fail: no enable attempted"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: no config file records minted (configs never attempted)"
+    assert_eq "thermald:false:false:false:false tlp:false:false:false:false" "$(_power_service_dump "$mp")" \
+        "#64 pkg-fail: both absent records retained unpromoted"
+
+    # Admin installs+enables thermald externally after the failure.
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: both records consumed"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 pkg-fail: uninstall runs NO systemctl verbs"
+    assert_contains "project_mutated=false; this project never mutated thermald" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: thermald verb-less consume logged"
+    if [ -e "$sandbox/units/thermald.present" ] && [ -e "$sandbox/units/thermald.enabled" ] && [ -e "$sandbox/units/thermald.active" ]; then
+        ok
+    else
+        fail "#64 pkg-fail: admin thermald state untouched by uninstall"
+    fi
+}
+
+test_power_present_disabled_promoted_uninstall_restores() {
+    # Present-disabled baseline: install enables both units (verified
+    # -> promoted) rc 0; uninstall restores disabled+inactive via the
+    # rollback verbs and consumes both records.
+    local sandbox="/tmp/rollback-test-power-present-disabled"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count _u
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 present-disabled: install rc 0"
+    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+        "#64 present-disabled: verified enables promoted both records"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 present-disabled: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 present-disabled: records consumed"
+    for _u in thermald tlp; do
+        verb_count="$(grep -c "^systemctl-stub disable $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 present-disabled: uninstall disables $_u"
+        verb_count="$(grep -c "^systemctl-stub stop $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 present-disabled: uninstall stops $_u"
+        if [ -e "$sandbox/units/$_u.enabled" ] || [ -e "$sandbox/units/$_u.active" ]; then
+            fail "#64 present-disabled: $_u restored disabled+inactive"
+        else
+            ok
+        fi
+    done
+}
+
+test_power_enable_failure_no_diff_unpromoted_then_heal_promotes() {
+    # Enable fails with no state diff (both units stay at their
+    # present-disabled baseline): install rc 1, no banner, records
+    # retained UNPROMOTED. Retry with the enables fixed converges
+    # rc 0 promoted (first-wins baselines preserved), and uninstall
+    # then disables both units.
+    local sandbox="/tmp/rollback-test-power-enable-nodiff"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count _u
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_FAIL_UNITS="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_FAIL_UNITS
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff: install rc 1 when both enables fail"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 enable-nodiff: no success banner"
+    assert_eq "thermald:true:false:false:false tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+        "#64 enable-nodiff: records retained unpromoted (no diff, no verify)"
+
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff heal: retry rc 0"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 enable-nodiff heal: banner on heal"
+    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+        "#64 enable-nodiff heal: both records promoted on retry"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff heal: records consumed"
+    for _u in thermald tlp; do
+        verb_count="$(grep -c "^systemctl-stub disable $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 enable-nodiff heal: uninstall disables $_u"
+    done
+}
+
+test_power_unknown_and_nixos_distro_refused_before_capture() {
+    # Unsupported distro families (including nixos, whose
+    # install_packages can only warn) are refused BEFORE capture,
+    # packages or banners: rc 1, zero power service records, package
+    # stub never invoked, no enables.
+    local sandbox="/tmp/rollback-test-power-distro-refused"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local family verb_count
+    for family in unsupported nixos; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_stateful_systemctl_stub "$sandbox"
+        _write_power_pkg_stub "$sandbox"
+        _power_stub_unit "$sandbox" thermald 1 0 0
+        _power_stub_unit "$sandbox" tlp 1 0 0
+        _run_power_install "$sandbox" "$family"
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#64 distro-refused($family): install rc 1"
+        assert_contains "Unsupported distribution family: $family" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#64 distro-refused($family): refusal logged with the family"
+        assert_not_contains "Power optimizations installed successfully!" \
+            "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+            "#64 distro-refused($family): no success banner"
+        assert_not_contains "install_packages" \
+            "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#64 distro-refused($family): package stub never invoked"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "#64 distro-refused($family): zero power service records"
+        verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "0" "$verb_count" "#64 distro-refused($family): no enable attempted"
+    done
+}
+
+test_power_capture_refusal_before_packages_attempts_both() {
+    # thermald capture refuses (enabled-runtime) while tlp captures
+    # cleanly: BOTH captures are attempted (tlp's unpromoted record
+    # is minted), then the install aborts rc 1 BEFORE install_packages
+    # and before any enable, with no banner.
+    local sandbox="/tmp/rollback-test-power-capture-refusal"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *"is-enabled thermald"*) echo enabled-runtime; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _write_power_pkg_stub "$sandbox"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 capture-refusal: install rc 1"
+    assert_not_contains "install_packages" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: install_packages NEVER called"
+    assert_not_contains "enable --now" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: no enable attempted"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: no success banner"
+    assert_contains "Failed to record the thermald system-scope service state; refusing to enable thermald" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: thermald refusal logged"
+    assert_eq "tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "#64 capture-refusal: tlp capture still attempted (only its record minted)"
+    assert_eq "tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+        "#64 capture-refusal: minted tlp record is unpromoted"
+}
+
+test_power_promoted_absent_rollback_generic_error_then_exact_absent() {
+    # Promoted absent-baseline records (postinst flip install), then
+    # the unit files disappear externally. A GENERIC disable failure
+    # retains the record rc 1 (the exact-absent exemption must not
+    # fire); with the generic failure cleared, the exact-absent
+    # disable/stop forms consume the record rc 0 via the unchanged
+    # absent-goal logic.
+    local sandbox="/tmp/rollback-test-power-absent-generic"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: flip install rc 0"
+    rm -f "$sandbox"/units/thermald.present "$sandbox"/units/thermald.enabled "$sandbox"/units/thermald.active \
+        "$sandbox"/units/tlp.present "$sandbox"/units/tlp.enabled "$sandbox"/units/tlp.active
+    export STUB_POWER_DISABLE_FAIL_UNITS=thermald
+    _run_power_uninstall "$sandbox"
+    unset STUB_POWER_DISABLE_FAIL_UNITS
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: uninstall rc 1 on the generic disable failure"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: thermald record retained (tlp consumed via exact-absent)"
+    assert_eq "thermald:false:false:false:true" "$(_power_service_dump "$mp")" \
+        "#64 absent-generic: retained record is thermald's promoted absent baseline"
+    assert_contains "stub: generic disable failure for thermald" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 absent-generic: generic failure surfaced"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: retry rc 0 on the exact-absent forms"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: record consumed on retry"
+    assert_contains "[UNIT ABSENT] name=thermald" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 absent-generic: absent-goal exemption logged for thermald"
 }
 
 test_uninstall_ownership_ec_pending_only_reset() {
@@ -34167,6 +34967,7 @@ test_manifest_add_service_scope_coexistence
 test_manifest_add_service_cat_query_error_vs_absent
 test_manifest_add_service_owner_binding_capture
 test_manifest_add_service_state_query_classify
+test_manifest_add_service_record_absent_project_mutated_provenance
 test_manifest_service_owner_validator
 test_manifest_service_owner_probe
 test_group_remove_keeps_record_on_failure
@@ -34359,6 +35160,14 @@ test_ec_enable_state_query_error_blocks_enable
 test_ec_enable_enabled_runtime_blocks_enable
 test_power_install_enabled_runtime_service_record_failure_refuses_enable
 test_power_install_enable_failure_no_success_banner
+test_power_postinst_flip_absent_baseline_promotes_and_uninstall_disables
+test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs
+test_power_pkg_failure_before_mutation_admin_state_untouched
+test_power_present_disabled_promoted_uninstall_restores
+test_power_enable_failure_no_diff_unpromoted_then_heal_promotes
+test_power_unknown_and_nixos_distro_refused_before_capture
+test_power_capture_refusal_before_packages_attempts_both
+test_power_promoted_absent_rollback_generic_error_then_exact_absent
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry

@@ -116,6 +116,7 @@ for svc in data.get("services", []) or []:
     if (svc.get("name") in ("keyd", "keyd.service")
             and svc.get("component") == "keyboard"
             and svc.get("scope", "system") != "user"
+            and svc.get("was_present") is not False
             and isinstance(svc.get("was_enabled"), bool)
             and isinstance(svc.get("was_active"), bool)):
         print(1)
