@@ -107,42 +107,153 @@ uninstall_power() {
     run_manifest_operation _uninstall_power_body "$@"
 }
 
-_power_promote_service_if_changed() {
-    # $1=unit — reconcile one unit's LIVE state against its recorded
-    # pre-install baseline (lib/backup.sh _manifest_service_record_state
-    # vs _manifest_service_state, both strict). Any live-vs-baseline
-    # difference (absent -> present, or an enabled/active flip, e.g. a
-    # package postinst) promotes the record via
-    # manifest_mark_service_mutated; equality leaves it unpromoted.
-    # rc0 = state known (promoted when changed, no-op when equal);
-    # rc1 = unknown current/baseline state or the promotion write
-    # failed (nothing was promoted by this call). In DRY_RUN this is a
-    # no-op success like the other manifest writers: there is no
-    # minted record to read and no probe may run.
-    local unit="$1" pre_state="" current_state="" probe_rc=0
+_power_live_service_state() {
+    # $1=unit — print the LIVE state (absent | present:<e>:<a>) via the
+    # strict lib/backup.sh probe; rc1 = unknown (the probe already
+    # log_error-ed the refusal), never a guessed state.
+    _manifest_service_state "system" "$1"
+}
+
+_power_service_attempt_info() {
+    # $1=unit — print "<state> <baseline> <pending_pre>" for the unit's
+    # power record (lib/backup.sh _manifest_service_attempt_state);
+    # rc1 = record state unreadable/unknown.
+    _manifest_service_attempt_state "$1" "power" "system"
+}
+
+_power_auto_resolve_pending_service() {
+    # $1=unit $2=pending_pre — auto-resolve a PENDING attempt from an
+    # earlier interrupted/unknown install attempt: probe the live
+    # state and clear the journal ONLY when it still equals
+    # pending_pre (for a HEAD-implied pending record pending_pre is
+    # the recorded baseline). Net-zero is proven only by that
+    # equality — a difference is NEVER diffed against the original
+    # baseline to promote (that is R74-02: the difference may be an
+    # independent admin change between attempts). rc1 (record stays
+    # pending) on probe-unknown, on difference, or on clear-write
+    # failure.
+    local unit="$1" pending_pre="$2" live_state="" probe_rc=0
+    live_state="$(_power_live_service_state "$unit")" || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ] || [ -z "$live_state" ]; then
+        log_error "Failed to query the current state of $unit while resolving its pending service attempt (pre=$pending_pre); its service record remains pending (retry the install to reconcile)"
+        return 1
+    fi
+    if [ "$live_state" != "$pending_pre" ]; then
+        log_error "The $unit service record has an unresolved pending attempt (pre=$pending_pre, current=$live_state); refusing to treat the state difference as project-owned or as proven no-mutation — the record remains pending for operator review: if confirmed project-caused, run manifest_mark_service_mutated; if confirmed external/admin, run manifest_clear_service_attempt_pending and retry (the retry re-baselines from a fresh probe)"
+        return 1
+    fi
+    if ! manifest_clear_service_attempt_pending "$unit" "power" "system"; then
+        log_error "Failed to clear the $unit pending service attempt after proving no net change (pre=$pending_pre); its service record remains pending (retry the install to reconcile)"
+        return 1
+    fi
+    log_info "Resolved the pending $unit service attempt as proven no-mutation (pre=$pending_pre)"
+    return 0
+}
+
+_power_begin_service_attempt() {
+    # $1=unit — begin one journaled mutation attempt BEFORE the
+    # mutating operation (install_packages, or one enable --now):
+    # a PENDING record is auto-resolved first (proven net-zero only),
+    # a MUTATED/LEGACY record needs no journal, and a NEVER_MUTATED
+    # record gets its was_* baseline refreshed from a FRESH live probe
+    # plus attempt_pending=true/pending_pre_state=<that probe> in one
+    # atomic write. rc1 = unknown pre-state, unresolved pending, or
+    # the begin write failed — in every case the operation must not
+    # start. In DRY_RUN this is a no-op success like the other
+    # manifest writers: there is no minted record to read and no
+    # probe may run.
+    local unit="$1" info="" state="" baseline="" pending_pre="" live_state="" probe_rc=0
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would reconcile $unit service state against its pre-install baseline and mark it project-mutated if changed"
+        log_dryrun "Would begin a journaled service attempt for $unit (probe live state, refresh baseline, mark attempt pending)"
         return 0
     fi
-    pre_state="$(_manifest_service_record_state "$unit" "power" "system")" || probe_rc=$?
-    if [ "$probe_rc" -ne 0 ] || [ -z "$pre_state" ]; then
-        log_error "Failed to read the recorded pre-install state for $unit; not promoting its service record (retry the install to reconcile)"
+    info="$(_power_service_attempt_info "$unit")" || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ] || [ -z "$info" ]; then
+        log_error "Failed to read the recorded service attempt state for $unit; refusing to begin a $unit mutation attempt (retry the install to reconcile)"
         return 1
     fi
-    probe_rc=0
-    current_state="$(_manifest_service_state "system" "$unit")" || probe_rc=$?
-    if [ "$probe_rc" -ne 0 ] || [ -z "$current_state" ]; then
-        log_error "Failed to query the current state of $unit after package installation; not promoting its service record (retry the install to reconcile)"
-        return 1
-    fi
-    if [ "$current_state" != "$pre_state" ]; then
-        if ! manifest_mark_service_mutated "$unit" "power" "system"; then
-            log_error "Failed to mark the $unit service record as project-mutated after detecting a state change from its pre-install baseline ($pre_state -> $current_state)"
+    read -r state baseline pending_pre <<< "$info"
+    case "$state" in
+        mutated | legacy) return 0 ;;
+        pending)
+            _power_auto_resolve_pending_service "$unit" "$pending_pre" || return 1
+            ;;
+        never) ;;
+        *)
+            log_error "The $unit service record has an unknown attempt state ('$state', baseline=$baseline); refusing to begin a $unit mutation attempt"
             return 1
-        fi
-        log_info "Detected a $unit state change from its pre-install baseline ($pre_state -> $current_state); marked its service record project-mutated"
+            ;;
+    esac
+    probe_rc=0
+    live_state="$(_power_live_service_state "$unit")" || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ] || [ -z "$live_state" ]; then
+        log_error "Failed to query the current state of $unit before its mutation attempt; refusing to begin the attempt (retry the install to reconcile)"
+        return 1
+    fi
+    if ! manifest_mark_service_attempt_pending "$unit" "power" "system" "$live_state"; then
+        log_error "Failed to record the pending $unit service attempt (pre=$live_state); refusing to mutate $unit (no operation was started for this unit)"
+        return 1
     fi
     return 0
+}
+
+_power_resolve_service_attempt() {
+    # $1=unit $2=context (for log lines) — resolve the journal begun
+    # by _power_begin_service_attempt after its operation ran: probe
+    # the live state; equal to pending_pre => clear the journal
+    # (proven no-mutation for this attempt); different => promote
+    # (project_mutated=true, journal cleared atomically, was_*
+    # stays at the attempt pre-state). MUTATED/LEGACY records need
+    # no journal: a live probe only (rc1 when unknown). Promotion
+    # happens ONLY here, by the resolve-vs-pre diff — never
+    # unconditionally after an enable. rc1 leaves a begun attempt
+    # PENDING (probe unknown or resolve write failed): callers must
+    # stop further mutations. In DRY_RUN this is a no-op success.
+    local unit="$1" context="${2:-operation}" info="" state="" baseline="" pending_pre="" live_state="" probe_rc=0
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would resolve the $unit service attempt after $context (probe live state; clear the journal if unchanged, mark project-mutated if changed)"
+        return 0
+    fi
+    info="$(_power_service_attempt_info "$unit")" || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ] || [ -z "$info" ]; then
+        log_error "Failed to read the recorded service attempt state for $unit after $context; its service record is not resolved by this attempt (retry the install to reconcile)"
+        return 1
+    fi
+    read -r state baseline pending_pre <<< "$info"
+    probe_rc=0
+    live_state="$(_power_live_service_state "$unit")" || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ] || [ -z "$live_state" ]; then
+        if [ "$state" = "pending" ]; then
+            log_error "Failed to query the current state of $unit after $context; its service record remains pending (retry the install to reconcile)"
+        else
+            log_error "Failed to query the current state of $unit after $context; its service outcome is not resolved by this attempt (retry the install to reconcile)"
+        fi
+        return 1
+    fi
+    case "$state" in
+        pending)
+            if [ "$live_state" = "$pending_pre" ]; then
+                if ! manifest_clear_service_attempt_pending "$unit" "power" "system"; then
+                    log_error "Failed to clear the $unit pending service attempt after $context even though the live state equals its pre-state ($pending_pre); its service record remains pending (retry the install to reconcile)"
+                    return 1
+                fi
+            else
+                if ! manifest_mark_service_mutated "$unit" "power" "system"; then
+                    log_error "Failed to mark the $unit service record as project-mutated after detecting a state change from its pre-state ($pending_pre -> $live_state) after $context; its service record remains pending (retry the install to reconcile)"
+                    return 1
+                fi
+                log_info "Detected a $unit state change from its pre-install baseline ($pending_pre -> $live_state); marked its service record project-mutated"
+            fi
+            return 0
+            ;;
+        mutated | legacy)
+            return 0
+            ;;
+        *)
+            log_error "The $unit service record has no pending attempt to resolve after $context (attempt state='$state', baseline=$baseline); refusing to treat its outcome as resolved"
+            return 1
+            ;;
+    esac
 }
 
 _power_verify_service_enabled_active() {
@@ -212,26 +323,86 @@ _install_power_body() {
         return 1
     fi
 
+    # Attempt journal (R74): resolve any PENDING attempt left by an
+    # earlier interrupted/unknown attempt BEFORE any new mutation,
+    # then begin this install's package attempts. Auto-resolve is
+    # proven-net-zero only (live == pending_pre; HEAD-implied records
+    # compare against their was_* baseline) — a difference stays
+    # pending and aborts here, before install_packages, so an
+    # independent admin change between attempts can never be
+    # diff-promoted into project ownership. Both units are attempted
+    # (a proven-net-zero clear for one unit is safe even when the
+    # other stays pending). MUTATED/LEGACY records need no journal.
+    # In DRY_RUN manifest_add_service already validated/logged and no
+    # probe may run, so the journal steps are skipped entirely.
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+        local attempt_info="" attempt_state="" attempt_baseline="" attempt_pre=""
+        for unit in thermald tlp; do
+            unit_capture_rc=0
+            attempt_info="$(_power_service_attempt_info "$unit")" || unit_capture_rc=$?
+            if [ "$unit_capture_rc" -ne 0 ] || [ -z "$attempt_info" ]; then
+                log_error "Failed to read the $unit service attempt state; refusing to install power packages (retry the install to reconcile)."
+                capture_rc=1
+                continue
+            fi
+            read -r attempt_state attempt_baseline attempt_pre <<< "$attempt_info"
+            case "$attempt_state" in
+                pending)
+                    _power_auto_resolve_pending_service "$unit" "$attempt_pre" || capture_rc=1
+                    ;;
+                never | mutated | legacy) ;;
+                *)
+                    log_error "The $unit service record has an unknown attempt state ('$attempt_state', baseline=$attempt_baseline); refusing to install power packages."
+                    capture_rc=1
+                    ;;
+            esac
+        done
+        if [ "$capture_rc" -ne 0 ]; then
+            log_error "Refusing to install power packages: a pending/unreadable service attempt could not be resolved (see FAIL lines above); no packages or enables were attempted."
+            return 1
+        fi
+        # Begin the package attempts (fresh-probe baseline refresh +
+        # pending journal, one atomic write per NEVER_MUTATED unit)
+        # BEFORE install_packages runs any postinst.
+        for unit in thermald tlp; do
+            if ! _power_begin_service_attempt "$unit"; then
+                capture_rc=1
+                break
+            fi
+        done
+        if [ "$capture_rc" -ne 0 ]; then
+            log_error "Refusing to install power packages: a service attempt could not be begun (see FAIL lines above); install_packages was never called."
+            return 1
+        fi
+    fi
+
     # 1. Install thermald & TLP. The rc is captured explicitly (this
     # body can run under an errexit-suppressed dispatch, where a bare
     # call would fall through to configs/enables on package failure).
-    # Both units are then reconciled against the baseline EVEN on
-    # package failure, because a partial postinst may already have
-    # flipped a unit; only then does a package failure abort, before
-    # any config deployment. Captured records are retained either way.
+    # Both journaled attempts are then resolved against their
+    # pending_pre_state EVEN on package failure, because a partial
+    # postinst may already have flipped a unit. An unresolved attempt
+    # (probe unknown or resolve write failed) aborts BEFORE any
+    # config deployment or enable (R74/A1): further mutations stop
+    # while a unit's outcome is unknown. Captured records are
+    # retained either way.
     log_step 1 4 "Checking power management packages for $DISTRO_FAMILY..."
     local pkg_rc=0
     install_packages thermald tlp || pkg_rc=$?
-    local reconcile_rc=0 unit_reconcile_rc=0
+    local resolve_rc=0 unit_resolve_rc=0
     for unit in thermald tlp; do
-        unit_reconcile_rc=0
-        _power_promote_service_if_changed "$unit" || unit_reconcile_rc=$?
-        if [ "$unit_reconcile_rc" -ne 0 ]; then
-            reconcile_rc=1
+        unit_resolve_rc=0
+        _power_resolve_service_attempt "$unit" "package installation" || unit_resolve_rc=$?
+        if [ "$unit_resolve_rc" -ne 0 ]; then
+            resolve_rc=1
         fi
     done
+    if [ "$resolve_rc" -ne 0 ]; then
+        log_error "Failed to resolve the thermald/tlp service state after package installation (see FAIL lines above); refusing to deploy power configs or enable services. Unresolved service records remain pending for retry."
+        return 1
+    fi
     if [ "$pkg_rc" -ne 0 ]; then
-        log_error "Failed to install thermald/tlp packages (rc=$pkg_rc); refusing to deploy power configs or enable services. Captured service records are retained and reflect any partial package mutation reconciled above."
+        log_error "Failed to install thermald/tlp packages (rc=$pkg_rc); refusing to deploy power configs or enable services. Captured service records are retained and reflect any partial package mutation resolved above."
         return 1
     fi
 
@@ -239,7 +410,7 @@ _install_power_body() {
     # rc-captured into cfg_rc: under an errexit-suppressed dispatch a
     # bare call would fall through to the next step (and the success
     # banner) on failure. A config failure aborts before the enables
-    # (after the package reconcile above, which has already promoted
+    # (after the package resolve above, which has already promoted
     # any partial package-time unit mutation — correct, because the
     # project did mutate the unit through its packages).
     local cfg_rc=0
@@ -349,7 +520,7 @@ _install_power_body() {
         fi
     fi
 
-    # Config failure aborts before any enable (the package reconcile
+    # Config failure aborts before any enable (the package resolve
     # above has already promoted any partial package-time mutation,
     # which stays correct: the project mutated the unit via packages).
     if [ "$cfg_rc" -ne 0 ]; then
@@ -357,59 +528,63 @@ _install_power_body() {
         return 1
     fi
 
-    # Enable BOTH units, then verify + promote per unit. Each enable
-    # rc is captured explicitly with stderr visible (no 2>/dev/null):
-    # this body can run under an errexit-suppressed dispatch, where
+    # Enable each unit as its own journaled attempt, strictly
+    # per-unit: begin (fresh pre-probe + baseline refresh + pending
+    # write) -> enable --now -> resolve (live vs that attempt's
+    # pre-state) -> verify present:1:1. Promotion happens ONLY in
+    # resolve, by the vs-pre diff: an enable that is a no-op because
+    # the unit was already enabled+active (e.g. an admin enabled it
+    # between attempts) resolves equal and stays unpromoted, and a
+    # partial enable (enabled but not started) resolves different
+    # and promotes. A failed enable whose resolve succeeds is a
+    # RESOLVED failure: as before, the remaining unit is still
+    # attempted (no fail-fast across units). An UNRESOLVED unit (begin
+    # or resolve probe/write failure) stops the loop: no further
+    # enables run while its outcome is unknown. Each enable rc is
+    # captured explicitly with stderr visible (no 2>/dev/null): this
+    # body can run under an errexit-suppressed dispatch, where
     # `set -e` alone would not stop a failed enable, and a failed
     # enable must not be followed by the success banner. The
-    # pre-package records are retained for uninstall/retry
-    # (first-wins on retry preserves the originals). Promotion: a
-    # verified enabled+active unit is promoted unconditionally; a
-    # unit that fails verification is promoted only when its current
-    # state differs from the baseline (partial mutation, e.g. enabled
-    # but not started, or a postinst flip followed by a masked enable
-    # failure) via the same reconcile helper — an unknown state never
-    # promotes. In DRY_RUN enables/probes are skipped entirely, as
-    # before. Accepted residual (#64): the first-wins baseline cannot
-    # tell a postinst flip during THIS install from an admin install
-    # between a failed attempt and its retry; diff-promotion is
-    # required for the partial-postinst heal path, so a retry may
-    # treat that unit as project-owned on uninstall.
+    # pre-package records are retained for uninstall/retry. In
+    # DRY_RUN enables/probes are skipped entirely, as before.
     local enable_rc=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        local thermald_enable_rc=0 tlp_enable_rc=0
-        sudo systemctl enable --now thermald || thermald_enable_rc=$?
-        if [ "$thermald_enable_rc" -ne 0 ]; then
-            log_error "Failed to enable thermald (rc=$thermald_enable_rc); the thermald original-state record is retained for uninstall/retry - unmask/fix thermald and retry the install."
-            enable_rc=1
-        fi
-        sudo systemctl enable --now tlp || tlp_enable_rc=$?
-        if [ "$tlp_enable_rc" -ne 0 ]; then
-            log_error "Failed to enable tlp (rc=$tlp_enable_rc); the tlp original-state record is retained for uninstall/retry - unmask/fix tlp and retry the install."
-            enable_rc=1
-        fi
-        local unit_verify_rc=0 unit_promote_rc=0
+        local unit_enable_rc=0 unit_begin_rc=0 unit_resolve_rc=0 unit_verify_rc=0
         for unit in thermald tlp; do
+            unit_begin_rc=0
+            _power_begin_service_attempt "$unit" || unit_begin_rc=$?
+            if [ "$unit_begin_rc" -ne 0 ]; then
+                log_error "Failed to begin the $unit service attempt; refusing to enable $unit or any further units (see FAIL lines above)."
+                enable_rc=1
+                break
+            fi
+            unit_enable_rc=0
+            sudo systemctl enable --now "$unit" || unit_enable_rc=$?
+            if [ "$unit_enable_rc" -ne 0 ]; then
+                log_error "Failed to enable $unit (rc=$unit_enable_rc); the $unit original-state record is retained for uninstall/retry - unmask/fix $unit and retry the install."
+                enable_rc=1
+            fi
+            unit_resolve_rc=0
+            _power_resolve_service_attempt "$unit" "enable attempt" || unit_resolve_rc=$?
+            if [ "$unit_resolve_rc" -ne 0 ]; then
+                log_error "Failed to resolve the $unit service attempt; refusing to enable any further units (see FAIL lines above)."
+                enable_rc=1
+                break
+            fi
             unit_verify_rc=0
             _power_verify_service_enabled_active "$unit" || unit_verify_rc=$?
-            if [ "$unit_verify_rc" -eq 0 ]; then
-                if ! manifest_mark_service_mutated "$unit" "power" "system"; then
-                    log_error "Failed to mark the $unit service record as project-mutated after its verified enable; the record is retained unpromoted for retry"
-                    enable_rc=1
-                fi
-            else
+            if [ "$unit_verify_rc" -ne 0 ]; then
                 enable_rc=1
-                unit_promote_rc=0
-                _power_promote_service_if_changed "$unit" || unit_promote_rc=$?
-                if [ "$unit_promote_rc" -ne 0 ]; then
-                    log_error "Could not reconcile the $unit service record after its failed post-enable verification; it remains unpromoted by this attempt (retry the install)"
-                fi
             fi
         done
     fi
-    if [ "$enable_rc" -ne 0 ] || [ "$reconcile_rc" -ne 0 ]; then
+    if [ "$enable_rc" -ne 0 ]; then
         log_error "Power optimization install incomplete (see FAIL lines above); no success is claimed and captured service records are retained for uninstall/retry."
         return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would enable thermald/tlp and finish the power optimization install (dry run; nothing was installed)"
+        return 0
     fi
 
     log_section "Power optimizations installed successfully! ⚡"

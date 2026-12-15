@@ -9114,7 +9114,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: legacy present mint rc 0"
     assert_eq "0" "$(cat "$sandbox/optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: opt-in present mint rc 0"
     assert_eq "0" "$(cat "$sandbox/explicit0.rc" 2> /dev/null || echo MISSING)" "#64 provenance: explicit-0 present mint rc 0"
-    assert_eq "present-legacy.service:true:true:false:none present-optin.service:true:true:false:false present-explicit0.service:true:true:false:false" "$(_power_service_dump "$manifest")" \
+    assert_eq "present-legacy.service:true:true:false:none:none:none present-optin.service:true:true:false:false:false:none present-explicit0.service:true:true:false:false:false:none" "$(_power_service_dump "$manifest")" \
         "#64 provenance: was_present everywhere; project_mutated only on explicit \$4 mints"
     assert_eq "0|present:1:0" "$(cat "$sandbox/live-present.txt" 2> /dev/null || echo MISSING)" \
         "#64 provenance: live probe prints present:1:0"
@@ -9143,7 +9143,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/absent-legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent legacy mint rc 0 (no record)"
     assert_eq "0" "$(cat "$sandbox/absent-explicit0.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent explicit-0 mint rc 0 (no record)"
     assert_eq "0" "$(cat "$sandbox/absent-optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent opt-in mint rc 0"
-    assert_eq "present-legacy.service:true:true:false:none present-optin.service:true:true:false:false present-explicit0.service:true:true:false:false absent-optin.service:false:false:false:false" "$(_power_service_dump "$manifest")" \
+    assert_eq "present-legacy.service:true:true:false:none:none:none present-optin.service:true:true:false:false:false:none present-explicit0.service:true:true:false:false:false:none absent-optin.service:false:false:false:false:false:none" "$(_power_service_dump "$manifest")" \
         "#64 provenance: only the opt-in absent baseline was minted"
     assert_eq "0|absent" "$(cat "$sandbox/live-absent.txt" 2> /dev/null || echo MISSING)" \
         "#64 provenance: live probe prints absent"
@@ -9200,7 +9200,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/mark-absent.rc" 2> /dev/null || echo MISSING)" "#64 provenance: real mark on the absent record rc 0"
     assert_eq "0|present:1:0" "$(cat "$sandbox/rec-legacy.txt" 2> /dev/null || echo MISSING)" "#64 provenance: record-state probe after promotion"
     assert_eq "1|" "$(cat "$sandbox/rec-nope.txt" 2> /dev/null || echo MISSING)" "#64 provenance: record-state probe rc 1 with no output for a missing record"
-    assert_eq "present-legacy.service:true:true:false:true present-optin.service:true:true:false:true present-explicit0.service:true:true:false:false absent-optin.service:false:false:false:true" "$(_power_service_dump "$manifest")" \
+    assert_eq "present-legacy.service:true:true:false:true:false:none present-optin.service:true:true:false:true:false:none present-explicit0.service:true:true:false:false:false:none absent-optin.service:false:false:false:true:false:none" "$(_power_service_dump "$manifest")" \
         "#64 provenance: promotions applied exactly (legacy gained the field, explicit0 untouched, no bad/dry records)"
 
     # Phase D: unknown live state (garbage cat) is rc1 with no output,
@@ -9274,7 +9274,7 @@ PY
         "#64 P3: record-state rc 1 on an inconsistent was_present=false record"
     assert_eq "1" "$(cat "$sandbox/mark-inconsistent.rc" 2> /dev/null || echo MISSING)" \
         "#64 P3: mark rc 1 on an inconsistent already-true record"
-    assert_eq "present-legacy.service:true:true:false:true present-optin.service:true:true:false:true present-explicit0.service:true:true:false:false absent-optin.service:false:false:false:true unverified.service:true:true:false:true inconsistent.service:false:true:false:true body-unset.service:true:true:false:none" "$(_power_service_dump "$manifest")" \
+    assert_eq "present-legacy.service:true:true:false:true:false:none present-optin.service:true:true:false:true:false:none present-explicit0.service:true:true:false:false:false:none absent-optin.service:false:false:false:true:false:none unverified.service:true:true:false:true:none:none inconsistent.service:false:true:false:true:none:none body-unset.service:true:true:false:none:none:none" "$(_power_service_dump "$manifest")" \
         "#64 P3: empty-\$4 mint refused; unset-\$4 legacy mint; unverified/inconsistent records untouched"
     local after_e
     after_e="$(file_hex "$manifest")"
@@ -13708,7 +13708,9 @@ test_keyd_managed_by_us_fail_safe() {
         keyd_service_name_missing_flags managed_missing_flags non_bool_flags \
         keyd_service_name_with_flags managed_with_flags \
         was_present_false was_present_true \
-        project_mutated_false project_mutated_true; do
+        project_mutated_false project_mutated_true \
+        project_mutated_false_pending project_mutated_false_resolved \
+        scope_migrated_unverified_keyd; do
         setup_keyd_uninstall_sandbox "$sandbox"
         manifest="$sandbox/manifest/install-manifest.json"
         case "$case_name" in
@@ -13788,6 +13790,24 @@ test_keyd_managed_by_us_fail_safe() {
             project_mutated_true)
                 write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":true,"scope":"system"}]'
                 expected=1
+                ;;
+            project_mutated_false_pending)
+                # R74 journal: an unresolved pending attempt (mutated=
+                # false, attempt_pending=true) never claims ownership.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:1:0","scope":"system"}]'
+                expected=0
+                ;;
+            project_mutated_false_resolved)
+                # Explicitly resolved never-mutated: still not managed
+                # (project_mutated=false), now via the explicit journal.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":false,"attempt_pending":false,"scope":"system"}]'
+                expected=0
+                ;;
+            scope_migrated_unverified_keyd)
+                # R74/R73-03A1: a migrated-unverified keyd record's
+                # was_* are untrusted and must never claim ownership.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":true,"scope_migrated_unverified":true,"scope":"system"}]'
+                expected=0
                 ;;
         esac
         if [ -f "$manifest" ]; then
@@ -14175,6 +14195,8 @@ test_manifest_field_type_payloads_fail_closed() {
         installed_at_not_string version_not_string service_name_not_string \
         service_component_not_string service_was_enabled_not_bool \
         service_was_present_not_bool service_project_mutated_not_bool \
+        service_attempt_pending_not_bool service_pending_pre_state_bad_enum \
+        service_pending_pre_state_not_string \
         service_scope_not_string group_name_not_string \
         group_was_member_not_bool record_missing_was_existing \
         service_missing_was_enabled service_missing_was_active \
@@ -14230,6 +14252,16 @@ test_manifest_field_type_payloads_fail_closed() {
                 ;;
             service_project_mutated_not_bool)
                 payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":1}],"groups":[]}'
+                ;;
+            service_attempt_pending_not_bool)
+                # R74 journal: a present non-bool attempt_pending is invalid.
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":false,"attempt_pending":1}],"groups":[]}'
+                ;;
+            service_pending_pre_state_bad_enum)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:2:0"}],"groups":[]}'
+                ;;
+            service_pending_pre_state_not_string)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":false,"attempt_pending":true,"pending_pre_state":0}],"groups":[]}'
                 ;;
             service_scope_not_string)
                 payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"scope":7}],"groups":[]}'
@@ -28099,6 +28131,12 @@ _write_power_stateful_systemctl_stub() {
     # enable fail rc1 with generic text and no state change;
     # STUB_POWER_DISABLE_FAIL_UNITS makes disable fail rc1 with
     # GENERIC text (never the exact-absent form) and no state change.
+    # R74 journal knobs: a unit with a $sandbox/units/<unit>.probefail
+    # marker file fails every `cat` probe generically (state unknown);
+    # STUB_POWER_ENABLE_PROBEFAIL_UNITS makes a successful enable
+    # plant that marker (so the post-enable resolve probe fails);
+    # STUB_POWER_POSTINST_PROBEFAIL (pkg stub) plants it at package
+    # time (so the post-package resolve probe fails).
     local sandbox="$1"
     mkdir -p "$sandbox/units" "$sandbox/stub"
     {
@@ -28131,6 +28169,10 @@ for _a in "$@"; do
 done
 case "$_verb" in
     cat)
+        if [ -e "$_state.probefail" ]; then
+            printf 'stub: forced probe failure for %s\n' "$_unit" >&2
+            exit 1
+        fi
         if [ "$_present" = "1" ]; then
             printf '[Unit]\nDescription=%s stub\n' "$_unit"
             exit 0
@@ -28175,6 +28217,9 @@ case "$_verb" in
         case "$*" in
             *--now*) : > "$_state.active" ;;
         esac
+        if _in_list "${STUB_POWER_ENABLE_PROBEFAIL_UNITS:-}"; then
+            : > "$_state.probefail"
+        fi
         exit 0
         ;;
     disable)
@@ -28219,8 +28264,10 @@ _write_power_pkg_stub() {
     # install_packages() override (sourced by _run_power_install
     # after its default): logs one "install_packages ..." line, flips
     # each unit in $STUB_POWER_POSTINST_FLIP to
-    # present+enabled+active (the package-postinst simulation), and
-    # returns ${STUB_POWER_PKG_RC:-0}.
+    # present+enabled+active (the package-postinst simulation),
+    # plants a probefail marker for each unit in
+    # $STUB_POWER_POSTINST_PROBEFAIL, and returns
+    # ${STUB_POWER_PKG_RC:-0}.
     local sandbox="$1"
     cat > "$sandbox/pkg-stub.sh" << 'EOF'
 install_packages() {
@@ -28232,6 +28279,9 @@ install_packages() {
         : > "$_sb/units/$_u.enabled"
         : > "$_sb/units/$_u.active"
     done
+    for _u in ${STUB_POWER_POSTINST_PROBEFAIL:-}; do
+        : > "$_sb/units/$_u.probefail"
+    done
     return "${STUB_POWER_PKG_RC:-0}"
 }
 EOF
@@ -28239,11 +28289,12 @@ EOF
 
 _power_service_dump() {
     # $1=manifest path — prints per service record
-    # "<name>:<was_present>:<was_enabled>:<was_active>:<project_mutated>"
-    # (JSON booleans lower-cased via Python str(); a missing
-    # project_mutated field prints "None"), space-separated, in
-    # manifest order.
-    python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}:{}:{}:{}".format(s["name"], str(s.get("was_present")).lower(), str(s["was_enabled"]).lower(), str(s["was_active"]).lower(), str(s.get("project_mutated")).lower()) for s in ss))' "$1" 2> /dev/null || echo MISSING
+    # "<name>:<was_present>:<was_enabled>:<was_active>:<project_mutated>:<attempt_pending>:<pending_pre_state>"
+    # (JSON booleans lower-cased via Python str(); a missing field
+    # prints "None"; a present pending_pre_state prints its raw enum,
+    # e.g. "absent" or "present:0:0"), space-separated, in manifest
+    # order.
+    python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}:{}:{}:{}:{}:{}".format(s["name"], str(s.get("was_present")).lower(), str(s["was_enabled"]).lower(), str(s["was_active"]).lower(), str(s.get("project_mutated")).lower(), str(s.get("attempt_pending")).lower(), str(s.get("pending_pre_state")).lower()) for s in ss))' "$1" 2> /dev/null || echo MISSING
 }
 
 _run_power_install() {
@@ -28304,6 +28355,25 @@ _run_power_uninstall() {
         rc=$?
     fi
     printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+_power_operator_mark_mutated() {
+    # $1=sandbox $2=unit — operator recovery for a PENDING power
+    # record whose outcome the operator has confirmed project-owned:
+    # run the REAL manifest_mark_service_mutated writer against the
+    # sandbox manifest. rc lands in $sandbox/operator-rc.txt.
+    local sandbox="$1" unit="$2"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_service_mutated "$3" "power" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/operator-rc.txt"
+    ' "$unit"; then
+        :
+    else
+        :
+    fi
 }
 
 test_power_install_enabled_runtime_service_record_failure_refuses_enable() {
@@ -28379,7 +28449,7 @@ EOF
         "R73-03 power enabled-runtime positive twin: both power service records written"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: thermald+tlp records"
-    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "R73-03 power enabled-runtime positive twin: present records promoted by the verified enables"
     assert_contains "Power optimizations installed successfully!" \
         "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
@@ -28434,7 +28504,7 @@ test_power_install_enable_failure_no_success_banner() {
         "Stage4 power enable-fail(thermald): both service records retained (capture precedes packages)"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald): thermald+tlp records retained"
-    assert_eq "thermald:true:false:false:false tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "Stage4 power enable-fail(thermald): false/false baselines retained; only verified tlp promoted"
 
     # Heal sub-case (same sandbox): enable failure knob cleared, the
@@ -28452,7 +28522,7 @@ test_power_install_enable_failure_no_success_banner() {
         "Stage4 power enable-fail(thermald) heal: still exactly 2 service records (first-wins)"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald) heal: thermald+tlp records preserved"
-    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "Stage4 power enable-fail(thermald) heal: both records promoted, baselines preserved"
 
     # Symmetric sub-case: tlp fails, thermald succeeds.
@@ -28478,7 +28548,7 @@ test_power_install_enable_failure_no_success_banner() {
         "Stage4 power enable-fail(tlp): both service records retained"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): thermald+tlp records retained"
-    assert_eq "thermald:true:false:false:true tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
         "Stage4 power enable-fail(tlp): only verified thermald promoted"
 }
 
@@ -28508,7 +28578,7 @@ test_power_postinst_flip_absent_baseline_promotes_and_uninstall_disables() {
     assert_contains "install_packages thermald tlp" \
         "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#64 postinst-flip: packages installed after capture"
-    assert_eq "thermald:false:false:false:true tlp:false:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "#64 postinst-flip: absent baselines promoted by the postinst reconcile"
     assert_contains "Detected a thermald state change from its pre-install baseline (absent -> present:1:1)" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -28561,7 +28631,7 @@ test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs() {
     assert_contains "Failed to enable tlp (rc=1)" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#64 partial-flip: tlp enable failure logged"
-    assert_eq "thermald:false:false:false:true tlp:false:false:false:false" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
         "#64 partial-flip: thermald promoted, tlp unpromoted"
 
     _run_power_uninstall "$sandbox"
@@ -28627,7 +28697,7 @@ test_power_pkg_failure_before_mutation_admin_state_untouched() {
     assert_eq "0" "$verb_count" "#64 pkg-fail: no enable attempted"
     assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
         "#64 pkg-fail: no config file records minted (configs never attempted)"
-    assert_eq "thermald:false:false:false:false tlp:false:false:false:false" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:false:false:false:false:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
         "#64 pkg-fail: both absent records retained unpromoted"
 
     # Admin installs+enables thermald externally after the failure.
@@ -28695,7 +28765,7 @@ EOF
         "#64 cfg-fail: refusal before enables logged"
     verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "0" "$verb_count" "#64 cfg-fail: no enable --now attempted"
-    assert_eq "thermald:true:false:false:false tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
         "#64 cfg-fail: baselines retained unpromoted"
     pkg_line="$(grep -n '^install_packages thermald tlp$' "$sandbox/caller.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
     install_line="$(grep -n '^install-stub ' "$sandbox/caller.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
@@ -28720,7 +28790,7 @@ test_power_present_disabled_promoted_uninstall_restores() {
     _run_power_install "$sandbox"
     assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "#64 present-disabled: install rc 0"
-    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "#64 present-disabled: verified enables promoted both records"
     _run_power_uninstall "$sandbox"
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
@@ -28761,7 +28831,7 @@ test_power_enable_failure_no_diff_unpromoted_then_heal_promotes() {
     assert_not_contains "Power optimizations installed successfully!" \
         "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "#64 enable-nodiff: no success banner"
-    assert_eq "thermald:true:false:false:false tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
         "#64 enable-nodiff: records retained unpromoted (no diff, no verify)"
 
     _run_power_install "$sandbox"
@@ -28770,7 +28840,7 @@ test_power_enable_failure_no_diff_unpromoted_then_heal_promotes() {
     assert_contains "Power optimizations installed successfully!" \
         "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "#64 enable-nodiff heal: banner on heal"
-    assert_eq "thermald:true:false:false:true tlp:true:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "#64 enable-nodiff heal: both records promoted on retry"
 
     _run_power_uninstall "$sandbox"
@@ -28854,7 +28924,7 @@ EOF
         "#64 capture-refusal: thermald refusal logged"
     assert_eq "tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "#64 capture-refusal: tlp capture still attempted (only its record minted)"
-    assert_eq "tlp:true:false:false:false" "$(_power_service_dump "$mp")" \
+    assert_eq "tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
         "#64 capture-refusal: minted tlp record is unpromoted"
 }
 
@@ -28886,7 +28956,7 @@ test_power_promoted_absent_rollback_generic_error_then_exact_absent() {
         "#64 absent-generic: uninstall rc 1 on the generic disable failure"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#64 absent-generic: thermald record retained (tlp consumed via exact-absent)"
-    assert_eq "thermald:false:false:false:true" "$(_power_service_dump "$mp")" \
+    assert_eq "thermald:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
         "#64 absent-generic: retained record is thermald's promoted absent baseline"
     assert_contains "stub: generic disable failure for thermald" \
         "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
@@ -28899,6 +28969,722 @@ test_power_promoted_absent_rollback_generic_error_then_exact_absent() {
     assert_contains "[UNIT ABSENT] name=thermald" \
         "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
         "#64 absent-generic: absent-goal exemption logged for thermald"
+}
+
+test_power_attempt_retry_rebaselines_admin_absent() {
+    # R74-02 (absent variant): attempt 1 fails at packages BEFORE any
+    # mutation (journal resolves equal => pending cleared, baseline
+    # stays absent). An admin then installs+enables thermald
+    # externally. The retry must RE-BASELINE thermald to the admin
+    # 1:1 state at its package-attempt begin (fresh probe), so the
+    # resolve diff sees no change and thermald stays unpromoted;
+    # tlp (flipped by the retry's own package postinst) promotes.
+    # Uninstall then runs ZERO thermald verbs and leaves the admin
+    # state intact. Pre-journal code kept the first-wins absent
+    # baseline, diff-promoted thermald on the retry, and disabled
+    # the admin's service at uninstall.
+    local sandbox="/tmp/rollback-test-power-attempt-admin-absent"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: attempt1 pkg-fail rc 1"
+    assert_eq "thermald:false:false:false:false:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 absent: attempt1 resolved equal (pending cleared, baselines absent, unpromoted)"
+
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    export STUB_POWER_POSTINST_FLIP=tlp
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: retry rc 0"
+    assert_eq "thermald:true:true:true:false:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 absent: retry re-baselined thermald to admin 1:1 unpromoted; tlp promoted by its own postinst flip"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: both records consumed"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-02 absent: uninstall runs ZERO thermald verbs"
+    verb_count="$(grep -c '^systemctl-stub disable tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-02 absent: uninstall disables project-promoted tlp"
+    if [ -e "$sandbox/units/thermald.present" ] && [ -e "$sandbox/units/thermald.enabled" ] && [ -e "$sandbox/units/thermald.active" ]; then
+        ok
+    else
+        fail "R74-02 absent: admin thermald state intact after uninstall"
+    fi
+}
+
+test_power_attempt_retry_rebaselines_admin_present() {
+    # R74-02 (present variant): present-disabled baselines; attempt 1
+    # fails at packages with pending cleared. The admin then enables
+    # thermald (1:1). The retry re-baselines thermald to 1:1 at its
+    # begin probe, so neither the package resolve nor the (no-op)
+    # enable promotes it; tlp flipped by the retry postinst promotes
+    # from its refreshed 0:0 pre-state. Uninstall leaves the admin
+    # thermald untouched and restores tlp to 0:0.
+    local sandbox="/tmp/rollback-test-power-attempt-admin-present"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 present: attempt1 pkg-fail rc 1"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 present: attempt1 resolved equal (pending cleared, 0:0 baselines kept, unpromoted)"
+
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    export STUB_POWER_POSTINST_FLIP=tlp
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 present: retry rc 0"
+    assert_eq "thermald:true:true:true:false:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 present: retry re-baselined thermald to admin 1:1 unpromoted; tlp promoted from its 0:0 pre-state"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 present: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-02 present: both records consumed"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-02 present: uninstall runs ZERO thermald verbs"
+    verb_count="$(grep -c '^systemctl-stub disable tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-02 present: uninstall disables project-promoted tlp"
+    if [ -e "$sandbox/units/thermald.enabled" ] && [ -e "$sandbox/units/thermald.active" ]; then
+        ok
+    else
+        fail "R74-02 present: admin thermald enabled+active intact after uninstall"
+    fi
+    if [ -e "$sandbox/units/tlp.enabled" ] || [ -e "$sandbox/units/tlp.active" ]; then
+        fail "R74-02 present: tlp restored to its 0:0 baseline"
+    else
+        ok
+    fi
+}
+
+test_power_pending_after_postmutation_probe_failure_retained() {
+    # R74-08/T4: the package postinst flips thermald, then the
+    # resolve probe fails (unknown). The attempt must stay PENDING
+    # (mutated=false, attempt_pending=true, pre=absent), the install
+    # must abort before configs/enables, and uninstall must RETAIN
+    # the record rc1 with zero verbs and no success — never the
+    # pre-journal verb-less consume. A retry while the probe still
+    # fails must refuse BEFORE install_packages. Operator recovery:
+    # mark mutated, then uninstall restores.
+    local sandbox="/tmp/rollback-test-power-pending-probefail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    mkdir -p "$sandbox/power/tlp"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    export STUB_POWER_POSTINST_FLIP=thermald
+    export STUB_POWER_POSTINST_PROBEFAIL=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP STUB_POWER_POSTINST_PROBEFAIL
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: install rc 1 on the unresolved resolve"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: no success banner"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: packages ran (postinst flipped thermald)"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail: NO enable attempted after the unresolved resolve"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: NO config records minted (configs never entered)"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail: thermald PENDING (pre=absent), tlp resolved never"
+    assert_contains "remains pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: pending retention logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: uninstall rc 1 (no false success)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: thermald record RETAINED (tlp consumed)"
+    assert_eq "thermald:false:false:false:false:true:absent" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail: retained record still pending"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail: uninstall runs ZERO thermald verbs"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names thermald"
+    assert_contains "attempt_pending=True" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names attempt_pending"
+    assert_contains "pending_pre_state='absent'" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names pending_pre_state"
+    assert_contains "baseline=absent" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names the baseline"
+    assert_not_contains "Power optimization profiles removed." "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: no uninstall success claim"
+
+    # Retry while the probe still fails: refuse BEFORE packages.
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail retry: rc 1 before packages"
+    verb_count="$(grep -c '^install_packages' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail retry: install_packages NEVER called"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail retry: no enable attempted"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail retry: thermald still pending with its original pre-state"
+
+    # Operator recovery: probe healed, ownership confirmed by hand.
+    rm -f "$sandbox/units/thermald.probefail"
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail heal: operator mark rc 0"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail heal: thermald promoted, journal cleared atomically"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail heal: both records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 pkg-probefail heal: uninstall disables promoted thermald"
+    if [ -e "$sandbox/units/thermald.enabled" ] || [ -e "$sandbox/units/thermald.active" ]; then
+        fail "R74-08 pkg-probefail heal: thermald restored disabled+inactive"
+    else
+        ok
+    fi
+}
+
+test_power_pending_after_promotion_write_failure_aborts() {
+    # R74-08/T5: the resolve probe sees the postinst flip but the
+    # promotion WRITER fails (python stub refuses only the
+    # MANIFEST_SERVICE_MUTATED writer for thermald). The attempt
+    # stays PENDING, the install aborts before configs/enables, and
+    # uninstall retains the record rc1 with zero verbs.
+    local sandbox="/tmp/rollback-test-power-pending-promotefail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_SERVICE_MUTATED"* ]] && [ -n "${STUB_POWER_FAIL_MUTATED_UNIT:-}" ] && [ "${4:-}" = "$STUB_POWER_FAIL_MUTATED_UNIT" ]; then
+    printf 'stub: forced promotion writer failure for %s\n' "$STUB_POWER_FAIL_MUTATED_UNIT" >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    mkdir -p "$sandbox/power/tlp"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    export STUB_POWER_POSTINST_FLIP=thermald
+    export STUB_POWER_FAIL_MUTATED_UNIT=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP STUB_POWER_FAIL_MUTATED_UNIT
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: install rc 1"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 promote-writefail: no success banner"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 promote-writefail: NO enable attempted"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: NO config records minted (abort before configs)"
+    assert_eq "thermald:true:false:false:false:true:present:0:0 tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 promote-writefail: thermald PENDING (pre=present:0:0), tlp resolved never"
+    assert_contains "remains pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-08 promote-writefail: pending retention logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: thermald record RETAINED"
+    assert_eq "thermald:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" \
+        "R74-08 promote-writefail: retained record still pending"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 promote-writefail: uninstall runs ZERO thermald verbs"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 promote-writefail: SERVICE_STATE_UNKNOWN reported"
+
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail heal: operator mark rc 0 (writer healed)"
+    assert_eq "thermald:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 promote-writefail heal: promoted, journal cleared"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail heal: records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 promote-writefail heal: uninstall disables thermald"
+    if [ -e "$sandbox/units/thermald.enabled" ] || [ -e "$sandbox/units/thermald.active" ]; then
+        fail "R74-08 promote-writefail heal: thermald restored to 0:0"
+    else
+        ok
+    fi
+}
+
+test_power_pending_after_enable_probe_failure_blocks_retry() {
+    # R74-08/T6: the enable succeeds (stateful stub flips thermald
+    # to 1:1 and plants the probefail marker), then the resolve
+    # probe fails. The attempt stays PENDING, NO further unit is
+    # enabled, uninstall retains rc1, and a retry refuses before
+    # packages/enables without attempting the enable again.
+    local sandbox="/tmp/rollback-test-power-pending-enableprobe"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_PROBEFAIL_UNITS=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_PROBEFAIL_UNITS
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail: install rc 1"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 enable-probefail: no success banner"
+    verb_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 enable-probefail: thermald enable ran exactly once"
+    verb_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail: tlp enable NEVER attempted (unresolved stops further enables)"
+    assert_eq "thermald:true:false:false:false:true:present:0:0 tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 enable-probefail: thermald PENDING (pre=present:0:0), tlp never"
+    assert_contains "remains pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-08 enable-probefail: pending retention logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail: uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail: thermald record RETAINED"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail: uninstall runs ZERO thermald verbs"
+
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail retry: rc 1 before packages/enables"
+    verb_count="$(grep -c '^install_packages' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail retry: install_packages NEVER called"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail retry: enable NEVER re-attempted"
+
+    rm -f "$sandbox/units/thermald.probefail"
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail heal: operator mark rc 0"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail heal: records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 enable-probefail heal: uninstall disables thermald"
+}
+
+test_power_pending_after_interruption_and_autoclear() {
+    # R74-08/T7: (A) the package stub flips thermald then kills the
+    # installer shell (kill -9 self) — both begun attempts stay
+    # PENDING, uninstall retains rc1 with zero verbs, and a retry
+    # whose live state differs from pending_pre refuses before
+    # packages (never diff-promoted against the stale baseline).
+    # (B) killed BEFORE any flip: the retry auto-clears both
+    # journals (live == pre, proven net-zero) and installs cleanly.
+    local sandbox="/tmp/rollback-test-power-pending-interrupt-flip"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    cat > "$sandbox/pkg-stub.sh" << 'EOF'
+install_packages() {
+    printf 'install_packages %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+    local _sb="${STUB_DIR%/stub}"
+    : > "$_sb/units/thermald.present"
+    : > "$_sb/units/thermald.enabled"
+    : > "$_sb/units/thermald.active"
+    kill -9 $$
+}
+EOF
+    _run_power_install "$sandbox"
+    assert_eq "MISSING" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip: installer killed mid-packages (no rc written)"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:true:absent" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-flip: both begun attempts PENDING with pre=absent"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip: uninstall rc 1"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip: BOTH records retained"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 interrupt-flip: uninstall runs ZERO verbs"
+
+    _write_power_pkg_stub "$sandbox"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip retry: rc 1 (live differs from pending pre)"
+    verb_count="$(grep -c '^install_packages' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 interrupt-flip retry: install_packages NEVER called"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-flip retry: thermald journal unchanged (no baseline-diff promotion); tlp auto-cleared (live == its pre)"
+
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: operator mark thermald rc 0"
+    _power_operator_mark_mutated "$sandbox" tlp
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: operator mark tlp rc 0"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 interrupt-flip heal: uninstall disables promoted thermald"
+
+    # (B) kill-before-flip: net-zero is proven on retry (auto-clear).
+    sandbox="/tmp/rollback-test-power-pending-interrupt-noflip"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    cat > "$sandbox/pkg-stub.sh" << 'EOF'
+install_packages() {
+    printf 'install_packages %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+    kill -9 $$
+}
+EOF
+    _run_power_install "$sandbox"
+    assert_eq "MISSING" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip: installer killed before any flip"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:true:absent" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-noflip: both attempts PENDING (interrupted)"
+    _write_power_pkg_stub "$sandbox"
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip retry: rc 0 (auto-cleared net-zero, then installed)"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 interrupt-noflip retry: success banner"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-noflip retry: both promoted by the retry's own flips"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip: records consumed"
+}
+
+test_power_attempt_journal_compat_seeds() {
+    # R74/T9 compatibility seeds:
+    #  (A) a HEAD-minted record {project_mutated:false} with NO
+    #      attempt_pending field is an IMPLIED pending journal:
+    #      rollback retains it SERVICE_STATE_UNKNOWN rc1 zero verbs
+    #      (an explicit attempt_pending=false sibling still consumes
+    #      verb-less);
+    #  (B) the same implied shape auto-clears on retry when live ==
+    #      was_* baseline (the clear writes explicit false), then a
+    #      flipping retry promotes normally;
+    #  (C) manifest_mark_service_mutated on an already-true record
+    #      with attempt_pending=false is a byte-identical no-write,
+    #      while already-true + attempt_pending=true clears the
+    #      journal in the promote write;
+    #  (D) a non-bool attempt_pending is an invalid manifest;
+    #  (E) attempt_pending=false + a stray pending_pre_state (the
+    #      install reader rejects this rc1 forever) is RETAINED by
+    #      rollback rc1 zero verbs, never verb-less consumed rc0;
+    #  (F) the same for was_present=false inconsistent with a true
+    #      was_* (the validator accepts the bools, so rollback's own
+    #      predicate is what retains it);
+    #  (G) a HEAD-implied PRESENT record (was_present=true,
+    #      was_enabled/was_active=false, no journal fields) with
+    #      live present:0:0 auto-clears on retry like absent (B).
+    local sandbox="/tmp/rollback-test-power-attempt-seeds"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count before after
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    _power_stub_unit "$sandbox" tlp 1 1 1
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "thermald", "component": "power", "was_present": False,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "scope": "system"},
+    {"name": "tlp", "component": "power", "was_present": True,
+     "was_enabled": True, "was_active": True,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(A): HEAD-implied pending uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74 seeds(A): implied-pending record retained (explicit-never consumed)"
+    assert_eq "thermald:false:false:false:false:none:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(A): retained record is the HEAD-implied thermald"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74 seeds(A): ZERO verbs at uninstall"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): unknown-state names thermald"
+    assert_contains "attempt_pending=None" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): unknown-state shows the absent (implied) attempt_pending"
+    assert_contains "baseline=absent" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): unknown-state names the was_* baseline (the implied pre-state)"
+
+    # (B) implied-pending auto-clear on live == baseline.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-autoclear"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": n, "component": "power", "was_present": False,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "scope": "system"}
+    for n in ("thermald", "tlp")]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(B): pkg-fail retry rc 1"
+    assert_eq "thermald:false:false:false:false:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(B): implied pending auto-cleared to explicit never (attempt_pending=false written)"
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(B): flipping retry rc 0"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(B): both promoted by the retry's own flips"
+
+    # (C) already-true promote: no-write when resolved, journal-clear
+    # write when a stray pending journal is present.
+    before="$(file_hex "$mp")"
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C): re-mark already-true (pending=false) rc 0"
+    after="$(file_hex "$mp")"
+    assert_eq "$before" "$after" \
+        "R74 seeds(C): already-true + attempt_pending=false is a byte-identical no-write"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data["services"]:
+    if s["name"] == "thermald":
+        s["attempt_pending"] = True
+        s["pending_pre_state"] = "present:1:1"
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C): mark already-true + pending=true rc 0"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(C): already-true promote cleared the stray pending journal"
+
+    # (C2) DRY_RUN begin/clear are log-only rc0 (no write regardless of
+    # record state), and an invalid pre-state is refused even in dry.
+    before="$(file_hex "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_mark_service_attempt_pending "thermald" "power" "system" "present:1:1" || rc=$?; printf "%s\n" "$rc" > "$2/dry-begin.rc"
+        rc=0; DRY_RUN=1 manifest_clear_service_attempt_pending "thermald" "power" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry-clear.rc"
+        rc=0; DRY_RUN=1 manifest_mark_service_attempt_pending "thermald" "power" "system" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/dry-begin-bad.rc"
+        rc=0; DRY_RUN=1 manifest_clear_service_attempt_pending "thermald" "power" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/dry-clear-bad.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/dry-begin.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry begin rc 0"
+    assert_eq "0" "$(cat "$sandbox/dry-clear.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry clear rc 0"
+    assert_eq "1" "$(cat "$sandbox/dry-begin-bad.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry begin with an invalid pre-state rc 1 (dry cannot bless it)"
+    assert_eq "1" "$(cat "$sandbox/dry-clear-bad.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry clear with an invalid scope rc 1"
+    after="$(file_hex "$mp")"
+    assert_eq "$before" "$after" \
+        "R74 seeds(C2): dry begin/clear leave the manifest byte-identical"
+
+    # (D) non-bool attempt_pending fails manifest_load closed.
+    printf '%s' '{"version":"2.0","records":[],"services":[{"name":"thermald","component":"power","was_enabled":false,"was_active":false,"project_mutated":false,"attempt_pending":1,"scope":"system"}],"groups":[]}' \
+        > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/load-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(D): non-bool attempt_pending is an invalid manifest"
+    assert_contains "MANIFEST_INVALID" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74 seeds(D): MANIFEST_INVALID logged"
+
+    # (E) stray pending_pre_state + attempt_pending=false (consistent
+    # was_*): the reader rejects this forever, so rollback must
+    # retain it rc1 zero verbs — an explicit-never sibling still
+    # consumes verb-less.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-stray"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "thermald", "component": "power", "was_present": True,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "attempt_pending": False,
+     "pending_pre_state": "present:0:0", "scope": "system"},
+    {"name": "tlp", "component": "power", "was_present": True,
+     "was_enabled": True, "was_active": True,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(E): stray pending_pre_state uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74 seeds(E): stray record RETAINED (explicit-never sibling consumed)"
+    assert_eq "thermald:true:false:false:false:false:present:0:0" "$(_power_service_dump "$mp")" \
+        "R74 seeds(E): retained record is the stray-journal thermald"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74 seeds(E): ZERO verbs at uninstall"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state names thermald"
+    assert_contains "attempt_pending=False" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state shows attempt_pending=false"
+    assert_contains "pending_pre_state='present:0:0'" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state names the stray pending_pre_state"
+    assert_contains "baseline=present:0:0" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state names the consistent was_* baseline"
+
+    # (F) was_present=false with was_enabled=true (inconsistent) +
+    # attempt_pending=false: validator accepts the field types, so
+    # rollback's own consistency predicate retains it rc1 zero verbs.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-inconsistent"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    _power_stub_unit "$sandbox" tlp 1 1 1
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "thermald", "component": "power", "was_present": False,
+     "was_enabled": True, "was_active": False,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"},
+    {"name": "tlp", "component": "power", "was_present": True,
+     "was_enabled": True, "was_active": True,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(F): inconsistent was_* uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74 seeds(F): inconsistent record RETAINED (explicit-never sibling consumed)"
+    assert_eq "thermald:false:true:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(F): retained record is the inconsistent thermald"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74 seeds(F): ZERO verbs at uninstall"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): unknown-state names thermald"
+    assert_contains "attempt_pending=False" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): unknown-state shows attempt_pending=false"
+    assert_contains "baseline=inconsistent:present:1:0" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): unknown-state names the inconsistent baseline"
+
+    # (G) HEAD-implied PRESENT variant of (B): no journal fields,
+    # was_present=true/false/false, live present:0:0 == baseline, so
+    # the implied pending attempt auto-clears on retry (explicit
+    # attempt_pending=false written), then a flipping retry promotes.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-present"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": n, "component": "power", "was_present": True,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "scope": "system"}
+    for n in ("thermald", "tlp")]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(G): pkg-fail retry rc 1"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R74 seeds(G): auto-clear proceeded (packages reached, not refused pre-packages)"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(G): implied present pending auto-cleared to explicit never (attempt_pending=false written)"
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(G): flipping retry rc 0"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(G): both promoted by the retry's own flips"
 }
 
 test_uninstall_ownership_ec_pending_only_reset() {
@@ -35922,6 +36708,13 @@ test_power_enable_failure_no_diff_unpromoted_then_heal_promotes
 test_power_unknown_and_nixos_distro_refused_before_capture
 test_power_capture_refusal_before_packages_attempts_both
 test_power_promoted_absent_rollback_generic_error_then_exact_absent
+test_power_attempt_retry_rebaselines_admin_absent
+test_power_attempt_retry_rebaselines_admin_present
+test_power_pending_after_postmutation_probe_failure_retained
+test_power_pending_after_promotion_write_failure_aborts
+test_power_pending_after_enable_probe_failure_blocks_retry
+test_power_pending_after_interruption_and_autoclear
+test_power_attempt_journal_compat_seeds
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
