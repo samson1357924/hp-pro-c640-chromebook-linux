@@ -196,8 +196,18 @@ _install_power_body() {
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # Record pre-install service state so uninstall can restore it.
-        manifest_add_service "thermald" "power" "system"
-        manifest_add_service "tlp" "power" "system"
+        # Refuse before any enable when a baseline cannot be minted
+        # (mirrors the EC/keyboard call sites): under an
+        # errexit-suppressed invocation a bare call would continue to
+        # the enables below with no record for uninstall to restore.
+        if ! manifest_add_service "thermald" "power" "system"; then
+            log_error "Failed to record the thermald system-scope service state; refusing to enable thermald (uninstall would not restore service state)."
+            return 1
+        fi
+        if ! manifest_add_service "tlp" "power" "system"; then
+            log_error "Failed to record the tlp system-scope service state; refusing to enable tlp (uninstall would not restore service state)."
+            return 1
+        fi
         sudo systemctl enable --now thermald 2> /dev/null || true
         sudo systemctl enable --now tlp 2> /dev/null || true
     fi

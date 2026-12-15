@@ -8699,14 +8699,21 @@ EOF
 # ---------------------------------------------------------------------------
 # 11e-bis. R73-03 state query classification in manifest_add_service:
 #     a successful cat proves only that the unit exists. is-enabled
-#     recognizes ONLY (0,enabled|enabled-runtime) => 1 and
+#     recognizes ONLY (0,enabled) => 1 and
 #     (1,disabled|masked|masked-runtime) => 0; is-active recognizes
-#     ONLY (0,active) => 1 and (3,inactive) => 0. Query failures,
-#     garbage/empty output, transitional states (activating) and
-#     failed all refuse rc 1 with NO record (never an authoritative
-#     false). A valid first record is preserved dedup-first without
-#     re-probing. User scope: garbage --global is-enabled refuses;
-#     confirmed disabled mints unbound when no real_user resolves.
+#     ONLY (0,active) => 1 and (3,inactive) => 0. Runtime-only
+#     enablement (enabled-runtime rc 0) is deliberately refused: no
+#     restore path can reproduce it faithfully (a persistent enable
+#     would outlive the reboot-scoped baseline), so the operator must
+#     make enablement persistent or fully disable, then retry. Query
+#     failures, garbage/empty output, transitional states
+#     (activating) and failed likewise refuse rc 1 with NO record
+#     (never an authoritative false). A valid first record is
+#     preserved dedup-first without re-probing (intentional
+#     first-wins bypass, non-retroactive to later probe states).
+#     User scope: garbage and enabled-runtime --global is-enabled
+#     refuse; confirmed disabled mints unbound when no real_user
+#     resolves.
 # ---------------------------------------------------------------------------
 test_manifest_add_service_state_query_classify() {
     local sandbox="/tmp/rollback-test-svc-state-classify"
@@ -8816,8 +8823,8 @@ EOF
             enabled-runtime-active)
                 en_mode=enabled-runtime
                 act_mode=active
-                exp_rc=0
-                exp_state="True True"
+                exp_rc=1
+                exp_state=""
                 ;;
             masked-runtime-inactive)
                 en_mode=masked-runtime
@@ -8862,6 +8869,11 @@ PY
                 "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
                 "R73-03 state classify [act-queryfail]: refusal names scope/unit/verb/rc"
         fi
+        if [ "$case_name" = "enabled-runtime-active" ]; then
+            assert_contains "Failed to query system-scope unit demo.service via systemctl is-enabled (rc=0)" \
+                "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "R73-03 state classify [enabled-runtime-active]: runtime-only refusal names scope/unit/verb/rc"
+        fi
     done
 
     # First-wins preserved WITHOUT re-probing (dedup-first): mint a
@@ -8904,6 +8916,29 @@ PY
     assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
         "R73-03 state classify first-wins: no systemctl probe in phase 2 (dedup-first)"
 
+    # Dedup-first also bypasses a later enabled-runtime probe state:
+    # the canonical first record is preserved verbatim (intentional
+    # first-wins bypass / non-retroactivity), rc 0, no re-probe.
+    printf 'enabled-runtime\n' > "$sandbox/en-mode"
+    printf 'active\n' > "$sandbox/act-mode"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+            STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/readd-runtime.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/readd-runtime.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 state classify first-wins-runtime: re-add rc 0 despite enabled-runtime probe"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03 state classify first-wins-runtime: still exactly one record"
+    state="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")"
+    assert_eq "True True" "$state" \
+        "R73-03 state classify first-wins-runtime: original record unchanged"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "R73-03 state classify first-wins-runtime: no systemctl probe (dedup-first bypass)"
+
     # User scope: garbage --global is-enabled refuses with no record;
     # confirmed disabled mints an UNBOUND record when no real_user
     # resolves (active=0, no owner fields — owner-capture pattern).
@@ -8931,6 +8966,32 @@ PY
     assert_contains "Failed to query user-scope unit demo.service via systemctl is-enabled (rc=0)" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-03 state classify user-scope: refusal names scope/unit/verb/rc"
+    # User-scope runtime-only enablement (--global is-enabled prints
+    # enabled-runtime rc 0) refuses the same way: no record minted.
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [], "services": []},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    printf 'enabled-runtime\n' > "$sandbox/en-mode"
+    printf 'inactive\n' > "$sandbox/act-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+            STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+        unset SUDO_USER
+        USER=""
+        export USER
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/user-enabled-runtime.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/user-enabled-runtime.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 state classify user-scope: enabled-runtime --global is-enabled rc 1"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03 state classify user-scope: enabled-runtime writes no record"
+    assert_contains "Failed to query user-scope unit demo.service via systemctl is-enabled (rc=0)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 state classify user-scope: enabled-runtime refusal names scope/unit/verb/rc"
     printf 'disabled\n' > "$sandbox/en-mode"
     run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
@@ -26326,6 +26387,155 @@ EOF
         "R73-03 EC enable activating: transitional refusal logged"
 }
 
+test_ec_enable_enabled_runtime_blocks_enable() {
+    # R73-03 residual: is-enabled "enabled-runtime" rc 0 (unit exists,
+    # is-active active) is runtime-only enablement, NOT a persistent
+    # enabled baseline — the writer refuses rc 1, so the enable body
+    # must stop BEFORE battery-full-pending, daemon-reload, or
+    # enable --now, with no service record and no actions. (Making
+    # enablement persistent or fully disabling, then retrying, is the
+    # operator recovery; the canonical disabled/inactive positive
+    # twin lives in test_ec_enable_state_query_error_blocks_enable.)
+    local sandbox="/tmp/rollback-test-ec-enable-enabled-runtime"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count
+
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled-runtime; exit 0 ;;
+    *is-active*) echo active; exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable enabled-runtime: rc 1"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03 EC enable enabled-runtime: enable --now NEVER called"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03 EC enable enabled-runtime: daemon-reload NEVER called"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable enabled-runtime: zero actions (no battery-full-pending intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable enabled-runtime: no service record written"
+    assert_contains "Failed to query system-scope unit c640-battery-limit.service via systemctl is-enabled (rc=0)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 EC enable enabled-runtime: query refusal logged"
+    assert_contains "refusing to enable c640-battery-limit.service" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 EC enable enabled-runtime: enable refusal logged"
+}
+
+_run_power_install() {
+    # $1=sandbox. Runs the REAL install_power wrapper under the
+    # sandbox copy (setup_caller_uninstall_sandbox power) with the
+    # package/DMI seams stubbed; config sources are absent under the
+    # sandbox SCRIPT_DIR, so those deploy branches skip. rc lands in
+    # $sandbox/install-rc.txt. The `|| rc=$?` dispatch deliberately
+    # suppresses errexit inside the body (the harness class that hid
+    # the bare manifest_add_service calls): the guard must refuse
+    # explicitly, not rely on `set -e`.
+    local sandbox="$1"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        check_dmi_board() { return 0; }
+        install_packages() { return 0; }
+        DISTRO_FAMILY=debian
+        # Capture stdout/stderr: the success banner is a log_section
+        # (terminal-only, never LOG_FILE), so banner assertions read
+        # install.stdout, while log_error lines also land in log.txt.
+        rc=0; install_power > "$2/install.stdout" 2>&1 || rc=$?
+        printf "%s\n" "$rc" > "$2/install-rc.txt"
+    ' "$2"; then
+        :
+    else
+        :
+    fi
+}
+
+test_power_install_enabled_runtime_service_record_failure_refuses_enable() {
+    # R73-03 residual + power guard regression: thermald is-enabled
+    # prints "enabled-runtime" rc 0 (is-active active), so
+    # manifest_add_service refuses rc 1. install_power (invoked with
+    # suppressed errexit) must return 1 BEFORE any enable --now, with
+    # no success banner and no power service records. This fails on
+    # pre-fix code: the classifier accepted enabled-runtime as
+    # was_enabled=1 AND the bare calls let the enables run regardless.
+    # Positive twin: canonical disabled/inactive wording mints both
+    # records, enables each unit exactly once, rc 0 with the banner.
+    local sandbox="/tmp/rollback-test-power-enabled-runtime"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count
+
+    setup_caller_uninstall_sandbox "$sandbox" power
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled-runtime; exit 0 ;;
+    *is-active*) echo active; exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03 power enabled-runtime: install rc 1 when the thermald service record is refused"
+    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03 power enabled-runtime: enable --now thermald NEVER called"
+    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03 power enabled-runtime: enable --now tlp NEVER called"
+    assert_not_contains "enable --now" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: zero enable --now verbs"
+    assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: no success banner after refusal"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03 power enabled-runtime: no power service records written"
+    assert_contains "Failed to query system-scope unit thermald via systemctl is-enabled (rc=0)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: query refusal logged"
+    assert_contains "Failed to record the thermald system-scope service state; refusing to enable thermald" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: enable refusal logged"
+
+    # Positive canonical twin: disabled rc 1 + inactive rc 3 mint
+    # false/false records for both units and enable each once.
+    setup_caller_uninstall_sandbox "$sandbox" power
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03 power enabled-runtime positive twin: install rc 0"
+    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "R73-03 power enabled-runtime positive twin: enable --now thermald exactly once"
+    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "R73-03 power enabled-runtime positive twin: enable --now tlp exactly once"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03 power enabled-runtime positive twin: both power service records written"
+    assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "R73-03 power enabled-runtime positive twin: thermald+tlp records"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime positive twin: success banner logged"
+}
+
 test_uninstall_ownership_ec_pending_only_reset() {
     # Stage 6A minimal wiring: a battery-full-pending-only install
     # (crash on the enable/write seam: intent durable, battery-full
@@ -28544,6 +28754,12 @@ case "$*" in
         esac
         case "$_verb" in
             is-enabled)
+                # R73-03 residual knob: enabled-runtime rc 0 models a
+                # runtime-only enablement (no persistent wants symlink).
+                if [ "${STUB_KBD_IS_ENABLED_MODE:-}" = "enabled-runtime" ]; then
+                    printf 'enabled-runtime\n'
+                    exit 0
+                fi
                 if [ -e "$_enabled_flag" ]; then
                     printf 'enabled\n'
                     exit 0
@@ -29981,6 +30197,43 @@ test_uninstall_ownership_keyboard_r5_service_record_failure_refuses_enable() {
         "#73 R5 KBD svc-record-fail: --global enable ran on heal"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#73 R5 KBD svc-record-fail: service record written on heal"
+}
+
+test_uninstall_ownership_keyboard_enabled_runtime_refuses_enable() {
+    # R73-03 residual (sibling of the R5 svc-record-fail test above):
+    # --global is-enabled prints "enabled-runtime" rc 0 (runtime-only
+    # enablement, no persistent wants symlink), so the writer refuses
+    # rc 1 under the errexit-suppressed install harness. The install
+    # must abort rc 1 with the wrapper diagnostic, ZERO --global
+    # enable / --user restart, and no service record. Positive
+    # control: knob cleared (canonical enabled/disabled wording), the
+    # rerun installs rc 0, enable runs, and the record is written.
+    local sandbox="/tmp/rollback-test-own-kbd-enabled-runtime"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" hwdb-only
+    export STUB_KBD_IS_ENABLED_MODE="enabled-runtime"
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    unset STUB_KBD_IS_ENABLED_MODE
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-03 KBD enabled-runtime: install rc 1 when --global is-enabled is runtime-only"
+    assert_contains "Failed to query user-scope unit c640-kbd-backlight-sync.service via systemctl is-enabled (rc=0)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-03 KBD enabled-runtime: query refusal logged"
+    assert_contains "Could not record original backlight service state" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-03 KBD enabled-runtime: wrapper diagnostic logged"
+    assert_not_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-03 KBD enabled-runtime: zero --global enable after refusal"
+    assert_not_contains "restart c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-03 KBD enabled-runtime: zero --user restart after refusal"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-03 KBD enabled-runtime: no service record written"
+
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-03 KBD enabled-runtime: healed install rc 0 (positive control)"
+    assert_contains "--global enable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-03 KBD enabled-runtime: --global enable ran on heal"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-03 KBD enabled-runtime: service record written on heal"
 }
 
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved() {
@@ -32487,6 +32740,8 @@ test_ec_enable_battery_install_scope_coexistence
 test_ec_enable_cat_query_error_blocks_enable
 test_ec_enable_cat_confirmed_absent_refuses_expected_record
 test_ec_enable_state_query_error_blocks_enable
+test_ec_enable_enabled_runtime_blocks_enable
+test_power_install_enabled_runtime_service_record_failure_refuses_enable
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
@@ -32552,6 +32807,7 @@ test_uninstall_ownership_keyboard_r3_orig_active_restored_after_cleanup
 test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses
 test_uninstall_ownership_keyboard_r3_install_while_pending_refused
 test_uninstall_ownership_keyboard_r5_service_record_failure_refuses_enable
+test_uninstall_ownership_keyboard_enabled_runtime_refuses_enable
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved
 test_uninstall_ownership_keyboard_r3_consume_failure_seams
 test_uninstall_ownership_keyboard_r3_restore_action_noop_remove_detected

@@ -4330,13 +4330,22 @@ _manifest_probe_service_is_enabled() {
     # $1=scope $2=unit $3=verb $4+=systemctl argv. Strict capture
     # mirroring the EC/keyboard probes: LC_ALL=C, output captured from
     # 2>&1, trimmed, and classified on the EXACT single token. Only
-    # (0,enabled|enabled-runtime) => 1 and (1,disabled|masked|
-    # masked-runtime) => 0 are recognized; EVERYTHING else (static,
+    # (0,enabled) => 1 and (1,disabled|masked|masked-runtime) => 0 are
+    # recognized; EVERYTHING else (enabled-runtime, static,
     # alias, indirect, generated, linked*, transient, not-found rc 4,
     # empty, error text, any other rc) is a query failure: log_error
     # and return 1 so the caller refuses to mint an authoritative
     # baseline. The recognized 1/0 travels in
     # _MANIFEST_SERVICE_PROBE_VALUE.
+    # Runtime-only enablement (enabled-runtime) is deliberately NOT
+    # recognized: no restore path can reproduce it faithfully, because
+    # a persistent `enable` on uninstall would outlive the
+    # reboot-scoped runtime baseline it purports to restore. Recovery:
+    # make the enablement persistent (`systemctl enable <unit>`) or
+    # fully disable the unit, then retry. Masked units stay accepted
+    # as 0: restoring them runs `disable`, which is a no-op that
+    # ignores the mask, preserving both the mask and any wants
+    # symlinks; there is no unmask restore path to fabricate.
     local scope="$1" unit="$2" verb="$3"
     shift 3
     local out="" rc=0
@@ -4345,7 +4354,7 @@ _manifest_probe_service_is_enabled() {
     out="${out#"${out%%[![:space:]]*}"}"
     out="${out%"${out##*[![:space:]]}"}"
     case "$rc:$out" in
-        0:enabled | 0:enabled-runtime)
+        0:enabled)
             _MANIFEST_SERVICE_PROBE_VALUE=1
             return 0
             ;;

@@ -276,7 +276,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `c640-battery-limit.service@system`）。Service 狀態擷取現在要求已證明的
   `is-enabled`／`is-active` 輸出——無法證明安裝前狀態時（例如無 systemd
   的 container），安裝會拒絕 mint baseline 紀錄（EC enable 亦會停止）；
-  修正查詢後再重試。在 EC 的 enable 與 uninstall 入口，單一
+  修正查詢後再重試。僅 runtime 啟用（`enabled-runtime`）同樣會被拒絕，
+  因為沒有任何還原路徑能忠實重現它——uninstall 時的持久 `enable` 會活過
+  該 reboot-scoped baseline；請將啟用改為持久化（`systemctl enable <unit>`）
+  或完全停用該 unit 後再重試。在 EC 的 enable 與 uninstall 入口，單一
   legacy 誤 scope 的 battery 紀錄會遷移為 system scope 並標記
   `scope_migrated_unverified`：其 `was_*` 值是從錯誤的 manager 擷取，因此原樣保留但
   **不**被信任為安裝前的 system-scope 原始狀態。Enable 與 uninstall 遂拒絕執行（保留
@@ -287,6 +290,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   且 manifest 維持 byte-identical。已知限制：先前（pre-fix）build 已遷移為 system scope
   的紀錄未帶 marker，與正確擷取的 system-scope 紀錄無從區分；若懷疑曾發生此類 legacy
   遷移，請在 uninstall 前手動核對其 `was_*` 值是否與安裝前的 system unit 相符。
+  同理，pre-fix build 由 `enabled-runtime` baseline mint 的紀錄
+  （`was_enabled=true`）與 canonical 的持久 enabled 紀錄無從區分；若懷疑曾
+  使用此類 baseline，請在 uninstall 前手動核對其 `was_*` 值是否與安裝前的
+  unit 相符。
   EC uninstall 成功時**不會**留下任何 scope 的 EC service 紀錄，也不會留下 EC
   `actions[]` marker：只要 user-scope battery 紀錄尚存，success 即不可達。
   僅有 battery service 紀錄亦要求顯性已驗證重置（legacy svc_owned-only 安裝亦同）：

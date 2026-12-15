@@ -372,7 +372,12 @@ above).` instead:
   requires proven `is-enabled`/`is-active` outputs — installs refuse
   to mint a baseline record (and EC enable stops) when the pre-install
   state cannot be proven, e.g. in a systemd-less container; fix the
-  query and retry. At the EC enable and uninstall
+  query and retry. Runtime-only enablement (`enabled-runtime`) is
+  likewise refused, because no restore path can reproduce it
+  faithfully — a persistent `enable` on uninstall would outlive the
+  reboot-scoped baseline; make the enablement persistent
+  (`systemctl enable <unit>`) or fully disable the unit, then retry.
+  At the EC enable and uninstall
   entries, a lone legacy wrong-scope battery record is migrated to
   system scope and flagged `scope_migrated_unverified`: its `was_*`
   values were captured from the wrong manager, so they are preserved
@@ -388,7 +393,12 @@ above).` instead:
   system scope by an earlier (pre-fix) build carries no marker and is
   indistinguishable from a record captured correctly in system scope;
   if such a legacy migration is suspected, audit its `was_*` values
-  manually against the pre-install system unit before uninstalling. A successful EC
+  manually against the pre-install system unit before uninstalling.
+  Similarly, a record minted by a pre-fix build from an
+  `enabled-runtime` baseline (`was_enabled=true`) is indistinguishable
+  from a canonical persistently-enabled record; if such a baseline is
+  suspected, audit its `was_*` values manually against the pre-install
+  unit before uninstalling. A successful EC
   uninstall leaves **no** EC service records in any scope and no EC
   `actions[]` markers: success is unreachable while a user-scope
   battery record survives. A recorded
