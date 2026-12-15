@@ -8,7 +8,6 @@ import argparse
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import urllib.error
@@ -22,6 +21,7 @@ from agent_orchestrator import (
     IssueContext,
     ReviewContext,
 )
+from git_diff_paths import _choose, b_paths, decode_c_quoted_token, parse_diff_header_candidates
 from llm_client import LLMClient
 
 BOT_DIR = Path(__file__).resolve().parents[1]
@@ -56,6 +56,63 @@ def _is_allowed_api_url(parsed: urllib.parse.ParseResult) -> bool:
     ):
         return False
     return port in (None, 443)
+
+
+_PR_FILE_STATUSES = frozenset({"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"})
+
+
+def _normalize_pr_file_entry(item: Any) -> dict[str, Any]:
+    """Validate one PR-files API entry and return its normalized dict.
+
+    Fail closed (RuntimeError) on: non-dict entry; missing/non-string/empty
+    ``filename``; non-string ``status`` or a status outside the known set;
+    ``additions``/``deletions``/``changes`` absent, not exactly ``int``
+    (bool rejected), negative, or with ``changes != additions + deletions``;
+    a non-string non-None ``patch`` (absent/None normalizes to None); a
+    present ``previous_filename`` that is not a non-empty string different
+    from ``filename``; and a renamed/copied entry with no
+    ``previous_filename``. The normalized dict omits ``previous_filename``
+    when absent so re-validation is idempotent.
+    """
+    if not isinstance(item, dict):
+        raise RuntimeError(f"Incomplete PR file list: non-object entry: {item!r}")
+    filename = item.get("filename")
+    if not isinstance(filename, str) or not filename:
+        raise RuntimeError(f"Incomplete PR file list: malformed filename: {filename!r}")
+    status = item.get("status")
+    if not isinstance(status, str) or status not in _PR_FILE_STATUSES:
+        raise RuntimeError(f"Incomplete PR file entry for {filename!r}: invalid status {status!r}")
+    counts: dict[str, int] = {}
+    for key in ("additions", "deletions", "changes"):
+        value = item.get(key)
+        if type(value) is not int or value < 0:
+            raise RuntimeError(f"Incomplete PR file entry for {filename!r}: invalid {key} {value!r}")
+        counts[key] = value
+    if counts["changes"] != counts["additions"] + counts["deletions"]:
+        raise RuntimeError(
+            f"Incomplete PR file entry for {filename!r}: changes {counts['changes']} != "
+            f"additions+deletions {counts['additions'] + counts['deletions']}"
+        )
+    patch = item.get("patch")
+    if patch is not None and not isinstance(patch, str):
+        raise RuntimeError(f"Incomplete PR file entry for {filename!r}: invalid patch {patch!r}")
+    previous_present = "previous_filename" in item
+    previous_filename = item.get("previous_filename")
+    if previous_present and (not isinstance(previous_filename, str) or not previous_filename or previous_filename == filename):
+        raise RuntimeError(f"Incomplete PR file entry for {filename!r}: invalid previous_filename {previous_filename!r}")
+    if status in ("renamed", "copied") and not previous_present:
+        raise RuntimeError(f"Incomplete PR file entry for {filename!r}: {status} entry without previous_filename")
+    normalized: dict[str, Any] = {
+        "filename": filename,
+        "status": status,
+        "additions": counts["additions"],
+        "deletions": counts["deletions"],
+        "changes": counts["changes"],
+        "patch": patch,
+    }
+    if previous_present:
+        normalized["previous_filename"] = previous_filename
+    return normalized
 
 
 class GitHubAPIClient:
@@ -228,8 +285,8 @@ class GitHubAPIClient:
             endpoint += f"&cursor={urllib.parse.quote(cursor, safe='')}"
         return endpoint
 
-    def get_pr_files(self, pr_number: int) -> list[str]:
-        """Return every changed filename, following pagination to exhaustion.
+    def _fetch_pr_file_items(self, pr_number: int) -> list[dict[str, Any]]:
+        """Fetch every raw PR-files entry, following pagination to exhaustion.
 
         GitHub's default page is only 30 files, so a single request silently
         truncates larger PRs. Request ``per_page=100`` and, when the server
@@ -245,7 +302,7 @@ class GitHubAPIClient:
         response beyond the 30-page cap: exactly 30 full pages are accepted
         only when the 31st probe page comes back empty with no ``next``.
         """
-        filenames: list[str] = []
+        items: list[dict[str, Any]] = []
         seen: set[str] = set()
         endpoint: str = f"pulls/{pr_number}/files?per_page=100&page=1"
         page = 1
@@ -262,7 +319,7 @@ class GitHubAPIClient:
                 if filename in seen:
                     raise RuntimeError(f"Incomplete PR file list: duplicate filename {filename!r} on page {page}")
                 seen.add(filename)
-                filenames.append(filename)
+                items.append(item)
             next_url = _next_link_from_headers(headers)
             if page == 31:
                 # Probe page past the 30-page (3000-file) cap: only an empty
@@ -284,7 +341,21 @@ class GitHubAPIClient:
                 break
             endpoint = f"pulls/{pr_number}/files?per_page=100&page={page + 1}"
             page += 1
-        return filenames
+        return items
+
+    def get_pr_files(self, pr_number: int) -> list[str]:
+        """Return every changed filename (filename-only validation, unchanged)."""
+        return [item["filename"] for item in self._fetch_pr_file_items(pr_number)]
+
+    def get_pr_file_entries(self, pr_number: int) -> list[dict[str, Any]]:
+        """Return every changed file as a normalized, fully validated entry.
+
+        Shares ``_fetch_pr_file_items`` pagination/filename/duplicate
+        validation with ``get_pr_files``, then additionally validates each
+        entry's status/additions/deletions/changes/patch/previous_filename
+        (see ``_normalize_pr_file_entry``), failing closed on any violation.
+        """
+        return [_normalize_pr_file_entry(item) for item in self._fetch_pr_file_items(pr_number)]
 
     def get_issue_comments(self, issue_number: int) -> list[dict[str, Any]]:
         comments: list[dict[str, Any]] = []
@@ -509,7 +580,7 @@ def _assert_event_matches_pinned(
 
 
 def _validate_pinned_sha(sha: str, label: str) -> None:
-    if sha and not _PINNED_SHA_RE.match(sha):
+    if sha and not _PINNED_SHA_RE.fullmatch(sha):
         raise RuntimeError(f"Invalid pinned {label} SHA {sha!r}: expected 40 lowercase hex chars; aborting review without publish")
 
 
@@ -639,106 +710,210 @@ def _pinned_changed_files_count(metadata: dict[str, Any], pr_number: int, label:
     return count
 
 
-_GIT_QUOTED_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
-
-
-def _decode_c_quoted_path(content: str) -> str:
-    """Decode the inside of a git C-style quoted path to a str.
-
-    Octal escapes (``\\303``) become raw bytes and simple escapes (``\\"``,
-    ``\\\\``, ``\\t``, ``\\n`` ...) their characters; the resulting byte
-    string is then UTF-8 decoded, matching how git quotes non-ASCII paths.
-    """
-    raw = bytearray()
-    i = 0
-    simple_escapes = {'"': b'"', "\\": b"\\", "a": b"\a", "b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v"}
-    while i < len(content):
-        char = content[i]
-        if char != "\\" or i + 1 >= len(content):
-            raw.extend(char.encode("utf-8", errors="replace"))
-            i += 1
-            continue
-        nxt = content[i + 1]
-        if nxt in simple_escapes:
-            raw.extend(simple_escapes[nxt])
-            i += 2
-        elif nxt in "01234567":
-            j = i + 1
-            while j < len(content) and j < i + 4 and content[j] in "01234567":
-                j += 1
-            raw.append(int(content[i + 1 : j], 8) & 0xFF)
-            i = j
-        else:
-            raw.extend(nxt.encode("utf-8", errors="replace"))
-            i += 2
-    return raw.decode("utf-8", errors="replace")
+# Shared diff-header decoding (single implementation in git_diff_paths);
+# the alias keeps the historical private name importable by existing tests.
+_decode_c_quoted_path = decode_c_quoted_token
 
 
 def _diff_b_paths(diff_text: str, changed_files: list[str] | None = None) -> list[str]:
-    """Extract b-side paths from ``diff --git`` headers (C-style quoted paths decoded).
+    """Extract b-side paths from ``diff --git`` headers (delegates to the shared decoder).
 
     ``changed_files`` is the ground-truth fetched file list, when known: it
-    disambiguates unquoted headers whose a/b split is otherwise ambiguous
-    (see the unquoted branch below).
+    disambiguates unquoted headers whose a/b split is otherwise ambiguous.
     """
-    known_files = set(changed_files) if changed_files is not None else None
-    paths: list[str] = []
-    for line in diff_text.splitlines():
-        if not line.startswith("diff --git "):
+    return b_paths(diff_text, changed_files)
+
+
+_DIFF_EXTENDED_HEADER_PREFIXES = (
+    "index ",
+    "old mode ",
+    "new mode ",
+    "deleted file mode",
+    "new file mode",
+    "similarity index",
+    "dissimilarity index",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "--- ",
+    "+++ ",
+)
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _split_diff_lines(text: str) -> list[str]:
+    """Split on ``\\n`` only (never splitlines), stripping one trailing CR per line.
+
+    The empty artifact after a final trailing newline is not a body line
+    (a real trailing empty context line survives as its own ``""``), so it
+    is dropped: otherwise it could masquerade as a bare-empty context line
+    and mask a hunk truncated exactly at EOF.
+    """
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    if text.endswith("\n") and lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _parse_diff_hunks(lines: list[str], label: str) -> tuple[int, int, int]:
+    """Parse diff hunk lines; return (additions, deletions, hunk_count).
+
+    Outside a hunk: extended/file headers, blank lines and ``\\ No newline``
+    lines are allowed, and ``@@`` starts a hunk. Inside an incomplete hunk
+    the first character decides: space/empty = context (both sides), ``+`` =
+    addition, ``-`` = deletion, ``\\`` = neither; anything else, a count
+    going negative, content after a completed hunk, or running out of lines
+    mid-hunk raises RuntimeError.
+    """
+    additions = 0
+    deletions = 0
+    hunks = 0
+    old_rem = 0
+    new_rem = 0
+    in_hunk = False
+    for line in lines:
+        if in_hunk:
+            if line == "" or line.startswith(" "):
+                if old_rem <= 0 or new_rem <= 0:
+                    raise RuntimeError(f"Diff body for {label} overruns hunk header at context line {line!r}")
+                old_rem -= 1
+                new_rem -= 1
+            elif line.startswith("+"):
+                if new_rem <= 0:
+                    raise RuntimeError(f"Diff body for {label} overruns hunk header at added line {line!r}")
+                new_rem -= 1
+                additions += 1
+            elif line.startswith("-"):
+                if old_rem <= 0:
+                    raise RuntimeError(f"Diff body for {label} overruns hunk header at deleted line {line!r}")
+                old_rem -= 1
+                deletions += 1
+            elif line.startswith("\\"):
+                pass
+            else:
+                raise RuntimeError(f"Diff body for {label} has invalid line inside hunk {line!r}")
+            if old_rem == 0 and new_rem == 0:
+                in_hunk = False
             continue
-        # Never strip spaces: filenames may legitimately end with a space.
-        # splitlines() already handles line endings; only drop a trailing CR.
-        rest = line[len("diff --git ") :].removesuffix("\r")
-        quoted_b_path = None
-        for quoted in _GIT_QUOTED_RE.findall(rest):
-            decoded = _decode_c_quoted_path(quoted)
-            if decoded.startswith("b/"):
-                quoted_b_path = decoded[2:]
-                break
-        if quoted_b_path is not None:
-            paths.append(quoted_b_path)
+        match = _HUNK_HEADER_RE.match(line)
+        if match:
+            hunks += 1
+            old_rem = int(match.group(2)) if match.group(2) is not None else 1
+            new_rem = int(match.group(4)) if match.group(4) is not None else 1
+            in_hunk = not (old_rem == 0 and new_rem == 0)
             continue
-        # Unquoted header: the ``a/<a-path> b/<b-path>`` split is ambiguous
-        # when a path itself contains " b/" (e.g. a file named
-        # "dir b/file.py"), so generate a candidate split at every " b/"
-        # occurrence and disambiguate against the fetched changed-files
-        # ground truth, falling back to the a-path == b-path invariant of
-        # identical-path headers (and then to the first candidate).
-        # Candidates are never stripped: filenames may legitimately start
-        # with a space. (shlex alone would also merge apostrophe filenames
-        # such as ``a'b.py`` into one token and drop the header.)
-        if rest.startswith("a/"):
-            candidates: list[tuple[str, str]] = []
-            start = 0
-            while True:
-                idx = rest.find(" b/", start)
-                if idx == -1:
-                    break
-                candidates.append((rest[2:idx], rest[idx + 3 :]))
-                start = idx + 1
-            candidates = [(a_cand, b_cand) for a_cand, b_cand in candidates if b_cand]
-            chosen: tuple[str, str] | None = None
-            if known_files is not None:
-                in_known = [(a_cand, b_cand) for a_cand, b_cand in candidates if b_cand in known_files]
-                if in_known:
-                    equal = [(a_cand, b_cand) for a_cand, b_cand in in_known if a_cand == b_cand]
-                    chosen = equal[0] if equal else in_known[0]
-            if chosen is None and candidates:
-                equal = [(a_cand, b_cand) for a_cand, b_cand in candidates if a_cand == b_cand]
-                chosen = equal[0] if equal else candidates[0]
-            if chosen is not None:
-                paths.append(chosen[1])
-                continue
-        try:
-            tokens = shlex.split(rest)
-        except ValueError:
-            tokens = rest.split()
-        tokens = [t[1:-1] if len(t) >= 2 and t[0] == '"' and t[-1] == '"' else t for t in tokens]
-        for idx, token in enumerate(tokens):
-            if token.startswith("b/"):
-                paths.append(" ".join(tokens[idx:])[2:])
-                break
-    return paths
+        if line == "" or line.startswith("\\") or line.startswith(_DIFF_EXTENDED_HEADER_PREFIXES):
+            continue
+        raise RuntimeError(f"Diff body for {label} has unexpected line outside hunk {line!r}")
+    if in_hunk:
+        raise RuntimeError(f"Diff body for {label} ends mid-hunk (truncated hunk: {old_rem} old / {new_rem} new lines missing)")
+    return additions, deletions, hunks
+
+
+def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None:
+    """Cross-check every diff section body and API patch against its file entry.
+
+    Sections (split on ``\\n``) are mapped to entries by the shared decoder's
+    chosen b-path with the entry filenames as ground truth (the caller has
+    already proven header/entry multisets equal, so this is a bijection;
+    anything else raises). Binary sections and no-hunk sections require
+    0/0 counts; hunk sections are parsed by ``_parse_diff_hunks`` and their
+    (+,-) totals must equal the entry's additions/deletions. The entry
+    ``patch`` (when present) is parsed the same way and must total the
+    same; a missing/empty patch with nonzero counts cannot be verified and
+    raises. Renamed/copied entries require ``previous_filename`` among the
+    chosen header's a-candidates. Any failure raises RuntimeError.
+    """
+    normalized = [_normalize_pr_file_entry(entry) for entry in entries]
+    entry_by_name: dict[str, dict[str, Any]] = {}
+    for entry in normalized:
+        if entry["filename"] in entry_by_name:
+            raise RuntimeError(f"PR file list has duplicate filename {entry['filename']!r}")
+        entry_by_name[entry["filename"]] = entry
+    known_files = set(entry_by_name)
+
+    sections: list[tuple[str, list[str]]] = []
+    preamble: list[str] = []
+    for line in _split_diff_lines(diff_text or ""):
+        if line.startswith("diff --git "):
+            sections.append((line, []))
+        elif sections:
+            sections[-1][1].append(line)
+        else:
+            preamble.append(line)
+    if any(line.strip() for line in preamble):
+        raise RuntimeError(f"Diff body has content before the first diff header: {preamble!r}")
+    if len(sections) != len(normalized):
+        raise RuntimeError(f"Diff has {len(sections)} sections but {len(normalized)} file entries")
+
+    seen_names: set[str] = set()
+    for header_line, body_lines in sections:
+        candidates = parse_diff_header_candidates(header_line)
+        chosen = _choose(candidates, known_files)
+        if chosen is None:
+            raise RuntimeError(f"Diff header has no usable b-path: {header_line!r}")
+        filename = chosen[1]
+        entry = entry_by_name.get(filename)
+        if entry is None:
+            raise RuntimeError(f"Diff section for {filename!r} has no matching PR file entry")
+        if filename in seen_names:
+            raise RuntimeError(f"Diff has duplicate section for {filename!r}")
+        seen_names.add(filename)
+        label = repr(filename)
+
+        if entry["status"] in ("renamed", "copied"):
+            a_candidates = {a_path for a_path, _b in candidates if a_path is not None}
+            if entry.get("previous_filename") not in a_candidates:
+                raise RuntimeError(
+                    f"Renamed/copied entry {label} previous_filename {entry.get('previous_filename')!r} "
+                    f"not among header a-candidates {sorted(a_candidates, key=repr)}"
+                )
+
+        is_binary = any(
+            (line.startswith("Binary files ") and " differ" in line) or line == "GIT binary patch" or line.startswith("GIT binary patch")
+            for line in body_lines
+        )
+        if is_binary:
+            if entry["additions"] != 0 or entry["deletions"] != 0:
+                raise RuntimeError(
+                    f"Binary diff section for {label} but entry counts additions={entry['additions']} deletions={entry['deletions']}"
+                )
+            if any(_HUNK_HEADER_RE.match(line) for line in body_lines):
+                raise RuntimeError(f"Binary diff section for {label} contains hunks")
+            if entry.get("patch") not in (None, ""):
+                raise RuntimeError(f"Binary diff section for {label} but entry carries a patch")
+            continue
+
+        if not any(_HUNK_HEADER_RE.match(line) for line in body_lines):
+            for line in body_lines:
+                if line != "" and not line.startswith(_DIFF_EXTENDED_HEADER_PREFIXES):
+                    raise RuntimeError(f"Hunk-less diff section for {label} has unexpected line {line!r}")
+            if entry["additions"] != 0 or entry["deletions"] != 0:
+                raise RuntimeError(
+                    f"Hunk-less diff section for {label} but entry counts additions={entry['additions']} deletions={entry['deletions']}"
+                )
+        else:
+            add_total, del_total, _hunks = _parse_diff_hunks(body_lines, label)
+            if (add_total, del_total) != (entry["additions"], entry["deletions"]):
+                raise RuntimeError(
+                    f"Diff body for {label} totals +{add_total}/-{del_total} do not match "
+                    f"entry additions={entry['additions']} deletions={entry['deletions']}"
+                )
+
+        patch = entry.get("patch")
+        if patch is None:
+            if entry["additions"] + entry["deletions"] > 0:
+                raise RuntimeError(f"Cannot verify diff body for {label}: entry has no patch but nonzero counts")
+        else:
+            patch_add, patch_del, _patch_hunks = _parse_diff_hunks(_split_diff_lines(patch), f"patch for {label}")
+            if (patch_add, patch_del) != (entry["additions"], entry["deletions"]):
+                raise RuntimeError(
+                    f"Patch for {label} totals +{patch_add}/-{patch_del} do not match "
+                    f"entry additions={entry['additions']} deletions={entry['deletions']}"
+                )
+    if seen_names != known_files:
+        raise RuntimeError(f"Diff sections {sorted(seen_names, key=repr)} do not cover file entries {sorted(known_files, key=repr)}")
 
 
 def _fetch_pinned_pr_diff(
@@ -752,13 +927,21 @@ def _fetch_pinned_pr_diff(
     The PR-number endpoints are mutable, so this is a bracketed validation
     window rather than an immutable snapshot guarantee: fetch metadata and
     pin + validate its base/head SHAs, fetch the (paginated) changed-file
-    list and the diff, then re-fetch metadata and abort if either SHA
+    entries and the diff, then re-fetch metadata and abort if either SHA
     moved. Completeness evidence is the pair stability plus, when files are
     included, reconciliation of ``changed_files`` counts (before and after)
-    against the fetched list and of the fetched list against the diff's
-    ``diff --git`` b-paths (multiset equality, so duplicate headers abort).
+    against the fetched entries, of the fetched filenames against the
+    diff's ``diff --git`` b-paths (multiset equality, so duplicate headers
+    abort), and finally textual cross-validation of every diff section
+    body and API ``patch`` against its entry (``_validate_diff_bodies``,
+    run last so count/header abort reasons stay specific).
     Returns diff_text, changed_files, base_sha,
     head_sha and the pinned (first) metadata.
+
+    The ``include_files=False`` path (explain) performs no file/body
+    validation at all: there are no entries to cross-check against. The
+    pinned-git path is likewise unchanged: it has no API metadata/entries,
+    so there is nothing to validate bodies against.
     """
     metadata = api_client.get_pr(pr_number)
     if not isinstance(metadata, dict):
@@ -768,7 +951,11 @@ def _fetch_pinned_pr_diff(
         raise RuntimeError(f"Cannot pin PR #{pr_number} review: missing base/head SHA in API metadata; refusing mutable review")
     _validate_pinned_sha(base_sha, "base")
     _validate_pinned_sha(head_sha, "head")
-    changed_files = api_client.get_pr_files(pr_number) if include_files else []
+    entries: list[dict[str, Any]] = []
+    changed_files: list[str] = []
+    if include_files:
+        entries = [_normalize_pr_file_entry(entry) for entry in api_client.get_pr_file_entries(pr_number)]
+        changed_files = [entry["filename"] for entry in entries]
     diff_text = api_client.get_pr_diff(pr_number)
     metadata_after = api_client.get_pr(pr_number)
     if not isinstance(metadata_after, dict):
@@ -802,6 +989,7 @@ def _fetch_pinned_pr_diff(
                 f"(diff b-paths {sorted(diff_paths, key=repr)} vs files {sorted(changed_files or [], key=repr)}); "
                 "aborting review without publish"
             )
+        _validate_diff_bodies(diff_text or "", entries)
     return {
         "diff_text": diff_text or "",
         "changed_files": changed_files or [],

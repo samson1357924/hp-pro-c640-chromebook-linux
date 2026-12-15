@@ -4,6 +4,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -884,6 +886,21 @@ def _review_context(diff_text=_BENIGN_DIFF, **overrides):
     return ReviewContext(**kwargs)
 
 
+def _entry(filename, status, additions, deletions, patch, previous_filename=None):
+    """Build a coherent PR-files entry dict (changes = additions+deletions)."""
+    entry = {
+        "filename": filename,
+        "status": status,
+        "additions": additions,
+        "deletions": deletions,
+        "changes": additions + deletions,
+        "patch": patch,
+    }
+    if previous_filename is not None:
+        entry["previous_filename"] = previous_filename
+    return entry
+
+
 class TestPRFilesPagination(unittest.TestCase):
     def setUp(self) -> None:
         self.client = GitHubAPIClient("owner/repo", "token")
@@ -1209,6 +1226,94 @@ class TestPRFilesPagination(unittest.TestCase):
         self.assertEqual(mock_request.call_count, 1)
 
 
+    def test_get_pr_file_entries_normalizes_and_validates(self) -> None:
+        renamed = {
+            "filename": "new.txt",
+            "status": "renamed",
+            "additions": 1,
+            "deletions": 1,
+            "changes": 2,
+            "patch": "@@ -1 +1 @@\n-a\n+b\n",
+            "previous_filename": "old.txt",
+        }
+        added = {
+            "filename": "added.txt",
+            "status": "added",
+            "additions": 3,
+            "deletions": 0,
+            "changes": 3,
+        }
+        with mock.patch.object(self.client, "_request", side_effect=[([renamed, added], {})]) as mock_request:
+            result = self.client.get_pr_file_entries(42)
+
+        self.assertEqual(mock_request.call_count, 1)
+        self.assertEqual(result[0]["previous_filename"], "old.txt")
+        self.assertEqual(result[0]["changes"], 2)
+        # patch absent normalizes to None; previous_filename key stays absent.
+        self.assertIsNone(result[1]["patch"])
+        self.assertNotIn("previous_filename", result[1])
+
+    def test_get_pr_file_entries_rejects_invalid_entries(self) -> None:
+        valid = {
+            "filename": "x.txt",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 0,
+            "changes": 1,
+            "patch": "@@ -0,0 +1 @@\n+hi\n",
+        }
+        # Each case pins the production message needle for the exact check
+        # that must abort (see _normalize_pr_file_entry).
+        cases = {
+            "unknown status": ({**valid, "status": "bogus"}, "invalid status 'bogus'"),
+            "non-str status": ({**valid, "status": 123}, "invalid status 123"),
+            "bool additions": ({**valid, "additions": True}, "invalid additions True"),
+            "float additions": ({**valid, "additions": 1.0}, "invalid additions 1.0"),
+            "negative additions": ({**valid, "additions": -1}, "invalid additions -1"),
+            # Sum checks passes (-1 + 2 == 1), so only the >= 0 check can abort.
+            "negative additions isolating": (
+                {**valid, "additions": -1, "deletions": 2, "changes": 1},
+                "invalid additions -1",
+            ),
+            "changes mismatch": ({**valid, "changes": 99}, "changes 99 !="),
+            "non-str patch": ({**valid, "patch": 123}, "invalid patch 123"),
+            "renamed without previous_filename": (
+                {**valid, "status": "renamed"},
+                "renamed entry without previous_filename",
+            ),
+            "copied without previous_filename": (
+                {**valid, "status": "copied"},
+                "copied entry without previous_filename",
+            ),
+            "previous_filename equals filename": (
+                {**valid, "status": "renamed", "previous_filename": "x.txt"},
+                "invalid previous_filename 'x.txt'",
+            ),
+            "non-str previous_filename": ({**valid, "previous_filename": 123}, "invalid previous_filename 123"),
+            "empty previous_filename": ({**valid, "previous_filename": ""}, "invalid previous_filename ''"),
+            "explicit None previous_filename": ({**valid, "previous_filename": None}, "invalid previous_filename None"),
+        }
+        for label, (bad_entry, needle) in cases.items():
+            with self.subTest(case=label):
+                with mock.patch.object(self.client, "_request", side_effect=[([bad_entry], {})]):
+                    with self.assertRaises(RuntimeError) as cm:
+                        self.client.get_pr_file_entries(42)
+                self.assertIn(needle, str(cm.exception))
+
+    def test_get_pr_file_entries_rejects_duplicate_filename(self) -> None:
+        entry = {
+            "filename": "x.txt",
+            "status": "modified",
+            "additions": 0,
+            "deletions": 0,
+            "changes": 0,
+            "patch": None,
+        }
+        with mock.patch.object(self.client, "_request", side_effect=[([entry, dict(entry)], {})]):
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_file_entries(42)
+
+
 class TestGitHubAPIRequestURLGuard(unittest.TestCase):
     def setUp(self) -> None:
         self.client = GitHubAPIClient("owner/repo", "token")
@@ -1380,7 +1485,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         }
 
     def _attempt_api_fallback(
-        self, metas, files, diff_text, event_base_sha=None, event_head_sha=None,
+        self, metas, entries, diff_text, event_base_sha=None, event_head_sha=None,
         event_title="event title", event_body="event body",
     ):
         """Run review main() in API-fallback mode; capture rc/exception and mocks."""
@@ -1406,7 +1511,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         mock_orch = stack.enter_context(mock.patch("github_runner.AgentOrchestrator"))
         api_instance = mock_api_cls.return_value
         api_instance.get_pr.side_effect = list(metas)
-        api_instance.get_pr_files.return_value = files
+        api_instance.get_pr_file_entries.return_value = entries
         api_instance.get_pr_diff.return_value = diff_text
         orch_instance = mock_orch.return_value
         orch_instance.run_pr_review.return_value = "REPORT"
@@ -1705,6 +1810,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertIn(["git", "diff", "--no-ext-diff", "--name-only", expected_range], git_calls)
         api_instance.get_pr_diff.assert_not_called()
         api_instance.get_pr_files.assert_not_called()
+        api_instance.get_pr_file_entries.assert_not_called()
         self.assertEqual(len(captured_ctxs), 1)
         self.assertEqual(captured_ctxs[0].base_sha, base_sha)
         self.assertEqual(captured_ctxs[0].head_sha, head_sha)
@@ -1791,13 +1897,14 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ), mock.patch("github_runner.AgentOrchestrator") as mock_orch:
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.side_effect = [meta_before, meta_after]
-            api_instance.get_pr_files.return_value = ["docs/x.md"]
+            api_instance.get_pr_file_entries.return_value = [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")]
             api_instance.get_pr_diff.return_value = _BENIGN_DIFF
             with self.assertRaises(RuntimeError):
                 github_runner.main(["--mode=review"])
 
         self.assertEqual(api_instance.get_pr.call_count, 2)
-        api_instance.get_pr_files.assert_called_once_with(42)
+        api_instance.get_pr_file_entries.assert_called_once_with(42)
+        api_instance.get_pr_files.assert_not_called()
         api_instance.get_pr_diff.assert_called_once_with(42)
         mock_orch.return_value.run_pr_review.assert_not_called()
         api_instance.publish_sticky_comment.assert_not_called()
@@ -1822,7 +1929,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ), mock.patch("github_runner.AgentOrchestrator") as mock_orch:
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.side_effect = [meta, meta]
-            api_instance.get_pr_files.return_value = ["docs/x.md"]
+            api_instance.get_pr_file_entries.return_value = [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")]
             api_instance.get_pr_diff.return_value = _BENIGN_DIFF
             orch_instance = mock_orch.return_value
             orch_instance.run_pr_review.return_value = "REPORT"
@@ -1887,6 +1994,15 @@ class TestPinnedReviewPaths(unittest.TestCase):
         mock_git.assert_not_called()
         mock_orch.return_value.run_pr_review.assert_not_called()
         api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_validate_pinned_sha_rejects_trailing_newline(self) -> None:
+        import github_runner
+
+        # fullmatch: a 40-hex SHA plus a trailing newline must not pass
+        # ($ alone would match before the newline).
+        github_runner._validate_pinned_sha("a" * 40, "base")
+        with self.assertRaises(RuntimeError):
+            github_runner._validate_pinned_sha("a" * 40 + "\n", "base")
 
     def test_sticky_publish_recheck_skips_when_head_moved(self) -> None:
         client = GitHubAPIClient("owner/repo", "token")
@@ -2118,7 +2234,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
     def test_api_fallback_base_only_move_between_snapshots_aborts(self) -> None:
         before = self._meta("a" * 40, "b" * 40)
         after = self._meta("c" * 40, "b" * 40)
-        result = self._attempt_api_fallback([before, after], ["docs/x.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback([before, after], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF)
 
         self.assertIsInstance(result["exc"], RuntimeError)
         self.assertEqual(result["api"].get_pr.call_count, 2)
@@ -2127,33 +2243,35 @@ class TestPinnedReviewPaths(unittest.TestCase):
 
     def test_api_fallback_count_mismatch_aborts(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=2)
-        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback([meta, meta], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF)
 
         self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertIn("does not match fetched file list", str(result["exc"]))
         result["orch"].run_pr_review.assert_not_called()
         result["api"].publish_sticky_comment.assert_not_called()
 
     def test_api_fallback_count_after_differs_aborts(self) -> None:
         before = self._meta("a" * 40, "b" * 40, changed_files=1)
         after = self._meta("a" * 40, "b" * 40, changed_files=2)
-        result = self._attempt_api_fallback([before, after], ["docs/x.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback([before, after], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF)
 
         self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertIn("(changed_files 1 -> 2)", str(result["exc"]))
         result["orch"].run_pr_review.assert_not_called()
         result["api"].publish_sticky_comment.assert_not_called()
 
     def test_api_fallback_non_hex_api_sha_aborts(self) -> None:
         meta = self._meta("a" * 40, "not-a-hex-sha")
-        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback([meta, meta], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF)
 
         self.assertIsInstance(result["exc"], RuntimeError)
-        result["api"].get_pr_files.assert_not_called()
+        result["api"].get_pr_file_entries.assert_not_called()
         result["orch"].run_pr_review.assert_not_called()
         result["api"].publish_sticky_comment.assert_not_called()
 
     def test_api_fallback_non_dict_metadata_after_aborts(self) -> None:
         before = self._meta("a" * 40, "b" * 40)
-        result = self._attempt_api_fallback([before, ["not-a-dict"]], ["docs/x.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback([before, ["not-a-dict"]], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF)
 
         self.assertIsInstance(result["exc"], RuntimeError)
         self.assertEqual(result["api"].get_pr.call_count, 2)
@@ -2162,16 +2280,28 @@ class TestPinnedReviewPaths(unittest.TestCase):
 
     def test_api_fallback_diff_missing_file_header_aborts(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=2)
-        result = self._attempt_api_fallback([meta, meta], ["docs/x.md", "docs/y.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [
+                _entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n"),
+                _entry("docs/y.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n"),
+            ],
+            _BENIGN_DIFF,
+        )
 
         self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertIn("diff headers do not match the fetched changed-file list", str(result["exc"]))
         result["orch"].run_pr_review.assert_not_called()
         result["api"].publish_sticky_comment.assert_not_called()
 
     def test_api_fallback_rename_diff_header_uses_new_path(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         rename_diff = "diff --git a/old.txt b/new.txt\n@@ -0,0 +1 @@\n+hi\n"
-        result = self._attempt_api_fallback([meta, meta], ["new.txt"], rename_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("new.txt", "renamed", 1, 0, "@@ -0,0 +1 @@\n+hi\n", previous_filename="old.txt")],
+            rename_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
@@ -2181,7 +2311,11 @@ class TestPinnedReviewPaths(unittest.TestCase):
     def test_api_fallback_quoted_diff_header_with_space_passes(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         quoted_diff = 'diff --git "a/docs/my file.md" "b/docs/my file.md"\n@@ -0,0 +1 @@\n+hi\n'
-        result = self._attempt_api_fallback([meta, meta], ["docs/my file.md"], quoted_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("docs/my file.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n")],
+            quoted_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
@@ -2191,7 +2325,11 @@ class TestPinnedReviewPaths(unittest.TestCase):
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         # Git C-quotes non-ASCII paths as octal escapes: café.py -> caf\303\251.py.
         quoted_diff = 'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n@@ -0,0 +1 @@\n+hi\n'
-        result = self._attempt_api_fallback([meta, meta], ["café.py"], quoted_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("café.py", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n")],
+            quoted_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
@@ -2200,7 +2338,11 @@ class TestPinnedReviewPaths(unittest.TestCase):
     def test_api_fallback_apostrophe_diff_header_passes(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         apostrophe_diff = "diff --git a/a'b.py b/a'b.py\n@@ -0,0 +1 @@\n+hi\n"
-        result = self._attempt_api_fallback([meta, meta], ["a'b.py"], apostrophe_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("a'b.py", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n")],
+            apostrophe_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
@@ -2209,7 +2351,11 @@ class TestPinnedReviewPaths(unittest.TestCase):
     def test_api_fallback_dir_b_diff_header_passes(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         dir_b_diff = "diff --git a/dir b/file.py b/dir b/file.py\n@@ -0,0 +1 @@\n+hi\n"
-        result = self._attempt_api_fallback([meta, meta], ["dir b/file.py"], dir_b_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("dir b/file.py", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n")],
+            dir_b_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
@@ -2218,7 +2364,11 @@ class TestPinnedReviewPaths(unittest.TestCase):
     def test_api_fallback_rename_into_dir_b_diff_header_passes(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         rename_diff = "diff --git a/plain.txt b/dir b/file.py\n@@ -0,0 +1 @@\n+hi\n"
-        result = self._attempt_api_fallback([meta, meta], ["dir b/file.py"], rename_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("dir b/file.py", "renamed", 1, 0, "@@ -0,0 +1 @@\n+hi\n", previous_filename="plain.txt")],
+            rename_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
@@ -2231,15 +2381,20 @@ class TestPinnedReviewPaths(unittest.TestCase):
             "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+hi\n"
             "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+bye\n"
         )
-        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], duplicate_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n")],
+            duplicate_diff,
+        )
 
         self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertIn("diff headers do not match the fetched changed-file list", str(result["exc"]))
         result["orch"].run_pr_review.assert_not_called()
         result["api"].publish_sticky_comment.assert_not_called()
 
     def test_api_fallback_changed_files_bool_aborts(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=True)
-        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], _BENIGN_DIFF)
+        result = self._attempt_api_fallback([meta, meta], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF)
 
         self.assertIsInstance(result["exc"], RuntimeError)
         result["orch"].run_pr_review.assert_not_called()
@@ -2256,19 +2411,193 @@ class TestPinnedReviewPaths(unittest.TestCase):
     def test_api_fallback_binary_diff_header_passes(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=1)
         binary_diff = "diff --git a/bin.dat b/bin.dat\nBinary files a/bin.dat and b/bin.dat differ\n"
-        result = self._attempt_api_fallback([meta, meta], ["bin.dat"], binary_diff)
+        result = self._attempt_api_fallback(
+            [meta, meta],
+            [_entry("bin.dat", "modified", 0, 0, None)],
+            binary_diff,
+        )
 
         self.assertIsNone(result["exc"])
         self.assertEqual(result["rc"], 0)
         self.assertEqual(result["ctx"].changed_files, ["bin.dat"])
         result["api"].publish_sticky_comment.assert_called_once()
 
+    # --- API body validation (R76-03): diff/patch textual completeness ---
+
+    def _attempt_api_body(self, entries, diff_text):
+        if isinstance(entries, dict):
+            entries = [entries]
+        meta = self._meta("a" * 40, "b" * 40, changed_files=len(entries))
+        return self._attempt_api_fallback([meta, meta], entries, diff_text)
+
+    def _assert_api_body_aborts(self, result, needle=None) -> None:
+        self.assertIsInstance(result["exc"], RuntimeError)
+        if needle is not None:
+            self.assertIn(needle, str(result["exc"]))
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def _assert_api_body_passes(self, result) -> None:
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        result["api"].publish_sticky_comment.assert_called_once()
+
+    def test_api_body_lying_hunk_header_aborts(self) -> None:
+        # Hunk header claims 5 new lines, body has 1, metadata agrees with the
+        # body (1 addition): the truncated-hunk state machine must still abort.
+        diff = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1,5 @@\n+hi\n"
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n"), diff)
+        self._assert_api_body_aborts(result, "mid-hunk")
+
+    def test_api_body_self_consistent_hunk_metadata_mismatch_aborts(self) -> None:
+        diff = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1,2 @@\n+a\n+b\n"
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+a\n"), diff)
+        self._assert_api_body_aborts(result, "do not match")
+
+    def test_api_body_overlong_body_aborts(self) -> None:
+        diff = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+a\n+b\n"
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 2, 0, "@@ -0,0 +1,2 @@\n+a\n+b\n"), diff)
+        self._assert_api_body_aborts(result, "outside hunk")
+
+    def test_api_body_missing_final_hunk_aborts(self) -> None:
+        diff = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+a\n"
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 2, 0, "@@ -0,0 +1,2 @@\n+a\n+b\n"), diff)
+        self._assert_api_body_aborts(result, "do not match")
+
+    def test_api_body_truncated_second_file_aborts(self) -> None:
+        diff = _BENIGN_DIFF + "diff --git a/docs/y.md b/docs/y.md\n@@ -1 +1,2 @@\n ctx\n"
+        entries = [
+            _entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n"),
+            _entry("docs/y.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hi\n"),
+        ]
+        result = self._attempt_api_body(entries, diff)
+        self._assert_api_body_aborts(result, "mid-hunk")
+
+    def test_api_body_truncated_missing_final_empty_context_aborts(self) -> None:
+        # The split("\n") artifact after the final newline must not masquerade
+        # as the missing bare-empty context line that would complete the hunk.
+        diff = "diff --git a/x.txt b/x.txt\n@@ -1,2 +1,2 @@\n ctx\n"
+        result = self._attempt_api_body(_entry("x.txt", "modified", 0, 0, "@@ -1,2 +1,2 @@\n ctx\n\n"), diff)
+        self._assert_api_body_aborts(result, "mid-hunk")
+
+    def test_api_body_patch_only_partial_aborts(self) -> None:
+        # Main diff is complete and matches metadata; only the patch field lies.
+        diff = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1,2 @@\n+a\n+b\n"
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 2, 0, "@@ -0,0 +1 @@\n+a\n"), diff)
+        self._assert_api_body_aborts(result, "Patch for")
+
+    def test_api_body_patch_absent_with_additions_aborts(self) -> None:
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, None), _BENIGN_DIFF)
+        self._assert_api_body_aborts(result, "Cannot verify")
+
+    def test_api_body_patch_empty_with_additions_aborts(self) -> None:
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, ""), _BENIGN_DIFF)
+        self._assert_api_body_aborts(result, "Patch for")
+
+    def test_api_body_binary_with_additions_aborts(self) -> None:
+        binary_diff = "diff --git a/bin.dat b/bin.dat\nBinary files a/bin.dat and b/bin.dat differ\n"
+        result = self._attempt_api_body(_entry("bin.dat", "modified", 1, 0, None), binary_diff)
+        self._assert_api_body_aborts(result, "Binary")
+        result = self._attempt_api_body(_entry("bin.dat", "modified", 0, 0, "@@ -0,0 +1 @@\n+x\n"), binary_diff)
+        self._assert_api_body_aborts(result, "Binary")
+
+    def test_api_body_mode_only_passes(self) -> None:
+        diff = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+        result = self._attempt_api_body(_entry("run.sh", "modified", 0, 0, None), diff)
+        self._assert_api_body_passes(result)
+        self.assertEqual(result["ctx"].changed_files, ["run.sh"])
+
+    def test_api_body_rename_without_changes_passes(self) -> None:
+        diff = (
+            "diff --git a/old.txt b/new.txt\n"
+            "similarity index 100%\n"
+            "rename from old.txt\n"
+            "rename to new.txt\n"
+        )
+        entry = _entry("new.txt", "renamed", 0, 0, None, previous_filename="old.txt")
+        result = self._attempt_api_body(entry, diff)
+        self._assert_api_body_passes(result)
+        self.assertEqual(result["ctx"].changed_files, ["new.txt"])
+
+    def test_api_body_rename_previous_filename_mismatch_aborts(self) -> None:
+        diff = (
+            "diff --git a/old.txt b/new.txt\n"
+            "similarity index 100%\n"
+            "rename from old.txt\n"
+            "rename to new.txt\n"
+        )
+        entry = _entry("new.txt", "renamed", 0, 0, None, previous_filename="other.txt")
+        result = self._attempt_api_body(entry, diff)
+        self._assert_api_body_aborts(result, "previous_filename")
+
+    def test_api_body_rename_with_edit_passes(self) -> None:
+        diff = (
+            "diff --git a/old.txt b/new.txt\n"
+            "similarity index 90%\n"
+            "rename from old.txt\n"
+            "rename to new.txt\n"
+            "--- a/old.txt\n"
+            "+++ b/new.txt\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+        )
+        entry = _entry("new.txt", "renamed", 1, 1, "@@ -1 +1 @@\n-old\n+new\n", previous_filename="old.txt")
+        result = self._attempt_api_body(entry, diff)
+        self._assert_api_body_passes(result)
+
+    def test_api_body_removed_passes(self) -> None:
+        diff = (
+            "diff --git a/old.txt b/old.txt\n"
+            "deleted file mode 100644\n"
+            "index 1234567..0000000\n"
+            "--- a/old.txt\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-bye\n"
+        )
+        result = self._attempt_api_body(_entry("old.txt", "removed", 0, 1, "@@ -1 +0,0 @@\n-bye\n"), diff)
+        self._assert_api_body_passes(result)
+
+    def test_api_body_no_newline_marker_passes(self) -> None:
+        patch = "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"
+        diff = "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n" + patch
+        result = self._attempt_api_body(_entry("x.txt", "modified", 1, 1, patch), diff)
+        self._assert_api_body_passes(result)
+
+    def test_api_body_blank_context_forms_pass(self) -> None:
+        # Both the " " context form and the bare "" context form inside a hunk.
+        patch = "@@ -1,3 +1,3 @@\n ctx\n\n-old\n+new\n"
+        diff = "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n" + patch
+        result = self._attempt_api_body(_entry("x.txt", "modified", 1, 1, patch), diff)
+        self._assert_api_body_passes(result)
+
+    def test_api_body_omitted_count_hunk_passes(self) -> None:
+        patch = "@@ -1 +1 @@\n-old\n+new\n"
+        diff = "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n" + patch
+        result = self._attempt_api_body(_entry("x.txt", "modified", 1, 1, patch), diff)
+        self._assert_api_body_passes(result)
+
+    def test_api_body_crlf_passes(self) -> None:
+        lf_diff = "diff --git a/docs/x.md b/docs/x.md\n--- a/docs/x.md\n+++ b/docs/x.md\n@@ -0,0 +1 @@\n+hello\n"
+        result = self._attempt_api_body(
+            _entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n"),
+            lf_diff.replace("\n", "\r\n"),
+        )
+        self._assert_api_body_passes(result)
+
+    def test_api_body_submodule_lines_pass(self) -> None:
+        patch = "@@ -1 +1 @@\n-Subproject commit 1111111\n+Subproject commit 2222222\n"
+        diff = "diff --git a/sub b/sub\n--- a/sub\n+++ b/sub\n" + patch
+        result = self._attempt_api_body(_entry("sub", "modified", 1, 1, patch), diff)
+        self._assert_api_body_passes(result)
+
     # --- Snapshot wins (R76-04) ---
 
     def test_api_snapshot_mismatch_with_event_aborts_before_orchestrator(self) -> None:
         meta = self._meta("a" * 40, "c" * 40, title="new title", body="new body")
         result = self._attempt_api_fallback(
-            [meta, meta], ["docs/x.md"], _BENIGN_DIFF,
+            [meta, meta], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF,
             event_base_sha="a" * 40, event_head_sha="b" * 40,
             event_title="old title", event_body="old body",
         )
@@ -2281,7 +2610,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         # Base-only variant: event base disagrees with the stable snapshot base, head matches.
         meta = self._meta("c" * 40, "b" * 40, title="new title", body="new body")
         result = self._attempt_api_fallback(
-            [meta, meta], ["docs/x.md"], _BENIGN_DIFF,
+            [meta, meta], [_entry("docs/x.md", "modified", 1, 0, "@@ -0,0 +1 @@\n+hello\n")], _BENIGN_DIFF,
             event_base_sha="a" * 40, event_head_sha="b" * 40,
             event_title="old title", event_body="old body",
         )
@@ -2966,6 +3295,82 @@ class TestPinnedRefValidation(unittest.TestCase):
 
         self.assertEqual(_decode_c_quoted_path("\ud800abc"), "?abc")
         self.assertEqual(_decode_c_quoted_path("a\\\ud800b"), "a?b")
+
+    def test_shared_decoder_agreement_table(self) -> None:
+        from git_diff_paths import b_paths as shared_b_paths
+        from git_diff_paths import header_b_path as shared_header_b_path
+        from github_runner import _diff_b_paths
+
+        cases = [
+            # Quoted-a / bare-b: dest keeps its repeated+trailing spaces exactly.
+            (r'diff --git "a/caf\303\251  x  " b/dest  y  ', "dest  y  "),
+            # Bare-a / quoted-b: spaces on both sides preserved exactly.
+            (r'diff --git a/caf  x   "b/dest  y  "', "dest  y  "),
+            # Both quoted (C-style octal for é).
+            (r'diff --git "a/caf\303\251.py" "b/caf\303\251.py"', "café.py"),
+            # Escaped-quote/backslash name, both quoted.
+            (r'diff --git "a/we\"ird\\name.txt" "b/we\"ird\\name.txt"', 'we"ird\\name.txt'),
+        ]
+        for header, expected in cases:
+            with self.subTest(header=header):
+                chunk = header[len("diff --git ") :]
+                self.assertEqual(_diff_b_paths(header + "\n", [expected]), [expected])
+                self.assertEqual(shared_b_paths(header + "\n", [expected]), [expected])
+                self.assertEqual(_diff_header_b_path(header), expected)
+                self.assertEqual(shared_header_b_path(chunk), expected)
+                # Scanner-chunk form through the orchestrator wrapper (covers
+                # both mixed cases above: quoted-a/bare-b and bare-a/quoted-b).
+                self.assertEqual(_diff_header_b_path(chunk), expected)
+
+    @unittest.skipUnless(shutil.which("git"), "git not available")
+    def test_real_git_mixed_header_decoders_agree(self) -> None:
+        from github_runner import _diff_b_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", *args], cwd=tmp, check=True, capture_output=True, text=True
+                ).stdout
+
+            git("init", "-q")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "t")
+            src = "café-source  x  .txt"
+            dest = "dest  y  .txt  "
+            Path(tmp, src).write_text("hello\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "init")
+            git("mv", src, dest)
+            diff_text = git("diff", "--cached", "-M")
+            header = diff_text.splitlines()[0]
+
+            # Manual parse of whatever header this git version emitted: for a
+            # quoted-a header the b-side is the verbatim remainder after the
+            # first quoted token and one separator space.
+            rest = header[len("diff --git ") :]
+            if rest.startswith('"'):
+                idx = 1
+                while idx < len(rest):
+                    if rest[idx] == "\\":
+                        idx += 2
+                        continue
+                    if rest[idx] == '"':
+                        break
+                    idx += 1
+                remainder = rest[idx + 1 :]
+                self.assertTrue(remainder.startswith(" b/"), f"unparsed mixed header: {header!r}")
+                manual_b = remainder[3:]
+            else:
+                manual_b = rest.rsplit(" b/", 1)[-1]
+            # On this git the header is the mixed quoted-a/bare-b form, in
+            # which case the manual parse must be the exact dest.
+            if header.startswith('diff --git "'):
+                self.assertEqual(manual_b, dest)
+            self.assertEqual(_diff_b_paths(header + "\n", [manual_b]), [manual_b])
+            self.assertEqual(_diff_header_b_path(header), manual_b)
+            if header.startswith('diff --git "'):
+                self.assertEqual(_diff_b_paths(header + "\n", [dest]), [dest])
+                self.assertEqual(_diff_header_b_path(header), dest)
 
     def test_git_diff_between_refs_resolves_first_and_diffs_sha_range(self) -> None:
         import github_runner

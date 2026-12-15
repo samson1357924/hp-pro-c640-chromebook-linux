@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from deterministic_scanner import DeterministicScanner, ScanFinding
+from git_diff_paths import decode_c_quoted_token, header_b_path
 from llm_client import (
     LLMClient,
     LLMClientError,
@@ -140,90 +141,22 @@ def _parse_positive_cap(value: Any, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
-_GIT_QUOTED_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
-
-
-def _decode_c_quoted_path(content: str) -> str:
-    """Decode the inside of a git C-style quoted path to a str.
-
-    Keep in sync with ``github_runner._decode_c_quoted_path`` (cannot import
-    it here: github_runner imports this module, so that would be circular).
-    Octal escapes become raw bytes and simple escapes their characters; the
-    resulting byte string is then UTF-8 decoded with errors="replace".
-    """
-    raw = bytearray()
-    i = 0
-    simple_escapes = {'"': b'"', "\\": b"\\", "a": b"\a", "b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v"}
-    while i < len(content):
-        char = content[i]
-        if char != "\\" or i + 1 >= len(content):
-            raw.extend(char.encode("utf-8", errors="replace"))
-            i += 1
-            continue
-        nxt = content[i + 1]
-        if nxt in simple_escapes:
-            raw.extend(simple_escapes[nxt])
-            i += 2
-        elif nxt in "01234567":
-            j = i + 1
-            while j < len(content) and j < i + 4 and content[j] in "01234567":
-                j += 1
-            raw.append(int(content[i + 1 : j], 8) & 0xFF)
-            i = j
-        else:
-            raw.extend(nxt.encode("utf-8", errors="replace"))
-            i += 2
-    return raw.decode("utf-8", errors="replace")
+# Shared diff-header decoding (single implementation in git_diff_paths);
+# the alias keeps the historical private name importable.
+_decode_c_quoted_path = decode_c_quoted_token
 
 
 def _diff_header_b_path(header_line: str) -> str:
     """Extract the repo-relative b-side path from a ``diff --git`` header for the scanner.
 
-    Mirrors the quoting/candidate semantics of ``github_runner._diff_b_paths``
-    (keep in sync; cannot import github_runner due to circular import).
-    Accepts a full header line or a scanner-loop chunk whose ``diff --git ``
-    prefix was already consumed by splitting on it. The scanner matches on
-    this path's extension/prefix (e.g. ``.sh``), so quoted non-ASCII or
-    control-character paths must decode to their real repo-relative form
-    (no ``a/``/``b/`` prefix) rather than falling back to "unknown".
+    Delegates to the shared decoder (``git_diff_paths.header_b_path``); accepts
+    a full header line or a scanner-loop chunk whose ``diff --git `` prefix was
+    already consumed by splitting on it. The scanner matches on this path's
+    extension/prefix (e.g. ``.sh``), so quoted non-ASCII or control-character
+    paths decode to their real repo-relative form (no ``a/``/``b/`` prefix)
+    rather than falling back to "unknown".
     """
-    # Drop only line-terminator characters, never spaces (filenames may end with one).
-    line = (header_line or "").rstrip("\r\n")
-    rest = line[len("diff --git ") :] if line.startswith("diff --git ") else line
-
-    quoted_matches = list(_GIT_QUOTED_TOKEN_RE.finditer(rest))
-    for match in quoted_matches:
-        decoded = _decode_c_quoted_path(match.group(1))
-        if decoded.startswith("b/"):
-            return decoded[2:]
-    if quoted_matches and rest.startswith('"'):
-        # Mixed quoted-a / unquoted-b header: the b-side is the bare text
-        # following the quoted a-token.
-        remainder = rest[quoted_matches[0].end() :]
-        if remainder.startswith(" b/"):
-            return remainder[3:]
-
-    if rest.startswith("a/"):
-        # Unquoted header: candidate splits at every " b/" occurrence, never
-        # stripped (filenames may start/end with a space). Without ground
-        # truth, prefer the a-path == b-path candidate, else the first.
-        candidates: list[tuple[str, str]] = []
-        start = 0
-        while True:
-            idx = rest.find(" b/", start)
-            if idx == -1:
-                break
-            candidates.append((rest[2:idx], rest[idx + 3 :]))
-            start = idx + 1
-        candidates = [(a_cand, b_cand) for a_cand, b_cand in candidates if b_cand]
-        if candidates:
-            equal = [b_cand for a_cand, b_cand in candidates if a_cand == b_cand]
-            return equal[0] if equal else candidates[0][1]
-
-    parts = line.split(" b/")
-    if len(parts) > 1:
-        return parts[1].strip()
-    return "unknown"
+    return header_b_path(header_line)
 
 
 @dataclass
