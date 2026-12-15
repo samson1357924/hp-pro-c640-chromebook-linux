@@ -470,22 +470,26 @@ above).` instead:
   only a marker with no sidecar binds to the current user (with a
   warning). The deferred original-service restore carries its **own**
   bound identity for the whole uninstall (sources, in priority order:
-  the pending-restore sidecar, the service record's recorded owner
-  (`owner_uid`/`owner_user`, written at install capture), the cleanup
-  sidecar uid, or — only for a fresh install whose daemon/service file
-  records are still intact — the current user, with a warning). All
+  the service record's recorded owner (`owner_uid`/`owner_user`,
+  written at install capture), the pending-restore sidecar, then the
+  cleanup sidecar uid). Intact daemon/service file records are NOT
+  ownership evidence and never bind a record to the current user. All
   present sources must agree and the current user must match the bound
   owner; any disagreement, a corrupt/partial owner, an invalid restore
-  sidecar, or **no evidence at all** (for example a pre-fix partial run
-  that already consumed the file records) is refused as ambiguous with
-  zero service mutations — the restore is never rebound to whoever
-  happens to retry it. Legacy recovery (no environment override):
+  sidecar, or **no evidence at all** is refused as ambiguous with zero
+  service mutations — the restore is never rebound to whoever happens
+  to retry it, and the same holds for a legacy record whose file
+  records are still intact. The backlight lifecycle is single-user:
+  install, reinstall and uninstall all run as the record owner, and a
+  cross-owner (re)install is refused before any deployment (see the
+  install rule below). Legacy recovery (no environment override):
   verify the original user who installed the backlight service, then
   annotate the user-scope `c640-kbd-backlight-sync.service` manifest
-  record with `"owner_uid":<int>,"owner_user":"<name>"` and rerun as
-  that user, or remove the stale `kbd-backlight-service-restore`
-  marker and `kbd-backlight-restore-pending` sidecar (only if no
-  deferred restore is genuinely owed) and rerun. It then quiesces each recorded scope (`disable --now`,
+  record with `"owner_uid":<int>,"owner_user":"<name>"` (a
+  root-created record annotates `0`/`"root"`) and rerun as that user,
+  or remove the stale `kbd-backlight-service-restore` marker and
+  `kbd-backlight-restore-pending` sidecar (only if no deferred restore
+  is genuinely owed) and rerun. It then quiesces each recorded scope (`disable --now`,
   verified inactive — gate-1 failure aborts before any new marker is
   persisted, before any record is consumed or rolled back, retaining
   any pre-existing marker), then persists a durable
@@ -537,7 +541,11 @@ above).` instead:
   marker-only tail drains through the final consume). Installing while
   a cleanup **or restore** is still pending (either marker, either
   sidecar, corrupt marker probes included) is refused — finish the
-  uninstall first.
+  uninstall first. Installing (or reinstalling) as anyone other than
+  the recorded owner of an existing user-scope backlight service
+  record is likewise refused before any deployment, as is every
+  install over a legacy record with no recorded owner until it is
+  annotated (see above) — `DRY_RUN` previews both refusals.
 * **Concurrent install/uninstall runs cannot lose tracking records or leave untracked
   deployments.** Each component installer takes ONE operation-level lock around its whole
   transaction — backup/record → deploy files and services → finish or rollback — through

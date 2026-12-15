@@ -9761,6 +9761,17 @@ case "$*" in
     *is-active*--quiet*|*--quiet*is-active*) exit 3 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
+    # R73-04B: the backlight user unit is confirmed-absent in keyd
+    # caller sandboxes, so manifest_add_service mints NO backlight
+    # record there (run_keyd_caller empties both identity resolvers,
+    # which would otherwise leave an incidental legacy-unbound
+    # record that run_keyd_uninstall as root can no longer bind —
+    # the fresh-current inference is gone). Keyd-unit cats keep the
+    # '[Unit]' success answer below, unchanged.
+    *cat*c640-kbd-backlight-sync*)
+        printf 'Unit c640-kbd-backlight-sync.service could not be found.\n' >&2
+        exit 1
+        ;;
     *cat*) echo '[Unit]' ;;
 esac
 # Opt-in fault injection for rollback state restoration. Checked AFTER the
@@ -12150,7 +12161,11 @@ test_keyd_service_manifest_failure_recovery() {
     # The shared default stub answers every cat with success; keep the
     # explicit --global cat failure so this stub also models a host with
     # NO user-scope keyd unit (the system-scope writer probes only the
-    # plain cat, which prints unit content and exits 0 below).
+    # plain cat, which prints unit content and exits 0 below). The
+    # backlight unit cat is likewise confirmed-absent (exact rc 1 text),
+    # so the retry install mints no incidental legacy-unbound backlight
+    # record that the root uninstall below could no longer bind after
+    # the R73-04B fresh-current removal; keyd cats are unchanged.
     # Also log the snapshot count at restart time so "two snapshots existed"
     # cannot pass vacuously.
     rm -f "$sandbox/stub/python3"
@@ -12159,6 +12174,10 @@ test_keyd_service_manifest_failure_recovery() {
 printf '%s\n' "\$*" >> "\${STUB_SYSTEMCTL_LOG:?}"
 case "\$*" in
     "--global cat keyd")
+        exit 1
+        ;;
+    *cat*c640-kbd-backlight-sync*)
+        printf 'Unit c640-kbd-backlight-sync.service could not be found.\n' >&2
         exit 1
         ;;
     *cat*) echo '[Unit]' ;;
@@ -28121,7 +28140,7 @@ PY
 # skips the --user branch entirely, so it cannot exercise these gates).
 # ---------------------------------------------------------------------------
 _write_kbd_backlight_manifest() {
-    # $1=sandbox $2=hwdb-only|user-only|system-only|owned|owned-active
+    # $1=sandbox $2=hwdb-only|user-only|system-only|owned|owned-active|legacy-owned
     # $3=was_enabled (0/1, default: 1 for owned-active else 0)
     # $4=was_active (0/1, default: 1 for owned-active else 0)
     local sandbox="$1" variant="$2"
@@ -28145,25 +28164,26 @@ def svc(scope):
     s = {"name": "c640-kbd-backlight-sync.service",
          "component": "keyboard", "was_enabled": we,
          "was_active": wa, "scope": scope}
-    # Stage 6 fixture change: the user-only variant models a post-S5
-    # capture (owner bound at install: uid 1000/testuser), which is
-    # what lets it bind without daemon/service file records. The
-    # owned/owned-active variants deliberately stay legacy-unbound
-    # (no owner fields): their intact file records exercise the
-    # fresh-current binding path (incl. the root-capture sub-case),
-    # and the legacy-ambiguous regression strips the file records
-    # from exactly that unbound shape.
-    if scope == "user" and variant == "user-only":
+    # R73-04B fixture change: the user-only/owned/owned-active variants
+    # model post-S5 captures (owner bound at install: uid 1000/testuser),
+    # which is what lets them bind without any fresh-current inference
+    # (removed in R73-04B). The explicit legacy-owned variant instead
+    # stays legacy-unbound (no owner fields) with intact daemon/service
+    # file records: exactly the shape the legacy install/uninstall
+    # annotation-recovery tests exercise (and the stripped-files
+    # legacy-ambiguous regression derives its unbound shape from
+    # `owned` by popping the owner fields in-test).
+    if scope == "user" and variant != "legacy-owned":
         s["owner_uid"] = 1000
         s["owner_user"] = "testuser"
     services.append(s)
-if variant in ("hwdb-only", "owned", "owned-active"):
+if variant in ("hwdb-only", "owned", "owned-active", "legacy-owned"):
     rec("/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb")
-if variant in ("user-only", "owned", "owned-active"):
+if variant in ("user-only", "owned", "owned-active", "legacy-owned"):
     svc("user")
 if variant == "system-only":
     svc("system")
-if variant in ("owned", "owned-active"):
+if variant in ("owned", "owned-active", "legacy-owned"):
     rec("/usr/local/bin/c640-kbd-backlight-sync")
     rec("/etc/systemd/user/c640-kbd-backlight-sync.service")
 json.dump({"version": "2.0", "records": records, "services": services,
@@ -28535,7 +28555,7 @@ EOF
     printf '37\n' > "$sandbox/run/c640-kbd-backlight/state"
     _write_kbd_backlight_manifest "$sandbox" "$variant"
     case "$variant" in
-        owned | user-only | owned-active) : > "$sandbox/kbd-active-user" ;;
+        owned | user-only | owned-active | legacy-owned) : > "$sandbox/kbd-active-user" ;;
     esac
     case "$variant" in
         system-only) : > "$sandbox/kbd-active-system" ;;
@@ -29676,7 +29696,22 @@ test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses() {
         "#73 Stage7-r3 KBD uid run3: service consumed"
 
     local sandbox2="/tmp/rollback-test-own-kbd-r3-uid-root"
-    _setup_kbd_backlight_uninstall_sandbox "$sandbox2" owned
+    # R73-04B: `owned` now binds 1000/testuser, so the root-capture
+    # sub-case starts from the legacy-unbound `legacy-owned` shape and
+    # annotates the record 0/root in-test (the documented recovery);
+    # run1 then binds via the record owner, and later runs bind via
+    # the uid-0 cleanup sidecar it mints, exactly as before.
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox2" legacy-owned
+    python3 - "$sandbox2/manifest/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data.get("services", []):
+    if s.get("scope") == "user":
+        s["owner_uid"] = 0
+        s["owner_user"] = "root"
+json.dump(data, open(mp, "w"), indent=2)
+PY
     _run_kbd_backlight_uninstall "$sandbox2" 0 0 0 fail 0 0 "" root
     assert_eq "saved=37 uid=0" "$(cat "$(_kbd_sidecar_path "$sandbox2")" 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD uid-root run1: root capture bound uid=0"
@@ -30151,6 +30186,275 @@ PY
         "#73 Stage 6 KBD no-owner annotated: service consumed"
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
         "#73 Stage 6 KBD no-owner annotated: markers consumed last"
+}
+
+# ---------------------------------------------------------------------------
+# R73-04B (review round 5): single-user backlight lifecycle — the
+# install-time owner gate plus the removal of the fresh-current
+# uninstall binding inference. The `legacy-owned` fixture shape (unbound
+# record, intact daemon/service file records) drives the annotation
+# recovery paths below; `owned` is bound 1000/testuser.
+# ---------------------------------------------------------------------------
+_kbd_annotate_user_owner() {
+    # $1=sandbox $2=owner_uid $3=owner_user: annotate the user-scope
+    # backlight service record (the documented legacy recovery).
+    python3 - "$1/manifest/install-manifest.json" "$2" "$3" << 'PY'
+import json, sys
+mp, uid, user = sys.argv[1:4]
+data = json.load(open(mp))
+for s in data.get("services", []):
+    if s.get("name") == "c640-kbd-backlight-sync.service" and s.get("scope") == "user":
+        s["owner_uid"] = int(uid)
+        s["owner_user"] = user
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_kbd_user_owner_fields() {
+    # $1=sandbox: "<owner_uid> <owner_user>" of the user-scope backlight
+    # record, or MISSING when unbound/absent.
+    python3 -c 'import json,sys; s=[x for x in json.load(open(sys.argv[1])).get("services", []) if x.get("name") == "c640-kbd-backlight-sync.service" and x.get("scope") == "user"]; print("%s %s" % (s[0].get("owner_uid", "MISSING"), s[0].get("owner_user", "MISSING")) if s else "MISSING")' "$1/manifest/install-manifest.json" 2> /dev/null || echo MISSING
+}
+
+_kbd_deployed_hashes() {
+    # $1=sandbox: stable content identifications for every path a
+    # refused install must leave untouched (absent = MISSING).
+    python3 - "$1" << 'PY'
+import hashlib, os, sys
+sb = sys.argv[1]
+rels = ["etc/udev/hwdb.d/90-chromebook-keyboard.hwdb",
+        "etc/udev/rules.d/61-chromeos-kbd-backlight.rules",
+        "usr/local/bin/c640-kbd-backlight-sync",
+        "etc/systemd/user/c640-kbd-backlight-sync.service",
+        "usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh",
+        "leds/chromeos::kbd_backlight/brightness",
+        "run/user/1000/c640-kbd-backlight.state",
+        "run/c640-kbd-backlight/state"]
+for rel in rels:
+    p = os.path.join(sb, rel)
+    if os.path.isfile(p):
+        print(rel + ":" + hashlib.sha256(open(p, "rb").read()).hexdigest())
+    else:
+        print(rel + ":MISSING")
+PY
+}
+
+test_uninstall_ownership_keyboard_r3b_cross_owner_install_refused() {
+    # R73-04B acceptance: A (testuser/1000) installs over the bound
+    # `owned` record; B (otheruser/1001) reinstalling is refused rc 1
+    # BEFORE any deployment — manifest byte-identical, deployed files
+    # unchanged, zero --global enable / --user restart in either log,
+    # diagnostic naming the bound user. B's runtime dir is created so
+    # a missing gate could not hide behind the restart skip. DRY_RUN
+    # refuses too. Positives: A reinstalls rc 0; after A's uninstall
+    # drains the record, B installs rc 0.
+    local sandbox="/tmp/rollback-test-own-kbd-r3b-ab"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: A install rc 0"
+    assert_eq "1000 testuser" "$(_kbd_user_owner_fields "$sandbox")" \
+        "#73 R73-04B A->B: record owner is 1000/testuser after A install"
+    local before_hex="" before_hashes=""
+    before_hex="$(file_hex "$mp")"
+    before_hashes="$(_kbd_deployed_hashes "$sandbox")"
+    mkdir -p "$sandbox/run/user/1001"
+
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_install "$sandbox" 0 otheruser
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: B install rc 1 (cross-owner refused)"
+    assert_eq "$before_hex" "$(file_hex "$mp" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: manifest byte-identical after B refusal"
+    assert_eq "$before_hashes" "$(_kbd_deployed_hashes "$sandbox")" \
+        "#73 R73-04B A->B: deployed files unchanged after B refusal"
+    assert_not_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: zero --global enable for B (systemctl log)"
+    assert_not_contains "--global enable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: zero --global enable for B (caller log)"
+    assert_not_contains "restart c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: zero --user restart for B (systemctl log)"
+    assert_not_contains "restart c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: zero --user restart for B (caller log)"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: zero deployments for B (caller log)"
+    assert_contains "bound to user testuser (uid 1000)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: diagnostic names the bound user testuser"
+
+    _run_kbd_backlight_install "$sandbox" 1 otheruser
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: DRY_RUN B install also refuses rc 1"
+    assert_eq "$before_hex" "$(file_hex "$mp" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: manifest byte-identical after DRY_RUN refusal"
+
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: A reinstall rc 0 (same owner allowed)"
+    assert_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: A reinstall actually deployed (--global enable)"
+
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: A uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: service record consumed by A uninstall"
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_install "$sandbox" 0 otheruser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B A->B: B install rc 0 after A uninstall (fresh lifecycle)"
+    assert_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B A->B: B post-uninstall install actually deployed (--global enable)"
+}
+
+test_uninstall_ownership_keyboard_r3b_legacy_install_requires_annotation() {
+    # R73-04B: a legacy-unbound record (intact file records) refuses
+    # EVERY installer at install time — testuser and root alike, no
+    # exemption — with zero deployments; annotating the verified
+    # owner (1000/testuser, or 0/root for a root-created record)
+    # unlocks the install as that user. Root installs never restart
+    # a --user instance but still --global enable.
+    local sandbox="/tmp/rollback-test-own-kbd-r3b-legacy-install"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" legacy-owned
+    local before_hex=""
+    before_hex="$(file_hex "$mp")"
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-install: testuser install rc 1 (unbound record)"
+    assert_eq "$before_hex" "$(file_hex "$mp" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-install: manifest unchanged (zero deployments)"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install: zero deployments (caller log)"
+    assert_not_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install: zero --global enable (systemctl log)"
+    assert_contains "legacy unbound" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install: legacy-unbound diagnostic logged"
+    assert_contains "owner_uid" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install: annotation recovery logged"
+
+    _kbd_annotate_user_owner "$sandbox" 1000 testuser
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-install: annotated testuser install rc 0"
+    assert_eq "1000 testuser" "$(_kbd_user_owner_fields "$sandbox")" \
+        "#73 R73-04B legacy-install: annotation preserved by install"
+
+    local sandbox2="/tmp/rollback-test-own-kbd-r3b-legacy-install-root"
+    local mp2="$sandbox2/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox2" legacy-owned
+    local before2_hex=""
+    before2_hex="$(file_hex "$mp2")"
+    _run_kbd_backlight_install "$sandbox2" 0 root
+    assert_eq "1" "$(cat "$sandbox2/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-install-root: root install rc 1 (no root exemption)"
+    assert_eq "$before2_hex" "$(file_hex "$mp2" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-install-root: manifest unchanged (zero deployments)"
+    assert_contains '0/"root"' "$(cat "$sandbox2/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install-root: 0/root annotation guidance logged"
+
+    _kbd_annotate_user_owner "$sandbox2" 0 root
+    : > "$sandbox2/systemctl.log"
+    : > "$sandbox2/caller.log"
+    : > "$sandbox2/log.txt"
+    _run_kbd_backlight_install "$sandbox2" 0 root
+    assert_eq "0" "$(cat "$sandbox2/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-install-root: annotated root install rc 0"
+    assert_eq "0 root" "$(_kbd_user_owner_fields "$sandbox2")" \
+        "#73 R73-04B legacy-install-root: annotation 0/root preserved"
+    assert_contains "--global enable" "$(cat "$sandbox2/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install-root: --global enable ran"
+    assert_not_contains "--user restart" "$(cat "$sandbox2/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install-root: zero --user restart (systemctl log)"
+    assert_not_contains "--user restart" "$(cat "$sandbox2/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-install-root: zero --user restart (caller log)"
+}
+
+test_uninstall_ownership_keyboard_r3b_legacy_uninstall_intact_files_ambiguous() {
+    # R73-04B twin of the stripped-files legacy regression
+    # (r3_legacy_no_owner_ambiguous) WITHOUT stripping: intact
+    # daemon/service file records are not ownership evidence, so an
+    # unbound record still refuses rc 1 with zero verbs; annotating
+    # the verified owner unlocks the bound user's uninstall.
+    local sandbox="/tmp/rollback-test-own-kbd-r3b-legacy-uninstall"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" legacy-owned
+    assert_eq "MISSING MISSING" "$(_kbd_user_owner_fields "$sandbox")" \
+        "#73 R73-04B legacy-uninstall setup: record is legacy-unbound"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-uninstall: rc 1 ambiguous despite intact file records"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-uninstall: zero backlight verbs (systemctl log)"
+    assert_not_contains "c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-uninstall: zero backlight verbs (caller log)"
+    assert_contains "Ambiguous deferred kbd backlight restore binding" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04B legacy-uninstall: ambiguous refusal logged"
+    assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 R73-04B legacy-uninstall: brightness untouched"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-uninstall: service record retained"
+
+    _kbd_annotate_user_owner "$sandbox" 1000 testuser
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-uninstall: annotated uninstall rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 R73-04B legacy-uninstall: brightness 37 restored after annotation"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B legacy-uninstall: service consumed after annotation"
+}
+
+test_uninstall_ownership_keyboard_r3b_cleanup_sidecar_binds_legacy() {
+    # R73-04B: the cleanup sidecar remains a binding source (recorded
+    # first-wins evidence) even for a legacy-unbound record: a
+    # uid-1000 sidecar binds the deferred restore to testuser without
+    # any record-owner annotation and the uninstall completes.
+    local sandbox="/tmp/rollback-test-own-kbd-r3b-cleanup-bind"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" legacy-owned
+    printf 'saved=37 uid=1000\n' > "$(_kbd_sidecar_path "$sandbox")"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B cleanup-bind: rc 0 via cleanup sidecar on legacy record"
+    assert_contains "via cleanup sidecar" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04B cleanup-bind: cleanup-sidecar binding logged"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 R73-04B cleanup-bind: brightness 37 restored"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B cleanup-bind: service consumed"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 R73-04B cleanup-bind: sidecar consumed"; fi
+}
+
+test_uninstall_ownership_keyboard_r3b_annotated_root_uninstall() {
+    # R73-04B: a legacy record annotated 0/root uninstalls as root
+    # through the ordinary record-owner branch (no root special
+    # case): --global disable runs and ZERO --user verbs appear in
+    # either log.
+    local sandbox="/tmp/rollback-test-own-kbd-r3b-root-uninstall"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" legacy-owned
+    _kbd_annotate_user_owner "$sandbox" 0 root
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" root
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B root-uninstall: annotated 0/root uninstall rc 0"
+    assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B root-uninstall: --global disable ran"
+    assert_not_contains "--user" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B root-uninstall: zero --user verbs (systemctl log)"
+    assert_not_contains "--user" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04B root-uninstall: zero --user verbs (caller log)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 R73-04B root-uninstall: brightness 37 restored (root state capture)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04B root-uninstall: service consumed"
 }
 
 test_uninstall_ownership_keyboard_r3_daemon_reload_required() {
@@ -31796,6 +32100,11 @@ test_uninstall_ownership_keyboard_r3_restore_action_noop_remove_detected
 test_uninstall_ownership_keyboard_r3_restore_failure_retry
 test_uninstall_ownership_keyboard_r3_legacy_sidecar_refused
 test_uninstall_ownership_keyboard_r3_legacy_no_owner_ambiguous
+test_uninstall_ownership_keyboard_r3b_cross_owner_install_refused
+test_uninstall_ownership_keyboard_r3b_legacy_install_requires_annotation
+test_uninstall_ownership_keyboard_r3b_legacy_uninstall_intact_files_ambiguous
+test_uninstall_ownership_keyboard_r3b_cleanup_sidecar_binds_legacy
+test_uninstall_ownership_keyboard_r3b_annotated_root_uninstall
 test_uninstall_ownership_keyboard_r3_daemon_reload_required
 test_uninstall_ownership_keyboard_r3_quiescence_probe_exact
 test_uninstall_ownership_fingerprint_configfiles_consumed

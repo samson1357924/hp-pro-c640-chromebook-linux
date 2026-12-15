@@ -336,16 +336,20 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   綁定到擷取它的使用者 uid——由不同使用者重試、或 sidecar 為 invalid／legacy 時，
   會在**任何 disable 之前**拒絕且零副作用（證據保留）；只有「有 marker 但無 sidecar」
   的情況會以警告方式綁定到目前使用者。延遲的原始 service 還原在整個卸載過程中攜帶
-  **自身的綁定身分**（來源優先序：pending-restore sidecar、service 紀錄所記錄的 owner
-  `owner_uid`／`owner_user`（安裝擷取時寫入）、cleanup sidecar uid，或——僅限 daemon／
-  service 檔案紀錄仍完整的全新安裝——目前使用者，並以警告記錄）。所有存在的來源必須
-  一致，且目前使用者必須符合綁定 owner；任何不一致、owner 損壞／僅部分存在、restore
-  sidecar 無效，或**完全沒有證據**（例如舊版部分執行已消耗檔案紀錄）都會以 ambiguous
-  拒絕且零 service 異動——還原絕不會改綁到執行重試的人。舊版復原（無環境變數覆寫）：
-  先確認安裝鍵盤背光 service 的原始使用者，再將 user scope 的
-  `c640-kbd-backlight-sync.service` manifest 紀錄標註
-  `"owner_uid":<int>,"owner_user":"<name>"` 並以該使用者重跑，或（僅在確實不欠還原時）
-  移除過期的 `kbd-backlight-service-restore` marker 與
+  **自身的綁定身分**（來源優先序：service 紀錄所記錄的 owner
+  `owner_uid`／`owner_user`（安裝擷取時寫入）、pending-restore sidecar、
+  cleanup sidecar uid）。完整的 daemon／service 檔案紀錄**不是**歸屬證據，
+  絕不會把紀錄綁定到目前使用者。所有存在的來源必須一致，且目前使用者必須
+  符合綁定 owner；任何不一致、owner 損壞／僅部分存在、restore sidecar
+  無效，或**完全沒有證據**（含檔案紀錄仍完整的 legacy 紀錄）都會以
+  ambiguous 拒絕且零 service 異動——還原絕不會改綁到執行重試的人。背光
+  生命週期為單一使用者：安裝、重新安裝與卸載皆須以紀錄 owner 身分執行，
+  跨 owner 的（重新）安裝會在任何部署前被拒（見下方安裝規則）。舊版復原
+  （無環境變數覆寫）：先確認安裝鍵盤背光 service 的原始使用者，再將
+  user scope 的 `c640-kbd-backlight-sync.service` manifest 紀錄標註
+  `"owner_uid":<int>,"owner_user":"<name>"`（root 建立的紀錄標註
+  `0`／`"root"`）並以該使用者重跑，或（僅在確實不欠還原時）移除過期的
+  `kbd-backlight-service-restore` marker 與
   `kbd-backlight-restore-pending` sidecar 後重跑。接著先對有紀錄的 scope 執行 quiesce
   （`disable --now` 並驗證 inactive——gate-1 未通過時，不會持久化新的 marker、不會消耗
   或 rollback 任何紀錄，既有的 marker 亦保留），再持久化
@@ -377,6 +381,8 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   讀回、刪除或消耗失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試，mint 之後的任何
   中斷都可冪等地重試（已消耗的 scope 跳過；僅剩 marker 的尾段由最後消耗階段排空）。清理
   **或還原**尚未完成（任一 marker、任一 sidecar，含損壞的 marker probe）時安裝會被拒絕——請先完成卸載。
+  以既有 user-scope 背光 service 紀錄所記錄 owner 以外的身分安裝（或重新安裝）亦會在
+  部署前被拒；legacy 無 owner 紀錄須先標註（見上）才可安裝，`DRY_RUN` 亦會預覽兩者拒絕。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器
   透過 `lib/backup.sh` 的 `run_manifest_operation()`，在**整個元件操作交易**——備份/紀錄 →
   部署檔案與服務 → 完成或回滾——只取得一把操作級鎖。巢狀 helper（備份 gate、群組 helper、

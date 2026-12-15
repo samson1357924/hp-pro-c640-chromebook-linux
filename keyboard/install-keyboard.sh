@@ -1688,8 +1688,9 @@ _kbd_restore_saved_brightness() {
 # active|inactive|unknown. _KBD_SCOPE_USER/_KBD_SCOPE_UID are set by
 # _kbd_scope_user_bus when the (bound) user's bus directory exists.
 # _KBD_BOUND_USER/_KBD_BOUND_UID are the deferred-restore identity
-# resolved at binding time in _uninstall_keyboard_body (restore
-# sidecar > record owner > cleanup sidecar > fresh current user);
+# resolved at binding time in _uninstall_keyboard_body (record
+# owner > restore sidecar > cleanup sidecar; no evidence at all is
+# an ambiguous refusal, never the current user);
 # when set they take precedence over get_real_user in
 # _kbd_scope_user_bus, so EVERY user-scope verb (probe, quiesce,
 # required reload, Stage-8 restore) targets the originally bound
@@ -2193,24 +2194,25 @@ _uninstall_keyboard_body() {
     # is bound to ONE user identity for the whole uninstall.
     # Resolution runs only when a user-scope service record exists
     # at entry or the restore marker is present. Sources, in
-    # priority order: restore sidecar > record owner
-    # (manifest_service_owner) > cleanup sidecar uid > fresh-current
-    # (no owner, no sidecars, no restore marker, and the daemon +
-    # service file records intact at entry — a production install
-    # writes the file records before the service record under one
-    # lock, so that state is a genuine fresh install bound to the
-    # current user, logged as a warning). EVERY present source must
-    # agree and, for owner/sidecar bindings, the current user must
-    # match; any disagreement, a corrupt/partial owner probe, an
-    # invalid restore sidecar, or no evidence at all (e.g. legacy
-    # file records already consumed by a pre-fix partial run) is
+    # priority order: record owner (manifest_service_owner) >
+    # restore sidecar > cleanup sidecar uid. EVERY present source
+    # must agree and, for owner/sidecar bindings, the current user
+    # must match; any disagreement, a corrupt/partial owner probe,
+    # an invalid restore sidecar, or no evidence at all is
     # ambiguous rc 1 with ZERO mutations — never derive the user
-    # from the current invoker. The single exception is the
-    # marker-only tail: marker present but every service record and
-    # all cleanup evidence already consumed, which proceeds unbound
-    # (no quiesce/reload/restore verbs remain) to drain in the
-    # consume-last stage. DRY_RUN logs a would-refuse and previews
-    # on, mirroring the uid gate above.
+    # from the current invoker. Single-user policy (R73-04B): the
+    # backlight lifecycle is install/reinstall/uninstall as the
+    # record owner (the install owner gate enforces it), so intact
+    # daemon/service FILE records are not ownership evidence and
+    # never bind a legacy unbound record to whoever happens to
+    # retry — the operator must first verify the original user and
+    # annotate the record (see the recovery diagnostic below; a
+    # root-created record annotates 0/"root"). The single exception
+    # is the marker-only tail: marker present but every service
+    # record and all cleanup evidence already consumed, which
+    # proceeds unbound (no quiesce/reload/restore verbs remain) to
+    # drain in the consume-last stage. DRY_RUN logs a would-refuse
+    # and previews on, mirroring the uid gate above.
     local _bind_needed=0 _bind_uid="" _bind_user="" _bind_source=""
     local _bind_current_uid="" _bind_current_rc=0
     local _bind_owner_rc=1 _bind_owner_uid="" _bind_owner_user="" _bind_owner_out=""
@@ -2289,20 +2291,11 @@ _uninstall_keyboard_body() {
             else
                 _bind_user="$(get_real_user)"
             fi
-        elif [ "$backlight_user_rc" -eq 0 ] && [ "$_bind_owner_rc" -eq 1 ] && [ "$restore_marker_present" -eq 0 ] && [ "$sidecar_exists" -ne 1 ] && [ "$daemon_file_rc" -eq 0 ] && [ "$service_file_rc" -eq 0 ]; then
-            if [ "$_bind_current_rc" -ne 0 ]; then
-                _bind_error="the current real user uid is unresolvable, so a fresh deferred restore cannot be bound"
-            else
-                _bind_uid="$_bind_current_uid"
-                _bind_user="$(get_real_user)"
-                _bind_source="fresh current user"
-                log_warn "No owner/sidecar evidence for the deferred kbd backlight restore and the daemon/service file records are intact; binding it to the current user $_bind_user (uid $_bind_uid) at mint time (same trust as a fresh cleanup capture)."
-            fi
         elif [ "$backlight_user_rc" -ne 0 ] && [ "$restore_marker_present" -eq 1 ] && [ "$cleanup_marker_present" -ne 1 ] && [ "$sidecar_exists" -ne 1 ] && [ "$_bind_restore_exists" -ne 1 ]; then
             _bind_needed=0
             log_warn "kbd-backlight-service-restore marker remains after its service records and cleanup evidence were consumed; proceeding unbound to drain it in the consume-last stage."
         else
-            _bind_error="no trustworthy binding evidence (no record owner, no valid restore/cleanup sidecar, and not a fresh install with intact daemon/service file records)"
+            _bind_error="no trustworthy binding evidence (no record owner and no valid restore/cleanup sidecar)"
         fi
         if [ -z "$_bind_error" ] && [ -n "$_bind_uid" ] && [ "$_bind_uid" != "none" ]; then
             if [ -n "$_bind_cleanup_uid" ] && [ "$_bind_cleanup_uid" != "$_bind_uid" ]; then
@@ -2860,6 +2853,64 @@ _install_keyboard_body() {
     if [ "$_install_gate_rc" -eq 0 ] || [ "$_install_restore_gate_rc" -eq 0 ] || [ -e "$_install_sidecar" ] || [ -L "$_install_sidecar" ] || [ -e "$_install_restore_sidecar" ] || [ -L "$_install_restore_sidecar" ]; then
         log_error "A kbd backlight cleanup/restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-service-restore marker/sidecar); refusing to install keyboard/backlight over it — finish the cleanup first: run ./keyboard/install-keyboard.sh --uninstall to completion, then retry the install."
         return 1
+    fi
+
+    # Owner gate (R73-04B, AFTER the pending gate above, still inside
+    # the operation lock and before log_step 1 / any deployment;
+    # DRY_RUN refuses too, mirroring the pending gate): the backlight
+    # lifecycle is single-user. When a user-scope service record for
+    # c640-kbd-backlight-sync.service already exists, only its
+    # recorded owner may (re)install: a reinstall by anyone else
+    # would keep the first owner's record yet restart the globally
+    # enabled service in the wrong user manager, and no later
+    # uninstall by either user could cover both instances. Probe
+    # order: manifest_has_service rc 1 (no record — fresh install)
+    # allows WITHOUT resolving any identity, so fresh installs are
+    # unaffected (including harness runs with empty resolvers);
+    # rc 2 (corrupt) refuses. With a record present,
+    # manifest_service_owner rc 2 (partial/corrupt owner) refuses,
+    # and rc 1 (legacy unbound record) refuses EVERY installer —
+    # root included, no exemption — with the annotation recovery:
+    # verify the original installing user, annotate the record in
+    # $MANIFEST_FILE with "owner_uid":<int>,"owner_user":"<name>"
+    # (root-created records annotate 0/"root"), then rerun as that
+    # user. rc 0 binds only when the installer identity
+    # (_kbd_current_uid + get_real_user) matches the owner uid AND
+    # `id -u owner_user` resolves back to it; an unresolvable
+    # installer identity with a record present refuses too. Scope:
+    # only the backlight user record is gated — the keyd system
+    # record is unaffected, but a gate refusal blocks the whole
+    # install (intended: no partial deploy under a foreign owner).
+    local _install_owner_rc=0 _install_owner_out="" _install_owner_uid="" _install_owner_user=""
+    local _install_current_rc=0 _install_current_uid="" _install_current_user="" _install_owner_resolved_uid=""
+    manifest_has_service "c640-kbd-backlight-sync.service" "keyboard" "user" || _install_owner_rc=$?
+    if [ "$_install_owner_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to install keyboard/backlight (no deployments performed) — repair the manifest first, then retry the install."
+        return 1
+    fi
+    if [ "$_install_owner_rc" -eq 0 ]; then
+        _install_owner_rc=0
+        _install_owner_out="$(manifest_service_owner "c640-kbd-backlight-sync.service" "keyboard" "user")" || _install_owner_rc=$?
+        if [ "$_install_owner_rc" -eq 2 ]; then
+            log_error "Existing user-scope c640-kbd-backlight-sync.service record in $MANIFEST_FILE has a partial/corrupt owner binding (manifest_service_owner rc=2); refusing to install keyboard/backlight (no deployments performed) — repair the owner_uid/owner_user fields on that record first, then retry the install."
+            return 1
+        fi
+        if [ "$_install_owner_rc" -eq 1 ]; then
+            log_error "Existing user-scope c640-kbd-backlight-sync.service record in $MANIFEST_FILE has no recorded owner (legacy unbound record); refusing to install keyboard/backlight (no deployments performed) — verify the original user who installed the keyboard backlight service, annotate that record with \"owner_uid\":<int>,\"owner_user\":\"<name>\" (root-created records annotate 0/\"root\"), then rerun the install as that user."
+            return 1
+        fi
+        if [ "$_install_owner_rc" -ne 0 ]; then
+            log_error "Existing user-scope c640-kbd-backlight-sync.service record owner probe failed rc=$_install_owner_rc; refusing to install keyboard/backlight (no deployments performed) — repair the manifest first, then retry the install."
+            return 1
+        fi
+        read -r _install_owner_uid _install_owner_user <<< "$_install_owner_out"
+        _install_current_uid="$(_kbd_current_uid)" || _install_current_rc=$?
+        _install_current_user="$(get_real_user)"
+        _install_owner_resolved_uid="$(id -u "$_install_owner_user" 2> /dev/null || echo "")"
+        if [ "$_install_current_rc" -ne 0 ] || [ "$_install_current_uid" != "$_install_owner_uid" ] || [ "$_install_owner_resolved_uid" != "$_install_owner_uid" ] || [ "$_install_current_user" != "$_install_owner_user" ]; then
+            log_error "Existing user-scope c640-kbd-backlight-sync.service record is bound to user $_install_owner_user (uid $_install_owner_uid), but the current installer is '${_install_current_user:-unresolvable}' (uid '${_install_current_uid:-unresolvable}', id -u $_install_owner_user='${_install_owner_resolved_uid:-unresolvable}'); refusing to install keyboard/backlight (no deployments performed) — uninstall/reinstall as that user first (run ./keyboard/install-keyboard.sh --uninstall, then the install, as $_install_owner_user)."
+            return 1
+        fi
     fi
 
     local total_steps=5
