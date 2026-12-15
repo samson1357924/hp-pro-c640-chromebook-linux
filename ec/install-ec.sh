@@ -351,8 +351,12 @@ _ec_effective_unit_trusted() {
     # trusted, 10 = untrusted, 20 = effective-absent; python also prints
     # a one-word detail token on stdout for the caller's recovery text.
     # Returns: 0 trusted, 1 effective-absent, 2 untrusted/parse failure.
-    # Effective-absent is ONLY rc!=0 with the exact line
-    # "Unit c640-battery-limit.service could not be found."; any other
+    # Effective-absent has two forms: rc!=0 with the exact line
+    # "Unit c640-battery-limit.service could not be found." (older
+    # systemd), or rc 0 with FragmentPath present-and-empty and
+    # DropInPaths/ExecStart/ExecStop each missing-or-empty (systemd
+    # 259, which prints only FragmentPath=/DropInPaths= for an absent
+    # unit; a present unit cannot have an empty FragmentPath). Any other
     # rc!=0 (or unparseable output) fails closed as untrusted.
     local expected_fragment="${1:-}" expected_start="${2:-}" expected_stop="${3:-}"
     local show_out="" show_rc=0 probe_out="" probe_rc=0
@@ -382,7 +386,13 @@ for line in text.splitlines():
     else:
         bad = True
         break
-if bad or not all(k in props for k in ("FragmentPath", "DropInPaths", "ExecStart", "ExecStop")):
+if bad:
+    print("unparseable")
+    sys.exit(10)
+if "FragmentPath" in props and not props["FragmentPath"].strip() and not props.get("DropInPaths", "").strip() and not props.get("ExecStart", "").strip() and not props.get("ExecStop", "").strip():
+    print("absent")
+    sys.exit(20)
+if not all(k in props for k in ("FragmentPath", "DropInPaths", "ExecStart", "ExecStop")):
     print("unparseable")
     sys.exit(10)
 if props["FragmentPath"].strip() != expected_fragment:
@@ -436,10 +446,12 @@ _ec_battery_daemon_state() {
     # `systemctl is-active` (read-only, safe in DRY_RUN; never sudo)
     # and captures stdout+stderr trimmed. STRICT verdicts
     # (R73-03B): rc 0 with output exactly "active" => active;
-    # rc 3 with output exactly "inactive" => inactive; rc!=0 with
-    # trimmed output exactly "Unit c640-battery-limit.service could
-    # not be found." => inactive (absent); EVERYTHING else =>
-    # unknown — including rc 3 with transitional output
+    # rc 3 with output exactly "inactive" => inactive; rc 4 with
+    # output exactly "inactive" => inactive (systemd 259 absent-unit
+    # form); rc!=0 with trimmed output exactly
+    # "Unit c640-battery-limit.service could not be found." =>
+    # inactive (absent, older systemd); EVERYTHING else =>
+    # unknown — including rc 3/rc 4 with transitional output
     # (activating/deactivating/failed), rc 0 with non-"active"
     # text, any other error text, and empty output. A transitional
     # or error probe is never proof of a stable state (fail closed
@@ -454,6 +466,8 @@ _ec_battery_daemon_state() {
     if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = "active" ]; then
         _EC_BATTERY_DAEMON_STATE="active"
     elif [ "$probe_rc" -eq 3 ] && [ "$probe_out" = "inactive" ]; then
+        _EC_BATTERY_DAEMON_STATE="inactive"
+    elif [ "$probe_rc" -eq 4 ] && [ "$probe_out" = "inactive" ]; then
         _EC_BATTERY_DAEMON_STATE="inactive"
     elif [ "$probe_rc" -ne 0 ] && [ "$probe_out" = "Unit c640-battery-limit.service could not be found." ]; then
         _EC_BATTERY_DAEMON_STATE="inactive"
@@ -1424,8 +1438,8 @@ _uninstall_ec_tools_body() {
                 if [ "$post_enabled" -eq 0 ] && [ "$post_active" -eq 0 ]; then
                     # Unit-absent 0/0 branch: the goal is only
                     # achieved once a STRICT re-probe verifies
-                    # inactive (rc 3 + exact "inactive", or the exact
-                    # unit-absent wording). Active/transitional/
+                    # inactive (rc 3/rc 4 + exact "inactive", or the
+                    # exact unit-absent wording). Active/transitional/
                     # unknown retains everything with NO marker.
                     _EC_BATTERY_DAEMON_STATE=""
                     _ec_battery_daemon_state

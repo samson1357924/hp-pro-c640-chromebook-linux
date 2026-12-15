@@ -24507,7 +24507,8 @@ PY
 _setup_ec_systemctl_stub() {
     # $1=sandbox $2=nonexistent|other-nonexistent|locale-nonexistent|
     # fail|reload-fail|reload-toggle|show-ok|show-absent|show-dropin|
-    # show-badexec|show-garbage|staged-toggle.
+    # show-badexec|show-garbage|show-absent-259|show-absent-259-emptyexec|
+    # show-absent-259-dropin|show-fragment-only|staged-toggle.
     # Overrides the caller sandbox's always-0 systemctl stub with a
     # faithful contract for c640-battery-limit.service: nonexistent =
     # rc 1 plus the real "Unit file ... does not exist" wording for
@@ -24529,7 +24530,14 @@ _setup_ec_systemctl_stub() {
     # R73-03B strict-probe contract: $sandbox/daemon-activating-on =>
     # rc 3 + "activating"; $sandbox/daemon-deactivating-on => rc 3 +
     # "deactivating" (transitional output must classify unknown, never
-    # inactive). `is-enabled` for the battery unit: rc 0 + "enabled"
+    # inactive). systemd-259 absent-unit flags (checked FIRST):
+    # daemon-absent259-on => rc 4 + "inactive"; daemon-absent259-
+    # activating-on => rc 4 + "activating"; daemon-absent259-garbage-on
+    # => rc 4 + garbage text; daemon-absent259-empty-on => rc 4 + no
+    # output; daemon-absent259-failed-on => rc 4 + "failed" (the rc 4
+    # forms must classify inactive ONLY for exact "inactive");
+    # daemon-notfound-on => is-enabled
+    # rc 4 + "not-found". `is-enabled` for the battery unit: rc 0 + "enabled"
     # while $sandbox/daemon-enabled-on OR the staged-toggle
     # enable-state file $sandbox/daemon-enabled-state-on exists;
     # otherwise rc 1 + "disabled" ($sandbox/daemon-disabled-on forces
@@ -24543,7 +24551,14 @@ _setup_ec_systemctl_stub() {
     # DropInPaths empty, ExecStart/ExecStop argv using the
     # sandbox-rewritten binary). show-absent = rc 1 plus the exact
     # "Unit c640-battery-limit.service could not be found." line (and a
-    # matching nonexistent disable, as real systemctl would); show-
+    # matching nonexistent disable, as real systemctl would);
+    # show-absent-259 = rc 0 printing ONLY FragmentPath=/DropInPaths=
+    # (systemd 259 absent form; disable rc 1 short form, stop rc 5
+    # not-loaded); show-absent-259-emptyexec = the 259 form plus empty
+    # ExecStart=/ExecStop= lines; show-absent-259-dropin = the 259 form
+    # but with a non-empty DropInPaths (must stay unparseable, not
+    # absent); show-fragment-only = rc 0 with the
+    # expected FragmentPath but no Exec* lines (must stay unparseable); show-
     # dropin = show-ok plus a DropInPaths entry; show-badexec = show-ok
     # with a mismatched ExecStop argv; show-garbage = rc 1 plus generic
     # (non-absent) wording. staged-toggle (Stage 6B): show-ok, every
@@ -24562,6 +24577,25 @@ _setup_ec_systemctl_stub() {
 printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
 case "$*" in
     *is-active*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-absent259-on" ]; then
+            printf 'inactive\n'
+            exit 4
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-absent259-activating-on" ]; then
+            printf 'activating\n'
+            exit 4
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-absent259-garbage-on" ]; then
+            printf 'probe-garbage\n'
+            exit 4
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-absent259-empty-on" ]; then
+            exit 4
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-absent259-failed-on" ]; then
+            printf 'failed\n'
+            exit 4
+        fi
         if [ -e "$_CROS_SANDBOX/daemon-active-on" ] || [ -e "$_CROS_SANDBOX/daemon-started-on" ]; then
             printf 'active\n'
             exit 0
@@ -24582,6 +24616,10 @@ case "$*" in
         exit 3
         ;;
     *is-enabled*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-notfound-on" ]; then
+            printf 'not-found\n'
+            exit 4
+        fi
         if [ -e "$_CROS_SANDBOX/daemon-disabled-on" ]; then
             printf 'disabled\n'
             exit 1
@@ -24605,6 +24643,24 @@ case "$*" in
                 printf 'stub: show failed unexpectedly\n' >&2
                 exit 1
                 ;;
+            show-absent-259)
+                printf 'FragmentPath=\n'
+                printf 'DropInPaths=\n'
+                ;;
+            show-absent-259-emptyexec)
+                printf 'FragmentPath=\n'
+                printf 'DropInPaths=\n'
+                printf 'ExecStart=\n'
+                printf 'ExecStop=\n'
+                ;;
+            show-absent-259-dropin)
+                printf 'FragmentPath=\n'
+                printf 'DropInPaths=/some/dropin.conf\n'
+                ;;
+            show-fragment-only)
+                printf 'FragmentPath=%s\n' "$_frag"
+                printf 'DropInPaths=\n'
+                ;;
             show-dropin)
                 printf 'FragmentPath=%s\n' "$_frag"
                 printf 'DropInPaths=%s/etc/systemd/system/c640-battery-limit.service.d/10-override.conf\n' "$_CROS_SANDBOX"
@@ -24626,9 +24682,21 @@ case "$*" in
         esac
         exit 0
         ;;
-    *cat*) echo '[Unit]' ;;
+    *cat*)
+        case "$_disable_mode" in
+            show-absent-259 | show-absent-259-emptyexec)
+                printf 'No files found for c640-battery-limit.service.\n' >&2
+                exit 1
+                ;;
+        esac
+        echo '[Unit]'
+        ;;
     *disable*c640-battery-limit.service*)
         case "$_disable_mode" in
+            show-absent-259 | show-absent-259-emptyexec)
+                printf 'Failed to disable unit: Unit c640-battery-limit.service does not exist\n' >&2
+                exit 1
+                ;;
             show-absent)
                 printf 'Failed to disable unit: Unit file /etc/systemd/system/c640-battery-limit.service does not exist.\n' >&2
                 exit 1
@@ -24682,6 +24750,12 @@ case "$*" in
         fi
         ;;
     *stop*c640-battery-limit.service*)
+        case "$_disable_mode" in
+            show-absent-259 | show-absent-259-emptyexec)
+                printf 'Failed to stop c640-battery-limit.service: Unit c640-battery-limit.service not loaded.\n' >&2
+                exit 5
+                ;;
+        esac
         rm -f "$_CROS_SANDBOX/daemon-active-on" "$_CROS_SANDBOX/daemon-started-on"
         ;;
     daemon-reload)
@@ -28918,6 +28992,238 @@ test_uninstall_ownership_ec_unit_absent_exemption_reverify_refuses() {
         assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
             "R73-03B EC absent-reverify($pass): no success claim"
     done
+    _ec_trust_seams_clear
+}
+
+_run_ec_absent259_probes() {
+    # $1=sandbox. Drive the REAL _ec_battery_daemon_state /
+    # _ec_battery_enabled_state / _ec_effective_unit_trusted from the
+    # sandbox copy against the _setup_ec_systemctl_stub currently
+    # installed (+ any daemon-* flag files), recording each verdict
+    # to $sandbox/probe-*.txt for the caller to assert.
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        _ec_battery_daemon_state
+        printf "%s\n" "$_EC_BATTERY_DAEMON_STATE" > "$2/probe-daemon.txt"
+        _ec_battery_enabled_state
+        printf "%s\n" "$_EC_BATTERY_ENABLED_STATE" > "$2/probe-enabled.txt"
+        _trust_rc=0
+        _ec_effective_unit_trusted "$2/etc/systemd/system/c640-battery-limit.service" \
+            "$2/ec/c640-ec-control battery-daemon 90" \
+            "$2/ec/c640-ec-control battery-full" || _trust_rc=$?
+        printf "%s\n" "$_trust_rc" > "$2/probe-trust-rc.txt"
+        printf "%s\n" "$_EC_EFFECTIVE_UNIT_DETAIL" > "$2/probe-trust-detail.txt"
+    '; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/probe-run-rc.txt"
+}
+
+test_ec_systemd259_absent_unit_probes() {
+    # Stage 6 (systemd 259 absent-unit forms, host-verified):
+    # is-active absent => "inactive" rc 4; is-enabled absent =>
+    # "not-found" rc 4; show absent => rc 0 with ONLY
+    # FragmentPath=/DropInPaths= (ExecStart/ExecStop omitted).
+    # daemon_state: rc 4 + exact "inactive" is inactive; rc 4 with
+    # activating/garbage/empty/failed stays unknown. enabled_state:
+    # rc 4 not-found stays unknown (never "disabled" — its callers
+    # fall through to the verbs / refuse, see install-ec.sh). trust:
+    # show rc 0 + empty FragmentPath + missing-or-empty
+    # DropInPaths/Exec* is effective-absent (rc 1, no detail); the
+    # same missing Exec* with a NON-empty expected FragmentPath, or
+    # an empty FragmentPath with a NON-empty DropInPaths, stays
+    # unparseable (rc 2); the legacy rc 1 could-not-be-found form
+    # stays absent.
+    local sandbox="/tmp/rollback-test-ec-259-probes"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+
+    _setup_ec_systemctl_stub "$sandbox" show-absent-259
+    rm -f "$sandbox"/daemon-*-on
+    : > "$sandbox/daemon-absent259-on"
+    : > "$sandbox/daemon-notfound-on"
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/probe-run-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes: probe runner rc 0"
+    assert_eq "inactive" "$(cat "$sandbox/probe-daemon.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes daemon: is-active rc4+inactive => inactive"
+    assert_eq "unknown" "$(cat "$sandbox/probe-enabled.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes enabled: is-enabled rc4+not-found => unknown (never disabled)"
+    assert_eq "1" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust: show rc0 empty FragmentPath + missing Exec* => absent rc 1"
+    assert_eq "" "$(cat "$sandbox/probe-trust-detail.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust: absent carries no untrusted detail"
+
+    rm -f "$sandbox/daemon-absent259-on"
+    : > "$sandbox/daemon-absent259-activating-on"
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "unknown" "$(cat "$sandbox/probe-daemon.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes daemon: is-active rc4+activating => unknown (retained)"
+
+    rm -f "$sandbox/daemon-absent259-activating-on"
+    : > "$sandbox/daemon-absent259-garbage-on"
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "unknown" "$(cat "$sandbox/probe-daemon.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes daemon: is-active rc4+garbage => unknown (retained)"
+
+    rm -f "$sandbox/daemon-absent259-garbage-on"
+    : > "$sandbox/daemon-absent259-empty-on"
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "unknown" "$(cat "$sandbox/probe-daemon.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes daemon: is-active rc4+empty output => unknown (retained)"
+
+    rm -f "$sandbox/daemon-absent259-empty-on"
+    : > "$sandbox/daemon-absent259-failed-on"
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "unknown" "$(cat "$sandbox/probe-daemon.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes daemon: is-active rc4+failed => unknown (retained)"
+    rm -f "$sandbox"/daemon-*-on
+
+    _setup_ec_systemctl_stub "$sandbox" show-absent-259-emptyexec
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust: show rc0 empty FragmentPath + empty Exec* => absent rc 1"
+    assert_eq "" "$(cat "$sandbox/probe-trust-detail.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust(emptyexec): absent carries no untrusted detail"
+
+    _setup_ec_systemctl_stub "$sandbox" show-fragment-only
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "2" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust negative: expected FragmentPath but missing Exec* => untrusted rc 2"
+    assert_eq "unparseable" "$(cat "$sandbox/probe-trust-detail.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust negative: detail is unparseable"
+
+    _setup_ec_systemctl_stub "$sandbox" show-absent-259-dropin
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "2" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust negative(dropin): empty FragmentPath + non-empty DropInPaths + missing Exec* => untrusted rc 2 (not absent)"
+    assert_eq "unparseable" "$(cat "$sandbox/probe-trust-detail.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust negative(dropin): detail is unparseable"
+
+    _setup_ec_systemctl_stub "$sandbox" show-absent
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust legacy: could-not-be-found rc1 => absent rc 1 (kept)"
+    assert_eq "" "$(cat "$sandbox/probe-trust-detail.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust legacy: absent carries no untrusted detail"
+
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    : > "$sandbox/caller.log"
+    _run_ec_absent259_probes "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC probes trust control: show-ok => trusted rc 0"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_absent_259_uninstall_completes() {
+    # Stage 6 end-to-end (systemd 259 absent forms): show rc 0
+    # FragmentPath=/DropInPaths= only (absent waives the unit cmp),
+    # is-active "inactive" rc 4 (post-quiesce re-verify AND the
+    # Stage 7 absent-unit 0/0 goal), disable --now rc 1 short form
+    # (Stage 2 helper exemption). The staged uninstall must drain
+    # rc 0 instead of retaining forever at the trust probe
+    # (unparseable) or the quiesce re-verify (unknown).
+    local sandbox="/tmp/rollback-test-own-ec-absent259"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-absent-259
+    rm -f "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    rm -f "$sandbox"/daemon-*-on
+    : > "$sandbox/daemon-absent259-on"
+    : > "$sandbox/daemon-notfound-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC absent-uninstall: rc 0 (drains instead of retaining forever)"
+    assert_contains "show --property=FragmentPath,DropInPaths,ExecStart,ExecStop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: effective-unit show probed"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: is-active rc4 probe ran (post-quiesce/Stage 7 goal)"
+    assert_not_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: NOT refused on unit-trust grounds"
+    assert_contains "nothing for this step to disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: pre-disable exemption INFO logged"
+    assert_eq "1" "$(grep -c '^disable --now ' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "259 EC absent-uninstall: pre-disable attempted exactly once (exempt path)"
+    assert_eq "0" "$(grep -c '^disable c640-battery-limit.service$' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "259 EC absent-uninstall: NO post-restore disable verb (absent unit + disabled/inactive original goal)"
+    assert_eq "0" "$(grep -c '^stop c640-battery-limit.service$' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "259 EC absent-uninstall: NO post-restore stop verb (absent unit + disabled/inactive original goal)"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "259 EC absent-uninstall: verified binary executed for the reset"; fi
+    assert_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: battery-full reset ran"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: success line present"
+    assert_not_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC absent-uninstall: no incomplete-uninstall claim"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "259 EC absent-uninstall: service record consumed (goal achieved via rc4 inactive)"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "259 EC absent-uninstall: actions consumed after reset + reload"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "259 EC absent-uninstall: tracked file consumed"; fi
+    _ec_trust_seams_clear
+
+    # Negative control: show rc 0 with the EXPECTED FragmentPath but
+    # missing Exec* is NOT absent — trust must refuse rc 1 BEFORE
+    # any disable/execution with every record retained.
+    sandbox="/tmp/rollback-test-own-ec-absent259-fragonly"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-fragment-only
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "259 EC fragment-only: rc 1 (missing Exec* with expected FragmentPath is untrusted, not absent)"
+    assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC fragment-only: refusal logged"
+    assert_contains "could not verify the systemd effective unit" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC fragment-only: unparseable effective-unit reason logged"
+    assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "259 EC fragment-only: pre-disable never attempted"
+    assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "259 EC fragment-only: no battery-full execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "259 EC fragment-only: ec binary must NEVER execute"; fi
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "259 EC fragment-only: incomplete uninstall logged explicitly"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "259 EC fragment-only: tracked file RETAINED"; fi
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "259 EC fragment-only: service record retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "259 EC fragment-only: battery-full authorization retained"
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "259 EC fragment-only: file records retained"
     _ec_trust_seams_clear
 }
 
@@ -33823,6 +34129,8 @@ test_uninstall_ownership_ec_restored_consume_fail_retry_converges
 test_uninstall_ownership_ec_restored_crash_window_goal_verified
 test_uninstall_ownership_ec_transitional_quiescence_refuses
 test_uninstall_ownership_ec_unit_absent_exemption_reverify_refuses
+test_ec_systemd259_absent_unit_probes
+test_uninstall_ownership_ec_absent_259_uninstall_completes
 test_backup_restore_entrypoint_ec_reset_done_routes_staged
 test_backup_restore_entrypoint_ec_reload_failure_refuses_generic
 test_backup_restore_entrypoint_all_default_routes_then_generic
