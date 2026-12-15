@@ -74,6 +74,11 @@ _install_ec_tools_body() {
 
     local bin_dst="/usr/local/bin/c640-ec-control"
     local bin_src="$ROOT_DIR/scripts/c640-ec-control.sh"
+    # P1b udev honesty: set in step 3 when any best-effort udev
+    # activation warns, so the final banner below can qualify itself
+    # instead of claiming plain success. Declared here (function
+    # scope) for the banner check.
+    local udev_warned=0
 
     log_step 1 3 "Installing c640-ec-control to $bin_dst..."
     backup_file_manifest_aware "$bin_dst" "ec"
@@ -142,13 +147,48 @@ _install_ec_tools_body() {
             fi
         fi
 
-        sudo udevadm control --reload-rules 2> /dev/null || true
-        sudo udevadm trigger --subsystem-match=misc 2> /dev/null || true
-        [ -e /dev/cros_ec ] && sudo chmod 0660 /dev/cros_ec 2> /dev/null || true
-        log_success "Configured udev access for /dev/cros_ec."
+        # Best-effort activation: the deployed udev rule is the
+        # durable change and applies on boot/trigger, so a reload or
+        # trigger failure warns but does NOT fail the whole install
+        # (rc stays 0 when the tools deployed, matching the old PR74
+        # head semantics). The warning (not a masked `|| true` plus
+        # an unconditional success line) is what keeps this honest
+        # when activation did not actually happen yet.
+        local udev_step_rc=0
+        sudo udevadm control --reload-rules 2> /dev/null || udev_step_rc=$?
+        if [ "$udev_step_rc" -ne 0 ]; then
+            log_warn "udevadm control --reload-rules failed (rc=$udev_step_rc); the udev rule is installed but may not apply until the next boot."
+            udev_warned=1
+        fi
+        udev_step_rc=0
+        sudo udevadm trigger --subsystem-match=misc 2> /dev/null || udev_step_rc=$?
+        if [ "$udev_step_rc" -ne 0 ]; then
+            log_warn "udevadm trigger --subsystem-match=misc failed (rc=$udev_step_rc); /dev/cros_ec permissions may not apply until the next boot."
+            udev_warned=1
+        fi
+        if [ -e /dev/cros_ec ]; then
+            udev_step_rc=0
+            sudo chmod 0660 /dev/cros_ec 2> /dev/null || udev_step_rc=$?
+            if [ "$udev_step_rc" -ne 0 ]; then
+                log_warn "chmod 0660 /dev/cros_ec failed (rc=$udev_step_rc); ectool may need sudo until permissions are fixed."
+                udev_warned=1
+            fi
+        else
+            log_warn "/dev/cros_ec not present yet; the installed udev rule will apply when the device appears (module load or reboot)."
+            udev_warned=1
+        fi
+        if [ "$udev_warned" -eq 0 ]; then
+            log_success "Configured udev access for /dev/cros_ec."
+        else
+            log_warn "udev rule installed; see warnings above for activation steps that did not complete."
+        fi
     fi
 
-    log_section "c640-ec-control installed successfully! 🔋"
+    if [ "$udev_warned" -eq 1 ]; then
+        log_section "c640-ec-control installed successfully (udev rules may apply on next boot)! 🔋"
+    else
+        log_section "c640-ec-control installed successfully! 🔋"
+    fi
     echo "You can now run:"
     echo "    c640-ec-control status"
     echo "    c640-ec-control battery-limit 90"
@@ -987,6 +1027,34 @@ _uninstall_ec_tools_body() {
         fi
     fi
 
+    # P1b auth-only quiesce gate: need_reset/trust can be required
+    # via reset_auth alone (battery-full/-pending) while svc_owned==0
+    # (no battery service record). The trust chain's unit checks are
+    # gated on svc_owned, and Stage 2 skips the disable when
+    # svc_owned==0 yet still writes the uninstall-quiesced marker --
+    # so an active (or unprobeable) concurrently-running daemon
+    # would be staged as quiesced and could re-apply charge limits
+    # right after the explicit reset. Require the existing STRICT
+    # is-active probe (same _ec_battery_daemon_state helper) to
+    # verdict inactive before any marker/reset; anything else
+    # refuses rc 1 retained with manual-stop recovery, mirroring
+    # the live-reactivation refusals above. svc_owned==1 is
+    # unchanged (its disable + strict post-quiesce re-probe owns
+    # quiescence). Read-only probe, safe in DRY_RUN (the dry block
+    # previews the refusal via daemon_refuse).
+    if [ "$svc_owned" -eq 0 ] && [ "$reset_auth" -eq 1 ]; then
+        _EC_BATTERY_DAEMON_STATE=""
+        _ec_battery_daemon_state
+        if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
+            daemon_refuse="auth-unowned-not-inactive"
+            if [ "${DRY_RUN:-0}" != "1" ]; then
+                log_error "Refusing to continue the EC uninstall: a battery-full reset authorization exists but no c640-battery-limit.service service record owns the daemon, and c640-battery-limit.service is not verified inactive (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}); without a service record this uninstall cannot disable the daemon, so it could re-apply charge limits after the reset and the uninstall-quiesced marker would be false. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
+                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                return 1
+            fi
+        fi
+    fi
+
     # Final-fix (Fix 1) + Stage 5 (R73-04): binary/unit trust is
     # computed BEFORE any execution path — in particular before the
     # pre-disable below, whose ExecStop runs the installed binary as
@@ -1053,6 +1121,10 @@ _uninstall_ec_tools_body() {
         fi
         if [ "$daemon_refuse" = "unknown" ]; then
             log_dryrun "Would REFUSE to continue the EC uninstall: could not verify that c640-battery-limit.service is still quiesced (systemctl is-active inconclusive); verify quiescence with systemctl status c640-battery-limit.service, stop the service if it is active (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
+            return 0
+        fi
+        if [ "$daemon_refuse" = "auth-unowned-not-inactive" ]; then
+            log_dryrun "Would REFUSE to continue the EC uninstall: a battery-full reset authorization exists but no c640-battery-limit.service service record owns the daemon and it is not verified inactive (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}); stop the service first (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
             return 0
         fi
         if [ "$restored_exempt" -eq 1 ]; then
@@ -1165,6 +1237,17 @@ _uninstall_ec_tools_body() {
                     log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (the post-restore stage applies the same goal-achieved rule for a disabled+inactive original unit)."
                 else
                     log_error "Failed to disable c640-battery-limit.service (rc=$disable_rc)."
+                    # Log the captured systemctl stderr (bounded to the
+                    # first 300 bytes, the lib/backup.sh head -c style).
+                    # NUL/CR/LF/TAB, backslash and ESC are flattened to
+                    # spaces, so through log_error's `echo -e` the
+                    # detail cannot inject extra terminal/file log
+                    # lines or ANSI escapes: it stays one inert line.
+                    local disable_detail=""
+                    disable_detail="$(printf '%s' "$disable_err" | tr '\000\n\r\t\\\033' ' ' | head -c 300 || true)"
+                    if [ -n "$disable_detail" ]; then
+                        log_error "c640-battery-limit.service disable error output: $disable_detail"
+                    fi
                     log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                     return 1
                 fi
@@ -1241,9 +1324,38 @@ _uninstall_ec_tools_body() {
         log_info "Skipping EC hardware reset: uninstall-reset-done already recorded (verified by a previous uninstall attempt)."
     elif [ "$need_reset" -eq 1 ]; then
         local battery_rc=0
-        "$ec_binary" battery-full 2> /dev/null || battery_rc=$?
+        local battery_err_file="" battery_detail=""
+        # Capture stderr to a file (not a command substitution) so
+        # the binary rc is preserved exactly and NUL/newline bytes
+        # in its output cannot mangle or inject into the log. Only
+        # the failure path logs anything: the bounded first 300
+        # bytes (lib/backup.sh head -c style) with NUL/CR/LF/TAB,
+        # backslash and ESC flattened to spaces, which carries the
+        # RESULT detail line as one inert line (log_error's
+        # `echo -e` can neither manufacture new lines from it nor
+        # emit terminal escapes). On success the captured output
+        # is discarded, as
+        # the old 2>/dev/null did (no new success logging). If
+        # mktemp fails, fall back to discarding stderr exactly as
+        # before -- rc semantics never change.
+        battery_err_file="$(mktemp 2> /dev/null)" || battery_err_file=""
+        if [ -n "$battery_err_file" ]; then
+            "$ec_binary" battery-full 2> "$battery_err_file" || battery_rc=$?
+            if [ "$battery_rc" -ne 0 ]; then
+                battery_detail="$(head -c 300 -- "$battery_err_file" 2> /dev/null | tr '\000\n\r\t\\\033' ' ' || true)"
+            fi
+            # rc-guarded so a bare rm failure under the caller's
+            # errexit cannot abort mid-Stage-3 here, skipping the
+            # failure logging below / the reset-done marker.
+            rm -f -- "$battery_err_file" || true
+        else
+            "$ec_binary" battery-full 2> /dev/null || battery_rc=$?
+        fi
         if [ "$battery_rc" -ne 0 ]; then
             log_error "c640-ec-control battery-full failed (rc=$battery_rc); EC battery state may not have been reset. Records retained for retry."
+            if [ -n "$battery_detail" ]; then
+                log_error "c640-ec-control battery-full output: $battery_detail"
+            fi
             log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
             return 1
         fi

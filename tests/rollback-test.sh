@@ -24427,8 +24427,10 @@ _setup_ec_control_stub() {
     # $1=sandbox. EC binary stub at the rewritten sandbox path; records
     # execution in STUB_EC_MARKER and logs to STUB_CALL_LOG. Stage 6b
     # (R73-03/04): per-subcommand rc (STUB_EC_BATTERY_RC for battery-full,
-    # falling back to STUB_EC_RC), plus TRUSTED artifact copies for the
-    # uninstaller's byte-compare seams: $sandbox/ec/c640-ec-control.src
+    # falling back to STUB_EC_RC; a failing battery-* also emits a
+    # RESULT detail line on stderr like the real tool), plus TRUSTED
+    # artifact copies for the uninstaller's byte-compare seams:
+    # $sandbox/ec/c640-ec-control.src
     # (the "checkout" the installer deployed from — tests export it as
     # CROS_ENABLEMENT_EC_CONTROL_SRC) and $sandbox/ec-lib/{logger,syscheck}.sh
     # (real repo libs, matching the sandbox lib-dir rewrite).
@@ -24439,9 +24441,17 @@ _setup_ec_control_stub() {
 printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 : > "${STUB_EC_MARKER:?}"
 case "${1:-}" in
-    battery-*) exit "${STUB_EC_BATTERY_RC:-${STUB_EC_RC:-0}}" ;;
-    *) exit "${STUB_EC_RC:-0}" ;;
+    battery-*) _stub_rc="${STUB_EC_BATTERY_RC:-${STUB_EC_RC:-0}}" ;;
+    *) _stub_rc="${STUB_EC_RC:-0}" ;;
 esac
+# Faithful to the real tool contract: a failing battery reset emits
+# its RESULT detail line on stderr (the installer must surface it).
+if [ "$_stub_rc" -ne 0 ]; then
+    case "${1:-}" in
+        battery-*) printf 'RESULT: failed action=%s detail=stub-forced-failure\n' "$1" >&2 ;;
+    esac
+fi
+exit "$_stub_rc"
 EOF
     chmod +x "$sandbox/ec/c640-ec-control"
     cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
@@ -26010,6 +26020,8 @@ test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
         "#73 6b EC reset-fail run1: service pre-disable ran before the reset"
     assert_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC reset-fail run1: battery-full failure logged"
+    assert_contains "RESULT: failed action=battery-full detail=stub-forced-failure" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC reset-fail run1: RESULT detail from the reset binary is logged (not discarded)"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC reset-fail run1: incomplete uninstall logged explicitly"
     if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC reset-fail run1: tracked file RETAINED (rollback must not consume)"; fi
@@ -26124,6 +26136,8 @@ test_uninstall_ownership_ec_service_record_disable_failure_retains() {
         "#73 6b EC service-record: disable forced LC_ALL=C through sudo env"
     assert_contains "Failed to disable c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC service-record: disable failure logged"
+    assert_contains "disable error output: Failed to disable unit: Connection timed out." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC service-record: captured disable stderr is logged bounded on failure"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC service-record: incomplete uninstall logged explicitly"
     if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC service-record: ec-control must not run after failed pre-disable"; fi
@@ -27473,6 +27487,126 @@ test_uninstall_ownership_ec_pending_only_reset() {
     _ec_trust_seams_clear
 }
 
+test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce() {
+    # P1b auth-only quiesce gap: battery-full authorization exists
+    # (reset_auth=1, need_reset/trust via auth alone) but NO battery
+    # service record owns the daemon (svc_owned=0), so Stage 2
+    # cannot disable it. With the daemon active (stub is-active =
+    # active via the daemon-active-on flag), the uninstall must
+    # refuse rc 1 BEFORE writing uninstall-quiesced or running the
+    # reset: records/markers retained for a manual-stop retry.
+    # An inconclusive (unknown) verdict refuses identically.
+    # Positive control: daemon strict-inactive -> proceeds, the
+    # reset runs exactly once, and everything drains rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-authonly-quiesce"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: rc 1 refusal"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: strict is-active probe ran"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only active: reset must NOT execute while the unowned daemon is active"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P1b EC auth-only active: no battery-full execution"
+    assert_eq "battery-full" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: authorization retained, uninstall-quiesced NOT written"
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: file records retained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: still no service record (unchanged)"
+    assert_contains "not verified inactive" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: not-inactive refusal logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: manual-stop recovery logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: no success claim"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "P1b EC auth-only active: tracked file RETAINED"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "P1b EC auth-only active: ec-control binary retained"; fi
+
+    # DRY_RUN: the read-only probe still runs; the refusal previews
+    # rc 0 with the manifest byte-identical and no marker minted.
+    local authonly_before=""
+    authonly_before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active dry: would-refuse preview logged"
+    assert_contains "no c640-battery-limit.service service record owns the daemon" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active dry: unowned-daemon reason in preview"
+    assert_eq "$authonly_before" "$(file_hex "$mp")" \
+        "P1b EC auth-only active dry: manifest byte-identical (no quiesced marker minted)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only active dry: ec binary must NEVER execute"; fi
+
+    # Unknown verdict (stub is-active inconclusive via the
+    # daemon-unknown-on flag): NOT strict-inactive, so the same
+    # rc 1 refusal with no marker and no reset execution.
+    rm -f "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-unknown-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only unknown: rc 1 refusal"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: strict is-active probe ran"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only unknown: reset must NOT execute on an inconclusive verdict"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P1b EC auth-only unknown: no battery-full execution"
+    assert_eq "battery-full" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only unknown: authorization retained, uninstall-quiesced NOT written"
+    assert_contains "not verified inactive (systemctl is-active verdict: unknown)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: unknown-verdict refusal logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: no success claim"
+
+    # Positive control: daemon strict-inactive -> the auth-only
+    # reset proceeds (no service record to disable/restore) and
+    # the staged uninstall drains rc 0.
+    rm -f "$sandbox/daemon-active-on" "$sandbox/daemon-unknown-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only inactive: rc 0 (proceeds past the quiesce gate)"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only inactive: verified ec-control binary executed for the reset"; fi
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P1b EC auth-only inactive: explicit reset executed exactly once"
+    assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC auth-only inactive: no pre-disable (no service record to own)"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only inactive: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only inactive: authorization + stage markers consumed"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only inactive: file records consumed"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "P1b EC auth-only inactive: tracked file consumed"; fi
+    _ec_trust_seams_clear
+}
+
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry() {
     # Stage 6B (R73-03 acceptance): a REAL partial rollback — the
     # files rollback succeeds (binary deleted, foreign original unit
@@ -28151,6 +28285,57 @@ PY
         "R73-03C EC auth-marker control: battery-full present, pending consumed as before"
     assert_not_contains "uninstall is still pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-03C EC auth-marker control: no pending-gate refusal logged"
+}
+
+test_ec_tools_install_udev_failure_qualified_banner() {
+    # P1b udev honesty: when the best-effort udev activation steps
+    # fail (udevadm stub rc 1), the tools install must WARN per
+    # failed step, omit the unconditional "Configured udev access"
+    # success claim, qualify the final banner -- and still return
+    # rc 0 (the deployed rule is the durable change; old PR74 head
+    # semantics). The id stub keeps the plugdev-membership branch
+    # deterministic (testuser unresolved) on any host; the sudo
+    # stub in the caller sandbox no-ops install/mkdir/tee/chmod, so
+    # no host path is written.
+    local sandbox="/tmp/rollback-test-ec-udev-fail"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    cat > "$sandbox/stub/udevadm" << 'EOF'
+#!/usr/bin/env bash
+printf 'udevadm %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+printf 'stub: udevadm forced failure\n' >&2
+exit 1
+EOF
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    [ "$_a" = "testuser" ] && exit 1
+done
+exec /usr/bin/id "$@"
+EOF
+    chmod +x "$sandbox/stub/udevadm" "$sandbox/stub/id"
+    # log_section banners go to stderr only (not the log file), so
+    # capture the run's combined output for the banner asserts.
+    local install_out=""
+    install_out="$(_run_ec_tools_install "$sandbox" 2>&1)" || true
+
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC udev-fail install: rc 0 (tools deployed; udev degradation is warn-only)"
+    assert_contains "udevadm control --reload-rules failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: reload failure warned with rc"
+    assert_contains "udevadm trigger --subsystem-match=misc failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: trigger failure warned with rc (later steps still attempted)"
+    assert_contains "udevadm control --reload-rules" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: reload-rules attempted"
+    assert_contains "udevadm trigger --subsystem-match=misc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: trigger attempted"
+    assert_contains "udev rule installed; see warnings above" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: qualified udev line logged"
+    assert_not_contains "Configured udev access for /dev/cros_ec." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: NO unconditional udev success claim"
+    assert_contains "c640-ec-control installed successfully (udev rules may apply on next boot)!" "$install_out" \
+        "P1b EC udev-fail install: final banner qualified"
+    assert_not_contains "installed successfully!" "$install_out" \
+        "P1b EC udev-fail install: NO unqualified success banner"
 }
 
 test_uninstall_ownership_ec_reactivation_files_done_refuses() {
@@ -34175,6 +34360,7 @@ test_ec_enable_enabled_runtime_blocks_enable
 test_power_install_enabled_runtime_service_record_failure_refuses_enable
 test_power_install_enable_failure_no_success_banner
 test_uninstall_ownership_ec_pending_only_reset
+test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
 test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset
@@ -34185,6 +34371,7 @@ test_uninstall_ownership_ec_reset_done_entry_tampered
 test_uninstall_ownership_ec_files_failure_no_postrestore_retry
 test_ec_uninstall_pending_gate_install_refused
 test_ec_uninstall_pending_gate_auth_markers_do_not_gate
+test_ec_tools_install_udev_failure_qualified_banner
 test_uninstall_ownership_ec_reactivation_files_done_refuses
 test_uninstall_ownership_ec_reactivation_reset_done_pre_files
 test_uninstall_ownership_ec_reactivation_quiesced_only
