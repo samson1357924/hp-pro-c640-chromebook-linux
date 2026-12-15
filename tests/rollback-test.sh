@@ -27267,7 +27267,8 @@ EOF
         "Stage D detail Stage3: rc 1 retained (binary rc 1 semantics unchanged)"
     assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage D detail Stage3: battery-full failure logged"
-    detail_info="$(python3 - "$sandbox/log.txt" << 'PY'
+    detail_info="$(
+        python3 - "$sandbox/log.txt" << 'PY'
 import sys
 hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"battery-full output:" in l]
 ctrl = any((b < 32 or b == 127) for l in hits for b in l)
@@ -27278,7 +27279,7 @@ print("hits=%d ctrl=%d result=%d second=%d backslash=%d flat=%d" % (
     1 if hits and 92 in hits[0] else 0,
     1 if hits and b"lit_nnext" in hits[0] else 0))
 PY
-)"
+    )"
     assert_contains "hits=1" "$detail_info" "Stage D detail Stage3: exactly one detail log line"
     assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage3: detail line has NO control bytes (ESC/BEL/BS/VT/FF/DEL/LF flattened)"
     assert_contains "result=1" "$detail_info" "Stage D detail Stage3: early RESULT substring visible within the bound"
@@ -27344,7 +27345,8 @@ STUBEOF
         "Stage D detail Stage2: rc 1 retained (disable rc 1 semantics unchanged)"
     assert_contains "Failed to disable c640-battery-limit.service (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage D detail Stage2: disable failure logged"
-    detail_info="$(python3 - "$sandbox/log.txt" << 'PY'
+    detail_info="$(
+        python3 - "$sandbox/log.txt" << 'PY'
 import sys
 hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"disable error output:" in l]
 ctrl = any((b < 32 or b == 127) for l in hits for b in l)
@@ -27355,7 +27357,7 @@ print("hits=%d ctrl=%d text=%d second=%d backslash=%d flat=%d" % (
     1 if hits and 92 in hits[0] else 0,
     1 if hits and b"lit_n_second-disable-line" in hits[0] else 0))
 PY
-)"
+    )"
     assert_contains "hits=1" "$detail_info" "Stage D detail Stage2: exactly one detail log line"
     assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage2: detail line has NO control bytes (ESC/BEL/BS/VT/FF/DEL/LF flattened)"
     assert_contains "text=1" "$detail_info" "Stage D detail Stage2: failure text visible within the bound"
@@ -27409,7 +27411,8 @@ EOF
         "Stage D detail Stage3-long: rc 1 retained (binary rc 1 semantics unchanged)"
     assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage D detail Stage3-long: battery-full failure logged"
-    detail_info="$(python3 - "$sandbox/log.txt" << 'PY'
+    detail_info="$(
+        python3 - "$sandbox/log.txt" << 'PY'
 import sys
 hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"battery-full output:" in l]
 ctrl = any((b < 32 or b == 127) for l in hits for b in l)
@@ -27421,7 +27424,7 @@ print("hits=%d ctrl=%d backslash=%d early=%d late=%d bounded=%d" % (
     1 if hits and b"LATE-MARKER-AFTER-BYTE-400" in hits[0] else 0,
     1 if hits and len(detail) <= 300 else 0))
 PY
-)"
+    )"
     assert_contains "hits=1" "$detail_info" "Stage D detail Stage3-long: exactly one detail log line"
     assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage3-long: detail line has NO control bytes"
     assert_contains "backslash=0" "$detail_info" "Stage D detail Stage3-long: NO literal backslash byte (92) remains"
@@ -27910,8 +27913,12 @@ test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
         "#73 6b EC effective dry-run: read-only show probed in DRY_RUN"
     assert_contains "Would REFUSE to disable c640-battery-limit.service or execute" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC effective dry-run: REFUSE preview for the disable/execute step"
-    assert_contains "Would refuse EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 6b EC effective dry-run: refuse preview for the reset step"
+    assert_not_contains "Would refuse EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: early return after the trust refusal (no later reset preview)"
+    assert_not_contains "Would restore the original c640-battery-limit.service state" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: early return after the trust refusal (no Would-restore step)"
+    assert_not_contains "Would record the staged ec uninstall markers" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: early return after the trust refusal (no Would-record step)"
     assert_contains "systemd effective ExecStop does not match" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC effective dry-run: effective ExecStop reason in preview"
     assert_not_contains "systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
@@ -32265,6 +32272,99 @@ PY
     _ec_trust_seams_clear
 }
 
+test_uninstall_ownership_ec_restored_src_missing_not_exempt() {
+    # Final-review E/E' cmp guard: svc_owned=1, files_done +
+    # reset_done + restored retained, orig 1/1, daemon active, the
+    # on-disk unit is the byte-identical project copy, and only the
+    # sandbox checkout SRC copy is removed. cmp then exits 2
+    # (uncomparable) -- that must NOT count as "differs": the
+    # exemption must not fire, the run refuses rc 1 before any
+    # mutation (manifest byte-identical, markers/service/file
+    # records retained, zero ec executions, zero stop/disable
+    # verbs), and DRY_RUN previews the same refusal. Pre-fixer the
+    # `[ ! -e dst ] || ! cmp -s dst src` predicate counted the
+    # missing src as not-project and would exempt/drain under the
+    # active daemon. The dst-absent E precedent (still exempts) is
+    # covered by the restored-planted sub-variant above. A
+    # dst-present-unreadable (chmod 000) variant is intentionally
+    # not added: the targeted runner runs as root via sudo, and
+    # root still reads a 000 file, so the unreadable seam would be
+    # defeated and the variant would only re-test byte-identical.
+    local sandbox="/tmp/rollback-test-own-ec-restored-srcmissing"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 0 1 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored" ec 1 1
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    # dst stays the byte-identical project copy planted by
+    # _setup_ec_control_stub; only the sandbox SRC copy (the
+    # CROS_ENABLEMENT_EC_UNIT_SRC seam) and the rolled-back binary
+    # are removed. Never the repo file.
+    rm -f "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-battery-limit.service.src"
+    if [ ! -e "$sandbox/ec/c640-battery-limit.service.src" ]; then ok; else fail "Final-review EC restored-srcmissing: sandbox src copy removal broken"; fi
+    if cmp -s "$sandbox/etc/systemd/system/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-battery-limit.service"; then ok; else fail "Final-review EC restored-srcmissing: dst must be the byte-identical project copy"; fi
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    rm -f "$sandbox/ec-marker" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: rc 1 refusal (missing src never exempts)"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Final-review EC restored-srcmissing: manifest byte-identical (refusal before any mutation)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: all stage markers retained (no consume/drain)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: service record retained"
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: file record retained (no rollback)"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Final-review EC restored-srcmissing: tracked file RETAINED"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Final-review EC restored-srcmissing: zero ec executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Final-review EC restored-srcmissing: ec binary must NEVER execute"; fi
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Final-review EC restored-srcmissing: zero stop verbs"
+    assert_eq "0" "$(grep -c 'disable' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Final-review EC restored-srcmissing: zero disable verbs"
+    assert_contains "active again" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: reactivation refusal logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: stop-the-service guidance logged"
+    assert_not_contains "on-disk unit is not the project unit" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: exemption did NOT fire"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: no success claim"
+    if cmp -s "$sandbox/etc/systemd/system/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-battery-limit.service"; then ok; else fail "Final-review EC restored-srcmissing: dst project bytes untouched by the refusal"; fi
+
+    # DRY_RUN mirror: same refusal preview, no exemption skip,
+    # manifest byte-identical.
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing dry: would-refuse preview logged"
+    assert_not_contains "Would skip the reactivation refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing dry: no exemption skip preview"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Final-review EC restored-srcmissing dry: manifest byte-identical"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Final-review EC restored-srcmissing dry: ec binary must NEVER execute"; fi
+    _ec_trust_seams_clear
+}
+
 test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains() {
     # Stage C P1 (organic, F1-parameterized over every Stage 8
     # window): a REAL Stage 7 restore (foreign-unit fixture,
@@ -32318,17 +32418,23 @@ test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains() {
         _setup_ec_remove_action_fail_stub "$sandbox" "$fail_marker"
         case "$fail_marker" in
             uninstall-files-rolled-back)
-                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" ;;
+                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored"
+                ;;
             uninstall-reset-done)
-                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-service-restored" ;;
+                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-service-restored"
+                ;;
             uninstall-quiesced)
-                expect_retained="uninstall-quiesced uninstall-daemon-reload uninstall-service-restored" ;;
+                expect_retained="uninstall-quiesced uninstall-daemon-reload uninstall-service-restored"
+                ;;
             uninstall-daemon-reload)
-                expect_retained="uninstall-daemon-reload uninstall-service-restored" ;;
+                expect_retained="uninstall-daemon-reload uninstall-service-restored"
+                ;;
             uninstall-service-restored)
-                expect_retained="uninstall-service-restored" ;;
+                expect_retained="uninstall-service-restored"
+                ;;
             *)
-                expect_retained="MISSING" ;;
+                expect_retained="MISSING"
+                ;;
         esac
         export STUB_EC_BATTERY_RC=0
         : > "$sandbox/remove-action-fail-on"
@@ -37994,6 +38100,7 @@ test_uninstall_ownership_ec_reactivation_quiesced_only
 test_uninstall_ownership_ec_unknown_quiescence_refuses
 test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains
 test_uninstall_ownership_ec_restored_consume_fail_retry_converges
+test_uninstall_ownership_ec_restored_src_missing_not_exempt
 test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains
 test_uninstall_ownership_ec_stage8_battery_remnant_consume_fail_retry_drains
 test_uninstall_ownership_ec_restored_crash_window_goal_verified

@@ -227,6 +227,11 @@ show_status() {
                 *$'\n'* | *$'\r'*) behaviour="N/A" ;;
             esac
         fi
+        # Display-only flatten: non-printable bytes (incl. ESC) in
+        # the displayed status/behaviour become "_"; valid kernel
+        # strings are printable and display exactly as before.
+        status="$(printf '%s' "$status" | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null || true)"
+        behaviour="$(printf '%s' "$behaviour" | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null || true)"
 
         echo "  - Charge Status: $status ($capacity%)"
         echo "  - Charge Behaviour: $behaviour"

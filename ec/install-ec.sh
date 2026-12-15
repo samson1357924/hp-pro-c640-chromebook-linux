@@ -311,6 +311,9 @@ _enable_battery_service_body() {
             sudo install -D -m 0755 "$sleep_src" "$sleep_dst"
             log_success "Installed $sleep_dst (resume hook)"
         fi
+    else
+        log_error "Refusing to enable c640-battery-limit.service: required source $sleep_src is missing or unreadable at deploy time (charging state unchanged)."
+        return 1
     fi
 
     if [ -f "$srv_src" ]; then
@@ -394,6 +397,9 @@ _enable_battery_service_body() {
             fi
             log_success "90% Battery protection service and resume hook enabled!"
         fi
+    else
+        log_error "Refusing to enable c640-battery-limit.service: required source $srv_src is missing or unreadable at deploy time (charging state unchanged)."
+        return 1
     fi
 }
 
@@ -963,9 +969,14 @@ _uninstall_ec_tools_body() {
                 # branch; the restored marker only exists post-files,
                 # so a planted marker without files-done fails
                 # closed), orig_active=1, and the on-disk unit not
-                # being the project unit ([ ! -e dst ] || ! cmp dst
-                # src — a byte-identical project unit could be our
-                # own redeployed daemon, so it never exempts).
+                # being the project unit (dst absent, or both dst
+                # and src are readable regular files and cmp exits
+                # 1 (differs) — a byte-identical project unit could
+                # be our own redeployed daemon, so it never
+                # exempts, and a missing/unreadable src or dst
+                # (cmp rc >= 2, uncomparable) likewise never counts
+                # as "differs": fail closed, mirroring the auth-only
+                # guard below).
                 # E: the uninstall-service-restored marker is present
                 # (Stage 7 verified the goal before writing it).
                 # E': no marker (crash window verbs->marker), so
@@ -980,8 +991,14 @@ _uninstall_ec_tools_body() {
                 # Read-only probes only (cmp + is-enabled), safe in
                 # DRY_RUN; the dry block previews the exemption.
                 local unit_not_project=0
-                if [ ! -e "$ec_unit_dst" ] || ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
+                local unit_cmp_rc=0
+                if [ ! -e "$ec_unit_dst" ]; then
                     unit_not_project=1
+                elif [ -f "$ec_unit_dst" ] && [ -r "$ec_unit_dst" ] && [ -f "$ec_unit_src" ] && [ -r "$ec_unit_src" ]; then
+                    cmp -s "$ec_unit_dst" "$ec_unit_src" || unit_cmp_rc=$?
+                    if [ "$unit_cmp_rc" -eq 1 ]; then
+                        unit_not_project=1
+                    fi
                 fi
                 if [ "$orig_active" -eq 1 ] && [ "$unit_not_project" -eq 1 ]; then
                     if [ "$restored" -eq 1 ]; then
@@ -1308,6 +1325,10 @@ _uninstall_ec_tools_body() {
                     log_dryrun "Would refuse because of systemd drop-in override(s): remove $(dirname "$ec_unit_dst")/c640-battery-limit.service.d/* and redeploy via ./ec/install-ec.sh, then retry"
                 fi
             fi
+            # Mirror the daemon-refusal dry previews above: the real
+            # trust gate refuses here, so no later Would-restore /
+            # Would-record steps would be reached.
+            return 0
         elif [ "$reset_done" -eq 1 ] || [ "$files_done" -eq 1 ]; then
             log_dryrun "Would skip c640-battery-limit.service pre-disable (staged uninstall already past quiesce/reset; uninstall-reset-done recorded)"
         elif [ "$quiesced" -eq 1 ]; then
@@ -1539,7 +1560,7 @@ _uninstall_ec_tools_body() {
         log_info "Skipping EC hardware reset: uninstall-reset-done already recorded (verified by a previous uninstall attempt)."
     elif [ "$need_reset" -eq 1 ]; then
         local battery_rc=0
-        local battery_err_file="" battery_detail=""
+        local battery_err_file="" battery_detail="" battery_detail_unavailable=0
         # Capture stderr to a file (not a command substitution) so
         # the binary rc is preserved exactly and NUL/newline bytes
         # in its output cannot mangle or inject into the log. Only
@@ -1555,7 +1576,8 @@ _uninstall_ec_tools_body() {
         # is discarded, as
         # the old 2>/dev/null did (no new success logging). If
         # mktemp fails, fall back to discarding stderr exactly as
-        # before -- rc semantics never change.
+        # before and log one generic detail-unavailable line on
+        # failure (mirroring Stage 2) -- rc semantics never change.
         battery_err_file="$(mktemp 2> /dev/null)" || battery_err_file=""
         if [ -n "$battery_err_file" ]; then
             "$ec_binary" battery-full 2> "$battery_err_file" || battery_rc=$?
@@ -1567,11 +1589,14 @@ _uninstall_ec_tools_body() {
             # failure logging below / the reset-done marker.
             rm -f -- "$battery_err_file" || true
         else
+            battery_detail_unavailable=1
             "$ec_binary" battery-full 2> /dev/null || battery_rc=$?
         fi
         if [ "$battery_rc" -ne 0 ]; then
             log_error "c640-ec-control battery-full failed (rc=$battery_rc); EC battery state may not have been reset. Records retained for retry."
-            if [ -n "$battery_detail" ]; then
+            if [ "$battery_detail_unavailable" -eq 1 ]; then
+                log_error "c640-ec-control battery-full output unavailable (temporary capture file could not be created)"
+            elif [ -n "$battery_detail" ]; then
                 log_error "c640-ec-control battery-full output: $battery_detail"
             fi
             log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."

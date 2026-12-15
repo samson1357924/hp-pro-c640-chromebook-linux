@@ -492,7 +492,10 @@ test_charge_behaviour_strict() {
     # exceeds the 4096-char trim bound, so it must fail closed as a
     # final-readback mismatch instead of slowly trimming to a match.
     new_case strict-neg-oversized-final
-    { head -c 5000 /dev/zero | tr '\0' ' '; printf '[auto] inhibit-charge force-discharge\n'; } > "$CASE_DIR/catstub.charge-after-ectool.payload"
+    {
+        head -c 5000 /dev/zero | tr '\0' ' '
+        printf '[auto] inhibit-charge force-discharge\n'
+    } > "$CASE_DIR/catstub.charge-after-ectool.payload"
     : > "$CASE_DIR/catstub.charge-after-ectool"
     run_control "$CASE_DIR" battery-full
     assert_eq "1" "$LAST_RC" "strict parser oversized final-probe: rc 1 failed"
@@ -779,7 +782,10 @@ test_capacity_strict() {
     # 4096-char trim bound in _trimmed_file_value, so it is unreadable
     # (rc 2, no write) instead of slowly trimming to 95.
     new_case cap-oversized
-    { head -c 5000 /dev/zero | tr '\0' ' '; printf '95\n'; } > "$CASE_DIR/bat0/capacity"
+    {
+        head -c 5000 /dev/zero | tr '\0' ' '
+        printf '95\n'
+    } > "$CASE_DIR/bat0/capacity"
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "2" "$LAST_RC" "capacity oversized: rc 2 unsupported"
     assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "capacity oversized: sysfs untouched"
