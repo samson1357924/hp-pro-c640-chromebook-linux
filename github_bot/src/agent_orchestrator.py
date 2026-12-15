@@ -67,9 +67,15 @@ _HEADING_LINE_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 # Boundaries when scanning a section for substantive content: only KNOWN
 # field labels stop the scan, so bold-lead content bullets such as
 # ``- **UCM names**: match.`` count as content instead of false boundaries.
+# The boundary match is deliberately broader than field validation: it
+# tolerates optional spaces before the colon and case differences, so a
+# variant like ``- **Required Action Items** : None`` or a lowercase label
+# still stops the scan instead of being stolen as content. The field
+# validation regexes themselves stay exact-case/exact-colon (fail-closed).
 _KNOWN_FIELD_LABELS = ("Verdict", "Risk Level", "Required Action Items", *_ROLE_ANALYSIS_LABELS.values())
 _KNOWN_FIELD_LINE_RE = re.compile(
-    rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*(?:{'|'.join(re.escape(label) for label in _KNOWN_FIELD_LABELS)})\*\*:"
+    rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*(?:{'|'.join(re.escape(label) for label in _KNOWN_FIELD_LABELS)})\*\*[ \t]*:",
+    re.IGNORECASE,
 )
 _BULLET_LINE_RE = re.compile(r"^\s{0,3}[-*]\s+\S")
 _NUMBERED_LINE_RE = re.compile(r"^\s{0,3}\d+[.)]\s+\S")
@@ -79,11 +85,23 @@ _OVERALL_VERDICT_LINE_RE = re.compile(r"\*\*Overall Verdict\*\*", re.IGNORECASE)
 _REVIEWED_SHA_LINE_RE = re.compile(r"^\s*[-*]?\s*\*\*Reviewed (?:base|head) SHA\*\*", re.IGNORECASE)
 
 
+# Fence opener: at most 3 leading spaces (no tab indent), then a run of
+# >=3 backticks or tildes; any info string may follow on an opener.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# Fence closer candidate: at most 3 leading spaces, a fence run, then ONLY
+# whitespace (no info string) -- a line like ```` ```python ```` never closes.
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`+|~+)[ \t]*$")
+
+
 def _strip_fenced_blocks(text: str) -> str:
     """Drop fenced code blocks (`` ``` `` / ``~~~``) so verdicts inside them don't count.
 
-    A closing fence must use the same fence character as the opener and be
-    at least as long; everything between opener and closer (inclusive) is removed.
+    Opener/closer follow CommonMark fence rules: at most 3 leading spaces
+    (a tab or 4+ spaces is not a fence), a run of >=3 backticks or tildes,
+    an info string allowed only on the opener. A closer must use the same
+    fence character as the opener, be at least as long, and carry no info
+    text (trailing whitespace only). Everything between opener and closer
+    (inclusive) is removed; an unclosed fence drops the rest of the text.
     """
     if not text:
         return ""
@@ -91,17 +109,19 @@ def _strip_fenced_blocks(text: str) -> str:
     fence_char: str | None = None
     fence_len = 0
     for line in text.splitlines():
-        stripped = line.lstrip(" \t")
         if fence_char is None:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                fence_char = stripped[0]
-                fence_len = len(stripped) - len(stripped.lstrip(fence_char))
+            opener = _FENCE_OPEN_RE.match(line)
+            if opener:
+                run = opener.group(1)
+                fence_char = run[0]
+                fence_len = len(run)
                 continue
             kept.append(line)
         else:
-            if stripped.startswith(fence_char):
-                run = len(stripped) - len(stripped.lstrip(fence_char))
-                if run >= fence_len:
+            closer = _FENCE_CLOSE_RE.match(line)
+            if closer:
+                run = closer.group(1)
+                if run[0] == fence_char and len(run) >= fence_len:
                     fence_char = None
                     fence_len = 0
             continue
@@ -121,33 +141,67 @@ def parse_review_verdict(report_text: str) -> str | None:
     return max(verdicts, key=_VERDICT_PRIORITY.__getitem__)
 
 
+# Content that is solely a bracketed span (e.g. a verbatim prompt template
+# placeholder like ``[Bullet points referencing specific files...]``) is an
+# echo of the prompt, not substantive review content. Legit content that
+# merely starts with a bracket, e.g. ``[file.py] fix broken``, does not end
+# with ``]`` and still counts.
+_BRACKET_SPAN_RE = re.compile(r"\[.*\]", re.DOTALL)
+
+
+def _is_substantive_content(cleaned: str) -> bool:
+    """True iff cleaned content carries substance.
+
+    Requires at least one alphanumeric character (so punctuation/marker-only
+    content such as ``--``, ``**``, ``[]`` or ``...`` never counts) and must
+    not consist solely of a bracketed span (a verbatim template placeholder).
+    """
+    if not cleaned:
+        return False
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return False
+    if _BRACKET_SPAN_RE.fullmatch(cleaned):
+        return False
+    return True
+
+
 def _cleaned_section_content(text: str) -> str:
-    """Strip bullet/number markers, backticks and quotes from content edges."""
+    """Strip bullet/number/bold/backtick/quote markers from content edges.
+
+    Fixpoint loop (max 10 iterations): repeatedly strip leading whitespace,
+    a bullet marker ``[-*+](\\s+|$)``, a numbered marker ``\\d+[.)](?:\\s+|$)``,
+    leading bold markers ``**``/``__``, and leading (and trailing) backticks
+    or quotes, so stacked markers like ``- 1.``, ``* 1.`` or `` `1.` `` are
+    fully removed. Content that is then not substantive (no alphanumeric, or
+    solely a bracketed placeholder span) cleans to ``""``.
+    """
     content = (text or "").strip()
-    numbered = re.match(r"^\d+[.)](?:\s+|$)", content)
-    if numbered:
-        content = content[numbered.end() :].strip()
-    while content:
-        stripped = content.strip()
-        if stripped != content:
-            content = stripped
-            continue
-        # A bare "-" (or "- " remainder) is a bullet marker with no content.
-        if content[0] in "-*" and (len(content) == 1 or content[1] in " \t"):
+    for _ in range(10):
+        if not content:
+            break
+        before = content
+        content = content.lstrip()
+        bullet = re.match(r"[-*+](?:\s+|$)", content)
+        if bullet:
+            content = content[bullet.end() :].lstrip()
+        numbered = re.match(r"\d+[.)](?:\s+|$)", content)
+        if numbered:
+            content = content[numbered.end() :].lstrip()
+        if content.startswith(("**", "__")):
+            content = content[2:].lstrip()
+        if content and content[0] in "`'\"":
             content = content[1:]
-            continue
-        if content[0] in "`'\"":
-            content = content[1:]
-            continue
-        if content[-1] in "`'\"":
+        if content and content[-1] in "`'\"":
             content = content[:-1]
-            continue
-        break
+        if content == before:
+            break
+    if not _is_substantive_content(content):
+        return ""
     return content
 
 
 def _has_substantive_content(text: str) -> bool:
-    return bool(_cleaned_section_content(text))
+    return _is_substantive_content(_cleaned_section_content(text))
 
 
 def _label_section_is_substantive(lines: list[str], label: str) -> bool:
@@ -177,6 +231,23 @@ def _label_section_is_substantive(lines: list[str], label: str) -> bool:
     return False
 
 
+def _first_label_index(lines: list[str], labels: tuple[str, ...]) -> int | None:
+    """Index of the first exact field-label line for any of ``labels``, else None.
+
+    Uses the exact-case/exact-colon field pattern (same shape as
+    ``_label_section_is_substantive``); substantiveness is irrelevant --
+    the first label *occurrence* determines section order.
+    """
+    patterns = [
+        re.compile(rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*{re.escape(label)}\*\*:")
+        for label in labels
+    ]
+    for idx, line in enumerate(lines):
+        if any(pattern.match(line) for pattern in patterns):
+            return idx
+    return None
+
+
 def validate_review_report(report_text: str, role_name: str | None = None) -> list[str]:
     """Return names of mandatory report parts missing outside fenced blocks (line-anchored).
 
@@ -186,6 +257,9 @@ def validate_review_report(report_text: str, role_name: str | None = None) -> li
     role any known analysis label counts and the missing name is
     "Analysis Section". Analysis and Action Items must be substantive
     (same-line content or a qualifying following line), not just present.
+    The first analysis label must also appear before the first Required
+    Action Items label; if the action label comes first the analysis
+    section is out of order and reported missing.
     """
     unfenced = _strip_fenced_blocks(report_text or "")
     lines = unfenced.splitlines()
@@ -197,10 +271,20 @@ def validate_review_report(report_text: str, role_name: str | None = None) -> li
     if not _RISK_LEVEL_LINE_RE.search(unfenced):
         missing.append("Risk Level")
     analysis_label = _ROLE_ANALYSIS_LABELS.get(role_name) if isinstance(role_name, str) else None
+    analysis_first = _first_label_index(
+        lines,
+        (analysis_label,) if analysis_label is not None else tuple(_ROLE_ANALYSIS_LABELS.values()),
+    )
+    action_first = _first_label_index(lines, ("Required Action Items",))
+    analysis_out_of_order = (
+        analysis_first is not None and action_first is not None and action_first < analysis_first
+    )
     if analysis_label is not None:
-        if not _label_section_is_substantive(lines, analysis_label):
+        if analysis_out_of_order or not _label_section_is_substantive(lines, analysis_label):
             missing.append(analysis_label)
-    elif not any(_label_section_is_substantive(lines, label) for label in _ROLE_ANALYSIS_LABELS.values()):
+    elif analysis_out_of_order or not any(
+        _label_section_is_substantive(lines, label) for label in _ROLE_ANALYSIS_LABELS.values()
+    ):
         missing.append("Analysis Section")
     if not _label_section_is_substantive(lines, "Required Action Items"):
         missing.append("Required Action Items")

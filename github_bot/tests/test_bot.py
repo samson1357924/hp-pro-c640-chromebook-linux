@@ -898,6 +898,33 @@ def _approve_reply_for(role_name):
     )
 
 
+# Exact placeholder lines from each reviewer prompt's Output Format template.
+_ROLE_PLACEHOLDER_LINES = {
+    "hardware_driver": (
+        "  - [Bullet points referencing specific files and line ranges]\n",
+        "  - [Actionable steps or code fixes if NEEDS_CHANGES, otherwise 'None']\n",
+    ),
+    "script_safety": (
+        "  - [Observations regarding backup tracking, user permissions, ShellCheck, dry-run support]\n",
+        "  - [Concrete fixes if NEEDS_CHANGES, otherwise 'None']\n",
+    ),
+    "docs_public": (
+        "  - [Observations on English/Chinese sync, REUSE/SPDX headers, markdown formatting]\n",
+        "  - [Concrete actions if NEEDS_CHANGES, otherwise 'None']\n",
+    ),
+}
+
+
+def _placeholder_reply_for(role_name):
+    """APPROVE reply echoing the prompt template placeholders verbatim per role."""
+    analysis_line, action_line = _ROLE_PLACEHOLDER_LINES[role_name]
+    return (
+        _approve_reply_for(role_name)
+        .replace("  - No issues found in the reviewed changes.\n", analysis_line)
+        .replace("  - 'None'\n", action_line)
+    )
+
+
 def _approve_replies_for_pipeline(roles=_DEFAULT_PIPELINE_ROLES):
     """One valid APPROVE reply per role, in pipeline order."""
     return [_approve_reply_for(role_name) for role_name in roles]
@@ -2529,9 +2556,20 @@ class TestPinnedReviewPaths(unittest.TestCase):
         result = self._attempt_api_body(_entry("docs/x.md", "modified", 2, 0, "@@ -0,0 +1 @@\n+a\n"), diff)
         self._assert_api_body_aborts(result, "Patch for")
 
-    def test_api_body_patch_absent_with_additions_aborts(self) -> None:
+    def test_api_body_patch_absent_with_additions_passes(self) -> None:
+        # GitHub omits the per-file patch for large files even with nonzero
+        # counts; the complete main diff body is already hunk/count-verified
+        # against the entry totals, so an absent patch must not abort.
         result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, None), _BENIGN_DIFF)
-        self._assert_api_body_aborts(result, "Cannot verify")
+        self._assert_api_body_passes(result)
+
+    def test_api_body_patch_absent_partial_main_body_aborts(self) -> None:
+        # Patch absent skips only the patch cross-check: a lying/loose main
+        # body still aborts via main-body validation (here a hunk header
+        # claiming 5 new lines with only 1 present).
+        diff = "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1,5 @@\n+hi\n"
+        result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, None), diff)
+        self._assert_api_body_aborts(result, "mid-hunk")
 
     def test_api_body_patch_empty_with_additions_aborts(self) -> None:
         result = self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, ""), _BENIGN_DIFF)
@@ -4188,6 +4226,173 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         )
         self.assertEqual(validate_review_report(novel_label), ["Analysis Section"])
         self.assertEqual(validate_review_report(novel_label, "some_unknown_role"), ["Analysis Section"])
+
+    def test_validate_review_report_verbatim_placeholders_not_substantive(self) -> None:
+        for role_name, (_heading, label) in _ROLE_REPORT_META.items():
+            with self.subTest(role=role_name):
+                self.assertEqual(
+                    validate_review_report(_placeholder_reply_for(role_name), role_name),
+                    [label, "Required Action Items"],
+                )
+        prefix = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n"
+        action_tail = "- **Required Action Items**: None\n"
+        # Same-line placeholder is not substantive either.
+        same_line_placeholder = prefix + "- **Key Findings**: [Bullet points referencing specific files and line ranges]\n" + action_tail
+        self.assertEqual(validate_review_report(same_line_placeholder), ["Analysis Section"])
+        # Legit bracket-led content that does not end with ] still counts.
+        bracket_lead = prefix + "- **Key Findings**: [file.py] fix broken\n" + action_tail
+        self.assertEqual(validate_review_report(bracket_lead), [])
+
+    def test_placeholder_echo_all_roles_is_incomplete_malformed(self) -> None:
+        replies = [_placeholder_reply_for(role) for role in _DEFAULT_PIPELINE_ROLES]
+        orch, _stub = _make_stub_orchestrator(replies)
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        for role in _DEFAULT_PIPELINE_ROLES:
+            self.assertIn(f"{role}: MALFORMED", report)
+
+    def test_validate_review_report_punctuation_only_same_line_not_substantive(self) -> None:
+        prefix = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n"
+        action_tail = "- **Required Action Items**: None\n"
+        for token in ("--", "**", "***", "[]", "...", "___", "-."):
+            with self.subTest(token=token):
+                text = prefix + f"- **Key Findings**: {token}\n" + action_tail
+                self.assertEqual(validate_review_report(text), ["Analysis Section"])
+
+    def test_validate_review_report_marker_only_following_line_not_substantive(self) -> None:
+        prefix = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n"
+        action_tail = "- **Required Action Items**: None\n"
+        for following in ("- 1.", "- 1)", "`1.`", "* 1."):
+            with self.subTest(following=following):
+                text = prefix + "- **Key Findings**:\n" + f"  {following}\n" + action_tail
+                self.assertEqual(validate_review_report(text), ["Analysis Section"])
+        # Legit controls: numbered/bold-led/backticked content with words counts.
+        for following in ("1. Fix it", "**Fix backup**: rotate keys.", "`lib/backup.sh`: calls backup_file."):
+            with self.subTest(control=following):
+                text = prefix + "- **Key Findings**:\n" + f"  - {following}\n" + action_tail
+                self.assertEqual(validate_review_report(text), [])
+
+    def test_punctuation_only_all_roles_is_incomplete_malformed(self) -> None:
+        # Analysis same-line "--" and action same-line "[]" for every role.
+        replies = []
+        for role in _DEFAULT_PIPELINE_ROLES:
+            heading, label = _ROLE_REPORT_META[role]
+            replies.append(
+                f"{heading}\n"
+                "- **Verdict**: `APPROVE`\n"
+                "- **Risk Level**: `LOW`\n"
+                f"- **{label}**: --\n"
+                "- **Required Action Items**: []\n"
+            )
+        orch, _stub = _make_stub_orchestrator(replies)
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        for role in _DEFAULT_PIPELINE_ROLES:
+            self.assertIn(f"{role}: MALFORMED", report)
+
+    def test_parse_verdict_fence_info_string_does_not_close(self) -> None:
+        # Reviewer repro: ```python inside a ``` fence does not close it, so
+        # the APPROVE after it is still inside the rendered code block.
+        repro = (
+            "```\n"
+            "- **Verdict**: `NEEDS_CHANGES`\n"
+            "```python\n"
+            "- **Verdict**: `APPROVE`\n"
+            "```\n"
+        )
+        self.assertIsNone(parse_review_verdict(repro))
+        self.assertIn("Verdict", validate_review_report(repro))
+        # Closing with trailing spaces closes; closing with info text does not.
+        self.assertEqual(
+            parse_review_verdict("```\n- **Verdict**: `NEEDS_CHANGES`\n```   \n- **Verdict**: `APPROVE`\n"),
+            "APPROVE",
+        )
+        self.assertIsNone(parse_review_verdict("```\n- **Verdict**: `APPROVE`\n```python\n"))
+        self.assertEqual(
+            parse_review_verdict("```\n- **Verdict**: `NEEDS_CHANGES`\n```python\n- **Verdict**: `APPROVE`\n```\n- **Verdict**: `COMMENT`\n"),
+            "COMMENT",
+        )
+        # A tilde line (with info) inside a backtick fence does not close it.
+        self.assertIsNone(parse_review_verdict("```\n~~~python\n- **Verdict**: `APPROVE`\n"))
+        self.assertEqual(
+            parse_review_verdict("```\n~~~python\n- **Verdict**: `APPROVE`\n```\n- **Verdict**: `COMMENT`\n"),
+            "COMMENT",
+        )
+        # A tilde fence likewise needs a whitespace-only closer.
+        self.assertIsNone(parse_review_verdict("~~~\n- **Verdict**: `APPROVE`\n~~~python\n"))
+
+    def test_fence_repro_all_roles_is_incomplete_not_approved(self) -> None:
+        repro = (
+            "### Review\n"
+            "```\n"
+            "- **Verdict**: `NEEDS_CHANGES`\n"
+            "```python\n"
+            "- **Verdict**: `APPROVE`\n"
+            "```\n"
+            "- **Risk Level**: `LOW`\n"
+            "- **Key Findings**: None.\n"
+            "- **Required Action Items**: None\n"
+        )
+        self.assertIsNone(parse_review_verdict(repro))
+        self.assertEqual(validate_review_report(repro), ["Verdict"])
+        orch, _stub = _make_stub_orchestrator([repro, repro, repro])
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: NO_VERDICT", report)
+
+    def test_four_space_indented_fence_opener_does_not_open(self) -> None:
+        # 4 leading spaces cross the CommonMark indented-code threshold: the
+        # fence does not open, so the col0 verdict after it is visible.
+        self.assertEqual(
+            parse_review_verdict("    ```\n- **Verdict**: `NEEDS_CHANGES`\n"),
+            "NEEDS_CHANGES",
+        )
+        # Tab-indented opener likewise does not open a fence.
+        self.assertEqual(
+            parse_review_verdict("\t```\n- **Verdict**: `NEEDS_CHANGES`\n"),
+            "NEEDS_CHANGES",
+        )
+
+    def test_validate_review_report_boundary_label_variants_stop_scan(self) -> None:
+        prefix = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n- **Key Findings**:\n"
+        for variant in ("- **Required Action Items** : None\n", "- **required action items**: None\n"):
+            with self.subTest(variant=variant.strip()):
+                text = prefix + variant + "  - 'None'\n"
+                missing = validate_review_report(text)
+                self.assertIn("Analysis Section", missing)
+
+    def test_validate_review_report_action_before_analysis_is_out_of_order(self) -> None:
+        reversed_reply = (
+            "### Review\n"
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: `LOW`\n"
+            "- **Required Action Items**: None\n"
+            "- **Key Findings**: Checked the changed files.\n"
+        )
+        self.assertEqual(validate_review_report(reversed_reply), ["Analysis Section"])
+        self.assertEqual(validate_review_report(reversed_reply, "hardware_driver"), ["Key Findings"])
+        # Integration: one reversed role is MALFORMED, so approval is blocked.
+        replies = _approve_replies_for_pipeline()
+        heading, _label = _ROLE_REPORT_META["script_safety"]
+        replies[1] = (
+            f"{heading}\n"
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: `LOW`\n"
+            "- **Required Action Items**: None\n"
+            "- **Safety Analysis**: Checked the shell scripts.\n"
+        )
+        orch, _stub = _make_stub_orchestrator(replies)
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("script_safety: MALFORMED", report)
 
     def test_review_field_indent_limits(self) -> None:
         heading = "### Review\n"

@@ -820,10 +820,15 @@ def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None
     anything else raises). Binary sections and no-hunk sections require
     0/0 counts; hunk sections are parsed by ``_parse_diff_hunks`` and their
     (+,-) totals must equal the entry's additions/deletions. The entry
-    ``patch`` (when present) is parsed the same way and must total the
-    same; a missing/empty patch with nonzero counts cannot be verified and
-    raises. Renamed/copied entries require ``previous_filename`` among the
-    chosen header's a-candidates. Any failure raises RuntimeError.
+    ``patch`` (when present, including ``""``) is parsed the same way and
+    must total the same. When ``patch`` is absent (``None``) the patch
+    cross-check is skipped entirely: GitHub omits the per-file ``patch``
+    field for large files even when additions/deletions are nonzero, while
+    the main diff body here is complete and already hunk/count-verified
+    against the entry totals above (and hunk-less sections with nonzero
+    counts still raise via those main-body rules), so that verification is
+    sufficient. Renamed/copied entries require ``previous_filename`` among
+    the chosen header's a-candidates. Any failure raises RuntimeError.
     """
     normalized = [_normalize_pr_file_entry(entry) for entry in entries]
     entry_by_name: dict[str, dict[str, Any]] = {}
@@ -901,11 +906,13 @@ def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None
                     f"entry additions={entry['additions']} deletions={entry['deletions']}"
                 )
 
+        # GitHub omits the per-file patch field for large files (absent ->
+        # None) even with nonzero counts; the main diff body above was
+        # already hunk/count-verified against the entry totals, so an
+        # absent patch needs no cross-check. A present patch (including
+        # "") is still strictly parsed and must match the entry totals.
         patch = entry.get("patch")
-        if patch is None:
-            if entry["additions"] + entry["deletions"] > 0:
-                raise RuntimeError(f"Cannot verify diff body for {label}: entry has no patch but nonzero counts")
-        else:
+        if patch is not None:
             patch_add, patch_del, _patch_hunks = _parse_diff_hunks(_split_diff_lines(patch), f"patch for {label}")
             if (patch_add, patch_del) != (entry["additions"], entry["deletions"]):
                 raise RuntimeError(
