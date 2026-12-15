@@ -26,7 +26,8 @@ Run this inside the project directory:
 This command automatically:
 
 1. Removes the custom `sof-rt5682` UCM configuration files from `/usr/share/alsa/ucm2/`.
-2. Removes keyboard hwdb & backlight sync (5 artifacts):
+2. Removes keyboard hwdb & backlight sync (5 artifacts + runtime state
+   cleanup):
    `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (+ `systemd-hwdb update`),
    `/etc/udev/rules.d/61-chromeos-kbd-backlight.rules` (+ `udevadm trigger`),
    `/usr/local/bin/c640-kbd-backlight-sync`,
@@ -38,8 +39,14 @@ This command automatically:
    when daemon/service-file/user-service ownership records prove the
    backlight sync is project-owned — restores brightness to the
    daemon-saved value when valid (verified by read-back; otherwise
-   leaves it unchanged with manual guidance) and cleans
-   `/run/c640-kbd-backlight/state`.
+   leaves it unchanged with manual guidance) and cleans the runtime
+   state (not part of the 5 artifacts): `/run/c640-kbd-backlight/state`,
+   the bound user's `/run/user/<uid>/c640-kbd-backlight.state`,
+   `/run/user/<uid>/c640-kbd-backlight.lock` and
+   `/run/user/<uid>/c640-kbd-backlight.state.lock`, the
+   `${TMPDIR:-/tmp}/c640-kbd-<uid>` tmpdirs (bound user's and current
+   user's) and the `/tmp/c640-kbd-0` root fallback, best-effort removing
+   the now-empty `/run/c640-kbd-backlight` directory.
 3. Removes `/etc/udev/rules.d/60-cros-fp.rules`.
 4. Removes the power management tweaks (logind config and suspend helpers).
 5. Removes the EC tools, the 90% battery protection service, and the sleep hook.
@@ -202,7 +209,11 @@ above).` instead:
   best-effort check (`Legacy PAM snapshot has no savedir entry-set manifest ...`).
   (2) backs up **all** existing `common-*` files, not just
   fp-containing ones, because `--package` can rewrite any of them; (3) removes only the fp
-  module lines with a direct `sed -i '/pam_fprintd\.so/d'`, immediately closing the GDM race;
+  module lines the parser identified, by their exact parsed physical line
+  ranges (`sed -i -e "<start>d"` for a single-line rule, `sed -i -e
+  "<start>,<end>d"` for a multi-line rule) — never by matching the
+  `pam_fprintd.so` pattern, so a comment-or-argument mention on a non-fp
+  line is kept byte-for-byte — immediately closing the GDM race;
   (4) runs `pam-auth-update --package` itself so debconf and `/var/lib/pam` converge to a
   stable "no fprintd" state and a later package-triggered run is a no-op. It **never** calls
   `pam-auth-update --remove`, which deletes the debconf selection outright. On uninstall the

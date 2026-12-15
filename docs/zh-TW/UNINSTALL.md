@@ -25,7 +25,7 @@ user service 的「無損」涵蓋安裝器變更的**全域（global）**啟用
 該指令會全自動執行：
 
 1. 移除 `/usr/share/alsa/ucm2/` 中的 `sof-rt5682` 自訂 UCM 設定檔。
-2. 移除鍵盤 hwdb 與背光同步（5 項）：
+2. 移除鍵盤 hwdb 與背光同步（5 項 + runtime state 清理）：
    `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`（+ `systemd-hwdb update`）、
    `/etc/udev/rules.d/61-chromeos-kbd-backlight.rules`（+ `udevadm trigger`）、
    `/usr/local/bin/c640-kbd-backlight-sync`、
@@ -34,7 +34,14 @@ user service 的「無損」涵蓋安裝器變更的**全域（global）**啟用
    全域啟用，且僅在有其自身 scope 的 manifest service 紀錄時才進行）、
    `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`，且僅當
    daemon／service 檔案／user-service 的歸屬紀錄證明背光同步為本專案所有時，
-   才在有效時以讀回驗證的方式還原至 daemon 所存亮度（無效時維持不變並提示手動設定），並清除 `/run/c640-kbd-backlight/state`。
+   才在有效時以讀回驗證的方式還原至 daemon 所存亮度（無效時維持不變並提示手動設定），
+   並清除 runtime state（不屬上述 5 項）：`/run/c640-kbd-backlight/state`、
+   綁定使用者的 `/run/user/<uid>/c640-kbd-backlight.state`、
+   `/run/user/<uid>/c640-kbd-backlight.lock` 與
+   `/run/user/<uid>/c640-kbd-backlight.state.lock`、
+   `${TMPDIR:-/tmp}/c640-kbd-<uid>` tmpdir（綁定使用者與目前使用者）
+   與 `/tmp/c640-kbd-0` root fallback，並 best-effort 移除清空後的
+   `/run/c640-kbd-backlight` 目錄。
 3. 移除 `/etc/udev/rules.d/60-cros-fp.rules`。
 4. 移除電源管理調校（logind 設定與休眠輔助）。
 5. 移除 EC 工具、90% 電池保護服務與休眠喚醒鉤子。
@@ -163,8 +170,11 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   entry**（symlink、目錄、FIFO／裝置）皆 fail closed，不會被悄悄略過。沒有 entries 行的
   legacy `.common` 降級為 WARN-only 的 best-effort 檢查
   （`Legacy PAM snapshot has no savedir entry-set manifest ...`）。(2) 備份**所有**現有的 `common-*` 檔，不只含 fp 者，因為
-  `--package` 可能改寫任一個；(3) 直接以 `sed -i '/pam_fprintd\.so/d'` 只移除 fp 模組行，
-  立即消除 GDM 競賽；(4) 自己先跑一次 `pam-auth-update --package`，讓 debconf 與
+  `--package` 可能改寫任一個；(3) 只以解析器認定的精確實體行範圍移除 fp
+  模組行（單行規則用 `sed -i -e "<start>d"`，多行規則用 `sed -i -e
+  "<start>,<end>d"`）——絕不以 `pam_fprintd.so` 字樣比對，因此非 fp 行的
+  註解或 argument 提及會 byte-for-byte 保留——立即消除 GDM 競賽；
+  (4) 自己先跑一次 `pam-auth-update --package`，讓 debconf 與
   `/var/lib/pam` 收斂到穩定的「無 fprintd」狀態，日後套件觸發的執行即為 no-op。它**絕不**
   呼叫 `pam-auth-update --remove`（該動作會直接刪除 debconf selection）。uninstall 時的順序
   是：所有外部工具呼叫先結束，再從 `.common` 重新套用原始 `common-*`／sudo 狀態，接著做
