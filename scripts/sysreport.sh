@@ -19,8 +19,18 @@
 # The archive is built under umask 077 with normalized tar metadata
 # (owner/group 0, numeric owner, empty user/group names) inside a private
 # mode-0700 directory created with mktemp -d under OUTPUT_DIR. An inherited
-# SGID bit is cleared with no-dereference chmod -h before validating the
-# directory (a symlink substituted at the temp path is never followed). The temporary
+# SGID bit is cleared without chmod -h (unavailable before coreutils 9.5):
+# the directory identity is captured and validated first, no SGID means no
+# chmod call at all, and a present SGID bit is cleared through an
+# O_NOFOLLOW-opened descriptor whose fstat must match the capture (a
+# symlink substituted at the temp path is never followed). The captured
+# dev:inode pins the temp directory for the rest of the run: the recapture
+# and the EXIT-trap cleanup require the same dev:inode, so a real directory
+# swapped into the slot after capture is neither used nor deleted. Known
+# residual: an owner-equivalent directory replacement landing BEFORE the
+# capture is indistinguishable from the mktemp-created directory (the same
+# safeguard level as the previous chmod -h flow); the pin guarantees
+# everything after capture. The temporary
 # archive file is created there with an O_EXCL/noclobber redirection and its
 # file descriptor is kept open: tar writes compressed output to that already
 # open descriptor and chmod operates through /proc/self/fd/<fd>, so replacing
@@ -62,6 +72,7 @@ REPORT_DIR=""
 FILE_LIST=""
 TMP_ARCHIVE_DIR=""
 TMP_ARCHIVE_DIR_META=""
+TMP_ARCHIVE_DIR_PRE_DEVINO=""
 TMP_ARCHIVE=""
 TMP_ARCHIVE_ID=""
 TAR_FD=""
@@ -153,6 +164,7 @@ close_archive_fd() {
 remove_private_archive_dir() {
     local dir="${TMP_ARCHIVE_DIR:-}"
     local meta=""
+    local meta_devino=""
     if [ -z "$dir" ]; then
         return 0
     fi
@@ -161,16 +173,31 @@ remove_private_archive_dir() {
         rm -f -- "$dir" || true
     else
         meta="$(directory_identity "$dir" 2> /dev/null || true)"
-        if [ -n "$meta" ] && [ -n "${TMP_ARCHIVE_DIR_META:-}" ] \
+        if [ -n "${TMP_ARCHIVE_DIR_PRE_DEVINO:-}" ]; then
+            # Identity pin (F1): after a successful capture, only remove
+            # recursively when the directory now at the path is still the
+            # captured inode. A foreign real directory swapped into the
+            # slot after capture must be left intact, never rm -rf'd.
+            if [ -n "$meta" ]; then
+                meta_devino="${meta#*:*:}"
+            fi
+            if [ -n "$meta_devino" ] && [ "$meta_devino" = "$TMP_ARCHIVE_DIR_PRE_DEVINO" ] \
+                && { [ -z "${TMP_ARCHIVE_DIR_META:-}" ] || [ "$meta" = "${TMP_ARCHIVE_DIR_META:-}" ]; }; then
+                rm -rf -- "$dir" || true
+            fi
+        elif [ -n "$meta" ] && [ -n "${TMP_ARCHIVE_DIR_META:-}" ] \
             && [ "$meta" = "$TMP_ARCHIVE_DIR_META" ]; then
             rm -rf -- "$dir" || true
         elif [ -z "${TMP_ARCHIVE_DIR_META:-}" ] && [ -d "$dir" ] \
             && [ -O "$dir" ]; then
+            # Pre-capture fallback (no pin was ever taken, e.g. a symlink
+            # swap before capture): keep the previous owner-checked logic.
             rm -rf -- "$dir" || true
         fi
     fi
     TMP_ARCHIVE_DIR=""
     TMP_ARCHIVE_DIR_META=""
+    TMP_ARCHIVE_DIR_PRE_DEVINO=""
     TMP_ARCHIVE=""
     TMP_ARCHIVE_ID=""
 }
@@ -598,26 +625,111 @@ if ! TMP_ARCHIVE_DIR="$(mktemp -d -- "$OUTPUT_DIR/.c640-diagnostic-XXXXXX" 2> /d
     exit 1
 fi
 # A setgid OUTPUT_DIR can cause mktemp -d to inherit the SGID bit (mode
-# 2700). Clear it explicitly with no-dereference chmod -h so a symlink
-# substituted at the temp path cannot chmod its target; the private archive
-# directory must be a non-symlink mode 0700 directory (validated below).
+# 2700). The private archive directory must be a non-symlink mode 0700
+# directory (validated below). Do NOT use `chmod -h`: that option needs
+# GNU coreutils 9.5+, but Ubuntu 24.04 (9.4), Debian 12 (9.1) and
+# Ubuntu 22.04 (8.32) are supported and lack it. Instead capture the
+# directory identity first (rejecting a symlink, a non-directory, a
+# non-owner, or any mode other than exactly 0700/2700 before touching
+# anything), skip the clear entirely when no SGID bit was inherited,
+# and when SGID is present clear it on an O_NOFOLLOW-opened descriptor
+# (python3, else perl): the open itself fails if the path was swapped
+# for a symlink, and fstat must match the captured uid:dev:inode and
+# exact 2700 mode before the mode is lowered to 0700. A capability
+# chain is needed because python3 is absent from minimal Debian/Ubuntu
+# installs while perl-base (with Fcntl) is part of their base systems.
 # Fail closed if the inherited bit cannot be cleared.
-if ! chmod -h g-s -- "$TMP_ARCHIVE_DIR" 2> /dev/null; then
-    log_error "Failed to clear inherited setgid bit on temporary archive directory; aborting without publishing an archive."
-    exit 1
-fi
-TMP_ARCHIVE_DIR_META="$(directory_identity "$TMP_ARCHIVE_DIR" 2> /dev/null || true)"
-if [ -z "$TMP_ARCHIVE_DIR_META" ]; then
+TMP_ARCHIVE_DIR_META_PRE="$(directory_identity "$TMP_ARCHIVE_DIR" 2> /dev/null || true)"
+if [ -z "$TMP_ARCHIVE_DIR_META_PRE" ]; then
     log_error "Failed to verify temporary archive directory is a private non-symlink directory owned by the current user; aborting without publishing an archive."
     exit 1
 fi
-case "$TMP_ARCHIVE_DIR_META" in
+# Pin the captured dev:inode immediately (meta format uid:mode:dev:ino is
+# guaranteed by directory_identity) for BOTH the 0700 and 2700 branches:
+# the recapture below and remove_private_archive_dir require this same
+# dev:inode, so a directory swapped into the slot after capture is
+# neither used nor deleted (F1).
+IFS=: read -r _pre_uid _pre_mode _pre_dev _pre_ino <<< "$TMP_ARCHIVE_DIR_META_PRE"
+TMP_ARCHIVE_DIR_PRE_DEVINO="${_pre_dev}:${_pre_ino}"
+case "$TMP_ARCHIVE_DIR_META_PRE" in
+    "${EUID:-$UID}:700:"*) ;;
+    "${EUID:-$UID}:2700:"*)
+        sgid_cleared=0
+        if command -v python3 > /dev/null 2>&1 && python3 -I -c '
+import os, sys, stat
+a = sys.argv[2:]
+path, dev, ino, uid = a[0], int(a[1]), int(a[2]), int(a[3])
+fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit("not a directory")
+    if (st.st_dev, st.st_ino) != (dev, ino):
+        raise SystemExit("inode mismatch")
+    if st.st_uid != uid:
+        raise SystemExit("uid mismatch")
+    if stat.S_IMODE(st.st_mode) != 0o2700:
+        raise SystemExit("unexpected mode")
+    os.fchmod(fd, 0o700)
+finally:
+    os.close(fd)
+' -- "$TMP_ARCHIVE_DIR" "$_pre_dev" "$_pre_ino" "$_pre_uid" 2> /dev/null; then
+            sgid_cleared=1
+        fi
+        if [ "$sgid_cleared" -ne 1 ] && command -v perl > /dev/null 2>&1 && perl -MFcntl -e '
+my ($path, $dev, $ino, $uid) = @ARGV;
+sysopen(my $fh, $path, Fcntl::O_RDONLY() | Fcntl::O_DIRECTORY() | Fcntl::O_NOFOLLOW()) or exit 1;
+my @st = stat($fh) or exit 1;
+exit 1 unless ($st[2] & 0170000) == 0040000;
+exit 1 unless $st[0] == $dev && $st[1] == $ino;
+exit 1 unless $st[4] == $uid;
+exit 1 unless ($st[2] & 07777) == 02700;
+chmod(0700, "/proc/self/fd/" . fileno($fh)) or exit 1;
+close($fh);
+' -- "$TMP_ARCHIVE_DIR" "$_pre_dev" "$_pre_ino" "$_pre_uid" 2> /dev/null; then
+            sgid_cleared=1
+        fi
+        if [ "$sgid_cleared" -ne 1 ]; then
+            log_error "Failed to clear inherited setgid bit on temporary archive directory; aborting without publishing an archive."
+            exit 1
+        fi
+        ;;
+    *)
+        log_error "Temporary archive directory is not mode 0700 and owned by the current user; aborting without publishing an archive."
+        exit 1
+        ;;
+esac
+# Recapture into a temp var first (F1): TMP_ARCHIVE_DIR_META is assigned
+# only after the recaptured identity is proven to be mode 0700 AND the
+# same pinned dev:inode, so a swapped-in directory can never become the
+# cleanup target on an abort path below.
+TMP_ARCHIVE_DIR_META_RECAP="$(directory_identity "$TMP_ARCHIVE_DIR" 2> /dev/null || true)"
+if [ -z "$TMP_ARCHIVE_DIR_META_RECAP" ]; then
+    log_error "Failed to verify temporary archive directory is a private non-symlink directory owned by the current user; aborting without publishing an archive."
+    exit 1
+fi
+case "$TMP_ARCHIVE_DIR_META_RECAP" in
     "${EUID:-$UID}:700:"*) ;;
     *)
         log_error "Temporary archive directory is not mode 0700 and owned by the current user; aborting without publishing an archive."
         exit 1
         ;;
 esac
+case "$TMP_ARCHIVE_DIR_META_RECAP" in
+    "${EUID:-$UID}:700:${TMP_ARCHIVE_DIR_PRE_DEVINO}") ;;
+    *)
+        case "$TMP_ARCHIVE_DIR_META_PRE" in
+            "${EUID:-$UID}:2700:"*)
+                log_error "Temporary archive directory changed while clearing inherited setgid bit; aborting without publishing an archive."
+                ;;
+            *)
+                log_error "Temporary archive directory changed after identity capture; aborting without publishing an archive."
+                ;;
+        esac
+        exit 1
+        ;;
+esac
+TMP_ARCHIVE_DIR_META="$TMP_ARCHIVE_DIR_META_RECAP"
 TMP_ARCHIVE="$TMP_ARCHIVE_DIR/archive.tar.gz"
 SAVED_UMASK="$(umask)"
 umask 077

@@ -123,8 +123,11 @@ REAL_STAT="$(command -v stat)"
 REAL_SLEEP="$(command -v sleep)"
 REAL_ENV="$(command -v env)"
 REAL_BASH="$(command -v bash)"
+REAL_PYTHON3="$(command -v python3)"
+REAL_PERL="$(command -v perl)"
 export REAL_CAT REAL_SED REAL_FIND REAL_DATE REAL_MKTEMP REAL_MV REAL_TAR \
-    REAL_CHMOD REAL_MKDIR REAL_RM REAL_STAT REAL_SLEEP REAL_ENV REAL_BASH
+    REAL_CHMOD REAL_MKDIR REAL_RM REAL_STAT REAL_SLEEP REAL_ENV REAL_BASH \
+    REAL_PYTHON3 REAL_PERL
 
 # ---------------------------------------------------------------------------
 # Stub template. Marker files in $STUB_CASE_DIR force failures:
@@ -138,6 +141,18 @@ export REAL_CAT REAL_SED REAL_FIND REAL_DATE REAL_MKTEMP REAL_MV REAL_TAR \
 #   mkdir.staging.fail
 #   stat.archive.fail (temp archive path identity)
 #   stat.archive.race.symlink (after first temp stat, swap path to victim symlink)
+#   stat.dir.swap (after the temp-dir identity-capture stat, swap the temp
+#                  dir path to a symlink to victim-dir2700, so the SGID-clear
+#                  O_NOFOLLOW open must fail and the victim stays 2700)
+#   stat.dir.realswap (marker content "<capture|recapture> <victim-dir>": on
+#                      the Nth temp-dir identity stat (1=capture,
+#                      2=recapture; .count file counts them, .done guards
+#                      re-entry) MOVE the real victim dir into the temp
+#                      slot; for "capture" the real stat is answered first
+#                      (capture sees ours, the backend open sees the victim),
+#                      for "recapture" the move happens first (the recapture
+#                      stat sees the victim identity). F1: the dev:inode pin
+#                      must refuse to use or rm -rf the swapped-in dir)
 #   stat.published.fail (published destination identity verification)
 #   rm.cleanup.slow (writes rm.started then sleeps on staging rm)
 #   mv.redact.fail / mv.redact.hang (writes mv.redact.pid then sleeps)
@@ -145,7 +160,13 @@ export REAL_CAT REAL_SED REAL_FIND REAL_DATE REAL_MKTEMP REAL_MV REAL_TAR \
 #   mv.recreate.temp / mv.race.regular.once / mv.publish.replace.fail
 #   mv.publish.hang (publishes, writes mv.pid, then hangs)
 #   tar.fail / tar.hang (writes tar.pid then sleeps)
-#   chmod.fail (archive chmod 600) / chmod.sgid.fail (temp dir chmod g-s)
+#   chmod.fail (archive chmod 600) / chmod.sgid.fail (legacy g-s stub guard)
+#   chmod.oldcoreutils (chmod stub rejects -h/--no-dereference like coreutils
+#                       9.1/9.4; production must not call chmod -h at all)
+#   sgid.clear.fail (per-case python3/perl wrappers in bin/ both fail, so the
+#                    O_NOFOLLOW SGID clear backend fails closed; deleting
+#                    bin/python3 simulates python3 absence, deleting both
+#                    bin/python3 and bin/perl simulates no clear backend)
 #   uname.fail / uname.empty / uname.partial
 #   lspci.adjacent
 # ---------------------------------------------------------------------------
@@ -486,6 +507,16 @@ EOF
 
 cat > "$TEMPLATE_STUB/chmod" << 'EOF'
 #!/usr/bin/env bash
+if [ -n "${STUB_CASE_DIR:-}" ] && [ -f "$STUB_CASE_DIR/chmod.oldcoreutils" ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            -h | --no-dereference)
+                printf 'chmod: invalid option -- "h"\nTry '"'"'chmod --help'"'"' for more information.\n' >&2
+                exit 1
+                ;;
+        esac
+    done
+fi
 is_sgid_clear=0
 for arg in "$@"; do
     if [ "$arg" = "g-s" ]; then
@@ -559,6 +590,54 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
                     exit "$rc"
                 fi
                 ;;
+            */.c640-diagnostic-*)
+                if [ -f "$STUB_CASE_DIR/stat.dir.swap" ] \
+                    && [ ! -f "$STUB_CASE_DIR/stat.dir.swap.done" ]; then
+                    out="$("${REAL_STAT:-/usr/bin/stat}" "$@")"
+                    rc=$?
+                    : > "$STUB_CASE_DIR/stat.dir.swap.done"
+                    rm -rf -- "$arg"
+                    ln -s -- "$STUB_CASE_DIR/victim-dir2700" "$arg"
+                    printf '%s\n' "$out"
+                    exit "$rc"
+                fi
+                if [ -f "$STUB_CASE_DIR/stat.dir.realswap" ] \
+                    && [ ! -f "$STUB_CASE_DIR/stat.dir.realswap.done" ]; then
+                    realswap_when=""
+                    realswap_victim=""
+                    IFS=' ' read -r realswap_when realswap_victim < "$STUB_CASE_DIR/stat.dir.realswap" || true
+                    realswap_target=1
+                    if [ "$realswap_when" = "recapture" ]; then
+                        realswap_target=2
+                    fi
+                    realswap_count=0
+                    if [ -f "$STUB_CASE_DIR/stat.dir.realswap.count" ]; then
+                        read -r realswap_count < "$STUB_CASE_DIR/stat.dir.realswap.count" || realswap_count=0
+                    fi
+                    realswap_count=$((realswap_count + 1))
+                    printf '%s\n' "$realswap_count" > "$STUB_CASE_DIR/stat.dir.realswap.count"
+                    if [ "$realswap_count" -eq "$realswap_target" ]; then
+                        : > "$STUB_CASE_DIR/stat.dir.realswap.done"
+                        if [ "$realswap_when" = "capture" ]; then
+                            # Capture must see ours; the swap lands between
+                            # the capture stat and the backend open.
+                            out="$("${REAL_STAT:-/usr/bin/stat}" "$@")"
+                            rc=$?
+                            rm -rf -- "$arg"
+                            "${REAL_MV:-/usr/bin/mv}" -- "$realswap_victim" "$arg"
+                        else
+                            # Recapture must see the victim: swap lands
+                            # between the clear and the recapture stat.
+                            rm -rf -- "$arg"
+                            "${REAL_MV:-/usr/bin/mv}" -- "$realswap_victim" "$arg"
+                            out="$("${REAL_STAT:-/usr/bin/stat}" "$@")"
+                            rc=$?
+                        fi
+                        printf '%s\n' "$out"
+                        exit "$rc"
+                    fi
+                fi
+                ;;
             */c640-diagnostic-*.tar.gz)
                 if [ -f "$STUB_CASE_DIR/stat.published.fail" ]; then
                     printf 'stub stat: forced published archive identity failure\n' >&2
@@ -590,6 +669,31 @@ create_restricted_bin() {
         real="$(command -v "$tool")"
         ln -s -- "$real" "$bin_dir/$tool"
     done
+    # python3 wrapper (sysreport needs it only to clear an inherited SGID
+    # bit): marker-forced failure simulates a broken python3; deleting
+    # bin/python3 simulates its absence.
+    cat > "$bin_dir/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ -n "${STUB_CASE_DIR:-}" ]; then
+    if [ -f "$STUB_CASE_DIR/sgid.clear.fail" ]; then
+        printf 'stub python3: forced sgid clear failure\n' >&2
+        exit 1
+    fi
+fi
+exec "${REAL_PYTHON3:-/usr/bin/python3}" "$@"
+EOF
+    chmod +x "$bin_dir/python3"
+    cat > "$bin_dir/perl" << 'EOF'
+#!/usr/bin/env bash
+if [ -n "${STUB_CASE_DIR:-}" ]; then
+    if [ -f "$STUB_CASE_DIR/sgid.clear.fail" ]; then
+        printf 'stub perl: forced sgid clear failure\n' >&2
+        exit 1
+    fi
+fi
+exec "${REAL_PERL:-/usr/bin/perl}" "$@"
+EOF
+    chmod +x "$bin_dir/perl"
 }
 
 new_case() {
@@ -2111,8 +2215,8 @@ test_publish_after_rename_stat_failure_honest() {
 }
 
 # (aj) Setgid OUTPUT_DIR makes mktemp -d inherit SGID (mode 2700); the
-# script clears g-s explicitly and publishes a regular 0600 archive while
-# cleaning the private subdirectory.
+# script clears the inherited SGID via its O_NOFOLLOW backend and publishes
+# a regular 0600 archive while cleaning the private subdirectory.
 test_sgid_output_dir_succeeds() {
     new_case sgid-output-dir
     if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
@@ -2147,10 +2251,23 @@ test_sgid_output_dir_succeeds() {
 }
 
 # (ak) Failure to clear the inherited SGID bit fails closed before archive
-# creation/redaction publishing, with explicit error and cleanup.
+# creation/redaction publishing, with explicit error and cleanup. Needs a
+# real SGID output dir so the clear is attempted at all (a plain 0700 temp
+# dir needs no clear), and fails the python3 clear backend.
 test_archive_sgid_clear_failure_aborts() {
     new_case archive-sgid-chmod-fail
-    : > "$CASE_DIR/chmod.sgid.fail"
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-chmod-fail: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-chmod-fail: setgid bit not effective" >&2
+            return
+            ;;
+    esac
+    : > "$CASE_DIR/sgid.clear.fail"
 
     take_archive_snapshots
     invoke_sysreport "$CASE_DIR"
@@ -2166,9 +2283,9 @@ test_archive_sgid_clear_failure_aborts() {
 }
 
 # (al) Temp archive dir path swapped to a symlink pointing at a 2755 victim
-# directory between mktemp -d and chmod g-s -> no-dereference chmod -h leaves
-# the victim mode/SGID and contents untouched, directory validation rejects
-# the symlink, cleanup unlinks only the symlink, and nothing is published.
+# directory between mktemp -d and the identity capture -> capture rejects the
+# symlink before any clear is attempted, the victim mode/SGID and contents
+# stay untouched, cleanup unlinks only the symlink, and nothing is published.
 test_sgid_swap_symlink_victim_untouched() {
     new_case archive-sgid-swap-symlink
     local victim_dir="$CASE_DIR/victim-dir"
@@ -2197,7 +2314,7 @@ test_sgid_swap_symlink_victim_untouched() {
     assert_not_contains "Failed to verify temporary archive directory" "$LAST_STDOUT" \
         "sgid-swap-symlink: validation error not on stdout"
     assert_not_contains "Failed to clear inherited setgid bit" "$LAST_STDERR" \
-        "sgid-swap-symlink: no-dereference chmod -h did not fail on symlink path"
+        "sgid-swap-symlink: no SGID clear attempted on symlink path"
     assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-swap-symlink"
     if [ -d "$victim_dir" ] && [ ! -L "$victim_dir" ]; then
         ok
@@ -2206,18 +2323,359 @@ test_sgid_swap_symlink_victim_untouched() {
     fi
     assert_eq "$victim_mode_before" \
         "$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)" \
-        "sgid-swap-symlink: victim directory mode/SGID unchanged (no-dereference chmod)"
+        "sgid-swap-symlink: victim directory mode/SGID unchanged (capture rejects symlink)"
     assert_eq "victim-dir-sentinel" \
         "$(cat "$victim_dir/sentinel" 2> /dev/null || true)" \
         "sgid-swap-symlink: victim directory contents untouched"
     if [ -f "$CASE_DIR/mktemp.sgid.swap.done" ]; then
         ok
     else
-        fail "sgid-swap-symlink: mktemp fixture swapped temp dir path before chmod"
+        fail "sgid-swap-symlink: mktemp fixture swapped temp dir path before capture"
     fi
     assert_no_archive_anywhere "$CASE_DIR" "sgid-swap-symlink"
     assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-swap-symlink"
     assert_no_staging_left "$CASE_DIR" "sgid-swap-symlink"
+}
+
+# (am) Simulated pre-9.5 coreutils chmod (rejects -h): normal output dir
+# still succeeds (no -h call, and no chmod call at all without SGID).
+test_oldcoreutils_normal_succeeds() {
+    new_case oldcoreutils-normal
+    : > "$CASE_DIR/chmod.oldcoreutils"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "oldcoreutils-normal: rc 0 with chmod lacking -h"
+    assert_valid_archive_0600 "$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz" "oldcoreutils-normal"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "oldcoreutils-normal"
+    assert_no_staging_left "$CASE_DIR" "oldcoreutils-normal"
+}
+
+# (an) Simulated pre-9.5 coreutils chmod under an SGID output dir: the
+# fd-based clear succeeds without -h and the output dir SGID is preserved.
+test_oldcoreutils_sgid_succeeds() {
+    new_case oldcoreutils-sgid
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: oldcoreutils-sgid: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    local out_mode=""
+    out_mode="$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)"
+    case "$out_mode" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: oldcoreutils-sgid: setgid bit not effective" >&2
+            return
+            ;;
+    esac
+    : > "$CASE_DIR/chmod.oldcoreutils"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "oldcoreutils-sgid: rc 0 with chmod lacking -h under SGID dir"
+    assert_valid_archive_0600 "$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz" "oldcoreutils-sgid"
+    assert_eq "$out_mode" "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" \
+        "oldcoreutils-sgid: output dir mode/SGID unchanged"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "oldcoreutils-sgid"
+    assert_no_staging_left "$CASE_DIR" "oldcoreutils-sgid"
+}
+
+# (ao) SGID output dir but neither python3 nor perl available: fail
+# closed (an O_NOFOLLOW clear backend is required when the bit is present).
+test_sgid_without_python3_aborts() {
+    new_case sgid-no-python3
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-no-python3: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-no-python3: setgid bit not effective" >&2
+            return
+            ;;
+    esac
+    rm -f -- "$CASE_DIR/bin/python3" "$CASE_DIR/bin/perl"
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "sgid-no-python3: rc 1 when no clear backend available under SGID dir"
+    assert_contains "Failed to clear inherited setgid bit on temporary archive directory" \
+        "$LAST_STDERR" "sgid-no-python3: explicit setgid-clear error on stderr"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-no-python3"
+    assert_no_archive_anywhere "$CASE_DIR" "sgid-no-python3"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-no-python3"
+    assert_no_staging_left "$CASE_DIR" "sgid-no-python3"
+}
+
+# (ap) Normal output dir and python3 unavailable: succeeds (no SGID bit
+# to clear, so no python3 needed in the common case).
+test_normal_without_python3_succeeds() {
+    new_case normal-no-python3
+    rm -f -- "$CASE_DIR/bin/python3"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "normal-no-python3: rc 0 without python3 in normal case"
+    assert_valid_archive_0600 "$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz" "normal-no-python3"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "normal-no-python3"
+    assert_no_staging_left "$CASE_DIR" "normal-no-python3"
+}
+
+# (aq) Temp dir path swapped to a symlink to a 2700 victim AFTER the
+# identity capture (stat stub swaps right after the capture stat, before
+# the SGID clear): the O_NOFOLLOW clear fails, the victim is untouched,
+# and cleanup unlinks only the symlink.
+test_sgid_swap_after_capture_victim_untouched() {
+    new_case archive-sgid-swap-after-capture
+    local victim_dir="$CASE_DIR/victim-dir2700"
+    mkdir -p -- "$victim_dir"
+    printf 'victim-dir-sentinel\n' > "$victim_dir/sentinel"
+    if ! chmod 2700 -- "$victim_dir" 2> /dev/null; then
+        echo "SKIP: sgid-swap-after-capture: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    local victim_mode_before=""
+    victim_mode_before="$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)"
+    case "$victim_mode_before" in
+        2700) ;;
+        *)
+            echo "SKIP: sgid-swap-after-capture: setgid bit not effective (mode '$victim_mode_before')" >&2
+            return
+            ;;
+    esac
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-swap-after-capture: filesystem cannot set setgid bit on out dir" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-swap-after-capture: out dir setgid not effective" >&2
+            return
+            ;;
+    esac
+    : > "$CASE_DIR/stat.dir.swap"
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "sgid-swap-after-capture: rc 1 when path swapped after capture"
+    assert_contains "Failed to clear inherited setgid bit on temporary archive directory" \
+        "$LAST_STDERR" "sgid-swap-after-capture: clear failure on stderr"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-swap-after-capture"
+    if [ -d "$victim_dir" ] && [ ! -L "$victim_dir" ]; then ok; else fail "sgid-swap-after-capture: victim remains a real dir"; fi
+    assert_eq "$victim_mode_before" "$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)" \
+        "sgid-swap-after-capture: victim 2700 mode untouched (O_NOFOLLOW clear)"
+    assert_eq "victim-dir-sentinel" "$(cat "$victim_dir/sentinel" 2> /dev/null || true)" \
+        "sgid-swap-after-capture: victim contents untouched"
+    if [ -f "$CASE_DIR/stat.dir.swap.done" ]; then ok; else fail "sgid-swap-after-capture: swap fixture ran"; fi
+    assert_no_archive_anywhere "$CASE_DIR" "sgid-swap-after-capture"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-swap-after-capture"
+    assert_no_staging_left "$CASE_DIR" "sgid-swap-after-capture"
+}
+
+# (ar) SGID output dir, python3 unavailable but perl present (minimal
+# Debian/Ubuntu installs): the perl O_NOFOLLOW fallback clears the bit.
+test_sgid_perl_fallback_succeeds() {
+    new_case sgid-perl-fallback
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-perl-fallback: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    local out_mode=""
+    out_mode="$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)"
+    case "$out_mode" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-perl-fallback: setgid bit not effective" >&2
+            return
+            ;;
+    esac
+    rm -f -- "$CASE_DIR/bin/python3"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "sgid-perl-fallback: rc 0 via perl fallback when python3 absent"
+    assert_valid_archive_0600 "$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz" "sgid-perl-fallback"
+    assert_eq "$out_mode" "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" \
+        "sgid-perl-fallback: output dir mode/SGID unchanged"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-perl-fallback"
+    assert_no_staging_left "$CASE_DIR" "sgid-perl-fallback"
+}
+
+# Shared asserts for (as)-(au): the real victim dir moved into the temp
+# slot must still be intact there (mode + sentinel); cleanup_realswap_slot
+# then removes the attacker-planted slot (the test cleans it itself).
+assert_realswap_victim_intact() {
+    # $1=expected victim mode $2=message prefix
+    local expected_mode="$1"
+    local prefix="$2"
+    local sentinel_path=""
+    local slot_dir=""
+    sentinel_path="$(find "$CASE_OUT_DIR" -name sentinel -print 2> /dev/null | head -n 1)"
+    if [ -n "$sentinel_path" ]; then
+        ok
+    else
+        fail "$prefix: victim sentinel present at swapped slot"
+        return
+    fi
+    slot_dir="$(dirname -- "$sentinel_path")"
+    if [ -d "$slot_dir" ] && [ ! -L "$slot_dir" ]; then
+        ok
+    else
+        fail "$prefix: victim at slot is a real non-symlink dir"
+    fi
+    assert_eq "$expected_mode" "$(stat -c '%a' -- "$slot_dir" 2> /dev/null || true)" \
+        "$prefix: victim mode unchanged at slot (script did not delete/chmod it)"
+    assert_eq "victim-dir-sentinel" "$(cat "$slot_dir/sentinel" 2> /dev/null || true)" \
+        "$prefix: victim sentinel intact at slot"
+}
+
+cleanup_realswap_slot() {
+    local sentinel_path=""
+    sentinel_path="$(find "$CASE_OUT_DIR" -name sentinel -print 2> /dev/null | head -n 1)"
+    if [ -n "$sentinel_path" ]; then
+        rm -rf -- "$(dirname -- "$sentinel_path")" || true
+    fi
+}
+
+# (as) F1-A: SGID temp dir swapped to a REAL euid-owned 2700 victim dir
+# after the identity-capture stat, before the backend open. The backends
+# refuse (dev:ino mismatch), and EXIT-trap cleanup must NOT rm -rf the
+# victim (META is still empty here, so only the dev:ino pin protects it).
+test_sgid_realswap_after_capture_victim_untouched() {
+    new_case sgid-realswap-after-capture
+    local victim_dir="$CASE_DIR/victim-real2700"
+    mkdir -p -- "$victim_dir"
+    printf 'victim-dir-sentinel\n' > "$victim_dir/sentinel"
+    if ! chmod 2700 -- "$victim_dir" 2> /dev/null; then
+        echo "SKIP: sgid-realswap-after-capture: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)" in
+        2700) ;;
+        *)
+            echo "SKIP: sgid-realswap-after-capture: setgid bit not effective" >&2
+            return
+            ;;
+    esac
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-realswap-after-capture: filesystem cannot set setgid bit on out dir" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-realswap-after-capture: out dir setgid not effective" >&2
+            return
+            ;;
+    esac
+    printf 'capture %s\n' "$victim_dir" > "$CASE_DIR/stat.dir.realswap"
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "sgid-realswap-after-capture: rc 1 when real dir swapped in after capture"
+    assert_contains "Failed to clear inherited setgid bit on temporary archive directory" \
+        "$LAST_STDERR" "sgid-realswap-after-capture: clear failure on stderr"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-realswap-after-capture"
+    assert_realswap_victim_intact "2700" "sgid-realswap-after-capture"
+    if [ -f "$CASE_DIR/stat.dir.realswap.done" ]; then ok; else fail "sgid-realswap-after-capture: realswap fixture ran"; fi
+    assert_no_published_archive_files "$CASE_DIR" "sgid-realswap-after-capture"
+    assert_no_staging_left "$CASE_DIR" "sgid-realswap-after-capture"
+    cleanup_realswap_slot
+}
+
+# (at) F1-B: SGID temp dir swapped to a REAL 0700 victim dir on the
+# recapture stat (after the clear). Recapture dev:ino mismatch aborts,
+# and cleanup must not rm -rf the victim via the recaptured identity.
+test_sgid_realswap_after_clear_victim_untouched() {
+    new_case sgid-realswap-after-clear
+    local victim_dir="$CASE_DIR/victim-real700"
+    mkdir -p -- "$victim_dir"
+    printf 'victim-dir-sentinel\n' > "$victim_dir/sentinel"
+    if ! chmod 700 -- "$victim_dir" 2> /dev/null; then
+        echo "SKIP: sgid-realswap-after-clear: cannot set victim mode" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)" in
+        700) ;;
+        *)
+            echo "SKIP: sgid-realswap-after-clear: victim mode not effective" >&2
+            return
+            ;;
+    esac
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-realswap-after-clear: filesystem cannot set setgid bit on out dir" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-realswap-after-clear: out dir setgid not effective" >&2
+            return
+            ;;
+    esac
+    printf 'recapture %s\n' "$victim_dir" > "$CASE_DIR/stat.dir.realswap"
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "sgid-realswap-after-clear: rc 1 when real dir swapped in at recapture"
+    assert_contains "changed while clearing inherited setgid bit" \
+        "$LAST_STDERR" "sgid-realswap-after-clear: changed-identity error on stderr"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "sgid-realswap-after-clear"
+    assert_realswap_victim_intact "700" "sgid-realswap-after-clear"
+    if [ -f "$CASE_DIR/stat.dir.realswap.done" ]; then ok; else fail "sgid-realswap-after-clear: realswap fixture ran"; fi
+    assert_no_published_archive_files "$CASE_DIR" "sgid-realswap-after-clear"
+    assert_no_staging_left "$CASE_DIR" "sgid-realswap-after-clear"
+    cleanup_realswap_slot
+}
+
+# (au) F1-C: normal 0700 temp dir swapped to a REAL 0700 victim dir on
+# the recapture stat. The 0700 branch is pinned too: recapture must
+# abort (not proceed inside the victim), and cleanup must leave it.
+test_normal_realswap_at_recapture_victim_untouched() {
+    new_case normal-realswap-at-recapture
+    local victim_dir="$CASE_DIR/victim-real700"
+    mkdir -p -- "$victim_dir"
+    printf 'victim-dir-sentinel\n' > "$victim_dir/sentinel"
+    if ! chmod 700 -- "$victim_dir" 2> /dev/null; then
+        echo "SKIP: normal-realswap-at-recapture: cannot set victim mode" >&2
+        return
+    fi
+    case "$(stat -c '%a' -- "$victim_dir" 2> /dev/null || true)" in
+        700) ;;
+        *)
+            echo "SKIP: normal-realswap-at-recapture: victim mode not effective" >&2
+            return
+            ;;
+    esac
+    printf 'recapture %s\n' "$victim_dir" > "$CASE_DIR/stat.dir.realswap"
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "normal-realswap-at-recapture: rc 1 when real dir swapped in at recapture"
+    assert_contains "changed after identity capture" \
+        "$LAST_STDERR" "normal-realswap-at-recapture: changed-identity error on stderr"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "normal-realswap-at-recapture"
+    assert_realswap_victim_intact "700" "normal-realswap-at-recapture"
+    if [ -f "$CASE_DIR/stat.dir.realswap.done" ]; then ok; else fail "normal-realswap-at-recapture: realswap fixture ran"; fi
+    assert_no_published_archive_files "$CASE_DIR" "normal-realswap-at-recapture"
+    assert_no_staging_left "$CASE_DIR" "normal-realswap-at-recapture"
+    cleanup_realswap_slot
+}
+
+# (av) SGID output dir, perl unavailable but python3 present: the python3
+# O_NOFOLLOW backend alone clears the bit (symmetric to (ar)).
+test_sgid_python_only_succeeds() {
+    new_case sgid-python-only
+    if ! chmod g+s -- "$CASE_OUT_DIR" 2> /dev/null; then
+        echo "SKIP: sgid-python-only: filesystem cannot set setgid bit" >&2
+        return
+    fi
+    local out_mode=""
+    out_mode="$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)"
+    case "$out_mode" in
+        2* | 3*) ;;
+        *)
+            echo "SKIP: sgid-python-only: setgid bit not effective" >&2
+            return
+            ;;
+    esac
+    rm -f -- "$CASE_DIR/bin/perl"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "sgid-python-only: rc 0 via python3 backend when perl absent"
+    assert_valid_archive_0600 "$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz" "sgid-python-only"
+    assert_eq "$out_mode" "$(stat -c '%a' -- "$CASE_OUT_DIR" 2> /dev/null || true)" \
+        "sgid-python-only: output dir mode/SGID unchanged"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "sgid-python-only"
+    assert_no_staging_left "$CASE_DIR" "sgid-python-only"
 }
 
 test_redaction_failure_aborts
@@ -2265,6 +2723,16 @@ test_publish_after_rename_stat_failure_honest
 test_sgid_output_dir_succeeds
 test_archive_sgid_clear_failure_aborts
 test_sgid_swap_symlink_victim_untouched
+test_oldcoreutils_normal_succeeds
+test_oldcoreutils_sgid_succeeds
+test_sgid_without_python3_aborts
+test_normal_without_python3_succeeds
+test_sgid_swap_after_capture_victim_untouched
+test_sgid_perl_fallback_succeeds
+test_sgid_realswap_after_capture_victim_untouched
+test_sgid_realswap_after_clear_victim_untouched
+test_normal_realswap_at_recapture_victim_untouched
+test_sgid_python_only_succeeds
 
 echo "sysreport-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

@@ -1231,6 +1231,11 @@ cat /sys/power/mem_sleep
   published.
 * **Permissions/location**: the archive is mode `0600`; by default it is written
   to the repo root, and `C640_SYSREPORT_OUTPUT_DIR` overrides the destination.
+* **SGID output directories (pre-coreutils-9.5)**: if the output directory is
+  setgid, the inherited setgid bit on the private temp dir is cleared through
+  an `O_NOFOLLOW` descriptor via `python3` or `perl` (perl-base ships in base
+  Debian/Ubuntu), so systems with coreutils older than 9.5 (e.g. Ubuntu 24.04,
+  Debian 12) still work; normal output directories need neither.
 * **Collector warnings are warn-only**: missing optional tools, absent sources,
   or empty/partial collector output produce per-section warnings plus a final
   warnings summary, but do not abort an otherwise fully redacted bundle.
