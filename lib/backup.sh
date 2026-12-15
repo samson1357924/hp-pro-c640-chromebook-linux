@@ -3701,8 +3701,10 @@ if mtxn is None:
     sys.exit(1)
 if (not isinstance(mtxn, dict)
         or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+        or "\x00" in mtxn.get("id")
         or any(not isinstance(mtxn.get(k), list)
-               or not all(isinstance(x, str) for x in mtxn.get(k, []))
+               or not all(isinstance(x, str) and "\x00" not in x
+                          for x in mtxn.get(k, []))
                for k in ("committed", "dropped", "gc_backups"))):
     print("meson journal txn-check: manifest meson_txn shape invalid", file=sys.stderr)
     sys.exit(2)
@@ -4153,8 +4155,10 @@ manifest_txn_id = None
 if mtxn is not None:
     if (not isinstance(mtxn, dict)
             or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+            or "\x00" in mtxn.get("id")
             or any(not isinstance(mtxn.get(k), list)
-                   or not all(isinstance(x, str) for x in mtxn.get(k, []))
+                   or not all(isinstance(x, str) and "\x00" not in x
+                              for x in mtxn.get(k, []))
                    for k in ("committed", "dropped", "gc_backups"))):
         fail_stage("manifest meson_txn shape invalid")
     manifest_txn_id = mtxn["id"]

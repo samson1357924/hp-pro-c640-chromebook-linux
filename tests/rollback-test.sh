@@ -3377,6 +3377,70 @@ test_meson_plan_parent_symlink_cases() {
 }
 
 # ---------------------------------------------------------------------------
+# Final-review P3: _meson_plan_journal_terminal_gc re-checks the RAW
+# manifest meson_txn shape itself (its lock-only recover/abort callers
+# run without a preceding manifest_load). A gc_backups entry with an
+# embedded NUL must be shape-invalid: refuse rc2, print NO gc paths on
+# stdout (shell callers delete printed paths; bash would strip the NUL
+# and delete the different NUL-stripped path), journal retained.
+# ---------------------------------------------------------------------------
+test_meson_terminal_gc_nul_gc_backup_refuses() {
+    local sandbox="/tmp/rollback-test-meson-terminal-gc-nul"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    local journal="$sandbox/backups/.meson-plan-journal.json"
+    local sentinel="$sandbox/back-foobar"
+    printf 'SENTINEL\n' > "$sentinel"
+    printf '%s' '{"version":2,"txn":"txn1"}' > "$journal"
+    # JSON \u0000 escape -> python str with an embedded NUL; bash string
+    # handling would strip the NUL byte, yielding "$sandbox/back-foobar"
+    # (the sentinel above) -- the exact path that must NOT be deleted.
+    printf '{"version":"2.0","records":[],"services":[],"groups":[],"meson_txn":{"id":"txn1","committed":[],"dropped":[],"gc_backups":["%s/back-foo\\u0000bar"]}}' \
+        "$sandbox" > "$sandbox/manifest/install-manifest.json"
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_terminal_gc "$2/backups/.meson-plan-journal.json" 1 \
+            > "$2/gc-out.txt" 2> "$2/gc-err.txt" || rc=$?
+        printf "%s\n" "$rc" > "$2/gc-rc.txt"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox/gc-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson terminal-gc NUL: rc 2 (shape invalid, retain everything)"
+    assert_eq "" "$(cat "$sandbox/gc-out.txt" 2> /dev/null || echo MISSING)" \
+        "meson terminal-gc NUL: NO gc paths printed on stdout"
+    assert_contains "manifest meson_txn shape invalid" "$(cat "$sandbox/gc-err.txt" 2> /dev/null || echo "")" \
+        "meson terminal-gc NUL: shape-invalid diagnostic"
+    assert_eq "SENTINEL" "$(cat "$sentinel" 2> /dev/null || echo MISSING)" \
+        "meson terminal-gc NUL: NUL-stripped sentinel path NOT deleted"
+    if [ -e "$journal" ]; then ok; else fail "meson terminal-gc NUL: journal retained"; fi
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "meson terminal-gc NUL: manifest byte-identical"
+
+    # Valid control: same shapes without NULs -> rc 0 and the gc path
+    # printed (the function itself still deletes nothing).
+    printf 'GC-CANDIDATE\n' > "$sandbox/back-real"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[],"meson_txn":{"id":"txn1","committed":[],"dropped":[],"gc_backups":["%s/back-real"]}}' \
+        "$sandbox" > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; _meson_plan_journal_terminal_gc "$2/backups/.meson-plan-journal.json" 1 \
+            > "$2/gc-out.txt" 2> "$2/gc-err.txt" || rc=$?
+        printf "%s\n" "$rc" > "$2/gc-rc.txt"
+        exit 0
+    '
+    assert_eq "0" "$(cat "$sandbox/gc-rc.txt" 2> /dev/null || echo MISSING)" \
+        "meson terminal-gc valid control: rc 0"
+    assert_eq "$sandbox/back-real" "$(cat "$sandbox/gc-out.txt" 2> /dev/null || echo MISSING)" \
+        "meson terminal-gc valid control: gc path printed"
+    if [ -e "$sandbox/back-real" ]; then ok; else fail "meson terminal-gc valid control: function itself deletes nothing"; fi
+    assert_eq "SENTINEL" "$(cat "$sentinel" 2> /dev/null || echo MISSING)" \
+        "meson terminal-gc valid control: sentinel still intact"
+}
+
+# ---------------------------------------------------------------------------
 # 6e0. R70 Round-2 Phase 3 journal recovery: a killed process between
 #      stage / mark-attempted / commit must be recoverable from the
 #      on-disk journal alone (fresh-process snippets below simulate the
@@ -33900,6 +33964,7 @@ test_meson_plan
 test_meson_plan_fail_closed
 test_meson_plan_batch_backup_failure
 test_meson_plan_parent_symlink_cases
+test_meson_terminal_gc_nul_gc_backup_refuses
 test_r70_journal_recovery
 test_r72_journal_validate_staged
 test_r72_stage_append_coherence
