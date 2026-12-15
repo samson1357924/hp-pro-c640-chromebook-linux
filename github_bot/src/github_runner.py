@@ -40,16 +40,20 @@ def _next_link_from_headers(headers: Any) -> str | None:
 
 def _is_allowed_api_url(parsed: urllib.parse.ParseResult) -> bool:
     """True only for https://api.github.com URLs with no userinfo and port None/443."""
-    if (
-        parsed.scheme.lower() != "https"
-        or parsed.hostname != "api.github.com"
-        or parsed.username
-        or parsed.password
-    ):
-        return False
     try:
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        username = parsed.username
+        password = parsed.password
         port = parsed.port
     except ValueError:
+        return False
+    if (
+        scheme != "https"
+        or hostname != "api.github.com"
+        or username is not None
+        or password is not None
+    ):
         return False
     return port in (None, 443)
 
@@ -151,7 +155,12 @@ class GitHubAPIClient:
 
     def _validate_pr_files_next_url(self, url: str, pr_number: int) -> None:
         """Only follow ``next`` Links that point back at this PR's files endpoint."""
-        parsed = urllib.parse.urlparse(url)
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: malformed URL ({exc})"
+            ) from exc
         expected_path = f"/repos/{self.repo}/pulls/{pr_number}/files"
         if not _is_allowed_api_url(parsed) or parsed.path != expected_path:
             raise RuntimeError(
@@ -534,7 +543,7 @@ def _decode_c_quoted_path(content: str) -> str:
     while i < len(content):
         char = content[i]
         if char != "\\" or i + 1 >= len(content):
-            raw.extend(char.encode("utf-8"))
+            raw.extend(char.encode("utf-8", errors="replace"))
             i += 1
             continue
         nxt = content[i + 1]
@@ -548,13 +557,19 @@ def _decode_c_quoted_path(content: str) -> str:
             raw.append(int(content[i + 1 : j], 8) & 0xFF)
             i = j
         else:
-            raw.extend(nxt.encode("utf-8"))
+            raw.extend(nxt.encode("utf-8", errors="replace"))
             i += 2
     return raw.decode("utf-8", errors="replace")
 
 
-def _diff_b_paths(diff_text: str) -> list[str]:
-    """Extract b-side paths from ``diff --git`` headers (C-style quoted paths decoded)."""
+def _diff_b_paths(diff_text: str, changed_files: list[str] | None = None) -> list[str]:
+    """Extract b-side paths from ``diff --git`` headers (C-style quoted paths decoded).
+
+    ``changed_files`` is the ground-truth fetched file list, when known: it
+    disambiguates unquoted headers whose a/b split is otherwise ambiguous
+    (see the unquoted branch below).
+    """
+    known_files = set(changed_files) if changed_files is not None else None
     paths: list[str] = []
     for line in diff_text.splitlines():
         if not line.startswith("diff --git "):
@@ -569,6 +584,37 @@ def _diff_b_paths(diff_text: str) -> list[str]:
         if quoted_b_path is not None:
             paths.append(quoted_b_path)
             continue
+        # Unquoted header: the ``a/<a-path> b/<b-path>`` split is ambiguous
+        # when a path itself contains " b/" (e.g. a file named
+        # "dir b/file.py"), so generate a candidate split at every " b/"
+        # occurrence and disambiguate against the fetched changed-files
+        # ground truth, falling back to the a-path == b-path invariant of
+        # identical-path headers (and then to the first candidate).
+        # Candidates are never stripped: filenames may legitimately start
+        # with a space. (shlex alone would also merge apostrophe filenames
+        # such as ``a'b.py`` into one token and drop the header.)
+        if rest.startswith("a/"):
+            candidates: list[tuple[str, str]] = []
+            start = 0
+            while True:
+                idx = rest.find(" b/", start)
+                if idx == -1:
+                    break
+                candidates.append((rest[2:idx], rest[idx + 3 :]))
+                start = idx + 1
+            candidates = [(a_cand, b_cand) for a_cand, b_cand in candidates if b_cand]
+            chosen: tuple[str, str] | None = None
+            if known_files is not None:
+                in_known = [(a_cand, b_cand) for a_cand, b_cand in candidates if b_cand in known_files]
+                if in_known:
+                    equal = [(a_cand, b_cand) for a_cand, b_cand in in_known if a_cand == b_cand]
+                    chosen = equal[0] if equal else in_known[0]
+            if chosen is None and candidates:
+                equal = [(a_cand, b_cand) for a_cand, b_cand in candidates if a_cand == b_cand]
+                chosen = equal[0] if equal else candidates[0]
+            if chosen is not None:
+                paths.append(chosen[1])
+                continue
         try:
             tokens = shlex.split(rest)
         except ValueError:
@@ -596,7 +642,8 @@ def _fetch_pinned_pr_diff(
     moved. Completeness evidence is the pair stability plus, when files are
     included, reconciliation of ``changed_files`` counts (before and after)
     against the fetched list and of the fetched list against the diff's
-    ``diff --git`` b-paths. Returns diff_text, changed_files, base_sha,
+    ``diff --git`` b-paths (multiset equality, so duplicate headers abort).
+    Returns diff_text, changed_files, base_sha,
     head_sha and the pinned (first) metadata.
     """
     metadata = api_client.get_pr(pr_number)
@@ -634,8 +681,8 @@ def _fetch_pinned_pr_diff(
                 f"PR #{pr_number} moved during review fetch "
                 f"(changed_files {count} -> {count_after}); aborting review without publish"
             )
-        diff_paths = _diff_b_paths(diff_text or "")
-        if set(diff_paths) != set(changed_files or []):
+        diff_paths = _diff_b_paths(diff_text or "", changed_files)
+        if sorted(diff_paths) != sorted(changed_files or []):
             raise RuntimeError(
                 f"PR #{pr_number} diff headers do not match the fetched changed-file list "
                 f"(diff b-paths {sorted(diff_paths, key=repr)} vs files {sorted(changed_files or [], key=repr)}); "

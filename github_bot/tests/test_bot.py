@@ -972,6 +972,15 @@ class TestPRFilesPagination(unittest.TestCase):
 
         self.assertEqual(mock_request.call_count, 2)
 
+    def test_get_pr_files_rejects_duplicate_within_page(self) -> None:
+        page1 = [{"filename": "a.txt"}, {"filename": "a.txt"}]
+
+        with mock.patch.object(self.client, "_request", side_effect=[(page1, {})]) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+
+        self.assertEqual(mock_request.call_count, 1)
+
     def test_get_pr_files_exactly_3000_files_succeeds_via_probe_page(self) -> None:
         pages = [[{"filename": f"file-{p * 100 + i}.txt"} for i in range(100)] for p in range(30)]
 
@@ -1050,6 +1059,10 @@ class TestPRFilesPagination(unittest.TestCase):
             "different pr": "https://api.github.com/repos/owner/repo/pulls/99/files?per_page=100&page=2",
             "nonstandard port": "https://api.github.com:8443/repos/owner/repo/pulls/42/files?per_page=100&page=2",
             "invalid port": "https://api.github.com:abc/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "malformed IPv6": "https://[::1/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "empty userinfo": "https://@api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "path suffix XYZ": "https://api.github.com/repos/owner/repo/pulls/42/filesXYZ?per_page=100&page=2",
+            "path suffix /extra": "https://api.github.com/repos/owner/repo/pulls/42/files/extra?per_page=100&page=2",
         }
         for label, url in cases.items():
             with self.subTest(case=label):
@@ -1147,6 +1160,18 @@ class TestGitHubAPIRequestURLGuard(unittest.TestCase):
         with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
             with self.assertRaises(ValueError):
                 self.client._request("https://user@api.github.com/repos/owner/repo/pulls/42")
+        mock_urlopen.assert_not_called()
+
+    def test_absolute_empty_userinfo_url_rejected_without_urlopen(self) -> None:
+        with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
+            with self.assertRaises(ValueError):
+                self.client._request("https://@api.github.com/repos/owner/repo/pulls/42")
+        mock_urlopen.assert_not_called()
+
+    def test_absolute_malformed_ipv6_url_rejected_without_urlopen(self) -> None:
+        with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
+            with self.assertRaises(ValueError):
+                self.client._request("https://[::1/repos/owner/repo/pulls/42")
         mock_urlopen.assert_not_called()
 
     def test_absolute_uppercase_https_and_explicit_443_allowed_verbatim(self) -> None:
@@ -1275,7 +1300,10 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
         return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "ctx": ctx}
 
-    def _attempt_pinned_review(self, metadata, event_base_sha, event_head_sha):
+    def _attempt_pinned_review(
+        self, metadata, event_base_sha, event_head_sha,
+        event_base_ref="main", event_head_ref="feat", include_sha_envs=True,
+    ):
         """Run review main() on the pinned-git path with a fake git; capture outcome."""
         from contextlib import ExitStack
 
@@ -1285,15 +1313,16 @@ class TestPinnedReviewPaths(unittest.TestCase):
         os.environ["GITHUB_TOKEN"] = "fake-token"
         os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
         os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
-        os.environ["REVIEW_BASE_SHA"] = base_sha
-        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        if include_sha_envs:
+            os.environ["REVIEW_BASE_SHA"] = base_sha
+            os.environ["REVIEW_HEAD_SHA"] = head_sha
         self._write_event({
             "pull_request": {
                 "number": 42,
                 "title": "event title",
                 "body": "event body",
-                "base": {"ref": "main", "sha": event_base_sha},
-                "head": {"ref": "feat", "sha": event_head_sha},
+                "base": {"ref": event_base_ref, "sha": event_base_sha},
+                "head": {"ref": event_head_ref, "sha": event_head_sha},
             }
         })
         git_calls: list[list[str]] = []
@@ -1328,13 +1357,17 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
         return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "ctx": ctx, "git_calls": git_calls}
 
-    def _attempt_local_review(self, event_base_sha=None, event_head_sha=None):
+    def _attempt_local_review(self, event_base_sha=None, event_head_sha=None, env_base_sha=None, env_head_sha=None):
         """Run review main() --dry-run on the local fallback path; capture outcome."""
         from contextlib import ExitStack
 
         import github_runner
 
         os.environ.pop("GITHUB_TOKEN", None)
+        if env_base_sha is not None:
+            os.environ["REVIEW_BASE_SHA"] = env_base_sha
+        if env_head_sha is not None:
+            os.environ["REVIEW_HEAD_SHA"] = env_head_sha
         base_obj = {"ref": "main"} if event_base_sha is None else {"ref": "main", "sha": event_base_sha}
         head_obj = {"ref": "feat"} if event_head_sha is None else {"ref": "feat", "sha": event_head_sha}
         self._write_event({
@@ -1916,6 +1949,54 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(result["rc"], 0)
         self.assertEqual(result["ctx"].changed_files, ["café.py"])
 
+    def test_api_fallback_apostrophe_diff_header_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        apostrophe_diff = "diff --git a/a'b.py b/a'b.py\n@@ -0,0 +1 @@\n+hi\n"
+        result = self._attempt_api_fallback([meta, meta], ["a'b.py"], apostrophe_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["a'b.py"])
+
+    def test_api_fallback_dir_b_diff_header_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        dir_b_diff = "diff --git a/dir b/file.py b/dir b/file.py\n@@ -0,0 +1 @@\n+hi\n"
+        result = self._attempt_api_fallback([meta, meta], ["dir b/file.py"], dir_b_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["dir b/file.py"])
+
+    def test_api_fallback_rename_into_dir_b_diff_header_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        rename_diff = "diff --git a/plain.txt b/dir b/file.py\n@@ -0,0 +1 @@\n+hi\n"
+        result = self._attempt_api_fallback([meta, meta], ["dir b/file.py"], rename_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["dir b/file.py"])
+
+    def test_api_fallback_duplicate_diff_header_aborts(self) -> None:
+        # Multiset reconciliation: same header twice vs one fetched file aborts.
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        duplicate_diff = (
+            "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+hi\n"
+            "diff --git a/docs/x.md b/docs/x.md\n@@ -0,0 +1 @@\n+bye\n"
+        )
+        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], duplicate_diff)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_changed_files_bool_aborts(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=True)
+        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
     def test_api_fallback_empty_diff_and_empty_file_list_passes(self) -> None:
         meta = self._meta("a" * 40, "b" * 40, changed_files=0)
         result = self._attempt_api_fallback([meta, meta], [], "")
@@ -1979,6 +2060,43 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(result["ctx"].title, "meta title")
         self.assertEqual(result["ctx"].body, "meta body")
 
+    def test_pinned_metadata_match_adopts_meta_refs(self) -> None:
+        metadata = {
+            "number": 42,
+            "title": "meta title",
+            "body": "meta body",
+            "changed_files": 1,
+            "base": {"ref": "meta-base", "sha": "a" * 40},
+            "head": {"ref": "meta-head", "sha": "b" * 40},
+        }
+        result = self._attempt_pinned_review(
+            metadata, "a" * 40, "b" * 40,
+            event_base_ref="event-base", event_head_ref="event-head",
+        )
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual((result["ctx"].base_ref, result["ctx"].head_ref), ("meta-base", "meta-head"))
+
+    def test_pinned_metadata_pair_mismatch_keeps_event_refs(self) -> None:
+        metadata = {
+            "number": 42,
+            "title": "meta title",
+            "body": "meta body",
+            "changed_files": 1,
+            "base": {"ref": "meta-base", "sha": "a" * 40},
+            "head": {"ref": "meta-head", "sha": "c" * 40},
+        }
+        result = self._attempt_pinned_review(
+            metadata, "a" * 40, "b" * 40,
+            event_base_ref="event-base", event_head_ref="event-head",
+        )
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual((result["ctx"].base_ref, result["ctx"].head_ref), ("event-base", "event-head"))
+        self.assertEqual(result["ctx"].title, "event title")
+
     def test_pinned_event_sha_mismatch_aborts_before_diff_and_publish(self) -> None:
         result = self._attempt_pinned_review(self._meta("a" * 40, "b" * 40), "a" * 40, "d" * 40)
 
@@ -1996,7 +2114,52 @@ class TestPinnedReviewPaths(unittest.TestCase):
         result["api"].publish_sticky_comment.assert_not_called()
         self.assertFalse(any(c[:2] == ["git", "diff"] for c in result["git_calls"]))
 
+    # --- Refs-only pinned review (no SHA envs; provenance from rev-parse) ---
+
+    def test_pinned_refs_only_review_resolves_and_publishes_pair(self) -> None:
+        metadata = self._meta("a" * 40, "b" * 40, title="meta title", body="meta body")
+        result = self._attempt_pinned_review(
+            metadata, "a" * 40, "b" * 40, include_sha_envs=False
+        )
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
+        result["api"].publish_sticky_comment.assert_called_once()
+        self.assertEqual(
+            result["api"].publish_sticky_comment.call_args.kwargs.get("expected_base_sha"), "a" * 40
+        )
+        self.assertEqual(
+            result["api"].publish_sticky_comment.call_args.kwargs.get("expected_head_sha"), "b" * 40
+        )
+
+    def test_pinned_refs_only_event_head_mismatch_aborts_without_diff(self) -> None:
+        metadata = self._meta("a" * 40, "b" * 40, title="meta title", body="meta body")
+        result = self._attempt_pinned_review(
+            metadata, "a" * 40, "d" * 40, include_sha_envs=False
+        )
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertFalse(any(c[:2] == ["git", "diff"] for c in result["git_calls"]))
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
     # --- Local fallback provenance (R76-06) ---
+
+    def test_local_fallback_env_sha_mismatch_aborts(self) -> None:
+        # Valid-hex stand-ins for x*40/y*40 (x/y are not hex and would fail
+        # SHA validation before reaching the local-fallback comparison).
+        result = self._attempt_local_review(env_base_sha="c" * 40, env_head_sha="d" * 40)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+
+    def test_local_fallback_env_sha_matching_uses_resolved_provenance(self) -> None:
+        result = self._attempt_local_review(env_base_sha="a" * 40, env_head_sha="b" * 40)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
 
     def test_local_fallback_event_sha_mismatch_aborts(self) -> None:
         result = self._attempt_local_review(event_base_sha="a" * 40, event_head_sha="d" * 40)
@@ -2364,6 +2527,59 @@ class TestPinnedRefValidation(unittest.TestCase):
             "diff --git a/plain.txt b/plain.txt\n"
         )
         self.assertEqual(_diff_b_paths(diff_text), ["café.py", 'we"ird\\name.txt', "plain.txt"])
+
+    def test_diff_b_paths_apostrophe_and_spaces_unquoted(self) -> None:
+        from github_runner import _diff_b_paths
+
+        self.assertEqual(_diff_b_paths("diff --git a/a'b.py b/a'b.py\n"), ["a'b.py"])
+        self.assertEqual(
+            _diff_b_paths("diff --git a/my file.txt b/my file.txt\n"), ["my file.txt"]
+        )
+
+    def test_diff_b_paths_dir_b_disambiguated_by_changed_files(self) -> None:
+        from github_runner import _diff_b_paths
+
+        # A filename containing " b/" makes the a/b split ambiguous; a greedy
+        # split would wrongly yield "file.py" for all of these.
+        self.assertEqual(
+            _diff_b_paths(
+                "diff --git a/dir b/file.py b/dir b/file.py\n", ["dir b/file.py"]
+            ),
+            ["dir b/file.py"],
+        )
+        self.assertEqual(
+            _diff_b_paths(
+                "diff --git a/plain.txt b/dir b/file.py\n", ["dir b/file.py"]
+            ),
+            ["dir b/file.py"],
+        )
+        self.assertEqual(
+            _diff_b_paths(
+                "diff --git a/dir b/file.py b/plain.txt\n", ["plain.txt"]
+            ),
+            ["plain.txt"],
+        )
+
+    def test_diff_b_paths_dir_b_without_changed_files_uses_equal_paths(self) -> None:
+        from github_runner import _diff_b_paths
+
+        self.assertEqual(
+            _diff_b_paths("diff --git a/dir b/file.py b/dir b/file.py\n"),
+            ["dir b/file.py"],
+        )
+
+    def test_diff_b_paths_leading_space_filename_preserved(self) -> None:
+        from github_runner import _diff_b_paths
+
+        header = "diff --git a/ lead.txt b/ lead.txt\n"
+        self.assertEqual(_diff_b_paths(header, [" lead.txt"]), [" lead.txt"])
+        self.assertEqual(_diff_b_paths(header), [" lead.txt"])
+
+    def test_decode_c_quoted_path_lone_surrogate_does_not_raise(self) -> None:
+        from github_runner import _decode_c_quoted_path
+
+        self.assertEqual(_decode_c_quoted_path("\ud800abc"), "?abc")
+        self.assertEqual(_decode_c_quoted_path("a\\\ud800b"), "a?b")
 
     def test_git_diff_between_refs_resolves_first_and_diffs_sha_range(self) -> None:
         import github_runner
@@ -2795,6 +3011,137 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertEqual(summary.count(marker), 1)
         self.assertIn("[omitted reserved report line]", summary)
         self.assertIn(f"- **Reviewed head SHA**: `{'b' * 40}`", summary)
+
+    def test_explain_body_over_cap_truncates_sentinel_tail(self) -> None:
+        sentinel = "EXPLAIN_BODY_SENTINEL_TAIL"
+        body = "x" * 40001 + sentinel
+        self.assertGreater(len(body), 40000)
+        orch, stub = _make_stub_orchestrator(["### 💡 Plain-Language Summary\n- **Overview**: hi"])
+        orch.run_explanation("title", body, _BENIGN_DIFF)
+
+        self.assertEqual(len(stub.call_model.call_args_list), 1)
+        payload = stub.call_model.call_args_list[0].args[1][1]["content"]
+        self.assertNotIn(sentinel[:8], payload)
+        self.assertIn("[TRUNCATED: showing first 40000 of", payload)
+        self.assertIn(f"of {len(body)} chars]", payload)
+
+    def test_explain_diff_exactly_at_cap_has_no_truncation(self) -> None:
+        tail = "TAILSPOT10"
+        diff_text = "d" * (60000 - len(tail)) + tail
+        self.assertEqual(len(diff_text), 60000)
+        orch, stub = _make_stub_orchestrator(["### 💡 Plain-Language Summary\n- **Overview**: hi"])
+        orch.run_explanation("title", "body", diff_text)
+
+        self.assertEqual(len(stub.call_model.call_args_list), 1)
+        payload = stub.call_model.call_args_list[0].args[1][1]["content"]
+        self.assertNotIn("[TRUNCATED", payload)
+        self.assertIn(tail, payload)
+
+    def test_validate_review_report_direct_cases(self) -> None:
+        # Risk + Required present, no Verdict line at all.
+        no_verdict = "- **Risk Level**: `LOW`\n- **Required Action Items**: None\n"
+        self.assertEqual(validate_review_report(no_verdict), ["Verdict"])
+        # Asymmetric backtick on the risk value does not count.
+        asymmetric_risk = (
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: `LOW\n"
+            "- **Required Action Items**: None\n"
+        )
+        self.assertEqual(validate_review_report(asymmetric_risk), ["Risk Level"])
+        # Bare (unbackticked) risk value is accepted.
+        bare_risk = (
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: LOW\n"
+            "- **Required Action Items**: None\n"
+        )
+        self.assertNotIn("Risk Level", validate_review_report(bare_risk))
+        self.assertEqual(validate_review_report(bare_risk), [])
+        # Verdict only inside a fence does not count.
+        fenced_verdict = (
+            "```\n- **Verdict**: `APPROVE`\n```\n"
+            "- **Risk Level**: `LOW`\n- **Required Action Items**: None\n"
+        )
+        self.assertIn("Verdict", validate_review_report(fenced_verdict))
+        self.assertEqual(validate_review_report(fenced_verdict), ["Verdict"])
+
+    def test_parse_review_verdict_fence_edges(self) -> None:
+        # A ``` line inside a ~~~ fence does not close it: still inside.
+        self.assertIsNone(
+            parse_review_verdict("~~~\n```\n- **Verdict**: `APPROVE`\n~~~\n")
+        )
+        # Unclosed fence runs to EOF.
+        self.assertIsNone(parse_review_verdict("```\n- **Verdict**: `APPROVE`\n"))
+        # Indented (2 spaces) fences are recognized.
+        self.assertIsNone(
+            parse_review_verdict("  ```\n- **Verdict**: `APPROVE`\n  ```\n")
+        )
+        self.assertEqual(
+            parse_review_verdict(
+                "  ```\n- **Verdict**: `NEEDS_CHANGES`\n  ```\n- **Verdict**: `APPROVE`\n"
+            ),
+            "APPROVE",
+        )
+
+    def test_empty_sha_variants_are_incomplete_with_provenance_line(self) -> None:
+        variants = [{"head_sha": ""}, {"base_sha": "   "}]
+        for overrides in variants:
+            with self.subTest(overrides=overrides):
+                orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+                report = orch.run_pr_review(_review_context(**overrides))
+
+                self.assertIn("**INCOMPLETE", report)
+                self.assertNotIn("✅ **APPROVED**", report)
+                self.assertIn("- provenance: MISSING base/head SHA (cannot approve)", report)
+
+    def test_missing_prompt_file_is_missing_role_and_other_roles_called(self) -> None:
+        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY])
+        orch.config["roles"]["hardware_driver"]["promptFile"] = "./prompts/roles/does-not-exist.md"
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("**INCOMPLETE", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: MISSING_ROLE", report)
+        self.assertIn("script_safety: APPROVE", report)
+        self.assertIn("docs_public: APPROVE", report)
+        self.assertEqual(stub.call_model.call_count, 2)
+
+    def test_llm_gate_config_variants_min_chars_absent(self) -> None:
+        gate_variants = [
+            {"minResponseChars": 0},
+            {"minResponseChars": -3},
+            {"minResponseChars": "abc"},
+            "junk",
+        ]
+        for gate in gate_variants:
+            with self.subTest(llmResponseGate=gate):
+                orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+                orch.config["llmResponseGate"] = gate
+                orch.run_pr_review(_review_context())
+
+                self.assertEqual(len(stub.call_model.call_args_list), 3)
+                for call in stub.call_model.call_args_list:
+                    self.assertNotIn("min_chars", call.kwargs)
+
+    def test_explain_payload_contains_known_shas(self) -> None:
+        orch, stub = _make_stub_orchestrator(["### 💡 Plain-Language Summary\n- **Overview**: hi"])
+        orch.run_explanation("title", "body", _BENIGN_DIFF, head_sha="b" * 40, base_sha="a" * 40)
+
+        self.assertEqual(len(stub.call_model.call_args_list), 1)
+        payload = stub.call_model.call_args_list[0].args[1][1]["content"]
+        self.assertIn("a" * 40, payload)
+        self.assertIn("b" * 40, payload)
+
+    def test_parse_positive_cap_direct(self) -> None:
+        from agent_orchestrator import _parse_positive_cap
+
+        self.assertEqual(_parse_positive_cap("abc", 120000), 120000)
+        self.assertEqual(_parse_positive_cap(-5, 120000), 120000)
+        self.assertEqual(_parse_positive_cap(0, 40000), 40000)
+        self.assertEqual(_parse_positive_cap("250", 40000), 250)
+        self.assertEqual(_parse_positive_cap(None, 40000), 40000)
+        # int(True) == 1: a 1-char cap is maximally restrictive (fail-closed
+        # truncation), so pin the actual current semantics rather than a default.
+        self.assertEqual(_parse_positive_cap(True, 40000), 1)
 
 
 if __name__ == "__main__":
