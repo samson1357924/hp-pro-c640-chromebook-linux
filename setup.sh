@@ -50,7 +50,7 @@ show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --all, -a            Run complete setup (Keyboard + Audio + Fingerprint + Power)"
+    echo "  --all, -a            Run complete setup (Keyboard + Audio + Fingerprint + Power + Check); continues through components and exits nonzero if any failed"
     echo "  --audio, -u          Install ALSA UCM2 audio profiles"
     echo "  --fingerprint, -f    Install crfpmoc libfprint driver (Hybrid: prebuilt package with source fallback only when a prebuilt package is safely unavailable)"
     echo "  --source, --build    Force building fingerprint driver from source (Plan A)"
@@ -328,11 +328,24 @@ fi
 case "$MODE" in
     all)
         log_section "Starting Complete HP Pro c640 Linux Enablement"
-        run_keyboard
-        run_audio
-        run_fingerprint
-        run_power
-        run_check
+        # Aggregate failures like run_uninstall instead of aborting at the
+        # first failure under set -e: the components are independent, and
+        # audio now has honest rc1 paths (restart/verify/probe) that must
+        # not abort fingerprint/power/diagnostics. Note: the `||` context
+        # suppresses errexit inside the run_* wrappers (e.g. make_executable
+        # chmod), but the component installers are child processes with
+        # their own set -e, so rc capture remains correct (same pattern as
+        # run_uninstall).
+        failed=0
+        run_keyboard || failed=1
+        run_audio || failed=1
+        run_fingerprint || failed=1
+        run_power || failed=1
+        run_check || failed=1
+        if [ "$failed" -ne 0 ]; then
+            log_error "Complete setup finished WITH FAILURES (see FAIL lines above); re-run the failed components individually, e.g.: ./setup.sh --keyboard / --audio / --fingerprint / --power"
+            exit 1
+        fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Dry-run preview complete; no setup was performed"
         else
