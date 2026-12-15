@@ -141,34 +141,35 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-15 — all four suites re-measured at HEAD `123cd23` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` on top of `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code), the Round-5 base); local pre-push; docs commit follows)
+#### Current status and unit-test totals (as of 2026-12-15 — rollback suite re-measured at HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on top of `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code), the Round-5 base); the other three suites were measured at `123cd23` and are unaffected by the meson fix; local pre-push; docs commit follows)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine (1240 = 1189 + 51 post-CI cases: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases) |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine |
-| `tests/rollback-test.sh` | **8650 passed, 3 failed (8653 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine, CI-like env-cleared (private mount namespace hiding the host `/etc/systemd/user` user unit, `SUDO_USER` cleared; worktree still under the `0750` home) — a plain host run aborts earlier in `test_kbd_backlight_sync_install` (see provenance below); the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (`PAM-164: same uid compares state via the sudo-backed helper`, `... selection ...`, `... byte copies ...`, each expected `0`, got `3`) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
+| `tests/rollback-test.sh` | **8660 passed, 3 failed (8663 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `422aa21` + this docs fix pending on this machine, CI-like env-cleared (private mount namespace hiding the host `/etc/systemd/user` user unit, `SUDO_USER` cleared; worktree still under the `0750` home) — a plain host run aborts earlier in `test_kbd_backlight_sync_install` (see provenance below); the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (`PAM-164: same uid compares state via the sudo-backed helper`, `... selection ...`, `... byte copies ...`, each expected `0`, got `3`) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
 | `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root (`sudo -n`); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
 that HEAD). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)** are post-CI local additions on
 this machine and will be covered by CI on the next push. The local rollback run at
-HEAD `123cd23` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` on the
+HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus
+the final-review meson NUL fix `422aa21`, on the
 Round-5 base `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code); 2026-12-15, this
 machine, CI-like env-cleared as in the
 table above) is
-**8650 passed / 3 failed
-(8653 total)** on a
+**8660 passed / 3 failed
+(8663 total)** on a
 `0750` home; the traversable-copy variant has not been re-measured at this SHA
 (pending CI) — the **3271/0** above is the historical `c840c01` CI run. Real-S3
 evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
 
 **Provenance:** the four numbers above are **local pre-push runs, not CI results** and **not
-real-S3 evidence**. At HEAD `123cd23` + this docs fix pending (Stages 1-6
-`0fc8148`..`123cd23` on the Round-5 base `ac2235d` + `b2e9e87` (docs) +
+real-S3 evidence**. At HEAD `422aa21` + this docs fix pending (Stages 1-6
+`0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on the Round-5 base `ac2235d` + `b2e9e87` (docs) +
 `c93b0ec` (code)) on this non-traversable
-`0750` home the rollback suite reports **8650/3 (8653 total)** in the CI-like
+`0750` home the rollback suite reports **8660/3 (8663 total)** in the CI-like
 env-cleared run described in the table — only the
 3× PAM-164 same-uid sudo-backed helper probes
 (state/selection/byte copies) fail, because uid 65534 cannot traverse the `0750` home to
@@ -191,7 +192,7 @@ from a byte-identical traversable copy, and a non-traversable `0750` run at that
 instead reported **SEVEN** local-environment failures — **3× PAM-164 uid-65534 probes +
 4× PAM-167 restore-seam fault injection**; the real PAM helper + libpam oracle CI job
 passed at the review baseline, and a real libpam self-test passed at the ownership stage. No CI
-numbers exist yet for current HEAD `123cd23` + this docs fix pending (the Fedora/SUSE real-tool
+numbers exist yet for current HEAD `422aa21` + this docs fix pending (the Fedora/SUSE real-tool
 round-trips, EC smoke, plan capture/parser steps, actionlint and rollback jobs
 included — all pending the final push; the previous SHA's full rollback CI
 passed, but that is not evidence for this SHA): **only the final
@@ -1031,7 +1032,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   rollback with byte-identical PAM files (+5 assertions, bringing the total to
   **1392** at that point; the rollback suite was **2508** cases at that point
   (historical at that point; current totals are in the current block above; the
-  current rollback suite is **8653** cases)).
+  current rollback suite is **8663** cases)).
 
 #### Twelfth re-review fixes (2026-11-24, unit-tested)
 
