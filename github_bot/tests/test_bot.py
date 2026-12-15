@@ -272,6 +272,22 @@ class TestLLMResponseGating(unittest.TestCase):
         # Valid completion
         self.assertIsNone(unusable_completion_reason("Sufficient length response here with VERDICT " * 5, "stop", min_chars=20, required_markers=["VERDICT"]))
 
+    def test_review_gate_markers_name_missing_risk_and_action(self) -> None:
+        markers = ["**Verdict**", "**Risk Level**", "**Required Action Items**"]
+        padding = "Sufficient length response here for gating checks. "
+        lacking_risk = "**Verdict**\n**Required Action Items**\n" + padding * 3
+        reason = unusable_completion_reason(lacking_risk, "stop", min_chars=20, required_markers=markers)
+        self.assertIsNotNone(reason)
+        self.assertIn("**Risk Level**", reason)
+
+        lacking_action = "**Verdict**\n**Risk Level**\n" + padding * 3
+        reason = unusable_completion_reason(lacking_action, "stop", min_chars=20, required_markers=markers)
+        self.assertIsNotNone(reason)
+        self.assertIn("**Required Action Items**", reason)
+
+        complete = "**Verdict**\n**Risk Level**\n**Required Action Items**\n" + padding * 3
+        self.assertIsNone(unusable_completion_reason(complete, "stop", min_chars=20, required_markers=markers))
+
 
 class TestMediaOcr(unittest.TestCase):
     def test_extract_image_urls(self) -> None:
@@ -858,6 +874,33 @@ _APPROVE_REPLY = (
 )
 _NEEDS_CHANGES_REPLY = "### Review\n- **Verdict**: `NEEDS_CHANGES`\n"
 _COMMENT_REPLY = "### Review\n- **Verdict**: `COMMENT`\n"
+# Test-side mirror of the reviewer prompts' headings/analysis labels; the
+# per-role validation tests pin these against the production mapping.
+_ROLE_REPORT_META = {
+    "hardware_driver": ("### 🔧 Hardware & Driver Review", "Key Findings"),
+    "script_safety": ("### 🛡️ Shell Script & Execution Safety Review", "Safety Analysis"),
+    "docs_public": ("### 📚 Documentation, Bilingual Parity & Licensing Review", "Documentation & License Analysis"),
+}
+_DEFAULT_PIPELINE_ROLES = ("hardware_driver", "script_safety", "docs_public")
+
+
+def _approve_reply_for(role_name):
+    """Template-faithful APPROVE reply for one role (prompt heading/labels)."""
+    heading, analysis_label = _ROLE_REPORT_META[role_name]
+    return (
+        f"{heading}\n"
+        "- **Verdict**: `APPROVE`\n"
+        "- **Risk Level**: `LOW`\n"
+        f"- **{analysis_label}**:\n"
+        "  - No issues found in the reviewed changes.\n"
+        "- **Required Action Items**:\n"
+        "  - 'None'\n"
+    )
+
+
+def _approve_replies_for_pipeline(roles=_DEFAULT_PIPELINE_ROLES):
+    """One valid APPROVE reply per role, in pipeline order."""
+    return [_approve_reply_for(role_name) for role_name in roles]
 
 
 def _make_stub_orchestrator(replies):
@@ -1777,7 +1820,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         llm_stub = mock.MagicMock()
         llm_stub.get_dynamic_fallback_chain.return_value = []
         llm_stub.resolve_model_id.side_effect = lambda model_id: model_id
-        llm_stub.call_model.return_value = _APPROVE_REPLY
+        llm_stub.call_model.side_effect = _approve_replies_for_pipeline()
 
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
             "github_runner.LLMClient", return_value=llm_stub
@@ -3468,7 +3511,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
 
     def test_approve_then_needs_changes_reply_is_needs_changes(self) -> None:
         mixed = "### Review\n- **Verdict**: `APPROVE`\n- **Verdict**: `NEEDS_CHANGES`\n"
-        orch, _stub = _make_stub_orchestrator([mixed, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator([mixed, _approve_reply_for("script_safety"), _approve_reply_for("docs_public")])
         report = orch.run_pr_review(_review_context())
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
@@ -3476,7 +3519,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
 
     def test_comment_plus_approve_reply_is_comment_incomplete(self) -> None:
         mixed = "### Review\n- **Verdict**: `APPROVE`\n- **Verdict**: `COMMENT`\n"
-        orch, _stub = _make_stub_orchestrator([mixed, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator([mixed, _approve_reply_for("script_safety"), _approve_reply_for("docs_public")])
         report = orch.run_pr_review(_review_context())
 
         self.assertIn("**INCOMPLETE", report)
@@ -3484,7 +3527,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("hardware_driver: COMMENT", report)
 
     def test_unanimous_anchored_approve_is_approved(self) -> None:
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context())
 
         self.assertIn("✅ **APPROVED**", report)
@@ -3492,7 +3535,9 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("b" * 40, report)
         self.assertEqual(len(stub.call_model.call_args_list), 3)
         for call in stub.call_model.call_args_list:
-            self.assertEqual(call.kwargs.get("required_markers"), ["**Verdict**"])
+            self.assertEqual(
+                call.kwargs.get("required_markers"), ["**Verdict**", "**Risk Level**", "**Required Action Items**"]
+            )
 
     def test_all_llm_failures_are_incomplete_not_approved(self) -> None:
         orch, _stub = _make_stub_orchestrator(
@@ -3505,7 +3550,9 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("script_safety: ERROR", report)
 
     def test_one_llm_failure_is_incomplete_not_approved(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, LLMClientError("boom"), _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(
+            [_approve_reply_for("hardware_driver"), LLMClientError("boom"), _approve_reply_for("docs_public")]
+        )
         report = orch.run_pr_review(_review_context())
 
         self.assertIn("**INCOMPLETE", report)
@@ -3513,7 +3560,9 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("script_safety: ERROR", report)
 
     def test_missing_role_definition_is_incomplete_not_skipped(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY])
+        # script_safety is missing, so it consumes no reply: hardware_driver
+        # is called first and docs_public second.
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline(("hardware_driver", "docs_public")))
         orch.config["roles"].pop("script_safety", None)
         report = orch.run_pr_review(_review_context())
 
@@ -3548,14 +3597,16 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("hardware_driver: NO_VERDICT", report)
 
     def test_one_needs_changes_verdict_is_needs_changes(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _NEEDS_CHANGES_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(
+            [_approve_reply_for("hardware_driver"), _NEEDS_CHANGES_REPLY, _approve_reply_for("docs_public")]
+        )
         report = orch.run_pr_review(_review_context())
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
         self.assertIn("script_safety: NEEDS_CHANGES", report)
 
     def test_scanner_blocker_overrides_unanimous_approve(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(diff_text=_BLOCKER_DIFF, changed_files=["scripts/x.sh"]))
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
@@ -3569,7 +3620,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             " context\n"
             "+rm -rf $TARGET/\n"
         )
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(diff_text=quoted_blocker_diff, changed_files=["scripts/café.sh"]))
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
@@ -3585,7 +3636,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             " context\n"
             "+rm -rf $TARGET/\n"
         )
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(diff_text=quoted_blocker_diff, changed_files=["scripts/tab\tname.sh"]))
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
@@ -3621,7 +3672,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             " context\n"
             "+rm -rf $TARGET/\n"
         )
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(
             _review_context(diff_text=trail_blocker_diff, changed_files=["scripts/trail.sh "])
         )
@@ -3637,7 +3688,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             "@@ -0,0 +1 @@\n"
             "+KEYBOARD_KEY_ea=back\n"
         )
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(
             _review_context(diff_text=trail_hwdb_diff, changed_files=["keyboard/90-chromebook-keyboard.hwdb "])
         )
@@ -3653,7 +3704,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             "@@ -0,0 +1 @@\n"
             "+hello\n"
         )
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(
             _review_context(diff_text=benign_trail_diff, changed_files=["docs/trail.txt "])
         )
@@ -3668,7 +3719,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             " context\n"
             "+rm -rf $TARGET/\n"
         )
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(diff_text=leading_space_diff, changed_files=[" lead.sh"]))
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
@@ -3676,7 +3727,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("C640-SH-001", report)
 
     def test_empty_diff_is_incomplete_even_with_unanimous_approve(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(diff_text="  \n", changed_files=[]))
 
         self.assertIn("**INCOMPLETE", report)
@@ -3708,9 +3759,15 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
 
     def test_validate_review_report_structure_outside_fences(self) -> None:
         self.assertEqual(validate_review_report(_APPROVE_REPLY), [])
-        self.assertEqual(validate_review_report("- **Verdict**: `APPROVE`\n"), ["Risk Level", "Required Action Items"])
+        self.assertEqual(
+            validate_review_report("- **Verdict**: `APPROVE`\n"),
+            ["Review Heading", "Risk Level", "Analysis Section", "Required Action Items"],
+        )
         fenced = "```\n- **Risk Level**: `LOW`\n- **Required Action Items**: None\n```\n- **Verdict**: `APPROVE`\n"
-        self.assertEqual(validate_review_report(fenced), ["Risk Level", "Required Action Items"])
+        self.assertEqual(
+            validate_review_report(fenced),
+            ["Review Heading", "Risk Level", "Analysis Section", "Required Action Items"],
+        )
 
     def test_verdict_only_approve_is_malformed_incomplete(self) -> None:
         verdict_only = "### Review\n- **Verdict**: `APPROVE`\n"
@@ -3730,21 +3787,23 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("- coverage: INCOMPLETE (some mandatory roles did not approve)", report)
 
     def test_blocker_with_unanimous_approve_has_no_incomplete_coverage_line(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(diff_text=_BLOCKER_DIFF, changed_files=["scripts/x.sh"]))
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
         self.assertNotIn("- coverage: INCOMPLETE", report)
 
     def test_needs_changes_precedence_retains_incomplete_coverage_line(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_NEEDS_CHANGES_REPLY, LLMClientError("boom"), _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(
+            [_NEEDS_CHANGES_REPLY, LLMClientError("boom"), _approve_reply_for("docs_public")]
+        )
         report = orch.run_pr_review(_review_context())
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
         self.assertIn("- coverage: INCOMPLETE (some mandatory roles did not approve)", report)
 
     def test_llm_gate_min_chars_wired_only_when_positive(self) -> None:
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.config["llmResponseGate"] = {"minResponseChars": 250}
         orch.run_pr_review(_review_context())
 
@@ -3752,7 +3811,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         for call in stub.call_model.call_args_list:
             self.assertEqual(call.kwargs.get("min_chars"), 250)
 
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.run_pr_review(_review_context())
 
         self.assertEqual(len(stub.call_model.call_args_list), 3)
@@ -3763,7 +3822,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         cap = 200
         diff_text = _BENIGN_DIFF + "x" * (cap - len(_BENIGN_DIFF))
         self.assertEqual(len(diff_text), cap)
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.config["maxDiffChars"] = cap
         report = orch.run_pr_review(_review_context(diff_text=diff_text))
 
@@ -3778,7 +3837,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         cap = 200
         diff_text = _BENIGN_DIFF + "x" * (cap - len(_BENIGN_DIFF)) + "\u00a7"
         self.assertEqual(len(diff_text), cap + 1)
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.config["maxDiffChars"] = cap
         report = orch.run_pr_review(_review_context(diff_text=diff_text))
 
@@ -3797,7 +3856,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         sentinel = "SENTINEL_TAIL_NOT_REVIEWED"
         diff_text = _BENIGN_DIFF + "x" * (cap - len(_BENIGN_DIFF)) + sentinel
         self.assertGreater(len(diff_text), cap)
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.config["maxDiffChars"] = cap
         report = orch.run_pr_review(_review_context(diff_text=diff_text))
 
@@ -3817,7 +3876,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         pad_line = "+" + "x" * (cap - len(prefix) - 2) + "\n"
         diff_text = prefix + pad_line + "+rm -rf $TARGET/\n"
         self.assertGreater(len(diff_text), cap)
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.config["maxDiffChars"] = cap
         report = orch.run_pr_review(_review_context(diff_text=diff_text, changed_files=["scripts/x.sh"]))
 
@@ -3832,7 +3891,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             self.assertIn(notice, payload)
 
     def test_duplicate_pipeline_error_then_approve_is_incomplete(self) -> None:
-        orch, _stub = _make_stub_orchestrator([LLMClientError("boom"), _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator([LLMClientError("boom"), _approve_reply_for("hardware_driver")])
         orch.config["reviewPipeline"] = ["hardware_driver", "hardware_driver"]
         report = orch.run_pr_review(_review_context())
 
@@ -3842,7 +3901,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("hardware_driver: APPROVE", report)
 
     def test_duplicate_pipeline_comment_then_approve_is_incomplete(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_COMMENT_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator([_COMMENT_REPLY, _approve_reply_for("hardware_driver")])
         orch.config["reviewPipeline"] = ["hardware_driver", "hardware_driver"]
         report = orch.run_pr_review(_review_context())
 
@@ -3852,7 +3911,9 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("hardware_driver: APPROVE", report)
 
     def test_missing_prompt_file_key_is_missing_role_not_crash(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY])
+        # hardware_driver is skipped (no promptFile), so the two LLM calls
+        # are script_safety then docs_public, in that order.
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline(("script_safety", "docs_public")))
         del orch.config["roles"]["hardware_driver"]["promptFile"]
         report = orch.run_pr_review(_review_context())
 
@@ -3881,7 +3942,9 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertNotIn("deadbeef", neutralized)
         self.assertNotIn("cafe", neutralized)
 
-        orch, _stub = _make_stub_orchestrator([injected, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(
+            [injected, _approve_reply_for("script_safety"), _approve_reply_for("docs_public")]
+        )
         report = orch.run_pr_review(_review_context())
 
         self.assertEqual(report.count(marker), 1)
@@ -3914,7 +3977,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
     def test_invalid_caps_fall_back_to_defaults(self) -> None:
         for bad_caps in ({"maxDiffChars": "not-a-number", "maxIssueBodyChars": -5}, {"maxDiffChars": 0, "maxIssueBodyChars": None}):
             with self.subTest(bad_caps=bad_caps):
-                orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+                orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
                 orch.config.update(bad_caps)
                 report = orch.run_pr_review(_review_context())
 
@@ -3922,7 +3985,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
                 self.assertNotIn("TRUNCATED", report)
 
     def test_empty_sha_is_incomplete_with_provenance_line(self) -> None:
-        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         report = orch.run_pr_review(_review_context(base_sha="", head_sha="b" * 40))
 
         self.assertIn("**INCOMPLETE", report)
@@ -3991,14 +4054,16 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
     def test_validate_review_report_direct_cases(self) -> None:
         # Risk + Required present, no Verdict line at all.
         no_verdict = "- **Risk Level**: `LOW`\n- **Required Action Items**: None\n"
-        self.assertEqual(validate_review_report(no_verdict), ["Verdict"])
+        self.assertEqual(validate_review_report(no_verdict), ["Review Heading", "Verdict", "Analysis Section"])
         # Asymmetric backtick on the risk value does not count.
         asymmetric_risk = (
             "- **Verdict**: `APPROVE`\n"
             "- **Risk Level**: `LOW\n"
             "- **Required Action Items**: None\n"
         )
-        self.assertEqual(validate_review_report(asymmetric_risk), ["Risk Level"])
+        self.assertEqual(
+            validate_review_report(asymmetric_risk), ["Review Heading", "Risk Level", "Analysis Section"]
+        )
         # Bare (unbackticked) risk value is accepted.
         bare_risk = (
             "- **Verdict**: `APPROVE`\n"
@@ -4006,14 +4071,204 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             "- **Required Action Items**: None\n"
         )
         self.assertNotIn("Risk Level", validate_review_report(bare_risk))
-        self.assertEqual(validate_review_report(bare_risk), [])
+        self.assertEqual(validate_review_report(bare_risk), ["Review Heading", "Analysis Section"])
         # Verdict only inside a fence does not count.
         fenced_verdict = (
             "```\n- **Verdict**: `APPROVE`\n```\n"
             "- **Risk Level**: `LOW`\n- **Required Action Items**: None\n"
         )
         self.assertIn("Verdict", validate_review_report(fenced_verdict))
-        self.assertEqual(validate_review_report(fenced_verdict), ["Verdict"])
+        self.assertEqual(validate_review_report(fenced_verdict), ["Review Heading", "Verdict", "Analysis Section"])
+
+    def test_validate_review_report_per_role_labels_cross_pinned(self) -> None:
+        for role_name, (_heading, _label) in _ROLE_REPORT_META.items():
+            reply = _approve_reply_for(role_name)
+            with self.subTest(role=role_name, check="own"):
+                self.assertEqual(validate_review_report(reply, role_name), [])
+            for other_role, (_other_heading, other_label) in _ROLE_REPORT_META.items():
+                if other_role == role_name:
+                    continue
+                with self.subTest(role=role_name, other_role=other_role):
+                    self.assertEqual(validate_review_report(reply, other_role), [other_label])
+
+    def test_validate_review_report_heading_required_outside_fence(self) -> None:
+        fields_only = _APPROVE_REPLY.split("\n", 1)[1]
+        self.assertEqual(validate_review_report(fields_only), ["Review Heading"])
+        fenced_heading = "```\n### Review\n```\n" + fields_only
+        self.assertEqual(validate_review_report(fenced_heading), ["Review Heading"])
+
+    def test_validate_review_report_analysis_must_be_substantive(self) -> None:
+        prefix = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n"
+        action_tail = "- **Required Action Items**: None\n"
+        empty_then_action = prefix + "- **Key Findings**:\n" + action_tail
+        self.assertEqual(validate_review_report(empty_then_action), ["Analysis Section"])
+        bare_dash = prefix + "- **Key Findings**: -\n" + action_tail
+        self.assertEqual(validate_review_report(bare_dash), ["Analysis Section"])
+        bare_numbered_same_line = prefix + "- **Key Findings**: 1.\n" + action_tail
+        self.assertEqual(validate_review_report(bare_numbered_same_line), ["Analysis Section"])
+        bare_numbered_paren_same_line = prefix + "- **Key Findings**: 1)\n" + action_tail
+        self.assertEqual(validate_review_report(bare_numbered_paren_same_line), ["Analysis Section"])
+        bare_numbered_following = prefix + "- **Key Findings**:\n  1.\n" + action_tail
+        self.assertEqual(validate_review_report(bare_numbered_following), ["Analysis Section"])
+        empty_at_eof = prefix + "- **Key Findings**:\n"
+        self.assertEqual(validate_review_report(empty_at_eof), ["Analysis Section", "Required Action Items"])
+        indented_content = prefix + "- **Key Findings**:\n  - Checked the changed files.\n" + action_tail
+        self.assertEqual(validate_review_report(indented_content), [])
+        same_line = (
+            "### 🛡️ Shell Script & Execution Safety Review\n"
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: `LOW`\n"
+            "- **Safety Analysis**: No shell files changed.\n"
+            "- **Required Action Items**: None\n"
+        )
+        self.assertEqual(validate_review_report(same_line, "script_safety"), [])
+
+    def test_validate_review_report_only_known_labels_are_boundaries(self) -> None:
+        plain_bullet = "  - No issues found in the reviewed changes.\n"
+        hardware_reply = _approve_reply_for("hardware_driver")
+        # Bold-lead content bullet alone is substantive, not a boundary.
+        bold_lead_only = hardware_reply.replace(plain_bullet, "  - **UCM names**: match.\n")
+        self.assertEqual(validate_review_report(bold_lead_only, "hardware_driver"), [])
+        bold_lead_and_plain = hardware_reply.replace(
+            plain_bullet, "  - **UCM names**: match.\n  - Plain second finding.\n"
+        )
+        self.assertEqual(validate_review_report(bold_lead_and_plain, "hardware_driver"), [])
+        backtick_bold_lead = _approve_reply_for("script_safety").replace(
+            plain_bullet, "  - **`lib/backup.sh`**: calls backup_file.\n"
+        )
+        self.assertEqual(validate_review_report(backtick_bold_lead, "script_safety"), [])
+        # Same for the action section: a bold-lead bullet is substantive content.
+        action_bold_lead = hardware_reply.replace("  - 'None'\n", "  - **Fix backup**: rotate keys.\n")
+        self.assertEqual(validate_review_report(action_bold_lead, "hardware_driver"), [])
+        # Known field labels still stop the scan: action content is not stolen
+        # by the preceding bare analysis label (col0 and 2-space indented).
+        prefix = "### Review\n- **Verdict**: `APPROVE`\n- **Risk Level**: `LOW`\n- **Key Findings**:\n"
+        for action_label_line in ("- **Required Action Items**:\n", "  - **Required Action Items**:\n"):
+            with self.subTest(action_label_line=action_label_line):
+                stolen = prefix + action_label_line + "  - 'None'\n"
+                self.assertEqual(validate_review_report(stolen), ["Analysis Section"])
+
+    def test_validate_review_report_action_must_be_substantive(self) -> None:
+        base = (
+            "### Review\n"
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: `LOW`\n"
+            "- **Key Findings**: None.\n"
+        )
+        missing_cases = {
+            "empty_at_eof": base + "- **Required Action Items**:\n",
+            "empty_then_heading": base + "- **Required Action Items**:\n### Next Steps\n",
+            "empty_then_prose": base + "- **Required Action Items**:\nLooks good.\n",
+            "bare_dash": base + "- **Required Action Items**: -\n",
+        }
+        for case_name, text in missing_cases.items():
+            with self.subTest(case=case_name):
+                self.assertEqual(validate_review_report(text), ["Required Action Items"])
+        accepted_cases = {
+            "same_line_none": base + "- **Required Action Items**: None\n",
+            "backticked_none": base + "- **Required Action Items**: `None`\n",
+            "quoted_none": base + "- **Required Action Items**: 'None'\n",
+            "indented_quoted_none": base + "- **Required Action Items**:\n  - 'None'\n",
+            "indented_none_period": base + "- **Required Action Items**:\n  - None.\n",
+        }
+        for case_name, text in accepted_cases.items():
+            with self.subTest(case=case_name):
+                self.assertEqual(validate_review_report(text), [])
+
+    def test_validate_review_report_unknown_role_analysis_labels(self) -> None:
+        self.assertEqual(validate_review_report(_APPROVE_REPLY, "some_unknown_role"), [])
+        self.assertEqual(validate_review_report(_approve_reply_for("script_safety"), "some_unknown_role"), [])
+        self.assertEqual(validate_review_report(_approve_reply_for("docs_public"), None), [])
+        novel_label = (
+            "### Review\n"
+            "- **Verdict**: `APPROVE`\n"
+            "- **Risk Level**: `LOW`\n"
+            "- **Performance Analysis**: Checked performance characteristics.\n"
+            "- **Required Action Items**: None\n"
+        )
+        self.assertEqual(validate_review_report(novel_label), ["Analysis Section"])
+        self.assertEqual(validate_review_report(novel_label, "some_unknown_role"), ["Analysis Section"])
+
+    def test_review_field_indent_limits(self) -> None:
+        heading = "### Review\n"
+        rest = "- **Risk Level**: `LOW`\n- **Key Findings**: None.\n- **Required Action Items**: None\n"
+        four_space = heading + "    - **Verdict**: `APPROVE`\n" + rest
+        self.assertIsNone(parse_review_verdict(four_space))
+        self.assertEqual(validate_review_report(four_space), ["Verdict"])
+        tab_indented = heading + "\t- **Verdict**: `APPROVE`\n" + rest
+        self.assertIsNone(parse_review_verdict(tab_indented))
+        self.assertEqual(validate_review_report(tab_indented), ["Verdict"])
+        tab_indented_no_bullet = heading + "\t**Verdict**: `APPROVE`\n" + rest
+        self.assertIsNone(parse_review_verdict(tab_indented_no_bullet))
+        self.assertEqual(validate_review_report(tab_indented_no_bullet), ["Verdict"])
+        three_space = heading + "   - **Verdict**: `APPROVE`\n" + rest
+        self.assertEqual(parse_review_verdict(three_space), "APPROVE")
+        self.assertEqual(validate_review_report(three_space), [])
+        star_bullet = heading + "* **Verdict**: `APPROVE`\n" + rest
+        self.assertEqual(parse_review_verdict(star_bullet), "APPROVE")
+        self.assertEqual(validate_review_report(star_bullet), [])
+
+    def test_approve_with_missing_or_empty_analysis_is_malformed(self) -> None:
+        script_reply = _approve_reply_for("script_safety")
+
+        def without_lines(reply, *needles):
+            return "\n".join(line for line in reply.splitlines() if not any(needle in line for needle in needles)) + "\n"
+
+        mutated_cases = {
+            "no_analysis_section": without_lines(script_reply, "Safety Analysis", "No issues found"),
+            "analysis_empty": without_lines(script_reply, "No issues found"),
+            "wrong_role_analysis_label": script_reply.replace("Safety Analysis", "Key Findings"),
+        }
+        for case_name, mutated in mutated_cases.items():
+            with self.subTest(case=case_name):
+                replies = _approve_replies_for_pipeline()
+                replies[1] = mutated
+                orch, _stub = _make_stub_orchestrator(replies)
+                report = orch.run_pr_review(_review_context())
+
+                self.assertIn("**INCOMPLETE", report)
+                self.assertNotIn("✅ **APPROVED**", report)
+                self.assertIn("script_safety: MALFORMED", report)
+
+    def test_approve_with_empty_action_or_missing_heading_is_malformed(self) -> None:
+        script_reply = _approve_reply_for("script_safety")
+        action_eof_empty = "\n".join(line for line in script_reply.splitlines() if "'None'" not in line) + "\n"
+        heading_stripped = "\n".join(script_reply.splitlines()[1:]) + "\n"
+        mutated_cases = {"action_eof_empty": action_eof_empty, "heading_stripped": heading_stripped}
+        for case_name, mutated in mutated_cases.items():
+            with self.subTest(case=case_name):
+                replies = _approve_replies_for_pipeline()
+                replies[1] = mutated
+                orch, _stub = _make_stub_orchestrator(replies)
+                report = orch.run_pr_review(_review_context())
+
+                self.assertIn("**INCOMPLETE", report)
+                self.assertNotIn("✅ **APPROVED**", report)
+                self.assertIn("script_safety: MALFORMED", report)
+
+    def test_approve_with_same_line_none_action_still_approves(self) -> None:
+        replies = _approve_replies_for_pipeline()
+        replies[1] = replies[1].replace(
+            "- **Required Action Items**:\n  - 'None'\n", "- **Required Action Items**: None\n"
+        )
+        self.assertIn("- **Required Action Items**: None\n", replies[1])
+        orch, _stub = _make_stub_orchestrator(replies)
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertIn("script_safety: APPROVE", report)
+
+    def test_approve_with_bold_lead_analysis_bullet_still_approves(self) -> None:
+        replies = _approve_replies_for_pipeline()
+        replies[1] = replies[1].replace(
+            "  - No issues found in the reviewed changes.\n", "  - **`lib/backup.sh`**: calls backup_file.\n"
+        )
+        self.assertIn("**`lib/backup.sh`**: calls backup_file.", replies[1])
+        orch, _stub = _make_stub_orchestrator(replies)
+        report = orch.run_pr_review(_review_context())
+
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertIn("script_safety: APPROVE", report)
 
     def test_parse_review_verdict_fence_edges(self) -> None:
         # A ``` line inside a ~~~ fence does not close it: still inside.
@@ -4037,7 +4292,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         variants = [{"head_sha": ""}, {"base_sha": "   "}]
         for overrides in variants:
             with self.subTest(overrides=overrides):
-                orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+                orch, _stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
                 report = orch.run_pr_review(_review_context(**overrides))
 
                 self.assertIn("**INCOMPLETE", report)
@@ -4045,7 +4300,9 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
                 self.assertIn("- provenance: MISSING base/head SHA (cannot approve)", report)
 
     def test_missing_prompt_file_is_missing_role_and_other_roles_called(self) -> None:
-        orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY])
+        # hardware_driver's prompt file is missing, so it consumes no reply:
+        # the two LLM calls are script_safety then docs_public.
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline(("script_safety", "docs_public")))
         orch.config["roles"]["hardware_driver"]["promptFile"] = "./prompts/roles/does-not-exist.md"
         report = orch.run_pr_review(_review_context())
 
@@ -4065,7 +4322,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         ]
         for gate in gate_variants:
             with self.subTest(llmResponseGate=gate):
-                orch, stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+                orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
                 orch.config["llmResponseGate"] = gate
                 orch.run_pr_review(_review_context())
 

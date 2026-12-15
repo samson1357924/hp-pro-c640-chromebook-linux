@@ -42,18 +42,38 @@ class ReviewContext:
 # so a stray APPROVE line can never mask an explicit NEEDS_CHANGES/COMMENT.
 # Backticks, when present, must be paired: either bare or `VALUE`, never
 # asymmetric (`` `APPROVE `` / `` APPROVE` ``), hence the two capture groups.
+# Verdict/Risk/Action/Analysis field lines allow at most 3 leading spaces:
+# 4+ spaces (or a tab used as indentation) cross the CommonMark indented-code
+# threshold and must not count as field lines (fail-closed direction). A tab
+# may only appear after an explicit bullet marker, never as indentation.
 _VERDICT_LINE_RE = re.compile(
-    r"^[ \t]*[-*]?[ \t]*\*\*Verdict\*\*:[ \t]*(?:`(APPROVE|NEEDS_CHANGES|COMMENT)`|(APPROVE|NEEDS_CHANGES|COMMENT))[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*\*Verdict\*\*:[ \t]*(?:`(APPROVE|NEEDS_CHANGES|COMMENT)`|(APPROVE|NEEDS_CHANGES|COMMENT))[ \t]*$",
     re.MULTILINE,
 )
 _RISK_LEVEL_LINE_RE = re.compile(
-    r"^[ \t]*[-*]?[ \t]*\*\*Risk Level\*\*:[ \t]*(?:`(LOW|MEDIUM|HIGH|CRITICAL)`|(LOW|MEDIUM|HIGH|CRITICAL))[ \t]*$",
+    r"^[ ]{0,3}(?:[-*][ \t]*)?\*\*Risk Level\*\*:[ \t]*(?:`(LOW|MEDIUM|HIGH|CRITICAL)`|(LOW|MEDIUM|HIGH|CRITICAL))[ \t]*$",
     re.MULTILINE,
 )
-_REQUIRED_ACTION_ITEMS_LINE_RE = re.compile(
-    r"^[ \t]*[-*]?[ \t]*\*\*Required Action Items\*\*:",
-    re.MULTILINE,
+# Prompt headings end in "Review"; a bare "### Review" heading also counts.
+_REVIEW_HEADING_RE = re.compile(r"^###[ \t]+(?:\S.*\bReview\b|Review\b)", re.MULTILINE)
+# Per-role substantive analysis label from each reviewer prompt's Output
+# Format. Unknown roles accept any of these labels (see validate_review_report).
+_ROLE_ANALYSIS_LABELS = {
+    "hardware_driver": "Key Findings",
+    "script_safety": "Safety Analysis",
+    "docs_public": "Documentation & License Analysis",
+}
+_HEADING_LINE_RE = re.compile(r"^\s{0,3}#{1,6}\s")
+# Boundaries when scanning a section for substantive content: only KNOWN
+# field labels stop the scan, so bold-lead content bullets such as
+# ``- **UCM names**: match.`` count as content instead of false boundaries.
+_KNOWN_FIELD_LABELS = ("Verdict", "Risk Level", "Required Action Items", *_ROLE_ANALYSIS_LABELS.values())
+_KNOWN_FIELD_LINE_RE = re.compile(
+    rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*(?:{'|'.join(re.escape(label) for label in _KNOWN_FIELD_LABELS)})\*\*:"
 )
+_BULLET_LINE_RE = re.compile(r"^\s{0,3}[-*]\s+\S")
+_NUMBERED_LINE_RE = re.compile(r"^\s{0,3}\d+[.)]\s+\S")
+_INDENTED_LINE_RE = re.compile(r"^ {2,}\S")
 _VERDICT_PRIORITY = {"APPROVE": 0, "COMMENT": 1, "NEEDS_CHANGES": 2}
 _OVERALL_VERDICT_LINE_RE = re.compile(r"\*\*Overall Verdict\*\*", re.IGNORECASE)
 _REVIEWED_SHA_LINE_RE = re.compile(r"^\s*[-*]?\s*\*\*Reviewed (?:base|head) SHA\*\*", re.IGNORECASE)
@@ -101,15 +121,88 @@ def parse_review_verdict(report_text: str) -> str | None:
     return max(verdicts, key=_VERDICT_PRIORITY.__getitem__)
 
 
-def validate_review_report(report_text: str) -> list[str]:
-    """Return names of mandatory report parts missing outside fenced blocks (line-anchored)."""
+def _cleaned_section_content(text: str) -> str:
+    """Strip bullet/number markers, backticks and quotes from content edges."""
+    content = (text or "").strip()
+    numbered = re.match(r"^\d+[.)](?:\s+|$)", content)
+    if numbered:
+        content = content[numbered.end() :].strip()
+    while content:
+        stripped = content.strip()
+        if stripped != content:
+            content = stripped
+            continue
+        # A bare "-" (or "- " remainder) is a bullet marker with no content.
+        if content[0] in "-*" and (len(content) == 1 or content[1] in " \t"):
+            content = content[1:]
+            continue
+        if content[0] in "`'\"":
+            content = content[1:]
+            continue
+        if content[-1] in "`'\"":
+            content = content[:-1]
+            continue
+        break
+    return content
+
+
+def _has_substantive_content(text: str) -> bool:
+    return bool(_cleaned_section_content(text))
+
+
+def _label_section_is_substantive(lines: list[str], label: str) -> bool:
+    """True if ``label`` has same-line content or a qualifying following line.
+
+    Following lines are scanned past blanks and non-qualifying lines until a
+    boundary (a heading or a known field-label line; unknown bold-lead
+    content bullets do not stop the scan).
+    Multiple occurrences of the label are tried; any substantive one wins.
+    """
+    pattern = re.compile(rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*{re.escape(label)}\*\*:[ \t]*(.*)$")
+    for idx, line in enumerate(lines):
+        match = pattern.match(line)
+        if not match:
+            continue
+        if _has_substantive_content(match.group(1)):
+            return True
+        for following in lines[idx + 1 :]:
+            if not following.strip():
+                continue
+            if _HEADING_LINE_RE.match(following) or _KNOWN_FIELD_LINE_RE.match(following):
+                break
+            if not (_INDENTED_LINE_RE.match(following) or _BULLET_LINE_RE.match(following) or _NUMBERED_LINE_RE.match(following)):
+                continue
+            if _has_substantive_content(following):
+                return True
+    return False
+
+
+def validate_review_report(report_text: str, role_name: str | None = None) -> list[str]:
+    """Return names of mandatory report parts missing outside fenced blocks (line-anchored).
+
+    Order: "Review Heading", "Verdict", "Risk Level", <analysis-name>,
+    "Required Action Items". For a known role the analysis name is that
+    role's prompt label and only that label counts; for an unknown/None
+    role any known analysis label counts and the missing name is
+    "Analysis Section". Analysis and Action Items must be substantive
+    (same-line content or a qualifying following line), not just present.
+    """
     unfenced = _strip_fenced_blocks(report_text or "")
+    lines = unfenced.splitlines()
     missing: list[str] = []
+    if not _REVIEW_HEADING_RE.search(unfenced):
+        missing.append("Review Heading")
     if not _VERDICT_LINE_RE.search(unfenced):
         missing.append("Verdict")
     if not _RISK_LEVEL_LINE_RE.search(unfenced):
         missing.append("Risk Level")
-    if not _REQUIRED_ACTION_ITEMS_LINE_RE.search(unfenced):
+    analysis_label = _ROLE_ANALYSIS_LABELS.get(role_name) if isinstance(role_name, str) else None
+    if analysis_label is not None:
+        if not _label_section_is_substantive(lines, analysis_label):
+            missing.append(analysis_label)
+    elif not any(_label_section_is_substantive(lines, label) for label in _ROLE_ANALYSIS_LABELS.values()):
+        missing.append("Analysis Section")
+    if not _label_section_is_substantive(lines, "Required Action Items"):
         missing.append("Required Action Items")
     return missing
 
@@ -305,12 +398,15 @@ class AgentOrchestrator:
 
             fallbacks = self._resolve_role_fallbacks(role_def)
             try:
-                # Defence in depth: the llm_client gate rejects completions
-                # without the prompts' verdict marker before we even parse.
+                # Defence in depth: the llm_client gate is a fence-blind
+                # substring check for the prompts' field markers; the
+                # anchored validator below stays authoritative. The gate
+                # preempts missing-section replies (even NEEDS_CHANGES ones)
+                # to ERROR in production -- still never APPROVE.
                 call_kwargs: dict[str, Any] = {
                     "temperature": temperature,
                     "max_tokens": max_tokens,
-                    "required_markers": ["**Verdict**"],
+                    "required_markers": ["**Verdict**", "**Risk Level**", "**Required Action Items**"],
                     "fallback_models": fallbacks,
                 }
                 if gate_min > 0:
@@ -320,7 +416,7 @@ class AgentOrchestrator:
                 verdict = parse_review_verdict(report)
                 if verdict is None:
                     outcome = "NO_VERDICT"
-                elif verdict == "APPROVE" and validate_review_report(report):
+                elif verdict == "APPROVE" and validate_review_report(report, role_name):
                     outcome = "MALFORMED"
                 else:
                     outcome = verdict
