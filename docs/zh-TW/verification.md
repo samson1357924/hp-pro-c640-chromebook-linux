@@ -128,34 +128,34 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-15 — 兩個 suite 皆於 HEAD `4ee2176` + 本次 docs 修正待提交（第四輪堆疊 `0caaa9a`..`4ee2176`：CI dnf-singular／SUSE fixture、`systemctl cat` 錯誤分類、EC 遷移未驗證、EC post-restore 階段、service owner 擷取、鍵盤遞延還原綁定／已驗證 reload、dispatcher 鍵盤路由）重新實測；push 前本機；docs commit 在其後）
+#### 現況與測試總數（截至 2026-12-15 — 兩個 suite 皆於 HEAD `ac2235d` + 本次 docs 修正待提交（第五輪堆疊 `ccd9929`..`ac2235d`：mint 時已證明的 service 狀態基準 `b654fc9`、安裝時紀錄 owner 檢查 `f2f7469`、原始 service 重啟前記錄 cleanup-done `ac2235d`）重新實測；push 前本機；docs commit 在其後）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | 此 HEAD push 前本機（1189＋48＋3 個新增：48 R27-T＋3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | 此 HEAD push 前本機；stub |
-| `tests/rollback-test.sh` | **8038 通過、3 失敗（共 8041，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-15 於 HEAD `4ee2176` + 本次 docs 修正待提交在本機實測；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（state／selection／byte copies）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
-| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root；2026-12-15 於 HEAD `4ee2176` + 本次 docs 修正待提交在本機實測；sandboxed（特權工具 stub、host 路徑重導） |
+| `tests/rollback-test.sh` | **8272 通過、3 失敗（共 8275，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-15 於 HEAD `ac2235d` + 本次 docs 修正待提交在本機實測；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（state／selection／byte copies）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
+| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root；2026-12-15 於 HEAD `ac2235d` + 本次 docs 修正待提交在本機實測；sandboxed（特權工具 stub、host 路徑重導） |
 
 **出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
 HEAD 上重跑）。**＋51 daemon 案例（共 1240：48 R27-T＋3 R29 精度）**是 CI 之後在本機新增的，下次
-push 會再被 CI 覆蓋。本機 rollback 於 HEAD `4ee2176` + 本次 docs 修正待提交
-（第四輪堆疊 `0caaa9a`..`4ee2176`；2026-12-15）的執行結果為
-**8038 通過／3 失敗（共 8041）**（`0750` 家目錄）；可 traversal 副本變體未於此 SHA
+push 會再被 CI 覆蓋。本機 rollback 於 HEAD `ac2235d` + 本次 docs 修正待提交
+（第五輪堆疊 `ccd9929`..`ac2235d`；2026-12-15）的執行結果為
+**8272 通過／3 失敗（共 8275）**（`0750` 家目錄）；可 traversal 副本變體未於此 SHA
 重新實測（待 CI）——上方 **3271/0** 是歷史上 `c840c01` 的 CI 結果。下方真實 S3 是本台 HP Pro c640 的
 實機執行，與所有 stub 測試不同，不可混為一談。
 
 **出處：**上述四個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。於
-HEAD `4ee2176` + 本次 docs 修正待提交（第四輪堆疊 `0caaa9a`..`4ee2176`）在
+HEAD `ac2235d` + 本次 docs 修正待提交（第五輪堆疊 `ccd9929`..`ac2235d`）在
 本台不可 traversal 的 `0750` 家目錄上，rollback suite 回報
-**8038/3（共 8041）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
+**8272/3（共 8275）**——只有 3× PAM-164 同 uid sudo-backed helper 探測
 （state／selection／byte copies）失敗，因為 uid 65534 無法 traversal `0750` 家目錄以
 source `lib/pam.sh`；可 traversal 副本變體未於此 SHA 重新實測（待 CI）。歷史上，在此處記錄的
 `c840c01` 時代執行中，**3271/0 只在 byte-identical、可 traversal 的副本上取得**，且當時
 不可 traversal 的 `0750` 執行改為回報**七次**本機環境失敗——**3× PAM-164 uid-65534 探測 +
 4× PAM-167 restore-seam fault injection**；真實 PAM helper + libpam oracle 的 CI job 在 review 基準通過，ownership stage 也有真實
-libpam self-test 通過。目前 HEAD `4ee2176` + 本次 docs 修正待提交的 CI 數字尚未產生（Fedora／SUSE 真實工具
+libpam self-test 通過。目前 HEAD `ac2235d` + 本次 docs 修正待提交的 CI 數字尚未產生（Fedora／SUSE 真實工具
 round-trip、EC smoke、plan capture／parser steps、actionlint 與 rollback jobs
 皆在內——全數待最終 push；前一個 SHA 的 full rollback CI 已通過，但那不是此 SHA 的
 證據）：**只有最終 push 出去的 SHA 自己的 CI、在 pushed HEAD 上重跑，是驗收依據**；
@@ -177,7 +177,14 @@ system-scope 值，EC 新增 durable post-restore 階段，user-scope service �
 於建立時擷取 owner uid／user，鍵盤遞延還原綁定原始使用者並在已驗證 reload
 之後最後消耗證據，dispatcher 將鍵盤路由經分階段 uninstall 且 generic `all`
 pass 排除 `ec,keyboard`（皆屬 static／unit 層級修復，並由上方本機 suite 覆蓋，
-distro CI 仍待）。第三輪僅剩的 **CI-probe pending** 項目是 executing removes 的 dnf auto-confirm
+distro CI 仍待）。第五輪進一步取代該次揭露的殘留：mint 時的 service 狀態擷取
+現在要求已證明的 `is-enabled`／`is-active` 輸出——無法證明狀態的查詢（例如無
+systemd 的 container）會拒絕 mint baseline，不記錄猜測的狀態，EC enable 也
+無法繼續；既有背光 service 紀錄屬於其他使用者時，鍵盤安裝會在任何部署前被拒
+（歸屬絕不由完整的檔案紀錄推論）；`kbd-backlight-cleanup-done` marker 會在原始
+service 重啟前記錄清理完成，讓重試不會對已還原的 service 重放亮度／state
+清理（皆屬 static／unit 層級修復，並由上方本機 suite 覆蓋，distro CI
+仍待）。第三輪僅剩的 **CI-probe pending** 項目是 executing removes 的 dnf auto-confirm
 停用：Fedora CI 必須在 pushed SHA 上證明
 `--setopt=assumeyes=False`／`defaultyes=False`／`assumeno=False` 成立，若不成立則改為
 僅手動移除的既定後備。其他
@@ -850,7 +857,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   的明確傳參，且只在 sandbox snippet 內 export，後續 uninstall 不會繼承。新增
   **PAM-9** 回歸先注入 fail=1，再故意把父環境污染為 fail=0，驗證 rollback 乾淨完成、
   PAM 檔案位元組完全相同（+5 assertions，當時總數來到 **1392**；rollback suite 當時為
-  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **8041**
+  **2508** 個案例（當時的歷史紀錄；現行總數見上方現況區塊；現行 rollback suite 為 **8275**
   個案例））。
 
 #### 第十二次 re-review 修復（2026-11-24，僅單元測試）

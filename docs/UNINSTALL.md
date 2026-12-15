@@ -368,7 +368,11 @@ above).` instead:
   the caller to state `system`/`user` and never infers scope from a
   same-name unit in the other scope (the dedup key is
   name+component+scope, and rollback deferral is scope-specific, e.g.
-  `c640-battery-limit.service@system`). At the EC enable and uninstall
+  `c640-battery-limit.service@system`). Service-state capture now
+  requires proven `is-enabled`/`is-active` outputs — installs refuse
+  to mint a baseline record (and EC enable stops) when the pre-install
+  state cannot be proven, e.g. in a systemd-less container; fix the
+  query and retry. At the EC enable and uninstall
   entries, a lone legacy wrong-scope battery record is migrated to
   system scope and flagged `scope_migrated_unverified`: its `was_*`
   values were captured from the wrong manager, so they are preserved

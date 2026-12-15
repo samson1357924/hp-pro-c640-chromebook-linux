@@ -273,7 +273,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   Service 紀錄帶有**明確 scope**：`manifest_add_service` 要求呼叫者明示 `system`／
   `user`，絕不由另一 scope 的同名 unit 推論而來（dedup key 為 name＋component＋scope，
   rollback deferral 亦為 scope-specific，例如
-  `c640-battery-limit.service@system`）。在 EC 的 enable 與 uninstall 入口，單一
+  `c640-battery-limit.service@system`）。Service 狀態擷取現在要求已證明的
+  `is-enabled`／`is-active` 輸出——無法證明安裝前狀態時（例如無 systemd
+  的 container），安裝會拒絕 mint baseline 紀錄（EC enable 亦會停止）；
+  修正查詢後再重試。在 EC 的 enable 與 uninstall 入口，單一
   legacy 誤 scope 的 battery 紀錄會遷移為 system scope 並標記
   `scope_migrated_unverified`：其 `was_*` 值是從錯誤的 manager 擷取，因此原樣保留但
   **不**被信任為安裝前的 system-scope 原始狀態。Enable 與 uninstall 遂拒絕執行（保留
