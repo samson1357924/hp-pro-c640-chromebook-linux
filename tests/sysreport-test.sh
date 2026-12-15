@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
 # tests/sysreport-test.sh - Fail-closed redaction, collector honesty, publish
 # semantics, and failure-path cleanup tests for scripts/sysreport.sh (#61/#75)
 #
@@ -66,10 +67,16 @@ FIXED_TS="20260102_030405"
 export SECRET_MAC SECRET_IP SECRET_EMAIL SECRET_HOME SECRET_HOSTNAME SECRET_SERIAL
 export FIXED_TS
 
-SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/sysreport-test-XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+while [ "$TMP_BASE" != "/" ] && [ "${TMP_BASE%/}" != "$TMP_BASE" ]; do
+    TMP_BASE="${TMP_BASE%/}"
+done
+TMP_BASE="${TMP_BASE%/}"
+[ -n "$TMP_BASE" ] || TMP_BASE="/"
+SANDBOX_PREFIX="${TMP_BASE%/}/sysreport-test-"
+SANDBOX="$(mktemp -d "${SANDBOX_PREFIX}XXXXXX")"
 cleanup_sandbox() {
     local status=$?
-    local base="${TMPDIR:-/tmp}"
     if [ -z "${SANDBOX:-}" ]; then
         echo "ERROR: test sandbox path is empty; cannot clean up" >&2
         if [ "$status" -eq 0 ]; then
@@ -78,7 +85,7 @@ cleanup_sandbox() {
         exit "$status"
     fi
     case "$SANDBOX" in
-        "${base}"/sysreport-test-* | /tmp/sysreport-test-*)
+        "${SANDBOX_PREFIX}"* | /tmp/sysreport-test-*)
             if [ ! -d "$SANDBOX" ]; then
                 echo "ERROR: test sandbox directory missing at cleanup: $SANDBOX" >&2
                 if [ "$status" -eq 0 ]; then
@@ -389,8 +396,13 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
                 printf 'do-not-touch\n' > "$dst/sentinel"
             fi
             if [ -f "$STUB_CASE_DIR/mv.publish.replace.fail" ]; then
+                # Hold the original inode open until the replacement exists so
+                # filesystems that recycle freed inodes (e.g. ext4) cannot hand
+                # the replacement the same dev:inode as the temp archive.
+                exec 3< "$src"
                 rm -f -- "$src"
                 printf 'attacker-replacement\n' > "$src"
+                exec 3<&-
                 printf '%s\n' "$src" > "$STUB_CASE_DIR/attacker.temp.path"
                 printf 'stub mv: forced publish failure after replacing source\n' >&2
                 exit 1

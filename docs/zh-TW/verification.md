@@ -1027,6 +1027,12 @@ E2E 情境：詳見 .github/workflows/install-smoke.yml（baseline / sensitivity
 ```bash
 # 一次收集硬體 + 音訊 + 指紋 + 電源完整狀態：
 ./scripts/sysreport.sh
+# S0ix Modern Standby info 模式（不會休眠、也不會呼叫 rtcwake；透過 sudo 讀取
+# PMC，對預設 PMC 路徑可能自動掛載 debugfs）：
+./scripts/check-s0ix.sh
+# S0ix 休眠測試（需要 sudo 與 debugfs；預設會透過 rtcwake -m freeze 實際休眠
+# 約 10 秒；門檻為所設定休眠時間的 70%）：
+./scripts/check-s0ix.sh --test-suspend
 # 指紋註冊/驗證：
 fprintd-list "$USER"
 fprintd-verify "$USER"
@@ -1036,6 +1042,24 @@ wpctl status
 # 休眠模式：
 cat /sys/power/mem_sleep
 ```
+
+`sysreport.sh` 行為：
+
+* **Fail-closed**：去敏、列出檔案或發佈封存檔任一失敗都會以非零結束且不留下
+  封存檔——絕不發佈未去敏的診斷資料。
+* **權限/位置**：封存檔權限為 `0600`；預設輸出至 repo 根目錄，可用
+  `C640_SYSREPORT_OUTPUT_DIR` 覆寫目的地。
+* **收集器警告僅為警告**：缺少選用工具、來源不存在，或收集器輸出為空／不完整時，
+  只會產生各區段警告與最終警告摘要，不會中止已完成去敏的封存流程。
+* **去敏誠實說明**：成功訊息會註明僅套用盡力而為的樣式去敏，且**不保證完全匿名化**；
+  分享前請先檢視診斷包。
+
+`check-s0ix.sh` 在 info 模式可評估 S0ix（韌體支援 s2idle 且 PMC 計數器可讀）或
+休眠測試通過時回傳 `0`；`1` 失敗、`2` 部分、`3` 無法使用、`64` 用法／設定錯誤。
+兩種模式皆需要 `sudo` 以探測／讀取 PMC 計數器（對預設 PMC 路徑可能自動掛載
+debugfs）；`--test-suspend` 另外需要 debugfs 存取並會透過 `rtcwake` 真的讓機器
+休眠——完整退出碼、門檻、環境變數與權限模型請見
+[power-and-suspend.md](deep-dive/power-and-suspend.md)。
 
 > [!NOTE]
 > 診斷包（`c640-diagnostic-*.tar.gz`）因可能含序號/PII 而被 .gitignore 排除。

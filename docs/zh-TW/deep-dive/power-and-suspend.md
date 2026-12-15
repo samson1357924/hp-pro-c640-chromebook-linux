@@ -40,7 +40,80 @@ echo s2idle | sudo tee /sys/power/mem_sleep
 
 ---
 
-## 2. 避免 Suspend 異常耗電調校清單
+## 2. 自動化 S0ix 診斷（`scripts/check-s0ix.sh`）
+
+`scripts/check-s0ix.sh` 會檢查平台是否支援 S0ix（`s2idle`）、讀取 debugfs 中的
+Intel PMC `slp_s0_residency_usec` 計數器，並可選擇執行計時的
+`rtcwake -m freeze` 休眠以量測 SLP_S0 residency 差值。
+
+### 使用方式
+
+```bash
+./scripts/check-s0ix.sh              # info 模式（預設）：不休眠
+./scripts/check-s0ix.sh --test-suspend  # 或 -t：計時休眠測試
+./scripts/check-s0ix.sh --help       # 或 -h：顯示用法與退出碼
+```
+
+info 模式不會進入休眠，也不會修改電源設定：回報支援的休眠模式、目前 SLP_S0
+residency 計數器與 PCIe ASPM 狀態；對預設 PMC 路徑可能自動掛載 debugfs，所有
+PMC 探測／讀取皆透過 sudo 執行，並可能寫入自身的診斷日誌。PMC substate
+requirements 僅在 `--test-suspend` 模式且量得 delta 為 0 時才會印出。
+`--test-suspend`（別名 `-t`）會先檢查休眠前閘門（已宣告 s2idle 且 BEFORE
+計數器有效），再執行 `sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"`
+並比較 BEFORE/AFTER 計數器。`--help`/`-h` 會印出用法並以 `0` 結束。
+
+### 退出碼
+
+| 代碼 | 意義 |
+| :--- | :--- |
+| `0` | 通過／可評估：info 模式確認支援 s2idle 且 PMC 計數器可讀、為數值（未執行休眠）；測試模式量得 delta >= 門檻 |
+| `1` | 失敗：測試模式 delta == 0（計數器未增加，未量得 SLP_S0 residency——誠實回報，不宣稱特定裝置阻擋），或 `rtcwake` 不存在／非零結束 |
+| `2` | 部分：測試模式 `0 < delta < 門檻` |
+| `3` | 無法使用：`mem_sleep` 不可讀／空白、未宣告 s2idle、PMC 計數器不可用／無效、delta < 0（計數器重置／回繞＝無效且不可比較的量測），或 info 模式無法評估 S0ix |
+| `64` | 用法／設定錯誤：未知選項、多餘位置參數，或 `C640_S0IX_*_SECONDS` 值無效；不會執行休眠／`rtcwake` |
+
+通過門檻 = 所設定休眠時間的 70%：
+`PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000`。預設 10 秒窗即為
+`7,000,000 µs`。delta 為 0 視為失敗（`1`）並使用誠實措辭；delta 為負代表
+計數器重置／回繞，屬於無效量測（`3`）。
+
+`--test-suspend` 模式下，BEFORE/AFTER 計數器驗證與 `s2idle`/`mem_sleep` 閘門
+嚴格 fail-closed：若 `mem_sleep` 不可讀／空白、未宣告 `s2idle`，或 BEFORE PMC
+計數器不可用／非數值／超出範圍，腳本會在**休眠前**以 `3` 結束，絕不呼叫
+`rtcwake`。
+
+### 權限與 Debugfs 模型
+
+* PMC 探測（`sudo test -e`/`-f`）與計數器讀取（`sudo cat --`）皆透過 `sudo`
+  以相同權限執行；不信任未提權的路徑檢查。
+* Debugfs 通常僅 root 可存取（`0700`）：腳本從不放寬其權限或變更擁有者。
+* 對預設 PMC 路徑，腳本會檢查 `/proc/mounts`（可由 `C640_S0IX_MOUNTS_FILE`
+  覆寫）中 `/sys/kernel/debug` 是否已掛載 `debugfs`，僅在缺少時嘗試
+  `sudo mount -t debugfs none /sys/kernel/debug`。自訂 `C640_PMC_DIR` 絕不觸發
+  自動掛載。
+
+### 環境變數接口
+
+| 變數 | 預設值 | 有效範圍／備註 |
+| :--- | :--- | :--- |
+| `C640_PMC_DIR` | `/sys/kernel/debug/pmc_core` | PMC debugfs 目錄；自訂路徑會略過自動掛載 |
+| `C640_MEM_SLEEP_FILE` | `/sys/power/mem_sleep` | 休眠模式宣告檔案 |
+| `C640_S0IX_PRE_SLEEP_SECONDS` | `3` | ASCII 十進位整數 `0..86400` |
+| `C640_S0IX_SUSPEND_SECONDS` | `10` | ASCII 十進位整數 `1..86400`；通過門檻為此值的 70% |
+| `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII 十進位整數 `0..86400` |
+| `C640_S0IX_MOUNTS_FILE` | `/proc/mounts` | 用於偵測 debugfs 掛載的掛載表 |
+
+計數器與時間長度驗證僅接受 ASCII 數字（不論 locale）。無效的時間長度值會以
+`64` 結束，且不觸碰硬體。
+
+> [!WARNING]
+> `--test-suspend` 會執行真實的休眠／喚醒週期。實際休眠行為與 SLP_S0
+> residency 取決於硬體與韌體；請在明確意圖下執行，勿在遠端連線中測試，以免
+> 喚醒失敗導致機器無法連線。
+
+---
+
+## 3. 避免 Suspend 異常耗電調校清單
 
 若蓋螢幕待機過夜耗電超過 5~8%，請依序檢查以下三項：
 
@@ -78,7 +151,7 @@ cat /proc/acpi/wakeup
 
 ---
 
-## 3. ChromeOS EC v1 (Dratini) 電源與充電控制架構
+## 4. ChromeOS EC v1 (Dratini) 電源與充電控制架構
 
 **HP Pro c640 Chromebook** (Comet Lake-U / `dratini`) 搭載 Nuvoton NPCX796F Embedded Controller (EC)，
 運行 ChromeOS EC 韌體（版本 `dratini_v2.0.2851`）。
@@ -108,7 +181,7 @@ cat /proc/acpi/wakeup
 
 ---
 
-## 4. 休眠與開機「0 空窗保護機制」 (Zero-Window Gap Protection)
+## 5. 休眠與開機「0 空窗保護機制」 (Zero-Window Gap Protection)
 
 傳統電池門檻輪詢腳本在「冷開機」與「S3 休眠」時容易出現過充空窗：
 
@@ -130,7 +203,7 @@ cat /proc/acpi/wakeup
 
 ---
 
-## 5. Standalone `ectool` 建置與使用指南
+## 6. Standalone `ectool` 建置與使用指南
 
 若要在標準 Linux (Ubuntu, Debian, Fedora, Arch) 上與 ChromeOS EC 直接通訊：
 

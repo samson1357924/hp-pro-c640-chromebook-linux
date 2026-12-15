@@ -1205,6 +1205,13 @@ as "provided for your distro, verify on your own hardware":
 ```bash
 # Full hardware + audio + fingerprint + power status in one archive:
 ./scripts/sysreport.sh
+# S0ix Modern Standby info mode (never suspends or invokes rtcwake; uses sudo
+# to read the PMC counter and may auto-mount debugfs for the default PMC path):
+./scripts/check-s0ix.sh
+# S0ix suspend test (requires sudo and debugfs; intentionally suspends for
+# ~10s by default via rtcwake -m freeze; threshold is 70% of the configured
+# suspend window):
+./scripts/check-s0ix.sh --test-suspend
 # Fingerprint enrollment/verification:
 fprintd-list "$USER"
 fprintd-verify "$USER"
@@ -1214,6 +1221,28 @@ wpctl status
 # Sleep mode:
 cat /sys/power/mem_sleep
 ```
+
+`sysreport.sh` behavior:
+
+* **Fail-closed**: any redaction, file-listing, or archive publish failure exits
+  non-zero and leaves no archive — unredacted diagnostic data is never published.
+* **Permissions/location**: the archive is mode `0600`; by default it is written
+  to the repo root, and `C640_SYSREPORT_OUTPUT_DIR` overrides the destination.
+* **Collector warnings are warn-only**: missing optional tools, absent sources,
+  or empty/partial collector output produce per-section warnings plus a final
+  warnings summary, but do not abort an otherwise fully redacted bundle.
+* **Redaction honesty**: the success message states best-effort pattern-based
+  redaction was applied and is **not guaranteed anonymization**; review the
+  bundle before sharing.
+
+`check-s0ix.sh` exits `0` when info mode can assess S0ix (s2idle advertised and
+the PMC counter readable) or the suspend test passes; `1` fail, `2` partial,
+`3` unavailable, and `64` usage/config error. Both modes use `sudo` to probe and
+read the PMC counter (and may auto-mount debugfs for the default PMC path);
+`--test-suspend` additionally requires debugfs access and actually suspends the
+machine via `rtcwake` — see
+[power-and-suspend.md](deep-dive/power-and-suspend.md)
+for the full exit-code, threshold, environment seam, and privilege model.
 
 > [!NOTE]
 > The diagnostic bundle (`c640-diagnostic-*.tar.gz`) is git-ignored to avoid

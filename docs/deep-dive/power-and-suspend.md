@@ -52,7 +52,86 @@ to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` and run
 
 ---
 
-## 2. Checklist to Avoid Excessive Suspend Power Drain
+## 2. Automated S0ix Diagnostics (`scripts/check-s0ix.sh`)
+
+`scripts/check-s0ix.sh` checks whether the platform advertises S0ix
+(`s2idle`), reads the Intel PMC `slp_s0_residency_usec` counter from debugfs,
+and can optionally run a timed `rtcwake -m freeze` suspend to measure the
+SLP_S0 residency delta.
+
+### Usage
+
+```bash
+./scripts/check-s0ix.sh              # info mode (default): no suspend
+./scripts/check-s0ix.sh --test-suspend  # or -t: timed suspend test
+./scripts/check-s0ix.sh --help       # or -h: usage and exit codes
+```
+
+Info mode never suspends and does not modify power settings: it reports
+supported sleep modes, the current SLP_S0 residency counter, and PCIe ASPM
+status; it may auto-mount debugfs for the default PMC path, performs all PMC
+probes/reads via sudo, and may write its diagnostic log. PMC substate
+requirements are printed only in `--test-suspend` mode when the measured delta
+is 0. `--test-suspend` (alias `-t`) checks the pre-suspend gates (s2idle
+advertised and a valid BEFORE counter), then runs
+`sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"` and compares the
+BEFORE/AFTER counters. `--help`/`-h` prints usage and exits `0`.
+
+### Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Pass/assessable: info mode found s2idle advertised and a readable numeric PMC counter (no suspend run); test mode measured delta >= threshold |
+| `1` | Fail: test mode delta == 0 (counter did not increase; no SLP_S0 residency was measured — reported honestly without claiming a specific blocking device), or `rtcwake` is missing/exits non-zero |
+| `2` | Partial: test mode `0 < delta < threshold` |
+| `3` | Unavailable: `mem_sleep` unreadable/empty, s2idle not advertised, PMC counter unavailable/invalid, delta < 0 (counter reset/wrap = invalid, not-comparable measurement), or info mode cannot assess S0ix |
+| `64` | Usage/config error: unknown option, extra positional argument, or invalid `C640_S0IX_*_SECONDS` value; no suspend/`rtcwake` runs |
+
+Pass threshold = 70% of the configured suspend window:
+`PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000`. The default 10s window gives
+`7,000,000 µs`. A delta of 0 is a failure (`1`) with honest wording; a negative
+delta indicates a counter reset/wrap and is an invalid measurement (`3`).
+
+In `--test-suspend` mode, BEFORE/AFTER counter validation and the
+`s2idle`/`mem_sleep` gate are strictly fail-closed: if `mem_sleep` is
+unreadable/empty, does not advertise `s2idle`, or the BEFORE PMC counter is
+unavailable/non-numeric/out-of-range, the script exits `3` **before** suspending
+and never invokes `rtcwake`.
+
+### Privilege and Debugfs Model
+
+* PMC probes (`sudo test -e`/`-f`) and counter reads (`sudo cat --`) run through
+  `sudo` with the same privilege; no unprivileged path check is trusted.
+* Debugfs is typically root-only (`0700`): the script never relaxes its
+  permissions or changes ownership.
+* For the default PMC path, the script checks `/proc/mounts` (override seam
+  `C640_S0IX_MOUNTS_FILE`) for a `debugfs` mount at `/sys/kernel/debug` and only
+  attempts `sudo mount -t debugfs none /sys/kernel/debug` when absent. A
+  customized `C640_PMC_DIR` never triggers an automatic mount.
+
+### Environment Seams
+
+| Variable | Default | Valid range / notes |
+| :--- | :--- | :--- |
+| `C640_PMC_DIR` | `/sys/kernel/debug/pmc_core` | PMC debugfs directory; custom paths skip auto-mount |
+| `C640_MEM_SLEEP_FILE` | `/sys/power/mem_sleep` | Sleep-mode advertisement file |
+| `C640_S0IX_PRE_SLEEP_SECONDS` | `3` | ASCII decimal integer `0..86400` |
+| `C640_S0IX_SUSPEND_SECONDS` | `10` | ASCII decimal integer `1..86400`; pass threshold is 70% of this |
+| `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII decimal integer `0..86400` |
+| `C640_S0IX_MOUNTS_FILE` | `/proc/mounts` | Mount table used for debugfs detection |
+
+Counter and duration validation is ASCII-only (decimal digits regardless of
+locale). Invalid duration values exit `64` without touching hardware.
+
+> [!WARNING]
+> `--test-suspend` performs a real suspend/resume cycle. Actual suspend
+> behavior and SLP_S0 residency are hardware- and firmware-dependent; run the
+> test intentionally and do not run it over remote sessions where a failed
+> resume could leave the machine inaccessible.
+
+---
+
+## 3. Checklist to Avoid Excessive Suspend Power Drain
 
 If overnight standby with the lid closed drains more than 5~8% of battery, check the following three items in order:
 
@@ -91,7 +170,7 @@ cat /proc/acpi/wakeup
 
 ---
 
-## 3. ChromeOS EC v1 (Dratini) Power & Charge Control Architecture
+## 4. ChromeOS EC v1 (Dratini) Power & Charge Control Architecture
 
 The **HP Pro c640 Chromebook** (Comet Lake-U / `dratini`) features a Nuvoton NPCX796F Embedded
 Controller (EC) running ChromeOS EC firmware (version `dratini_v2.0.2851`).
@@ -123,7 +202,7 @@ This project implements a dual-track fail-safe mechanism:
 
 ---
 
-## 4. Zero-Window Gap Protection (Boot & Suspend)
+## 5. Zero-Window Gap Protection (Boot & Suspend)
 
 A common issue with battery threshold scripts is overcharging during system boot and S3 sleep transitions:
 
@@ -147,7 +226,7 @@ A common issue with battery threshold scripts is overcharging during system boot
 
 ---
 
-## 5. Standalone `ectool` Build & Usage Guide
+## 6. Standalone `ectool` Build & Usage Guide
 
 To communicate directly with the ChromeOS EC on standard Linux (Ubuntu, Debian, Fedora, Arch):
 

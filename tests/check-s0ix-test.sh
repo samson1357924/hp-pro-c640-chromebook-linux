@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
 # tests/check-s0ix-test.sh - Exit-status, privilege-model and honest-measurement
 # tests for scripts/check-s0ix.sh (#61/#66)
 #
