@@ -15,8 +15,9 @@ show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --list, -l          List all manifest records and backups (default)"
-    echo "  --rollback [COMP]   Rollback a specific component (audio, ec, fingerprint, keyboard, all)"
+    echo "  --list, -l          List all manifest records and backups (default; takes no extra arguments)"
+    echo "  --rollback [COMP] [--dry-run]   Rollback a specific component (audio, ec, fingerprint, keyboard, power, all)"
+    echo "  --dry-run, -n       With --rollback: preview only, making no changes (equivalent to DRY_RUN=1 in the environment)"
     echo "  --help, -h          Show this help message"
     echo ""
     echo "Notes:"
@@ -29,16 +30,30 @@ list_backups() {
     if [ -f "$MANIFEST_FILE" ]; then
         log_info "Manifest file: $MANIFEST_FILE"
         if command -v python3 > /dev/null 2>&1; then
-            python3 -c '
+            if ! python3 -c '
 import json, sys
 manifest_path = sys.argv[1]
-with open(manifest_path, "r") as f:
-    data = json.load(f)
-records = data.get("records", [])
+try:
+    with open(manifest_path, "r") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("top level is not an object")
+    records = data.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError("records is not a list")
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise ValueError("records entry is not an object")
+except Exception as e:
+    print("MANIFEST_INVALID: %s: %s" % (manifest_path, e), file=sys.stderr)
+    sys.exit(2)
 print("Total installed entries: %d" % len(records))
 for i, rec in enumerate(records, 1):
     print("  [%d] Component: %s | Target: %s | Installed: %s" % (i, rec.get("component"), rec.get("target"), rec.get("installed_at")))
-' "$MANIFEST_FILE"
+' "$MANIFEST_FILE"; then
+                log_error "Manifest invalid; refusing to list partial records: $MANIFEST_FILE"
+                return 1
+            fi
         else
             cat "$MANIFEST_FILE"
         fi
@@ -56,11 +71,49 @@ for i, rec in enumerate(records, 1):
 
 case "${1:-list}" in
     --list | -l | list)
+        if [ "$#" -gt 1 ]; then
+            log_error "Unknown extra argument for --list: $2 (the --list command takes no arguments)"
+            exit 1
+        fi
         list_backups
         ;;
     --rollback | -r | rollback)
         shift
-        comp="${1:-all}"
+        comp=""
+        comp_seen=0
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --dry-run | -n)
+                    DRY_RUN=1
+                    export DRY_RUN
+                    ;;
+                -*)
+                    log_error "Unknown --rollback option: $1 (valid: [COMP] [--dry-run|-n], COMP one of: audio, ec, fingerprint, keyboard, power, all)"
+                    exit 1
+                    ;;
+                *)
+                    if [ -z "$1" ]; then
+                        log_error "Empty component argument for --rollback (valid components: audio, ec, fingerprint, keyboard, power, all)"
+                        exit 1
+                    fi
+                    if [ "$comp_seen" -eq 1 ]; then
+                        log_error "Unexpected extra --rollback argument: $1 (component already given as $comp; valid: [COMP] [--dry-run|-n], COMP one of: audio, ec, fingerprint, keyboard, power, all)"
+                        exit 1
+                    fi
+                    comp_seen=1
+                    comp="$1"
+                    ;;
+            esac
+            shift
+        done
+        comp="${comp:-all}"
+        case "$comp" in
+            audio | ec | fingerprint | keyboard | power | all) ;;
+            *)
+                log_error "Unknown component for --rollback: $comp (valid components: audio, ec, fingerprint, keyboard, power, all)"
+                exit 1
+                ;;
+        esac
         # R73-03B: the generic rollback must never consume ec records
         # directly (it would stop/start the battery daemon around the
         # file rollback, skip the verified hardware reset, and destroy

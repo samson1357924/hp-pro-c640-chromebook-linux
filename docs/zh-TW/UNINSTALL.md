@@ -346,7 +346,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `keyboard/install-keyboard.sh` 時同樣 fail closed）。只有兩個分階段 uninstall 皆成功後
   generic rollback 才會執行，且其 `all` pass **排除 `ec,keyboard`**（相關紀錄原文保留）；
   明確指定 `--rollback ec` 或 `--rollback keyboard` 時，成功後直接結束，不執行 generic
-  rollback。直接呼叫 `rollback_component keyboard`／`all` 時，若遞延還原證據仍 pending
+  rollback。該入口只接受 `--rollback [COMP] [--dry-run|-n]`，COMP 僅限 `audio`、`ec`、
+  `fingerprint`、`keyboard`、`power`、`all`（預設 `all`）；未知元件或多餘／未知引數會在
+  任何分階段或 generic rollback 之前被拒絕，`--dry-run`（等同 `DRY_RUN=1`）只預覽、不作任何變更。
+  直接呼叫 `rollback_component keyboard`／`all` 時，若遞延還原證據仍 pending
   亦會拒絕——請改走鍵盤 uninstall 完成。
 * **鍵盤背光清理 scope 精確、需歸屬證據且受 quiescence 把關。** user／global
   （`--user stop` 後再 `--global disable`）與 system（`disable --now`）的

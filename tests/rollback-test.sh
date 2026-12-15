@@ -13727,7 +13727,10 @@ test_manifest_field_type_payloads_fail_closed() {
         service_missing_was_enabled service_missing_was_active \
         service_missing_both_was_flags group_missing_was_member \
         package_empty_name package_empty_component duplicate_top_key \
-        duplicate_safety_key duplicate_package_name; do
+        duplicate_safety_key duplicate_package_name \
+        nul_service_name nul_service_component nul_group_user \
+        nul_package_name nul_record_installed_at \
+        nul_meson_txn_committed nul_meson_txn_gc_backups; do
         rm -rf "$sandbox"
         mkdir -p "$sandbox/backups" "$sandbox/manifest"
         case "$case_name" in
@@ -13810,6 +13813,33 @@ test_manifest_field_type_payloads_fail_closed() {
             duplicate_package_name)
                 payload='{"version":"2.0","records":[],"services":[],"groups":[],"packages":[{"name":"libfprint-crfpmoc","name":"other","component":"fingerprint"}]}'
                 ;;
+            nul_service_name)
+                # A service name is argv-bound in the rollback python: an
+                # embedded NUL passes isinstance(str) but subprocess.run
+                # raises ValueError. The str kind must reject it at load.
+                payload='{"version":"2.0","records":[],"services":[{"name":"x\u0000y","component":"demo","was_enabled":true,"was_active":true}],"groups":[]}'
+                ;;
+            nul_service_component)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"de\u0000mo","was_enabled":true,"was_active":true}],"groups":[]}'
+                ;;
+            nul_group_user)
+                payload='{"version":"2.0","records":[],"services":[],"groups":[{"group":"plugdev","user":"te\u0000stuser","component":"demo","was_member":true}]}'
+                ;;
+            nul_package_name)
+                payload='{"version":"2.0","records":[],"services":[],"groups":[],"packages":[{"name":"lib\u0000fprint","component":"fingerprint"}]}'
+                ;;
+            nul_record_installed_at)
+                payload='{"version":"2.0","records":[{"target":"/tmp/x","component":"demo","was_existing":true,"installed_at":"2026-01-01\u0000evil"}],"services":[],"groups":[]}'
+                ;;
+            nul_meson_txn_committed)
+                # meson_txn committed/dropped/gc_backups are lists of
+                # strings checked manually (not via check()): an embedded
+                # NUL in an entry must still be rejected.
+                payload='{"version":"2.0","records":[],"services":[],"groups":[],"meson_txn":{"id":"txn1","committed":["a\u0000b"],"dropped":[],"gc_backups":[]}}'
+                ;;
+            nul_meson_txn_gc_backups)
+                payload='{"version":"2.0","records":[],"services":[],"groups":[],"meson_txn":{"id":"txn1","committed":[],"dropped":[],"gc_backups":["/tmp/x\u0000evil"]}}'
+                ;;
         esac
         printf '%s' "$payload" > "$manifest"
         before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
@@ -13838,6 +13868,19 @@ test_manifest_field_type_payloads_fail_closed() {
         assert_contains "MANIFEST_INVALID" "$(tr -d '\000' < "$sandbox/log.txt")" \
             "[$case_name] MANIFEST_INVALID logged"
     done
+
+    # Valid control: representative str fields (incl. the optional
+    # installed_at / owner_user / evra fields and the meson_txn
+    # committed/dropped/gc_backups lists) without NULs still load.
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    printf '%s' '{"version":"2.0","records":[{"target":"/tmp/x","component":"demo","was_existing":true,"installed_at":"2026-01-01 00:00:00"}],"services":[{"name":"probe.service","component":"demo","was_enabled":true,"was_active":true,"scope":"system","owner_user":"testuser"}],"groups":[{"group":"plugdev","user":"testuser","component":"demo","was_member":true}],"packages":[{"name":"pkg","component":"demo","installed_at":"2026-01-01 00:00:00","evra":"1.0-1"}],"meson_txn":{"id":"txn1","committed":["a"],"dropped":["b"],"gc_backups":["c"]}}' > "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/load-rc.txt" 2> /dev/null || echo MISSING)" \
+        "[nul_str_valid_control] manifest_load rc 0"
 }
 
 test_schema_invalid_manifest_rollback_has_no_side_effects() {
@@ -14125,6 +14168,104 @@ PY
         "nul rollback: MANIFEST_INVALID logged"
     assert_eq "0" "$(find "$sandbox/manifest" -name '*.tmp' | wc -l | tr -d '[:space:]')" \
         "nul rollback: no .tmp"
+}
+
+test_nul_service_name_rollback_refuses_before_verbs() {
+    # A services[].name with an embedded NUL previously passed the
+    # validator, then crashed the rollback python in subprocess.run
+    # (ValueError: embedded null byte) with no atomic write-back. The
+    # str-kind NUL rejection must refuse at manifest_load, before any
+    # systemctl verb, leaving manifest/file bytes untouched.
+    local sandbox="/tmp/rollback-test-nul-service-rollback"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    mkdir -p "$sandbox/etc"
+    printf 'ORIGINAL\n' > "$sandbox/etc/demo.conf"
+    : > "$sandbox/systemctl.log"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    python3 - "$manifest" "$sandbox/etc/demo.conf" << 'PY'
+import json, sys
+mp, target = sys.argv[1:3]
+d = {"version": "2.0",
+     "records": [{"target": target, "component": "demo", "was_existing": True}],
+     "services": [{"name": "probe\u0000evil.service", "component": "demo",
+                   "was_enabled": True, "was_active": True, "scope": "system"}],
+     "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+PY
+    local before before_file
+    before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")"
+    before_file="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$sandbox/etc/demo.conf")"
+
+    local rc=0
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "demo" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "1" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "nul service rollback: rc 1 (MANIFEST_INVALID gate)"
+    if [ -s "$sandbox/systemctl.log" ]; then
+        fail "nul service rollback: NO systemctl verb may run before the gate (log: $(cat "$sandbox/systemctl.log"))"
+    else
+        ok
+    fi
+    assert_eq "$before_file" \
+        "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$sandbox/etc/demo.conf")" \
+        "nul service rollback: file bytes unchanged"
+    assert_eq "$before" \
+        "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$manifest")" \
+        "nul service rollback: manifest bytes unchanged (no rewrite)"
+    assert_contains "MANIFEST_INVALID" "$(tr -d '\000' < "$sandbox/rollback.log")" \
+        "nul service rollback: MANIFEST_INVALID logged"
+    assert_not_contains "Traceback" "$(cat "$sandbox/rollback.log")" \
+        "nul service rollback: no python traceback"
+    assert_eq "0" "$(find "$sandbox/manifest" -name '*.tmp' | wc -l | tr -d '[:space:]')" \
+        "nul service rollback: no .tmp"
+}
+
+test_rollback_run_cmd_nul_spawn_error_is_problem() {
+    # Defense in depth: even if a NUL-bearing argv reached the rollback
+    # python's run_cmd (bypassing the validator), subprocess.run raising
+    # ValueError must become a SERVICE_RESTORE_FAILED spawn-error problem,
+    # not an uncaught traceback. Extract the exact run_cmd source from
+    # lib/backup.sh (between its def and user_manager) and drive it with
+    # a NUL-bearing argv; extraction failure fails loudly.
+    local sandbox="/tmp/rollback-test-run-cmd-nul"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox"
+    cat > "$sandbox/extract-run-cmd.py" << 'PY'
+import os, subprocess, sys
+text = open(sys.argv[1], "r").read()
+start = text.find("def run_cmd(argv")
+if start < 0:
+    print("EXTRACT-FAIL: run_cmd def not found", file=sys.stderr)
+    sys.exit(3)
+end = text.find("\ndef user_manager():", start)
+if end < 0:
+    print("EXTRACT-FAIL: user_manager marker not found", file=sys.stderr)
+    sys.exit(3)
+snippet = text[start:end]
+problems = []
+def problem(kind, detail):
+    problems.append("%s %s" % (kind, detail))
+g = {"os": os, "subprocess": subprocess, "problem": problem}
+exec(snippet, g)
+result = g["run_cmd"](["/bin/true", "x\x00y"], "x\x00y", "start")
+if result is not False:
+    print("FAIL: run_cmd must return False on spawn error, got %r" % (result,), file=sys.stderr)
+    sys.exit(4)
+if len(problems) != 1 or "SERVICE_RESTORE_FAILED" not in problems[0] \
+        or "rc=spawn-error" not in problems[0]:
+    print("FAIL: expected one spawn-error problem, got %r" % (problems,), file=sys.stderr)
+    sys.exit(5)
+print("run-cmd-nul-spawn-error-ok")
+PY
+    local out="" rc=0
+    out="$(python3 "$sandbox/extract-run-cmd.py" "$REPO_ROOT/lib/backup.sh" 2>&1)" || rc=$?
+    assert_eq "0" "$rc" "run_cmd NUL: ValueError becomes spawn-error problem (no traceback)"
+    assert_contains "run-cmd-nul-spawn-error-ok" "$out" \
+        "run_cmd NUL: extraction drove the real run_cmd"
 }
 
 # ---------------------------------------------------------------------------
@@ -25210,6 +25351,237 @@ PY
     _ec_trust_seams_clear
 }
 
+test_backup_restore_dispatcher_arg_hardening() {
+    # Broad-review P3: the dispatcher must reject unknown components and
+    # extra/unknown arguments BEFORE any staged or generic rollback (the
+    # old code silently dropped extra args, so `--rollback ec --dry-run`
+    # ran a REAL staged uninstall and an unknown component fell through
+    # to a false-success generic rollback). `--list` likewise takes no
+    # extra arguments, and a corrupt manifest must produce a
+    # MANIFEST_INVALID diagnostic, never a python traceback.
+    local sandbox="/tmp/rollback-test-dispatcher-args"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
+    printf 'POWER_CONF\n' > "$sandbox/etc/power.conf"
+    cat > "$sandbox/manifest/install-manifest.json" << EOF
+{"version":"2.0","records":[{"target":"$sandbox/etc/power.conf","component":"power","was_existing":false}],"services":[],"groups":[]}
+EOF
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    local out="" rc=0
+
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback bogus 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --rollback bogus rc 1"
+    assert_contains "valid components: audio, ec, fingerprint, keyboard, power, all" "$out" \
+        "dispatcher args: --rollback bogus names the valid component set (incl. power)"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher args: --rollback bogus leaves manifest byte-identical"
+    assert_not_contains "Rollback for component" "$out" \
+        "dispatcher args: --rollback bogus runs no rollback"
+
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback ec --bogus 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --rollback ec --bogus rc 1"
+    assert_contains "Unknown --rollback option: --bogus" "$out" \
+        "dispatcher args: --rollback ec --bogus diagnostic"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher args: --rollback ec --bogus leaves manifest byte-identical (no staged uninstall ran)"
+    assert_not_contains "EC utilities removed." "$out" \
+        "dispatcher args: --rollback ec --bogus runs no staged EC uninstall"
+    assert_not_contains "Rollback for component" "$out" \
+        "dispatcher args: --rollback ec --bogus runs no generic rollback"
+
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback ec extra 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --rollback ec extra rc 1"
+    assert_contains "Unexpected extra --rollback argument: extra" "$out" \
+        "dispatcher args: --rollback ec extra diagnostic"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher args: --rollback ec extra leaves manifest byte-identical"
+    assert_not_contains "EC utilities removed." "$out" \
+        "dispatcher args: --rollback ec extra runs no staged EC uninstall"
+
+    # An explicit empty component token must be rejected outright: it
+    # must never silently widen to the default "all" rollback (bare
+    # --rollback with no token at all still defaults to all).
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback "" 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --rollback \"\" (empty component) rc 1"
+    assert_contains "Empty component argument for --rollback" "$out" \
+        "dispatcher args: --rollback \"\" diagnostic"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher args: --rollback \"\" leaves manifest byte-identical (no all widening)"
+    assert_not_contains "Rollback for component" "$out" \
+        "dispatcher args: --rollback \"\" runs no rollback (no stub calls)"
+    assert_not_contains "EC utilities removed." "$out" \
+        "dispatcher args: --rollback \"\" runs no staged EC uninstall"
+
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --rollback "" ec 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --rollback \"\" ec rc 1"
+    assert_contains "Empty component argument for --rollback" "$out" \
+        "dispatcher args: --rollback \"\" ec diagnostic"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher args: --rollback \"\" ec leaves manifest byte-identical"
+    assert_not_contains "Rollback for component" "$out" \
+        "dispatcher args: --rollback \"\" ec runs no rollback"
+
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --list extra 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --list extra rc 1"
+    assert_not_contains "Total installed entries:" "$out" \
+        "dispatcher args: --list extra refuses before listing"
+
+    printf '%s' '{"version":"2.0","records":[' > "$sandbox/manifest/install-manifest.json"
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$REPO_ROOT/scripts/backup-restore.sh" --list 2>&1
+    )" || rc=$?
+    assert_eq "1" "$rc" "dispatcher args: --list corrupt manifest rc 1"
+    assert_contains "MANIFEST_INVALID:" "$out" \
+        "dispatcher args: --list corrupt manifest prints MANIFEST_INVALID diagnostic"
+    assert_not_contains "Traceback" "$out" \
+        "dispatcher args: --list corrupt manifest prints no traceback"
+    assert_not_contains "Total installed entries:" "$out" \
+        "dispatcher args: --list corrupt manifest prints no partial counts"
+
+    rc=0
+    out="$(bash "$REPO_ROOT/scripts/backup-restore.sh" --help 2>&1)" || rc=$?
+    assert_eq "0" "$rc" "dispatcher args: --help rc 0"
+    assert_contains "[--dry-run]" "$out" \
+        "dispatcher args: help documents the --dry-run argument form"
+    assert_contains "DRY_RUN=1" "$out" \
+        "dispatcher args: help documents the DRY_RUN=1 environment form"
+    assert_contains "power" "$out" \
+        "dispatcher args: help lists power among the rollback components"
+}
+
+test_backup_restore_dispatcher_dry_run_arg() {
+    # `--rollback ec --dry-run` (argument form, DRY_RUN unset in the
+    # environment) must reach the staged EC subprocess as --dry-run --
+    # proven with a fake installer argv log on a fakeroot copy -- and
+    # `--rollback power --dry-run` must preview the generic pass.
+    local sandbox="/tmp/rollback-test-dispatcher-dryrun-arg"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
+    printf 'POWER_CONF\n' > "$sandbox/etc/power.conf"
+    cat > "$sandbox/manifest/install-manifest.json" << EOF
+{"version":"2.0","records":[{"target":"$sandbox/etc/power.conf","component":"power","was_existing":false}],"services":[],"groups":[]}
+EOF
+    local fakeroot="$sandbox/fakeroot"
+    mkdir -p "$fakeroot/scripts" "$fakeroot/lib" "$fakeroot/ec"
+    cp "$REPO_ROOT/scripts/backup-restore.sh" "$fakeroot/scripts/backup-restore.sh"
+    cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/backup.sh" "$fakeroot/lib/"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_sb=%q\n' "$sandbox"
+        cat << 'EOF'
+printf '%s\n' "$*" >> "$_sb/ec-argv.log"
+exit 0
+EOF
+    } > "$fakeroot/ec/install-ec.sh"
+    chmod +x "$fakeroot/ec/install-ec.sh"
+    local manifest_before=""
+    manifest_before="$(file_hex "$sandbox/manifest/install-manifest.json")"
+    local out="" rc=0
+
+    : > "$sandbox/ec-argv.log"
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$fakeroot/scripts/backup-restore.sh" --rollback ec --dry-run 2>&1
+    )" || rc=$?
+    assert_eq "0" "$rc" "dispatcher dry-run arg: --rollback ec --dry-run rc 0"
+    assert_eq "--uninstall --dry-run" "$(cat "$sandbox/ec-argv.log")" \
+        "dispatcher dry-run arg: staged EC subprocess received --uninstall --dry-run (DRY_RUN was unset)"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher dry-run arg: --rollback ec --dry-run leaves manifest byte-identical"
+
+    : > "$sandbox/ec-argv.log"
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$fakeroot/scripts/backup-restore.sh" --rollback --dry-run ec 2>&1
+    )" || rc=$?
+    assert_eq "0" "$rc" "dispatcher dry-run arg: --rollback --dry-run ec (flag first) rc 0"
+    assert_eq "--uninstall --dry-run" "$(cat "$sandbox/ec-argv.log")" \
+        "dispatcher dry-run arg: --dry-run before COMP also reaches the staged subprocess"
+
+    rc=0
+    out="$(
+        unset DRY_RUN
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+            LOG_FILE="$sandbox/log.txt" \
+            bash "$fakeroot/scripts/backup-restore.sh" --rollback power --dry-run 2>&1
+    )" || rc=$?
+    assert_eq "0" "$rc" "dispatcher dry-run arg: --rollback power --dry-run rc 0"
+    assert_contains "Rollback would process records" "$out" \
+        "dispatcher dry-run arg: generic power rollback is preview-only"
+    assert_contains "component: power" "$out" \
+        "dispatcher dry-run arg: generic preview names the power component"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher dry-run arg: generic power preview leaves manifest byte-identical"
+    if [ -e "$sandbox/etc/power.conf" ]; then ok; else fail "dispatcher dry-run arg: power file retained under preview"; fi
+
+    # Positive control: the DRY_RUN=1 environment form still works.
+    rc=0
+    out="$(DRY_RUN=1 CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash "$fakeroot/scripts/backup-restore.sh" --rollback power 2>&1)" || rc=$?
+    assert_eq "0" "$rc" "dispatcher dry-run arg: DRY_RUN=1 env form rc 0"
+    assert_contains "Rollback would process records" "$out" \
+        "dispatcher dry-run arg: DRY_RUN=1 env form still previews"
+    assert_eq "$manifest_before" "$(file_hex "$sandbox/manifest/install-manifest.json")" \
+        "dispatcher dry-run arg: DRY_RUN=1 env form leaves manifest byte-identical"
+}
+
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
     # Stage 6b (R73-03) replaces the old fold-and-consume behavior: a
     # failed required battery reset aborts BEFORE rollback consumes
@@ -32907,6 +33279,8 @@ test_schema_optional_fields_and_roundtrip_accepted
 test_uninstall_schema_invalid_manifest_does_not_touch_services
 test_non_absolute_manifest_entries_are_skipped
 test_nul_target_rollback_has_no_service_side_effects
+test_nul_service_name_rollback_refuses_before_verbs
+test_rollback_run_cmd_nul_spawn_error_is_problem
 test_missing_python3_existing_manifest_dryrun_rollback_fails_closed
 test_rollback_python_failure_returns_nonzero
 # Finding #1: missing safety fields are unknown (fail closed)
@@ -33036,6 +33410,8 @@ test_backup_restore_entrypoint_all_keyboard_failure_leaves_demo_untouched
 test_backup_restore_entrypoint_all_ec_record_after_subprocess_retained
 test_backup_restore_entrypoint_missing_keyboard_installer_fails_closed
 test_backup_restore_entrypoint_keyboard_dry_run_previews_only
+test_backup_restore_dispatcher_arg_hardening
+test_backup_restore_dispatcher_dry_run_arg
 test_ec_control_installed_layout_lib_pinning
 test_uninstall_ownership_keyboard_missing_manifest
 test_uninstall_ownership_keyboard_absent_unrelated_manifest

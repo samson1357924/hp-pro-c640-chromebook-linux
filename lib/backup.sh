@@ -894,7 +894,13 @@ def check(obj, key, kind, where, required=False):
         return
     value = obj[key]
     if kind == "str":
-        ok = isinstance(value, str)
+        # Reject embedded NULs: every str-kind field is argv/log-bound
+        # (service names, components, users, timestamps, ...) and
+        # subprocess rejects NUL-bearing argv with ValueError. No
+        # legitimate manifest str contains a NUL byte. The meson_txn
+        # list-of-strings fields below are checked manually with the
+        # same NUL rejection.
+        ok = isinstance(value, str) and "\x00" not in value
     elif kind == "bool":
         ok = isinstance(value, bool)
     elif kind == "uid":
@@ -999,7 +1005,8 @@ if "meson_txn" in data:
         if _tk not in mtxn:
             invalid("meson_txn.%s is missing required field %s" % (_tk, _tk))
         if (not isinstance(mtxn[_tk], list)
-                or not all(isinstance(_x, str) for _x in mtxn[_tk])):
+                or not all(isinstance(_x, str) and "\x00" not in _x
+                           for _x in mtxn[_tk])):
             invalid("meson_txn.%s must be a list of strings (got %s)" %
                     (_tk, repr(mtxn[_tk])[:80]))
 
@@ -6564,7 +6571,9 @@ def run_cmd(argv, name, action, absent_goal_ok=False):
                            stderr=subprocess.PIPE, text=True,
                            errors="replace", timeout=30,
                            env={**os.environ, "LC_ALL": "C"})
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        # ValueError: embedded NUL in argv (defense in depth behind the
+        # manifest validator, which now rejects NUL in every str field).
         problem("SERVICE_RESTORE_FAILED",
                 "name=%s action=%s rc=spawn-error stderr=%s" %
                 (name, action, repr(str(e))[:200]))

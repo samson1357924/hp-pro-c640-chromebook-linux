@@ -481,7 +481,12 @@ above).` instead:
   rollback run, and its `all` pass **excludes `ec,keyboard`** (their
   records are retained verbatim); an explicit `--rollback ec` or
   `--rollback keyboard` then exits without running the generic rollback
-  at all. A direct `rollback_component keyboard`/`all` call likewise
+  at all. The entry point accepts only `--rollback [COMP] [--dry-run|-n]`
+  with COMP one of `audio`, `ec`, `fingerprint`, `keyboard`, `power`,
+  `all` (default `all`); unknown components or extra/unknown arguments
+  are refused before any staged or generic rollback, and `--dry-run`
+  (equivalent to `DRY_RUN=1`) previews without making changes. A direct
+  `rollback_component keyboard`/`all` call likewise
   refuses while deferred-restore evidence is pending — finish via the
   keyboard uninstall instead.
 * **Keyboard backlight cleanup is scope-exact, ownership-gated and
