@@ -91,25 +91,53 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   該次呼叫已達成目標狀態，因此不會發出
   `SERVICE_RESTORE_FAILED`、不會保留紀錄、也不會讓 rollback 失敗——另一動詞仍會各自
   嘗試，其他任何失敗仍會保留紀錄。
-* **電源服務 baseline 於安裝任何套件之前擷取，並帶 mutation
-  provenance。** 電源安裝器會在 `install_packages` 執行可能啟用／啟動
+* **電源服務 baseline 於安裝任何套件之前擷取，且對從未被 mutation 的紀錄，
+  其每次 mutation 都會先寫入 attempt journal**（已 mutated／legacy 的紀錄已具
+  proven ownership，故不為其寫入 journal）。電源安裝器會在 `install_packages`
+  執行可能啟用／啟動
   任一 unit 的套件 `postinst` **之前**，先記錄 `thermald` 與 `tlp` 的
   system-scope baseline，因此套件安裝後才擷取的快照不可能冒充安裝前
   狀態。這些紀錄帶有 `was_present` 與 `project_mutated` provenance：經確認
-  不存在的 unit 會以 `was_present=false`、`was_enabled`／`was_active=false`
-  與 `project_mutated=false` mint，存在中的 unit 則以其擷取到的
-  enabled／active 狀態 mint，兩者皆為未 promote。僅當本次安裝可驗證地
-  mutation 了該 unit 時紀錄才會被 promote（`project_mutated=true`）——
-  reconcile（套件安裝後，或 post-enable verification 失敗後）發現即時
-  狀態與 baseline 不同（例如 enabled 但未 active 的 partial mutation），
-  或已驗證的 `enable --now` 使其 enabled＋active。Uninstall 時，已 promote 的紀錄會
-  還原原始 enabled／active 狀態；原先不存在的 unit 則還原至 absent-goal
-  的 `disable`／`stop`。此 absent-goal 還原僅屬局部還原：`thermald`／`tlp`
-  套件本身**不會**被移除。從未 promote 的紀錄（`project_mutated=false`）
-  在 uninstall 時以**零** `systemctl` 動詞消耗，因此管理員在安裝失敗後
-  自行安裝／啟用的 unit 會原樣保留（前提是期間沒有後續 install retry
-  將其 promote）。未帶 `was_present`／`project_mutated`
-  所 mint 的 legacy 服務紀錄（包括其他元件的紀錄）維持不變：欄位缺席的
+  不存在的 unit 會以 `was_present=false`、`was_enabled`／`was_active=false`、
+  `project_mutated=false`（且 `attempt_pending=false`）mint，存在中的 unit 則以其
+  擷取到的 enabled／active 狀態 mint，兩者皆為未 promote 且 `attempt_pending=false`。
+  在套件步驟之前、以及每次 `enable --now` 之前，安裝器都會先把該次 attempt 寫入
+  journal：對從未被 mutation 的紀錄，它會重新 probe 即時狀態、把 `was_*` baseline
+  刷新為該 probe，並在同一次原子寫入中寫入 `attempt_pending=true` 與
+  `pending_pre_state=<該 probe>`。操作完成後只以該 journal 的 pre-state 判定結果：
+  即時狀態與 `pending_pre_state` 相同即清除 journal、紀錄維持未 promote（該次
+  attempt 已證明無 mutation）；狀態不同即 promote（`project_mutated=true`、同次原子
+  寫入清除 journal，`was_*` 維持在該次 attempt 的 pre-state）。由於已證明無變更而
+  結束的紀錄帶有 `attempt_pending=false`，後續 retry 會在任何新 mutation 之前以
+  新 probe 重新建立 baseline——因此管理員在兩次 attempt 之間自行安裝／啟用的 service
+  **不會**被歸因給本專案。Uninstall 時，已 promote 的紀錄會還原原始 enabled／active
+  狀態；原先不存在的 unit 則還原至 absent-goal 的 `disable`／`stop`（僅屬局部還原：
+  `thermald`／`tlp` 套件本身**不會**被移除）；已解決、從未被 mutation 的紀錄
+  （`project_mutated=false` 且明確帶 `attempt_pending=false`、無
+  `pending_pre_state`，且 baseline 一致——`was_present=false` 僅在
+  `was_enabled=false` 且 `was_active=false` 時方為一致）
+  則以**零** `systemctl` 動詞消耗，外部設定的狀態原樣保留；不一致的紀錄則予以保留。
+  **未解決的 attempt**——操作已執行但結果從未被證明（probe 失敗、promotion／clear
+  寫入失敗、或在 journal 寫入與其 resolution 之間被中斷），或 pending-without-operation
+  紀錄（begin 已寫入 journal，之後另一次 begin／probe 失敗，在任何操作執行之前）——
+  會讓紀錄維持 pending
+  （`attempt_pending=true` 並帶其 `pending_pre_state`）。此時 install 會以 rc 1 拒絕
+  進一步 mutation（無法自動解決的 retry 在套件／enable 之前停止；操作後的 resolution
+  失敗會在設定檔部署／後續 enable 之前停止），uninstall 則**保留**該紀錄、對該 unit 執行
+  **零** `systemctl` 動詞，並以 `SERVICE_STATE_UNKNOWN` 回 rc 1——絕不會謊報未執行
+  verb-less consume 為成功。Retry 只在已證明 net-zero（即時狀態與 journal 的
+  `pending_pre_state` 完全相同）時自動清除 pending attempt；狀態不同絕不會以與原始
+  baseline 的 diff 直接 promote，因為差異可能來自管理員在兩次 attempt 之間的獨立變更。
+  若差異無法自動解決，由操作者判定歸屬（見 TROUBLESHOOTING.md「Power uninstall
+  retained：SERVICE_STATE_UNKNOWN／attempt_pending」）：確認為本專案造成 →
+  `manifest_mark_service_mutated <unit> power system`；確認為外部／管理員造成 →
+  `manifest_clear_service_attempt_pending <unit> power system` 後再 retry（retry
+  會以新 probe 重新建立
+  baseline）。上一版所 mint 的紀錄（`project_mutated=false` 且無 journal 欄位）亦同樣
+  視為未解決：其隱含 pre-state 為所記錄的 `was_*` baseline，uninstall 會保留它，
+  install retry 僅在即時狀態仍與該 baseline 相同時自動清除——否則適用相同的操作者補救。
+  安裝與 uninstall 之間請勿降版至上一版：其讀取者不理解 journal 欄位。完全沒有
+  `project_mutated` 的紀錄（其他元件的 legacy 紀錄）維持不變：欄位缺席的
   `was_present` 讀為 present，欄位缺席的 `project_mutated` 讀為 proven，
   故其先前的還原行為不變；電源設定檔紀錄／rollback 亦維持既有
   backup-and-restore 行為。電源安裝器也會在任何 baseline 擷取、probe、
@@ -334,7 +362,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   **system**-scope 值（必要時更正），並自 manifest 紀錄中移除
   `scope_migrated_unverified`，再重試。manifest 若同時帶有**兩個 scope**（或重複紀錄），
   會拒絕並給出復原指引（手動移除過期的 user-scope 紀錄、保留 system 紀錄，再重試），
-  且 manifest 維持 byte-identical。已知限制：先前（pre-fix）build 已遷移為 system scope
+  且 manifest 維持 byte-identical。分階段 uninstall 的最後斷言亦適用同樣的
+  **先移除、再 retry** 順序：若 rollback 後仍殘留過期的 user-scope battery 紀錄，請在
+  retry 之前先手動移除它——retry 會先把單一 user-scope 紀錄遷移為 system scope 並標記
+  `scope_migrated_unverified`，在該 unverified gate 拒絕，不會回到最後斷言。已知限制：先前（pre-fix）build 已遷移為 system scope
   的紀錄未帶 marker，與正確擷取的 system-scope 紀錄無從區分；若懷疑曾發生此類 legacy
   遷移，請在 uninstall 前手動核對其 `was_*` 值是否與安裝前的 system unit 相符。
   同理，pre-fix build 由 `enabled-runtime` baseline mint 的紀錄
@@ -360,12 +391,34 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   重新 disable 也無法重新 reset）。若 active 的 service 是已還原的原始
   service——`uninstall-service-restored` marker 存在，或其即時 enabled／active
   狀態在檔案 rollback 後經驗證與原始目標相符——retry 便會消耗該 service
-  紀錄，且不會停止已還原的原始 service。在 files 階段之前，daemon 若重新 active，僅在
+  紀錄，且不會停止已還原的原始 service。該豁免的 record-consumed 版本涵蓋 Stage 7 已
+  還原原始 service 並消耗其紀錄後的每一個 Stage 8 cleanup retry：下述 auth-only gate
+  會被跳過——不 probe、也不 stop／disable 已還原的原始 service——但僅限證據束完整時：
+  `svc_owned=0`（無 service 紀錄）、`uninstall-service-restored` marker 保留（Stage 8
+  最後才消耗它，任何 consume 失敗都會保留該證據）、無殘留的
+  `battery-full`／`battery-full-pending` 授權、ec binary 紀錄恰為 absent（已由 Stage 5
+  rollback 消耗——probe rc 1，而非 corrupt／不可讀）、磁碟上的 unit 為可讀的普通檔案
+  且已不再與專案 unit 位元組相同，並確認 unit 來源本身為可讀的普通檔案、得以比較。
+  僅有 marker 絕不豁免。缺少該證據時，**沒有 service 紀錄**的 retry（`svc_owned=0`——有
+  reset 授權或保留的 quiesce／reset stage marker，但沒有紀錄擁有該 daemon）會要求 daemon
+  在任何 reset 之前先經驗證為 inactive：daemon active 或 probe 不明時皆以 rc 1 拒絕，
+  所有 marker／紀錄保留並給出手動停止的復原指引（`sudo systemctl stop
+  c640-battery-limit.service`，然後 retry），因為本 uninstall 無法 disable 它不擁有的
+  daemon。Stage 2 在這類 unowned 路徑上，會在寫入 `uninstall-quiesced` marker 之前立即
+  重新 probe `is-active`——因此 trust compute 期間重新啟動的 daemon 會在此被拒，絕不會
+  被 staged 為已 quiesced。全新的 tools-only uninstall（無 service 紀錄、無 reset 授權、
+  無保留 marker）同樣受 Stage 2 quiesce probe 約束：同名 daemon 若 active 或 unknown，
+  會在寫入任何 marker 之前被拒（手動停止後再 retry）；daemon 已停止的外部同名 service
+  會讓 tools uninstall 繼續，但 **不會**被 uninstaller 重啟（沒有 service 紀錄擁有它——
+  如需恢復請手動重啟），其 enabled 狀態亦不更動。在 files 階段之前，daemon 若重新 active，僅在
   完整的 trust preflight 通過**之後**才會重新 disable 並重新 reset，若檢查失敗，
   保留下來的 reset 證據會完整保留（請手動停止 service，之後重試會經已驗證的 reset
   bypass 排空）。probe 結果不明時同樣拒絕，所有證據保留。只要後續階段仍會執行已安裝 binary 或其 unit 的
   `ExecStop`，信任即在 pre-disable 之前證明：已安裝 `c640-ec-control` 必須有其 ec
-  紀錄且與 uninstall 所用 checkout 位元組一致（binary 與 runtime libs 都比對），已
+  紀錄且與 uninstall 所用 checkout 位元組一致（binary 與 runtime libs 都比對），且已安裝的
+  binary 與釘住的 runtime libraries 必須是**普通非 symlink 檔案**——指向位元組相同副本的
+  symlink 會讓執行中的 binary 從釘住 lib 目錄之外解析 sibling libraries，繞過位元組比對；
+  此項或任何其他 trust 檢查被拒都會保留全部狀態供 retry。已
   安裝的副本僅能從釘住的 `/usr/local/lib/c640-ec` 解析 runtime libs（絕不使用
   `/usr/local/lib` 的同名檔案）；service 為本專案所有時，另以 `systemctl show` 驗證
   effective unit（`FragmentPath`、`DropInPaths`、`ExecStart`、`ExecStop`），且保留
@@ -386,17 +439,29 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `battery-full` 根本不讀取 AC 與 capacity，故不存在 sensor-unknown rc 2。
   重置回傳非 0 時，uninstall 會在 `battery-full failed (rc=...)` 錯誤旁，
   將重置指令 stderr 的前 300 bytes 以一條有界、flattened 的日誌記錄
-  （`c640-ec-control battery-full output: ...`，並將 NUL／CR／LF／TAB／
-  backslash／ESC flatten 為空白；取自其完整擷取的 stderr，而非抽取
-  `RESULT:` 行），該擷取 prefix 帶有 `RESULT:` detail 行，位於同一
-  stderr 中其前 INFO 行之後。成功重置的措辭同樣重要：sysfs
+  （`c640-ec-control battery-full output: ...`，所有非印刷字元——NUL／CR／LF／TAB／
+  ESC 與其他控制字元——及每個 backslash 皆 flatten 為 `_`；取自其完整擷取的 stderr，而非抽取
+  `RESULT:` 行）；該擷取 prefix 僅在**前置輸出於 300-byte 界限內放得下時**，才會帶有
+  位於同一 stderr 其前 INFO 行之後的 `RESULT:` detail 行。Stage 2 的 pre-disable 失敗亦同，
+  會以相同有界方式記錄在 `Failed to disable c640-battery-limit.service (rc=...)`
+  錯誤旁（`c640-battery-limit.service disable error output: ...`，先取前 300 bytes 再以相同
+  方式 flatten；若暫存擷取檔無法建立，則記錄一般的 output-unavailable 行）。成功重置的措辭同樣重要：sysfs
   `charge_behaviour` 適用時，充電狀態只有在 `ectool` 呼叫之後的最終
   唯讀 read-back（final read-back）才算已驗證（sysfs 絕不在 `ectool`
   之後重寫，故 `ectool`／韌體的 clobber 會在此被抓到）。僅有 `ectool`
   的 rc 0 因此是 **accepted（hardware state unverified）**，不是
   read-back verified——該 binary 自身的成功措辭會明示這點，不宣稱已
   驗證的重置（分階段 uninstall 本身會丟棄成功重置所擷取的 stderr，
-  不為其記錄任何成功行）。
+  不為其記錄任何成功行）。安裝端方面，EC tools 的 udev 設定亦有資格措辭、而非默默宣稱成功，
+  結果取決於是否嘗試變更成員資格：若 `groupadd plugdev` 失敗、該 group 仍缺席，且所解析的
+  使用者存在（非 root）而需嘗試將其加入 `plugdev`，該成員資格設定會失敗，安裝隨即回 rc 1——
+  不會抵達任何成功 banner（qualified 或一般成功訊息皆然）。僅當不嘗試成員資格變更時——解析出的
+  使用者不存在（發出警告並跳過），或沒有非 root 的解析使用者——`groupadd` 失敗／group 缺席才會
+  讓 tools 已部署的安裝仍回 rc 0，並以 qualification banner（`udev rules may apply on next
+  boot`）取代一般成功訊息。另行而言，`udevadm control --reload-rules`／`udevadm trigger`
+  失敗，以及 `chmod 0660 /dev/cros_ec` 失敗，同樣使 rc 維持 0 並以該 qualification banner
+  結尾。dry run 結尾只留 dry-qualified 的「Would install c640-ec-control (dry run; nothing was
+  installed)」行，不印成功 banner 或執行提示。
 * **通用 backup-restore 入口絕不直接 rollback EC 或鍵盤。**
   `scripts/backup-restore.sh --rollback ec`——以及預設／`all` rollback——會**先**把 EC
   路由到分階段 EC uninstall 子行程，**接著**把鍵盤路由到分階段鍵盤 uninstall；任一
@@ -616,6 +681,11 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
 `./ec/install-ec.sh --enable-battery-limit` 會安裝並啟動 `c640-battery-limit.service`，
 將電池充電上限維持在 90% 以延長壽命。執行 `./ec/install-ec.sh --uninstall` 或
 `./setup.sh --uninstall` 時會一併移除。
+若 checkout 的 battery-limit unit 或 sleep-hook 來源缺失或不可讀，enable 步驟會在該步驟內的
+任何寫入之前以 rc 1 拒絕（不進行 legacy-scope migration、unit／sleep-hook 部署、service 紀錄或
+reset-intent 寫入、daemon-reload 或 enable）——請還原 checkout 來源後再 retry。
+合併的 `./ec/install-ec.sh --enable-battery-limit` 呼叫會先執行 EC tools 安裝，故在此之前已寫入的
+binary、runtime libraries 與 udev rule 會保留，enable 步驟的此檢查隨後才拒絕。
 
 > [!NOTE]
 > **解除安裝後之狀態還原**：標準安裝從未改變充電或風扇狀態，因此其 uninstall

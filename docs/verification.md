@@ -143,6 +143,13 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 
 #### Current status and unit-test totals (as of 2026-12-15 — rollback/fingerprint/ec-control measured in CI at HEAD `7f2c80d` (runs `49591800765`/`49591800794`, completed green); the keyboard daemon/hook suites were measured at `123cd23` on this machine and re-verified live at stack HEAD `7f2c80d` by the final tests review (the final-fix commits since `123cd23` added asserts only to the rollback suite and the ec harness))
 
+> **Measured-at note:** the code head has since advanced beyond `7f2c80d`
+> (attempt-journal R74-02/08, strict `charge_behaviour` R74-09, EC
+> auth-gate/trust hardening). The totals below are measured at `7f2c80d`;
+> re-measurement on the new head is pending CI, and the numbers will be
+> updated with their run ids then. Do not read them as measured at the
+> current HEAD.
+
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` on this machine (1240 = 1189 + 51 post-CI cases: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases); re-verified live at stack HEAD `7f2c80d` (final tests review) |

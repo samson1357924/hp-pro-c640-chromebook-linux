@@ -7,7 +7,6 @@ on:
       - 'audio/**'
       - '.github/workflows/audio-ci.yml'
   pull_request:
-    branches: [ main, master ]
     paths:
       - 'audio/**'
       - '.github/workflows/audio-ci.yml'

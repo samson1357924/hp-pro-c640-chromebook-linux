@@ -90,7 +90,20 @@ c640-ec-control fan-silent
 > the success wording says so. If a sensor reading needed for the
 > decision (AC online, or capacity while on AC) is unknown or
 > unreadable, the command refuses to write at all and returns `2`
-> instead of guessing.
+> instead of guessing. Two long-/short-lived exceptions: the
+> `battery-daemon` polls are quiet (no per-poll `RESULT:` line — only
+> transition degraded/recovery lines), and its SIGTERM/SIGINT exit trap
+> reports a failed restore via error/degraded logs but deliberately
+> exits `0`; the system-sleep hook wrapper (`c640-ec-sleep.sh post`)
+> always exits `0`, logging a degraded line only when the resume
+> `battery-eval` fails or the control binary is missing/not executable
+> and staying silent on success, so resume never fails. The one-shot
+> `battery-*` contract above is unchanged. Separately, the enable step
+> of `./ec/install-ec.sh --enable-battery-limit` refuses rc 1 before
+> any write *within that step* if the checkout's unit or sleep-hook
+> source is missing or unreadable — but a combined invocation installs
+> the EC tools (binary, runtime libraries, udev rule) first, so those
+> writes stand when the enable step then refuses.
 
 ---
 

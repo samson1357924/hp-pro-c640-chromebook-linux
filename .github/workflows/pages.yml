@@ -15,7 +15,6 @@ on:
       - 'README.zh-TW.md'
       - '.github/workflows/pages.yml'
   pull_request:
-    branches: [main, master]
     paths:
       - 'docs/**'
       - 'mkdocs.yml'

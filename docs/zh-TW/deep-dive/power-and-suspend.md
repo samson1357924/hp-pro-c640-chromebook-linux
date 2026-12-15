@@ -89,7 +89,9 @@ cat /proc/acpi/wakeup
   (`chargecontrol normal <lower> <upper>`)，由 EC 內部硬體自動維持電量區間。
 * **EC v1 (HP Pro c640 Dratini)**：實作標準三狀態充電控制：
   * `normal` (0)：正常充電至 100%。
-  * `idle` (1)：**硬體 AC 旁路模式 (AC Bypass)**（停止對電池充電，電池電流為 **0 mA**，整機直接由變壓器供電）。
+  * `idle` (1)：**硬體 AC 旁路模式 (AC Bypass)**（以 `idle`／`inhibit-charge` 要求停止對電池充電，
+    使整機直接由變壓器供電；sysfs `charge_behaviour` 適用時，停止充電狀態由最終 read-back 驗證，
+    僅 `ectool` accepted 的結果則硬體狀態未經驗證）。
   * `discharge` (2)：插電時強制由電池放電。
 
 因為本機 EC 韌體屬於 v1 架構，不支援 Sustainer 區間指令（會回傳 `ERROR: Old EC doesn't support sustainer`），
@@ -155,7 +157,8 @@ c640-ec-control status
 # 設定 90% 充電上限保護
 c640-ec-control battery-limit 90
 
-# 強制切換為純 AC 旁路供電（電池 0 mA 靜止）
+# 抑制電池充電（充電被抑制；僅在有 AC 時由 AC 供電——sysfs
+# charge_behaviour 已驗證，或 ectool accepted 而硬體狀態未經驗證）
 c640-ec-control battery-idle
 
 # 恢復 100% 完整充電模式

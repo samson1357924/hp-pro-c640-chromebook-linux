@@ -86,7 +86,15 @@ c640-ec-control fan-silent
 > 風扇 DONE，因其無 EC read-back）僅代表 `ectool` **accepted** 該
 > 指令、硬體狀態未經驗證，成功措辭亦會明示。若決策所需的感測讀數
 > （AC online，或交流電下的 capacity）未知或無法讀取，指令會完全
-> 拒絕寫入並回 `2`，不猜測。
+> 拒絕寫入並回 `2`，不猜測。有兩個長／短生命週期例外：`battery-daemon` 的 polls
+> 為 quiet（不印 per-poll `RESULT:` 行——僅有 transition 的 degraded／recovery 行），
+> 其 SIGTERM／SIGINT exit trap 在還原失敗時以 error／degraded log 回報，但刻意以 `0`
+> 結束；system-sleep hook wrapper（`c640-ec-sleep.sh post`）亦永遠以 `0` 結束，僅在 resume 的
+> `battery-eval` 失敗或 control binary 缺失／不可執行時記錄 degraded 行，成功時則保持沉默，
+> 使 resume 不會失敗。上述 one-shot `battery-*` 合約不變。另行說明：若 checkout 的 unit 或
+> sleep-hook 來源缺失或不可讀，`./ec/install-ec.sh --enable-battery-limit` 的 enable 步驟會在
+> 該步驟內的任何寫入之前以 rc 1 拒絕——但合併呼叫會先安裝 EC tools（binary、runtime
+> libraries、udev rule），故 enable 步驟隨後拒絕時，這些寫入仍會保留。
 
 ---
 

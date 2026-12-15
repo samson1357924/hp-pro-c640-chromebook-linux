@@ -102,8 +102,11 @@ Controller (EC) running ChromeOS EC firmware (version `dratini_v2.0.2851`).
   (`chargecontrol normal <lower> <upper>`), where the EC autonomously holds a percentage window in hardware.
 * **EC v1 (HP Pro c640 Dratini)**: Implements standard 3-state charge control:
   * `normal` (0): Charges battery up to 100%.
-  * `idle` (1): **Hardware AC Bypass Mode** (stops charging, battery draws **0 mA**,
-    motherboard is powered directly by AC).
+  * `idle` (1): **Hardware AC Bypass Mode** (requests charging inhibited via
+    `idle`/`inhibit-charge` so the motherboard is powered directly by AC; where
+    sysfs `charge_behaviour` applies the inhibited state is verified by the final
+    read-back, while an ectool-only accepted result leaves the hardware state
+    unverified).
   * `discharge` (2): Forces discharge from battery while plugged in.
 
 Because EC v1 rejects autonomous sustainer commands (`ERROR: Old EC doesn't support sustainer`),
@@ -170,7 +173,9 @@ c640-ec-control status
 # Set battery limit to 90%
 c640-ec-control battery-limit 90
 
-# Force immediate pure AC bypass (0 mA battery draw)
+# Inhibit battery charging (charging inhibited; on AC only if AC is
+# present — sysfs charge_behaviour verified, or ectool accepted with the
+# hardware state unverified)
 c640-ec-control battery-idle
 
 # Restore 100% full charging

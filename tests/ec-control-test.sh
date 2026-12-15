@@ -1387,6 +1387,120 @@ count_needle() {
     grep -c -- "$2" "$1" 2> /dev/null || true
 }
 
+dump_daemon_log() {
+    # $1=case dir — stdout diagnostic dump for a failed wait (not an assert).
+    local case_dir="$1"
+    echo "--- daemon-out.txt ($case_dir) ---"
+    cat "$case_dir/daemon-out.txt" 2> /dev/null || true
+    echo "--- daemon-err.txt ($case_dir) ---"
+    cat "$case_dir/daemon-err.txt" 2> /dev/null || true
+}
+
+wait_for_line() {
+    # $1=file $2=needle $3=max tries (0.1s each). Returns 0 when the needle
+    # appears, 1 on timeout/daemon death. No assert: callers fail + dump.
+    local file="$1" needle="$2" tries_left="$3"
+    while [ "$tries_left" -gt 0 ]; do
+        if grep -qF -- "$needle" "$file" 2> /dev/null; then
+            return 0
+        fi
+        if ! kill -0 "$DAEMON_PID" 2> /dev/null; then
+            return 1
+        fi
+        sleep 0.1
+        tries_left=$((tries_left - 1))
+    done
+    return 1
+}
+
+wait_for_daemon_startup() {
+    # $1=case dir $2=max tries (0.1s each). The daemon installs its
+    # SIGTERM/SIGINT trap immediately BEFORE printing the startup line
+    # (trap cleanup_daemon ... followed by log_info "Starting ..."), so
+    # this line proves the trap is installed before any test signal.
+    wait_for_line "$1/daemon-err.txt" \
+        'Starting c640 battery protection daemon' "$2"
+}
+
+_daemon_sleep_child_pids() {
+    # $1=daemon pid — print the pids of its live `sleep` children
+    # (the daemon parks in `sleep & wait` between polls). rc 1 if
+    # /proc is unavailable.
+    local pid="$1" children_file="" child_pid="" comm="" children=""
+    local -a child_pids=()
+    [ -d "/proc/$pid/task" ] || return 1
+    for children_file in /proc/$pid/task/*/children; do
+        [ -r "$children_file" ] || continue
+        children="$(cat "$children_file" 2> /dev/null || true)"
+        [ -n "$children" ] || continue
+        read -r -a child_pids <<< "$children"
+        for child_pid in "${child_pids[@]}"; do
+            comm="$(cat "/proc/$child_pid/comm" 2> /dev/null || true)"
+            if [ "$comm" = "sleep" ]; then
+                printf '%s\n' "$child_pid"
+            fi
+        done
+    done
+    return 0
+}
+
+wait_for_daemon_sleeping() {
+    # $1=max tries (0.1s each). Returns 0 once the daemon has a live
+    # sleep child (first poll complete, parked in its poll-interval
+    # wait), 1 on timeout/daemon death.
+    local tries_left="$1" sleep_pids=""
+    while [ "$tries_left" -gt 0 ]; do
+        sleep_pids="$(_daemon_sleep_child_pids "$DAEMON_PID" 2> /dev/null || true)"
+        if [ -n "$sleep_pids" ]; then
+            return 0
+        fi
+        if ! kill -0 "$DAEMON_PID" 2> /dev/null; then
+            return 1
+        fi
+        sleep 0.1
+        tries_left=$((tries_left - 1))
+    done
+    return 1
+}
+
+wait_for_daemon_extra_polls() {
+    # $1=extra polls to prove $2=max tries (0.1s each). Quiet polls emit
+    # no log line, so polls are proven by observing DISTINCT sleep-child
+    # pids: the sleep spawned after the poll that logged the transition
+    # line, plus one successor sleep per further completed poll
+    # ($1 + 1 distinct sleeps in total). Returns 1 on timeout/death.
+    local wanted=$(($1 + 1)) tries_left="$2" sleep_pids="" pid="" existing=""
+    local -a seen_pids=() current_pids=()
+    while [ "$tries_left" -gt 0 ]; do
+        sleep_pids="$(_daemon_sleep_child_pids "$DAEMON_PID" 2> /dev/null || true)"
+        current_pids=()
+        if [ -n "$sleep_pids" ]; then
+            mapfile -t current_pids <<< "$sleep_pids"
+        fi
+        for pid in "${current_pids[@]}"; do
+            [ -n "$pid" ] || continue
+            for existing in "${seen_pids[@]}"; do
+                if [ "$existing" = "$pid" ]; then
+                    pid=""
+                    break
+                fi
+            done
+            if [ -n "$pid" ]; then
+                seen_pids+=("$pid")
+            fi
+        done
+        if [ "${#seen_pids[@]}" -ge "$wanted" ]; then
+            return 0
+        fi
+        if ! kill -0 "$DAEMON_PID" 2> /dev/null; then
+            return 1
+        fi
+        sleep 0.1
+        tries_left=$((tries_left - 1))
+    done
+    return 1
+}
+
 # Daemon: degraded logged once per transition (stderr + logger(1)),
 # silent on repeated same-rc polls (quiet eval: no RESULT/WARN spam),
 # one recovery line on rc0; the SIGTERM trap logs a failed restore at
@@ -1400,10 +1514,16 @@ test_daemon_degraded_and_trap() {
 
     # Log once per transition. Wait for the first degraded line, let
     # at least two more same-rc polls run, and require still exactly one.
-    if ! wait_for_count "$CASE_DIR/daemon-err.txt" 'Battery protection degraded' 1 60; then
+    if ! wait_for_count "$CASE_DIR/daemon-err.txt" 'Battery protection degraded' 1 150; then
         fail "daemon: first degraded line never appeared"
+        dump_daemon_log "$CASE_DIR"
     fi
-    sleep 2
+    # Prove at least two more same-rc polls ran (distinct sleep-child
+    # pids) instead of a fixed dwell.
+    if ! wait_for_daemon_extra_polls 2 150; then
+        fail "daemon: two further same-rc polls never completed"
+        dump_daemon_log "$CASE_DIR"
+    fi
     assert_eq "1" "$(count_needle "$CASE_DIR/daemon-err.txt" 'Battery protection degraded')" \
         "daemon: repeated same-rc failures log degraded only once (polling continues)"
     assert_eq "0" "$(count_needle "$CASE_DIR/daemon-err.txt" 'RESULT:')" \
@@ -1415,10 +1535,14 @@ test_daemon_degraded_and_trap() {
     # active). The transition to rc 0 logs recovery exactly once.
     printf 'auto\n' > "$CASE_DIR/bat0/charge_behaviour"
     printf '10\n' > "$CASE_DIR/bat0/capacity"
-    if ! wait_for_count "$CASE_DIR/daemon-err.txt" 'Battery protection recovered' 1 60; then
+    if ! wait_for_count "$CASE_DIR/daemon-err.txt" 'Battery protection recovered' 1 150; then
         fail "daemon: recovery line never appeared"
+        dump_daemon_log "$CASE_DIR"
     fi
-    sleep 2
+    if ! wait_for_daemon_extra_polls 2 150; then
+        fail "daemon: two further recovered polls never completed"
+        dump_daemon_log "$CASE_DIR"
+    fi
     assert_eq "1" "$(count_needle "$CASE_DIR/daemon-err.txt" 'Battery protection recovered')" \
         "daemon: recovery to rc0 logs exactly once"
     assert_eq "1" "$(count_needle "$CASE_DIR/daemon-err.txt" 'Battery protection degraded')" \
@@ -1455,9 +1579,16 @@ test_daemon_sigterm_prompt_during_sleep() {
     printf 'none\n' > "$CASE_DIR/ectool.mode"
 
     start_daemon "$CASE_DIR" 30
-    # First poll (succeeds via sysfs) completes fast; by now the
-    # daemon is parked in its 30s wait.
-    sleep 2
+    # Signal only after the trap is proven installed (startup line) AND
+    # the first poll has completed (daemon parked in its 30s sleep wait).
+    if ! wait_for_daemon_startup "$CASE_DIR" 150; then
+        fail "daemon promptness: startup line (printed after trap setup) never appeared"
+        dump_daemon_log "$CASE_DIR"
+    fi
+    if ! wait_for_daemon_sleeping 150; then
+        fail "daemon promptness: first poll never parked in the 30s wait"
+        dump_daemon_log "$CASE_DIR"
+    fi
 
     local rc=0 tries=0
     kill -TERM "$DAEMON_PID" 2> /dev/null || true
@@ -1487,9 +1618,16 @@ test_daemon_sigint_prompt_during_sleep() {
     printf 'none\n' > "$CASE_DIR/ectool.mode"
 
     start_daemon_sigint_ready "$CASE_DIR" 30
-    # First poll (succeeds via sysfs) completes fast; by now the
-    # daemon is parked in its 30s wait.
-    sleep 2
+    # Signal only after the trap is proven installed (startup line) AND
+    # the first poll has completed (daemon parked in its 30s sleep wait).
+    if ! wait_for_daemon_startup "$CASE_DIR" 150; then
+        fail "daemon SIGINT promptness: startup line (printed after trap setup) never appeared"
+        dump_daemon_log "$CASE_DIR"
+    fi
+    if ! wait_for_daemon_sleeping 150; then
+        fail "daemon SIGINT promptness: first poll never parked in the 30s wait"
+        dump_daemon_log "$CASE_DIR"
+    fi
 
     local rc=0 tries=0
     kill -INT "$DAEMON_PID" 2> /dev/null || true

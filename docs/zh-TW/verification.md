@@ -130,6 +130,11 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 
 #### 現況與測試總數（截至 2026-12-15 — rollback／fingerprint／ec-control 於 HEAD `7f2c80d` 在 CI 量測（run `49591800765`／`49591800794`，已完成且全綠）；鍵盤 daemon／hook suite 於 `123cd23` 在本機實測，並於 stack HEAD `7f2c80d` 由最終 tests review 重新驗證（`123cd23` 之後的 final-fix commits 僅新增 rollback suite 與 ec harness 的斷言））
 
+> **量測時點註記：**程式碼 head 此後已推進至 `7f2c80d` 之後（attempt-journal
+> R74-02/08、嚴格 `charge_behaviour` R74-09、EC auth-gate／trust hardening）。
+> 下方總數為於 `7f2c80d` 量測的結果；新 head 的重新量測待 CI 完成後，數字將連同 run ids
+> 一併更新。請勿將其讀作於目前 HEAD 量測的結果。
+
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` 在本機實測（1240 = 1189 + 51 個 post-CI 案例：48 R27-T + 3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；於 stack HEAD `7f2c80d` 重新驗證（最終 tests review） |

@@ -110,39 +110,78 @@ above).` instead:
   already achieved the target state, so it does not emit `SERVICE_RESTORE_FAILED`,
   keep the record or fail the rollback — the sibling verb is still attempted on its
   own, and any other failure still keeps the record.
-* **Power service baselines are captured before any package is installed, with
-  mutation provenance.** The power installer records the `thermald` and `tlp`
-  system-scope baselines **before** `install_packages` can run a package
-  `postinst` that might enable/start either unit, so a snapshot taken after
-  packaging cannot masquerade as the pre-install state. Those records carry
-  `was_present` and `project_mutated` provenance: a confirmed-absent unit is
-  minted as `was_present=false` with `was_enabled`/`was_active=false` and
-  `project_mutated=false`, and a present unit mints its captured
-  enabled/active state, also unpromoted. A record is promoted
-  (`project_mutated=true`) only when this install verifiably mutates the unit —
-  a reconcile (after package installation, or after a failed post-enable
-  verification) sees its live state differ from the baseline (a partial
-  mutation such as enabled-but-not-active), or a verified `enable --now`
-  leaves it enabled+active. At uninstall a promoted
-  record restores the original enabled/active state — or, for an originally
-  absent unit, the absent-goal of `disable`/`stop`. That absent-goal restore
-  is only partial restoration: the `thermald`/`tlp` package itself is **not**
-  removed. A never-promoted record (`project_mutated=false`) is consumed at
-  uninstall with **no** `systemctl` verbs at all, so a unit an administrator
-  installed/enabled externally after a failed install attempt is left exactly
-  as they left it (provided no intervening install retry promoted it).
-  Legacy service records minted without `was_present`/
-  `project_mutated` (including other components' records) are unchanged: an
-  absent `was_present` reads as present and an absent `project_mutated` reads
-  as proven, so their previous restore behaviour is kept; power config-file
-  records/rollback likewise keep their existing backup-and-restore behaviour.
-  The power installer also validates the distro family **before** any
-  baseline capture, probe, package call or manifest write: only `debian`,
-  `fedora`, `arch` and `suse` (imperative package installation) proceed.
-  An unknown family and NixOS now **refuse** with rc 1 before any change —
-  previously the installer proceeded with a warning and no package step;
-  NixOS needs declarative `configuration.nix` configuration instead, which
-  this imperative installer does not mutate.
+* **Power service baselines are captured before any package is installed, and
+  every mutation of a never-mutated record is attempt-journaled** (mutated and
+  legacy records already have proven ownership, so no journal is written for
+  them). The power installer records the
+  `thermald` and `tlp` system-scope baselines **before** `install_packages`
+  can run a package `postinst` that might enable/start either unit, so a
+  snapshot taken after packaging cannot masquerade as the pre-install state.
+  Those records carry `was_present` and `project_mutated` provenance — a
+  confirmed-absent unit is minted as `was_present=false` with
+  `was_enabled`/`was_active=false` and `project_mutated=false` (and
+  `attempt_pending=false`), and a present unit mints its captured
+  enabled/active state, also unpromoted and `attempt_pending=false`.
+  Before the package step and before each `enable --now`, the installer
+  journals the attempt: for a never-mutated record it probes the live state
+  afresh, refreshes the `was_*` baseline to that probe and atomically writes
+  `attempt_pending=true` plus `pending_pre_state=<that probe>` in one write.
+  After the operation it resolves **only** against that journaled pre-state:
+  live state equal to `pending_pre_state` clears the journal and leaves the
+  record unpromoted (proven no-mutation for that attempt); a difference
+  promotes it (`project_mutated=true`, journal cleared atomically, `was_*`
+  staying at the attempt pre-state). Because a record that resolved as
+  proven no-change carries `attempt_pending=false`, a later retry
+  re-baselines it from a fresh probe before any new mutation — so a service
+  an administrator independently installed/enabled between attempts is
+  **not** attributed to this project. At uninstall a promoted record
+  restores the original enabled/active state — or, for an originally absent
+  unit, the absent-goal of `disable`/`stop` (only partial restoration: the
+  `thermald`/`tlp` package itself is **not** removed), and a resolved
+  never-mutated record (`project_mutated=false` with explicit
+  `attempt_pending=false`, no `pending_pre_state`, and a consistent
+  baseline — `was_present=false` only when `was_enabled=false` and
+  `was_active=false`) is consumed with **no** `systemctl` verbs at all,
+  leaving externally-set state exactly as it is; an inconsistent record
+  is retained instead. An **unresolved attempt** — the operation ran but
+  its outcome was never proven (probe failure, promotion/clear write
+  failure, or interruption between the journal write and its resolution),
+  or a pending-without-operation record (journaled by a successful begin,
+  then a later begin/probe fails before any operation runs) — leaves
+  the record
+  pending (`attempt_pending=true` with its `pending_pre_state`). Install
+  then refuses further mutations with rc 1 (a retry that cannot auto-resolve
+  stops before packages/enables; a failed post-operation resolution stops
+  before configs/further enables), and uninstall **retains** the record,
+  runs zero `systemctl` verbs for it and fails rc 1 with
+  `SERVICE_STATE_UNKNOWN` — never a false verb-less success. A retry
+  auto-clears a pending attempt **only** on proven net-zero (live state
+  exactly equal to the journaled `pending_pre_state`); a difference is never
+  promoted by diffing against the original baseline, because it may be an
+  independent administrator change between attempts. If the difference
+  cannot be auto-resolved, the operator decides ownership (see
+  TROUBLESHOOTING.md, "Power uninstall retained"): confirmed
+  project-caused → `manifest_mark_service_mutated <unit> power system`;
+  confirmed external/admin →
+  `manifest_clear_service_attempt_pending <unit> power system` and retry (the
+  retry re-baselines from a fresh probe). Records minted by the previous
+  release (`project_mutated=false` with no journal fields) are treated the
+  same way as unresolved: their implied pre-state is the recorded `was_*`
+  baseline, uninstall retains them, and an install retry auto-clears only
+  if the live state still equals that baseline — otherwise the same
+  operator remedy applies. Do not downgrade to a previous release between
+  install and uninstall: its readers do not understand the journal fields.
+  Records with no `project_mutated` at all (other components' legacy
+  records) are unchanged: an absent `was_present` reads as present and an
+  absent `project_mutated` reads as proven, so their previous restore
+  behaviour is kept; power config-file records/rollback likewise keep their
+  existing backup-and-restore behaviour. The power installer also validates
+  the distro family **before** any baseline capture, probe, package call or
+  manifest write: only `debian`, `fedora`, `arch` and `suse` (imperative
+  package installation) proceed. An unknown family and NixOS now **refuse**
+  with rc 1 before any change — previously the installer proceeded with a
+  warning and no package step; NixOS needs declarative `configuration.nix`
+  configuration instead, which this imperative installer does not mutate.
 * **Group membership is recorded before it is changed.** The installer snapshots the
   original `plugdev` membership first and only then checks `usermod` rc explicitly. If
   the change fails it removes the record it just wrote (unless an older one existed), so
@@ -447,7 +486,12 @@ above).` instead:
   in the manifest, then retries. A manifest carrying **both** scopes
   (or duplicates) refuses with recovery guidance (manually remove the
   stale user-scope record, keep the system record, then retry) and is
-  left byte-identical. Known limitation: a record already migrated to
+  left byte-identical. The same **remove-before-retry** order applies to
+  the final assertion in a staged uninstall: if a stale user-scope battery
+  record remains after the rollback, remove it manually **before**
+  retrying — a retry first migrates a lone user-scope record to system
+  scope flagged `scope_migrated_unverified` and refuses at that unverified
+  gate instead of reaching the final assertion again. Known limitation: a record already migrated to
   system scope by an earlier (pre-fix) build carries no marker and is
   indistinguishable from a record captured correctly in system scope;
   if such a legacy migration is suspected, audit its `was_*` values
@@ -487,7 +531,36 @@ above).` instead:
   the `uninstall-service-restored` marker is present, or its live
   enabled/active state verifies against the original goal after file
   rollback — the retry consumes the service record without stopping
-  the restored original. Before the files stage, a reactivated daemon is
+  the restored original. The record-consumed sibling of that exemption
+  covers every Stage 8 cleanup retry after Stage 7 has already restored
+  the original service and consumed its record: the auth-only gate below
+  is skipped — with no probe and no stop/disable of the restored original —
+  only on the full evidence bundle of `svc_owned=0` (no service record),
+  a retained `uninstall-service-restored` marker (Stage 8 consumes it
+  last, so any consume failure retains it), no remaining `battery-full` /
+  `battery-full-pending` authorization, the ec binary record exactly
+  absent (already consumed by the Stage 5 rollback — probe rc 1, not a
+  corrupt/unreadable record), and an on-disk unit that is a readable
+  regular file no longer byte-identical to the project unit, with the
+  unit source itself a readable regular file so the comparison can be
+  made. Markers alone
+  never exempt. Without that evidence, a retry with **no service record**
+  (`svc_owned=0` — reset authorization or retained quiesce/reset stage
+  markers, but no record owning the daemon) requires the daemon to be
+  verified inactive before any reset: an active or unprobeable daemon
+  refuses rc 1 with all markers/records retained and stop-the-service
+  recovery (`sudo systemctl stop c640-battery-limit.service`, then retry),
+  because this uninstall cannot disable a daemon it does not own. Stage 2
+  re-probes `is-active` immediately before writing the
+  `uninstall-quiesced` marker on these unowned paths — so a daemon
+  restarted during the trust compute refuses there too instead of being
+  staged as quiesced. A fresh tools-only uninstall (no service record, no
+  reset authorization, no retained markers) is held to the same Stage 2
+  quiesce probe: a same-name daemon that is active or unknown refuses
+  before any marker is written (stop it manually, then retry); a stopped
+  foreign daemon lets the tools uninstall proceed but is **not** restarted
+  by the uninstaller (no service record owns it — restart it manually if
+  wanted), and its enabled state is untouched. Before the files stage, a reactivated daemon is
   re-disabled and re-reset **only after** the full trust preflight
   passes, and if that check fails the retained reset evidence is kept
   intact (stop the service manually, then the retry drains via the
@@ -496,7 +569,12 @@ above).` instead:
   installed binary or its unit's `ExecStop`, trust is proven first,
   before the pre-disable: the installed `c640-ec-control` must be
   under its ec record and byte-identical (binary and runtime libs) to
-  the uninstalling checkout, an installed copy resolves its runtime
+  the uninstalling checkout, and the installed binary and pinned runtime
+  libraries must be **regular non-symlink files** — a symlink to a
+  byte-identical copy would make the executed binary resolve its sibling
+  libraries from outside the pinned lib dir, bypassing the byte compares;
+  a trust refusal on this or any other trust check retains everything for
+  retry. An installed copy resolves its runtime
   libs only from the pinned `/usr/local/lib/c640-ec` (never same-named
   files in `/usr/local/lib`), and — when the service is owned — the
   effective systemd unit verified via `systemctl show`
@@ -528,10 +606,17 @@ above).` instead:
   reset the uninstaller logs the first 300 bytes of the reset command's
   stderr (all of its captured stderr, not a `RESULT:` extraction),
   flattened as one bounded line (`c640-ec-control battery-full
-  output: ...`, NUL/CR/LF/TAB/backslash/ESC flattened to spaces) next
+  output: ...`, every non-printable byte — NUL/CR/LF/TAB/ESC and other
+  controls — and every backslash flattened to `_`) next
   to the `battery-full failed (rc=...)` error; that captured prefix
-  carries the `RESULT:` detail line, following the preceding INFO
-  line in the same stderr. Wording matters for a successful reset too:
+  carries the `RESULT:` detail line following the preceding INFO
+  line in the same stderr **only when the preceding output fits within
+  the 300-byte bound**. Stage 2's pre-disable failure is logged the same
+  bounded way next to its `Failed to disable
+  c640-battery-limit.service (rc=...)` error (`c640-battery-limit.service
+  disable error output: ...`, first 300 bytes then flattened identically;
+  a generic "output unavailable" line if the temporary capture file could
+  not be created). Wording matters for a successful reset too:
   when sysfs `charge_behaviour` is applicable, the charging state is
   verified only by the final read-only read-back after any `ectool`
   call (sysfs is never rewritten after `ectool`, so an `ectool`/
@@ -540,6 +625,22 @@ above).` instead:
   the binary's own success wording says so explicitly instead of
   claiming a verified reset (the staged uninstall itself discards a
   successful reset's captured stderr and logs no success line for it).
+  On the install side, EC-tools udev setup is likewise qualified rather
+  than silently successful, with the outcome depending on whether a
+  membership change is attempted. If `groupadd plugdev` fails, the group
+  is still absent, and the resolved user exists (non-root) so adding
+  them to `plugdev` is attempted, that membership setup fails and the
+  install returns rc 1 immediately — no success banner (qualified or
+  plain) is reached. Only when no membership is attempted — the resolved
+  user does not exist (warned and skipped), or there is no non-root
+  resolved user — does a failed/absent `groupadd` still let the install
+  exit rc 0 with the tools deployed, ending with the qualified banner
+  (`udev rules may apply on next boot`) instead of plain success.
+  Separately, `udevadm control --reload-rules` / `udevadm trigger`
+  failures and a failed `chmod 0660 /dev/cros_ec` likewise leave rc 0
+  with that qualified banner. A dry run ends with only its dry-qualified
+  "Would install c640-ec-control (dry run; nothing was installed)" line,
+  with no success banner or run hints.
 * **The generic backup-restore entry point never rolls back EC or
   keyboard directly.** `scripts/backup-restore.sh --rollback ec` — and
   the default/`all` rollback — route EC through the staged EC uninstall
@@ -837,6 +938,14 @@ above).` instead:
 `c640-battery-limit.service`, which keeps the battery at 90% charge to
 prolong its lifespan. It is removed automatically by
 `./ec/install-ec.sh --uninstall` and by `./setup.sh --uninstall`.
+If the checkout's battery-limit unit or sleep-hook source is missing or
+unreadable, the enable step refuses rc 1 before any write *within that
+step* (no legacy-scope migration, unit/sleep-hook deploy, service-record
+or reset-intent write, daemon-reload or enable) — restore the checkout
+sources and retry. A combined `./ec/install-ec.sh --enable-battery-limit`
+invocation runs EC-tool installation first, so the binary, runtime
+libraries and udev rule it already wrote remain in place when that
+enable-step check then refuses.
 
 > [!NOTE]
 > **State left behind after uninstall**: a standard install changed no
