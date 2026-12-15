@@ -27037,6 +27037,96 @@ test_uninstall_ownership_ec_real_tampered_binary_refused() {
     _ec_trust_seams_clear
 }
 
+test_uninstall_ownership_ec_real_symlink_sibling_poison_refused() {
+    # Stage D item 1 (P2 symlink trust bypass): cmp follows symlinks,
+    # so a byte-identical copy in an attacker bin/ reached through a
+    # symlink at the installed-binary path used to pass the trust
+    # compare while the executed script resolved sibling libraries
+    # from the ATTACKER dir, bypassing the pinned-lib compares. The
+    # pinned seam here stays genuine ($sandbox/lib/c640-ec) while the
+    # symlink target's sibling lib dir is poisoned -- they diverge
+    # exactly like production (/usr/local/bin symlink ->
+    # attacker/bin, sibling attacker/lib/c640-ec vs pinned
+    # /usr/local/lib/c640-ec). Refusal must precede any disable/exec.
+    local sandbox="/tmp/rollback-test-own-ec-real-symlink-poison"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    mkdir -p "$sandbox/attacker/bin" "$sandbox/attacker/lib/c640-ec"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/attacker/bin/c640-ec-control"
+    chmod +x "$sandbox/attacker/bin/c640-ec-control"
+    printf 'POISON-LOGGER\n' > "$sandbox/attacker/lib/c640-ec/logger.sh"
+    printf 'POISON-SYSCHECK\n' > "$sandbox/attacker/lib/c640-ec/syscheck.sh"
+    rm -f "$sandbox/bin/c640-ec-control"
+    ln -s "$sandbox/attacker/bin/c640-ec-control" "$sandbox/bin/c640-ec-control"
+    if cmp -s "$sandbox/bin/c640-ec-control" "$sandbox/ec/c640-ec-control.src"; then ok; else fail "Stage D symlink-poison setup: attacker copy must be byte-identical (the old cmp-only check would pass)"; fi
+    if [ -L "$sandbox/bin/c640-ec-control" ]; then ok; else fail "Stage D symlink-poison setup: installed binary path must be a symlink"; fi
+    assert_contains "POISON-LOGGER" "$(cat "$sandbox/attacker/lib/c640-ec/logger.sh" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison setup: poisoned sibling lib planted at the symlink target's lib dir"
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: rc 1 (symlink trust refusal)"
+    assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: refusal logged"
+    assert_contains "is a symlink" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: refusal names the symlink condition"
+    assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: ZERO disable verbs before refusal"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: ZERO ec executions (no chargecontrol in the sequence log)"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: ectool stub never invoked"
+    assert_eq "[inhibit-charge] auto" "$(cat "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: charge_behaviour UNCHANGED (binary never executed)"
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: service record retained"
+    assert_eq "battery-full" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: battery-full authorization retained"
+
+    # Pinned-lib symlink phases: heal the binary to a regular file,
+    # then for each pinned lib replace it with a symlink to a
+    # byte-identical copy -- cmp would pass, the symlink gate must not.
+    # Both pinned libs are restored regular each iteration so only the
+    # named lib can trip its gate.
+    rm -f "$sandbox/bin/c640-ec-control"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/bin/c640-ec-control"
+    chmod +x "$sandbox/bin/c640-ec-control"
+    mkdir -p "$sandbox/genuine-lib"
+    local pinned_lib
+    for pinned_lib in logger.sh syscheck.sh; do
+        cp "$REPO_ROOT/lib/logger.sh" "$sandbox/genuine-lib/logger.sh"
+        cp "$REPO_ROOT/lib/syscheck.sh" "$sandbox/genuine-lib/syscheck.sh"
+        rm -f "$sandbox/lib/c640-ec/logger.sh" "$sandbox/lib/c640-ec/syscheck.sh"
+        cp "$REPO_ROOT/lib/logger.sh" "$sandbox/lib/c640-ec/logger.sh"
+        cp "$REPO_ROOT/lib/syscheck.sh" "$sandbox/lib/c640-ec/syscheck.sh"
+        rm -f "$sandbox/lib/c640-ec/$pinned_lib"
+        ln -s "$sandbox/genuine-lib/$pinned_lib" "$sandbox/lib/c640-ec/$pinned_lib"
+        if cmp -s "$sandbox/lib/c640-ec/$pinned_lib" "$REPO_ROOT/lib/$pinned_lib"; then ok; else fail "Stage D pinned-lib setup ($pinned_lib): symlinked lib must be byte-identical (the old cmp-only check would pass)"; fi
+        : > "$sandbox/seq.log"
+        : > "$sandbox/ectool.log"
+        : > "$sandbox/log.txt"
+        _run_real_ec_uninstall "$sandbox" ectool
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage D pinned-lib symlink ($pinned_lib): rc 1 (symlink trust refusal)"
+        assert_contains "installed runtime library $pinned_lib" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage D pinned-lib symlink ($pinned_lib): refusal names the pinned lib"
+        assert_contains "is a symlink" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage D pinned-lib symlink ($pinned_lib): refusal names the symlink condition"
+        assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+            "Stage D pinned-lib symlink ($pinned_lib): ZERO disable verbs before refusal"
+        assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+            "Stage D pinned-lib symlink ($pinned_lib): ectool stub never invoked"
+        assert_eq "battery-full" \
+            "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+            "Stage D pinned-lib symlink ($pinned_lib): battery-full authorization retained"
+    done
+    _ec_trust_seams_clear
+}
+
 test_uninstall_ownership_ec_standard_install_no_reset() {
     # Stage 6b (R73-04) supersedes the B1 no-service-record case: a
     # standard install (no --enable-battery-limit) has ec records, a
@@ -27135,6 +27225,212 @@ test_uninstall_ownership_ec_service_record_disable_failure_retains() {
         "#73 6b EC service-record: NO uninstall-quiesced marker (failed disable must not be staged as done)"
     if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC service-record: tracked file RETAINED (no rollback after required failure)"; fi
     if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "#73 6b EC service-record: ec-control binary retained"; fi
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_detail_flatten_bound() {
+    # Stage D item 4 (P3): Stage 2/3 failure detail must be bounded
+    # BEFORE flattening and flattened like _result_disp (every
+    # non-printable byte incl. BEL/BS/VT/FF/DEL/ESC and every literal
+    # backslash -> "_"), staying exactly one inert log line through
+    # log_error's `echo -e`, with rc semantics unchanged. Adversarial
+    # payloads drive Stage 3 (stub binary stderr) and Stage 2
+    # (systemctl stub disable stderr) in turn.
+    local sandbox="/tmp/rollback-test-own-ec-detail-stage3"
+    local detail_info=""
+
+    # --- Stage 3: battery-full stub emits ESC[31m, literal \n, real
+    # LF, BEL, BS, VT, FF, DEL, then a second line; RESULT is early
+    # (within the first 300 bytes) and must remain visible verbatim.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    cat > "$sandbox/ec/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+: > "${STUB_EC_MARKER:?}"
+printf '\033[31mRESULT: failed action=battery-full detail=adversarial-marker lit\\nnext\a\b\v\f\177after\nsecond-line\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/ec/c640-ec-control"
+    cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3: rc 1 retained (binary rc 1 semantics unchanged)"
+    assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D detail Stage3: battery-full failure logged"
+    detail_info="$(python3 - "$sandbox/log.txt" << 'PY'
+import sys
+hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"battery-full output:" in l]
+ctrl = any((b < 32 or b == 127) for l in hits for b in l)
+print("hits=%d ctrl=%d result=%d second=%d backslash=%d flat=%d" % (
+    len(hits), 1 if ctrl else 0,
+    1 if hits and b"RESULT: failed action=battery-full detail=adversarial-marker" in hits[0] else 0,
+    1 if hits and b"second-line" in hits[0] else 0,
+    1 if hits and 92 in hits[0] else 0,
+    1 if hits and b"lit_nnext" in hits[0] else 0))
+PY
+)"
+    assert_contains "hits=1" "$detail_info" "Stage D detail Stage3: exactly one detail log line"
+    assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage3: detail line has NO control bytes (ESC/BEL/BS/VT/FF/DEL/LF flattened)"
+    assert_contains "result=1" "$detail_info" "Stage D detail Stage3: early RESULT substring visible within the bound"
+    assert_contains "second=1" "$detail_info" "Stage D detail Stage3: post-LF payload folded onto the same single line"
+    # Literal-backslash pin: the stub printf emits a real 0x5c byte
+    # followed by 'n' ("lit\nnext" from the stub's lit\\nnext) -- a
+    # printable byte the first tr (non-printable->_) leaves alone.
+    # Only the second `tr '\\' '_'` flattens it to lit_nnext, so
+    # deleting that production tr must fail backslash=0/flat=1 here
+    # even though ctrl=0 would still pass.
+    assert_contains "backslash=0" "$detail_info" "Stage D detail Stage3: NO literal backslash byte (92) remains (second tr pin)"
+    assert_contains "flat=1" "$detail_info" "Stage D detail Stage3: lit\\nnext flattened to lit_nnext"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3: authorization + quiesced marker retained"
+    _ec_trust_seams_clear
+
+    # --- Stage 2: systemctl stub disable emits the same class of
+    # payload on stderr and exits 1; the flattened detail must be one
+    # control-free line and the binary must never execute.
+    sandbox="/tmp/rollback-test-own-ec-detail-stage2"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_CROS_SB=%q\n' "$sandbox"
+        cat << 'STUBEOF'
+printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *is-active*c640-battery-limit.service*)
+        printf 'inactive\n'
+        exit 3
+        ;;
+    *show*c640-battery-limit.service*)
+        _bin="$_CROS_SB/ec/c640-ec-control"
+        _frag="$_CROS_SB/etc/systemd/system/c640-battery-limit.service"
+        printf 'FragmentPath=%s\n' "$_frag"
+        printf 'DropInPaths=\n'
+        printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        ;;
+    *disable*c640-battery-limit.service*)
+        printf '\033[31mFailed to disable unit: AdversarialTimedOut.\a\b\v\f\177 lit\\n\nsecond-disable-line\n' >&2
+        exit 1
+        ;;
+    *cat*) echo '[Unit]' ;;
+esac
+exit 0
+STUBEOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage2: rc 1 retained (disable rc 1 semantics unchanged)"
+    assert_contains "Failed to disable c640-battery-limit.service (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D detail Stage2: disable failure logged"
+    detail_info="$(python3 - "$sandbox/log.txt" << 'PY'
+import sys
+hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"disable error output:" in l]
+ctrl = any((b < 32 or b == 127) for l in hits for b in l)
+print("hits=%d ctrl=%d text=%d second=%d backslash=%d flat=%d" % (
+    len(hits), 1 if ctrl else 0,
+    1 if hits and b"Failed to disable unit: AdversarialTimedOut." in hits[0] else 0,
+    1 if hits and b"second-disable-line" in hits[0] else 0,
+    1 if hits and 92 in hits[0] else 0,
+    1 if hits and b"lit_n_second-disable-line" in hits[0] else 0))
+PY
+)"
+    assert_contains "hits=1" "$detail_info" "Stage D detail Stage2: exactly one detail log line"
+    assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage2: detail line has NO control bytes (ESC/BEL/BS/VT/FF/DEL/LF flattened)"
+    assert_contains "text=1" "$detail_info" "Stage D detail Stage2: failure text visible within the bound"
+    assert_contains "second=1" "$detail_info" "Stage D detail Stage2: post-LF payload folded onto the same single line"
+    # Literal-backslash pin: the stub printf emits a real 0x5c byte
+    # followed by 'n' then a real LF ("lit\n<LF>second-disable-line"
+    # from the stub's lit\\n\nsecond-disable-line). Flattened by the
+    # second `tr '\\' '_'` (and the LF by the first tr) it reads
+    # lit_n_second-disable-line; deleting that production tr must
+    # fail backslash=0/flat=1 here even though ctrl=0 still passes.
+    assert_contains "backslash=0" "$detail_info" "Stage D detail Stage2: NO literal backslash byte (92) remains (second tr pin)"
+    assert_contains "flat=1" "$detail_info" "Stage D detail Stage2: lit\\n<LF> flattened to lit_n_second-disable-line"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage D detail Stage2: ec-control must not run after failed pre-disable"; fi
+    assert_eq "battery-full" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage2: NO uninstall-quiesced marker (failed disable not staged as done)"
+    _ec_trust_seams_clear
+
+    # --- Stage 3, >300-byte payload: early RESULT text, then filler,
+    # then a marker token AFTER byte 400. Production bounds with
+    # `head -c 300` BEFORE flattening, so the detail must keep the
+    # early text, drop the late marker, and stay <=300 bytes on
+    # exactly one control-free line. Removing the head -c bound
+    # would surface the late marker and blow the length pin.
+    sandbox="/tmp/rollback-test-own-ec-detail-stage3-long"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    cat > "$sandbox/ec/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+: > "${STUB_EC_MARKER:?}"
+printf 'RESULT: failed action=battery-full detail=early-marker ' >&2
+_i=0
+while [ "$_i" -lt 350 ]; do printf 'F' >&2; _i=$((_i + 1)); done
+printf ' LATE-MARKER-AFTER-BYTE-400\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/ec/c640-ec-control"
+    cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3-long: rc 1 retained (binary rc 1 semantics unchanged)"
+    assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D detail Stage3-long: battery-full failure logged"
+    detail_info="$(python3 - "$sandbox/log.txt" << 'PY'
+import sys
+hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"battery-full output:" in l]
+ctrl = any((b < 32 or b == 127) for l in hits for b in l)
+detail = hits[0].split(b"battery-full output: ", 1)[1] if hits and b"battery-full output: " in hits[0] else b""
+print("hits=%d ctrl=%d backslash=%d early=%d late=%d bounded=%d" % (
+    len(hits), 1 if ctrl else 0,
+    1 if hits and 92 in hits[0] else 0,
+    1 if hits and b"RESULT: failed action=battery-full detail=early-marker" in hits[0] else 0,
+    1 if hits and b"LATE-MARKER-AFTER-BYTE-400" in hits[0] else 0,
+    1 if hits and len(detail) <= 300 else 0))
+PY
+)"
+    assert_contains "hits=1" "$detail_info" "Stage D detail Stage3-long: exactly one detail log line"
+    assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage3-long: detail line has NO control bytes"
+    assert_contains "backslash=0" "$detail_info" "Stage D detail Stage3-long: NO literal backslash byte (92) remains"
+    assert_contains "early=1" "$detail_info" "Stage D detail Stage3-long: early RESULT text visible within the bound"
+    assert_contains "late=0" "$detail_info" "Stage D detail Stage3-long: marker after byte 400 dropped by the 300-byte bound"
+    assert_contains "bounded=1" "$detail_info" "Stage D detail Stage3-long: detail content bounded to <=300 bytes (head -c 300 before flatten)"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3-long: authorization + quiesced marker retained"
     _ec_trust_seams_clear
 }
 
@@ -27695,8 +27991,9 @@ test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
 
 _setup_ec_enable_install_sandbox() {
     # $1=sandbox. Caller sandbox + install-side stubs for
-    # _enable_battery_service_body: a systemd unit SOURCE under the
-    # sandbox SCRIPT_DIR (no sleep-hook source, so that branch skips),
+    # _enable_battery_service_body: systemd unit AND sleep-hook
+    # SOURCEs under the sandbox SCRIPT_DIR (both are required; a
+    # missing source refuses before any write),
     # a worded systemctl stub modelling manifest_add_service's probes
     # (plain cat succeeds => system scope; is-enabled prints
     # "disabled" rc 1 / is-active prints "inactive" rc 3 =>
@@ -27712,6 +28009,8 @@ _setup_ec_enable_install_sandbox() {
     mkdir -p "$sandbox/ec/systemd"
     printf '[Unit]\nDescription=test battery limit\n[Service]\nExecStart=/bin/true\n' \
         > "$sandbox/ec/systemd/c640-battery-limit.service"
+    cp "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" \
+        "$sandbox/ec/systemd/c640-ec-sleep.sh"
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -27816,6 +28115,9 @@ test_ec_enable_battery_install_intent() {
     assert_contains "90% Battery protection service and resume hook enabled!" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage 6A EC install intent: success line logged"
+    assert_contains "install -D -m 0755 $sandbox/ec/systemd/c640-ec-sleep.sh" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: sleep hook deployed via install -D (sudo stub logs the verb)"
 
     # Pending-intent writer failure: rc 1 and enable --now NEVER
     # called (fail-closed before any charging-state change); not even
@@ -27862,6 +28164,106 @@ test_ec_enable_battery_install_intent() {
     assert_contains "90% Battery protection service and resume hook enabled!" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage 6A EC install intent: success still logged after consume failure"
+}
+
+test_ec_enable_missing_sources_refuse() {
+    # Stage D item 2 (P2): a missing unit source previously fell
+    # through to rc 0 with nothing deployed, and a missing sleep-hook
+    # source still claimed "service and resume hook enabled". Both
+    # must now refuse rc 1 BEFORE any write (no manifest record, no
+    # intent, no install verb), in DRY_RUN previews too (mirroring
+    # the pending gate, which refuses even in dry).
+    local sandbox="/tmp/rollback-test-ec-enable-missing-src"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before enable_count
+
+    # Missing unit source.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-battery-limit.service"
+    before="$(file_hex "$mp")"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit: rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-unit: manifest byte-identical (no service record, no intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit: zero service records"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit: zero actions (no battery-full-pending intent)"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit: zero writes (no install verb for unit or sleep hook)"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "Stage D enable missing-unit: enable --now NEVER called"
+    assert_contains "required source $sandbox/ec/systemd/c640-battery-limit.service is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit: refusal names the missing source"
+    assert_not_contains "service and resume hook enabled" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit: NO false success line"
+
+    # Missing unit source, DRY_RUN mirror: still rc 1, still no writes.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-battery-limit.service"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" DRY_RUN=1
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; enable_battery_service || rc=$?; printf "%s\n" "$rc" > "$2/enable-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit dry: rc 1 refusal in preview too"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-unit dry: manifest byte-identical"
+    assert_contains "required source $sandbox/ec/systemd/c640-battery-limit.service is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit dry: refusal names the missing source"
+
+    # Missing sleep-hook source only.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-ec-sleep.sh"
+    before="$(file_hex "$mp")"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep: rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-sleep: manifest byte-identical (no service record, no intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep: zero service records"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep: zero actions (no battery-full-pending intent)"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep: zero writes (no install verb for unit or sleep hook)"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "Stage D enable missing-sleep: enable --now NEVER called"
+    assert_contains "required source $sandbox/ec/systemd/c640-ec-sleep.sh is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep: refusal names the missing source"
+    assert_not_contains "service and resume hook enabled" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep: NO false success line"
+
+    # Missing sleep-hook source, DRY_RUN mirror: still rc 1.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-ec-sleep.sh"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" DRY_RUN=1
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; enable_battery_service || rc=$?; printf "%s\n" "$rc" > "$2/enable-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep dry: rc 1 refusal in preview too"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-sleep dry: manifest byte-identical"
+    assert_contains "required source $sandbox/ec/systemd/c640-ec-sleep.sh is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep dry: refusal names the missing source"
 }
 
 test_ec_enable_battery_install_scope_coexistence() {
@@ -31127,6 +31529,118 @@ EOF
         "P1b EC udev-fail install: final banner qualified"
     assert_not_contains "installed successfully!" "$install_out" \
         "P1b EC udev-fail install: NO unqualified success banner"
+}
+
+test_ec_tools_install_udev_groupadd_and_dry_banner() {
+    # Stage D item 3 (P3): groupadd failure must warn with its rc and
+    # re-probe (still-absent plugdev qualifies the banner), a skipped
+    # membership for a nonexistent user must qualify the banner, and
+    # a DRY_RUN install must print a dry-qualified line instead of
+    # the plain success banner. rc stays 0 for udev warnings. The
+    # /dev/cros_ec existence check is repointed at a sandbox file so
+    # the host's device/dir state cannot mask (or fake) the warning
+    # under test; udevadm keeps the caller-sandbox exit-0 stub.
+    local sandbox="/tmp/rollback-test-ec-udev-group-dry"
+    local install_out=""
+
+    # groupadd-fail phase: getent always absent, groupadd stub rc 1.
+    # get_real_user is overridden to root (membership branch skipped)
+    # so the groupadd warnings are the only ones that can set
+    # udev_warned.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/dev"
+    : > "$sandbox/dev/cros_ec"
+    sed -i "s|/dev/cros_ec|$sandbox/dev/cros_ec|g" "$sandbox/install-caller-sandbox.sh"
+    cat > "$sandbox/stub/getent" << 'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    cat > "$sandbox/stub/groupadd" << 'EOF'
+#!/usr/bin/env bash
+printf 'stub: groupadd forced failure\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/stub/getent" "$sandbox/stub/groupadd"
+    install_out="$(
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+                STUB_DIR="$2/stub"
+            source "$2/install-caller-sandbox.sh"
+            get_real_user() { echo "root"; }
+            rc=0; install_ec_tools || rc=$?
+            printf "%s\n" "$rc" > "$2/tools-install-rc.txt"
+        ' 2>&1
+    )" || true
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D udev groupadd-fail: rc 0 (udev degradation is warn-only)"
+    assert_contains "groupadd plugdev failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: groupadd failure warned with rc (no silent ||true)"
+    assert_contains "plugdev group is still absent" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: still-absent re-probe warned"
+    assert_contains "groupadd plugdev" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: groupadd attempted"
+    assert_contains "c640-ec-control installed successfully (udev rules may apply on next boot)!" "$install_out" \
+        "Stage D udev groupadd-fail: final banner qualified"
+    assert_not_contains "installed successfully!" "$install_out" \
+        "Stage D udev groupadd-fail: NO unqualified success banner"
+    assert_contains "You can now run:" "$install_out" \
+        "Stage D udev groupadd-fail: real-run trailing hints still printed"
+    assert_not_contains "Configured udev access for" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: NO unconditional udev success claim"
+
+    # Nonexistent-user-only phase: getent present (groupadd skipped),
+    # udevadm succeeding, /dev/cros_ec present -- the skipped
+    # membership warning alone must qualify the banner.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/dev"
+    : > "$sandbox/dev/cros_ec"
+    sed -i "s|/dev/cros_ec|$sandbox/dev/cros_ec|g" "$sandbox/install-caller-sandbox.sh"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$sandbox/stub/getent"
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    [ "$_a" = "testuser" ] && exit 1
+done
+exec /usr/bin/id "$@"
+EOF
+    chmod +x "$sandbox/stub/getent" "$sandbox/stub/id"
+    install_out="$(_run_ec_tools_install "$sandbox" 2>&1)" || true
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D udev nonexistent-user: rc 0 (udev degradation is warn-only)"
+    assert_contains "User 'testuser' does not exist; skipping plugdev membership." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: skipped membership warned"
+    assert_not_contains "groupadd plugdev failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: groupadd path not involved (getent present)"
+    assert_contains "udev rule installed; see warnings above" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: qualified udev line logged"
+    assert_not_contains "Configured udev access for" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: NO unconditional udev success claim"
+    assert_contains "c640-ec-control installed successfully (udev rules may apply on next boot)!" "$install_out" \
+        "Stage D udev nonexistent-user: final banner qualified"
+    assert_not_contains "installed successfully!" "$install_out" \
+        "Stage D udev nonexistent-user: NO unqualified success banner"
+
+    # DRY_RUN phase: the final banner must be dry-qualified, never
+    # the plain success banner.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    install_out="$(
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+                STUB_DIR="$2/stub" DRY_RUN=1
+            source "$2/install-caller-sandbox.sh"
+            get_real_user() { echo "testuser"; }
+            rc=0; install_ec_tools || rc=$?
+            printf "%s\n" "$rc" > "$2/tools-install-rc.txt"
+        ' 2>&1
+    )" || true
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D udev dry: rc 0"
+    assert_contains "Would install c640-ec-control (dry run; nothing was installed)" "$install_out" \
+        "Stage D udev dry: dry-qualified banner line printed"
+    assert_not_contains "c640-ec-control installed successfully!" "$install_out" \
+        "Stage D udev dry: NO plain success banner in a dry run"
+    assert_not_contains "You can now run:" "$install_out" \
+        "Stage D udev dry: NO trailing run hints in a dry run (nothing was installed)"
 }
 
 test_uninstall_ownership_ec_reactivation_files_done_refuses() {
@@ -37417,8 +37931,10 @@ test_uninstall_ownership_ec_real_rc1_retained_then_healed
 test_uninstall_ownership_ec_real_tools_only_never_executes
 test_uninstall_ownership_ec_real_reactivation_between_runs
 test_uninstall_ownership_ec_real_tampered_binary_refused
+test_uninstall_ownership_ec_real_symlink_sibling_poison_refused
 test_uninstall_ownership_ec_standard_install_no_reset
 test_uninstall_ownership_ec_service_record_disable_failure_retains
+test_uninstall_ownership_ec_detail_flatten_bound
 test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved
 test_uninstall_ownership_ec_other_unit_not_exist_not_exempt
 test_uninstall_ownership_ec_no_action_skips_resets
@@ -37430,6 +37946,7 @@ test_uninstall_ownership_ec_effective_unit_mismatch_refuses
 test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
 test_ec_enable_battery_install_intent
+test_ec_enable_missing_sources_refuse
 test_ec_enable_battery_install_scope_coexistence
 test_ec_enable_cat_query_error_blocks_enable
 test_ec_enable_cat_confirmed_absent_refuses_expected_record
@@ -37470,6 +37987,7 @@ test_uninstall_ownership_ec_files_failure_no_postrestore_retry
 test_ec_uninstall_pending_gate_install_refused
 test_ec_uninstall_pending_gate_auth_markers_do_not_gate
 test_ec_tools_install_udev_failure_qualified_banner
+test_ec_tools_install_udev_groupadd_and_dry_banner
 test_uninstall_ownership_ec_reactivation_files_done_refuses
 test_uninstall_ownership_ec_reactivation_reset_done_pre_files
 test_uninstall_ownership_ec_reactivation_quiesced_only

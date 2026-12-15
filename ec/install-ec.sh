@@ -129,7 +129,15 @@ _install_ec_tools_body() {
 
         # Ensure plugdev group exists and add user
         if ! getent group plugdev > /dev/null 2>&1; then
-            sudo groupadd plugdev 2> /dev/null || true
+            local groupadd_rc=0
+            sudo groupadd plugdev 2> /dev/null || groupadd_rc=$?
+            if [ "$groupadd_rc" -ne 0 ]; then
+                log_warn "groupadd plugdev failed (rc=$groupadd_rc); plugdev group may still be absent, so the udev rule GROUP=\"plugdev\" may not apply."
+            fi
+            if ! getent group plugdev > /dev/null 2>&1; then
+                log_warn "plugdev group is still absent after the groupadd attempt; the installed udev rule GROUP=\"plugdev\" may not apply until the group exists."
+                udev_warned=1
+            fi
         fi
         local real_user
         real_user="$(get_real_user)"
@@ -144,6 +152,7 @@ _install_ec_tools_body() {
                 fi
             else
                 log_warn "User '$real_user' does not exist; skipping plugdev membership."
+                udev_warned=1
             fi
         fi
 
@@ -184,14 +193,18 @@ _install_ec_tools_body() {
         fi
     fi
 
-    if [ "$udev_warned" -eq 1 ]; then
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would install c640-ec-control (dry run; nothing was installed)"
+    elif [ "$udev_warned" -eq 1 ]; then
         log_section "c640-ec-control installed successfully (udev rules may apply on next boot)! 🔋"
     else
         log_section "c640-ec-control installed successfully! 🔋"
     fi
-    echo "You can now run:"
-    echo "    c640-ec-control status"
-    echo "    c640-ec-control battery-limit 90"
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+        echo "You can now run:"
+        echo "    c640-ec-control status"
+        echo "    c640-ec-control battery-limit 90"
+    fi
 }
 
 # shellcheck disable=SC2120 # thin wrapper forwards caller args
@@ -210,6 +223,20 @@ _enable_battery_service_body() {
     local srv_src="$SCRIPT_DIR/systemd/c640-battery-limit.service"
     local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
     local sleep_src="$SCRIPT_DIR/systemd/c640-ec-sleep.sh"
+
+    # Both deploy sources must exist before ANY write (the legacy
+    # migration below included): a missing unit source previously fell
+    # through to rc 0 with nothing deployed, and a missing sleep-hook
+    # source still claimed "service and resume hook enabled". Like the
+    # pending gate above, this refuses rc 1 in DRY_RUN previews too.
+    if [ ! -f "$srv_src" ] || [ ! -r "$srv_src" ]; then
+        log_error "Refusing to enable c640-battery-limit.service: required source $srv_src is missing or unreadable (no changes made)."
+        return 1
+    fi
+    if [ ! -f "$sleep_src" ] || [ ! -r "$sleep_src" ]; then
+        log_error "Refusing to enable c640-battery-limit.service: required source $sleep_src is missing or unreadable (no changes made)."
+        return 1
+    fi
 
     # R73-03A legacy scope repair, BEFORE any write in this entry: a
     # pre-explicit-scope install may have recorded the battery service
@@ -564,7 +591,8 @@ _ec_trust_compute() {
     # the R73-03C live-quiescence preflight and the main trust block
     # share exactly one computation (a binary-only subset preflight
     # would strand identically on an effective-unit failure): ec
-    # manifest record for the binary, -x, byte-compare of binary and
+    # manifest record for the binary, -x, regular non-symlink
+    # binary/libs, byte-compare of binary and
     # runtime libs against this checkout, the EFFECTIVE unit via
     # _ec_effective_unit_trusted (svc_owned only; effective-absent
     # waives only the on-disk unit compare), and the on-disk unit
@@ -592,13 +620,46 @@ _ec_trust_compute() {
         _EC_TRUST_TRUSTED=0
         _EC_TRUST_REASON="$ec_binary is missing or not executable"
     fi
+    # Symlink gate: cmp follows symlinks, so a byte-identical copy in
+    # an attacker bin/ reached via a symlink at $ec_binary would pass
+    # the compare while the executed script resolves its sibling
+    # libraries from the ATTACKER dir (scripts/c640-ec-control.sh
+    # lib resolution), bypassing the pinned-lib compares below. The
+    # installed binary and pinned libs must be regular files.
+    # Parent-directory symlink replacement is out of scope (needs write
+    # to the root-owned installed dir; accepted residual, final-component
+    # check only).
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ -L "$ec_binary" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="$ec_binary is a symlink (must be a regular file; a symlink would resolve sibling libraries outside the pinned lib dir $ec_lib_dir)"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ ! -f "$ec_binary" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="$ec_binary is not a regular file"
+    fi
     if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && ! cmp -s "$ec_binary" "$ec_src"; then
         _EC_TRUST_TRUSTED=0
         _EC_TRUST_REASON="$ec_binary differs from the project artifact $ec_src"
     fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ -L "$ec_lib_dir/logger.sh" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed runtime library logger.sh ($ec_lib_dir/logger.sh) is a symlink (must be a regular file)"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ ! -f "$ec_lib_dir/logger.sh" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed runtime library logger.sh ($ec_lib_dir/logger.sh) is not a regular file"
+    fi
     if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && ! cmp -s "$ec_lib_dir/logger.sh" "$ROOT_DIR/lib/logger.sh"; then
         _EC_TRUST_TRUSTED=0
         _EC_TRUST_REASON="installed runtime library logger.sh ($ec_lib_dir/logger.sh) differs from the project artifact"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ -L "$ec_lib_dir/syscheck.sh" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) is a symlink (must be a regular file)"
+    fi
+    if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && [ ! -f "$ec_lib_dir/syscheck.sh" ]; then
+        _EC_TRUST_TRUSTED=0
+        _EC_TRUST_REASON="installed runtime library syscheck.sh ($ec_lib_dir/syscheck.sh) is not a regular file"
     fi
     if [ "$_EC_TRUST_TRUSTED" -eq 1 ] && ! cmp -s "$ec_lib_dir/syscheck.sh" "$ROOT_DIR/lib/syscheck.sh"; then
         _EC_TRUST_TRUSTED=0
@@ -1329,27 +1390,47 @@ _uninstall_ec_tools_body() {
     if [ "$quiesced" -eq 0 ]; then
         local quiesce_probe_needed=0
         if [ "$svc_owned" -eq 1 ] && [ "$reset_done" -eq 0 ] && [ "$files_done" -eq 0 ]; then
-            local disable_rc=0 disable_err=""
+            local disable_rc=0 disable_err="" disable_detail="" disable_detail_unavailable=0
+            local disable_err_file=""
             quiesce_probe_needed=1
             # LC_ALL=C must reach systemctl itself: `sudo env LC_ALL=C …`
             # (a prefix on sudo would be stripped by env_reset). The
             # unit-absent exemption is the anchored full-line matcher from
             # lib/backup.sh, scoped to exactly this pre-disable step.
-            disable_err="$(sudo env LC_ALL=C systemctl disable --now c640-battery-limit.service 2>&1 > /dev/null)" || disable_rc=$?
+            # Capture stderr to a temp file (mktemp creates it 0600),
+            # like Stage 3, instead of a variable: the rc is preserved
+            # explicitly and only a bounded first-300-bytes read is ever
+            # flattened/logged. Flattening mirrors _result_disp in
+            # scripts/c640-ec-control.sh: every non-printable byte
+            # (C0 controls incl. BEL/BS/VT/FF, DEL, CR/LF/TAB, ESC) and
+            # every literal backslash becomes "_", so through
+            # log_error's `echo -e` the detail stays exactly one inert
+            # log line. The matcher read is likewise bounded (a legit
+            # unit-absent line is far shorter than 300 bytes; NULs are
+            # dropped before capture so they cannot upset it). If
+            # mktemp fails, stderr is discarded, the failure path logs
+            # one generic detail-unavailable line, and rc semantics
+            # (disable rc, fail-closed) are unchanged.
+            disable_err_file="$(mktemp 2> /dev/null)" || disable_err_file=""
+            if [ -n "$disable_err_file" ]; then
+                sudo env LC_ALL=C systemctl disable --now c640-battery-limit.service 2> "$disable_err_file" > /dev/null || disable_rc=$?
+                if [ "$disable_rc" -ne 0 ]; then
+                    disable_err="$(head -c 300 -- "$disable_err_file" 2> /dev/null | tr -d '\000' || true)"
+                    disable_detail="$(head -c 300 -- "$disable_err_file" 2> /dev/null | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null | LC_ALL=C tr '\\' '_' 2> /dev/null || true)"
+                fi
+                rm -f -- "$disable_err_file" || true
+            else
+                disable_detail_unavailable=1
+                sudo env LC_ALL=C systemctl disable --now c640-battery-limit.service 2> /dev/null > /dev/null || disable_rc=$?
+            fi
             if [ "$disable_rc" -ne 0 ]; then
                 if [ "$disable_rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-battery-limit.service" "$disable_err" "disable"; then
                     log_info "c640-battery-limit.service pre-disable: unit file does not exist; nothing for this step to disable (the post-restore stage applies the same goal-achieved rule for a disabled+inactive original unit)."
                 else
                     log_error "Failed to disable c640-battery-limit.service (rc=$disable_rc)."
-                    # Log the captured systemctl stderr (bounded to the
-                    # first 300 bytes, the lib/backup.sh head -c style).
-                    # NUL/CR/LF/TAB, backslash and ESC are flattened to
-                    # spaces, so through log_error's `echo -e` the
-                    # detail cannot inject extra terminal/file log
-                    # lines or ANSI escapes: it stays one inert line.
-                    local disable_detail=""
-                    disable_detail="$(printf '%s' "$disable_err" | tr '\000\n\r\t\\\033' ' ' | head -c 300 || true)"
-                    if [ -n "$disable_detail" ]; then
+                    if [ "$disable_detail_unavailable" -eq 1 ]; then
+                        log_error "c640-battery-limit.service disable error output unavailable (temporary capture file could not be created)"
+                    elif [ -n "$disable_detail" ]; then
                         log_error "c640-battery-limit.service disable error output: $disable_detail"
                     fi
                     log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
@@ -1462,9 +1543,12 @@ _uninstall_ec_tools_body() {
         # Capture stderr to a file (not a command substitution) so
         # the binary rc is preserved exactly and NUL/newline bytes
         # in its output cannot mangle or inject into the log. Only
-        # the failure path logs anything: the bounded first 300
-        # bytes (lib/backup.sh head -c style) with NUL/CR/LF/TAB,
-        # backslash and ESC flattened to spaces, which carries the
+        # the failure path logs anything: bounded BEFORE flattening
+        # to the first 300 bytes (lib/backup.sh head -c style),
+        # then flattened exactly like _result_disp in
+        # scripts/c640-ec-control.sh -- every non-printable byte
+        # (C0 controls incl. BEL/BS/VT/FF, DEL, CR/LF/TAB, ESC) and
+        # every literal backslash becomes "_" -- which carries the
         # RESULT detail line as one inert line (log_error's
         # `echo -e` can neither manufacture new lines from it nor
         # emit terminal escapes). On success the captured output
@@ -1476,7 +1560,7 @@ _uninstall_ec_tools_body() {
         if [ -n "$battery_err_file" ]; then
             "$ec_binary" battery-full 2> "$battery_err_file" || battery_rc=$?
             if [ "$battery_rc" -ne 0 ]; then
-                battery_detail="$(head -c 300 -- "$battery_err_file" 2> /dev/null | tr '\000\n\r\t\\\033' ' ' || true)"
+                battery_detail="$(head -c 300 -- "$battery_err_file" 2> /dev/null | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null | LC_ALL=C tr '\\' '_' 2> /dev/null || true)"
             fi
             # rc-guarded so a bare rm failure under the caller's
             # errexit cannot abort mid-Stage-3 here, skipping the

@@ -16,7 +16,9 @@
 # keeps polling and re-asserts the limit on its next interval; the
 # degraded line here is what makes the gap visible. The control binary
 # path may be overridden with C640_CONTROL_BIN or C640_EC_CONTROL_BIN
-# (HEAD-style name wins; test seam; default is the installed location).
+# (HEAD-style name wins; test seam only -- the systemd manager
+# environment that could set it is trusted, so it is not validated;
+# default is the installed location).
 # The BAT0/AC/ectool seams understood by the control script are
 # inherited from the environment unchanged.
 
