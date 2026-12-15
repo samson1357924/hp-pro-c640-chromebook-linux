@@ -5,28 +5,58 @@ set -e
 
 # Reset-command result contract (battery-full/battery-idle/fan-auto and,
 # symmetrically, fan-silent/fan-speed/kblight):
-#   rc 0 DONE        provably reached: every applicable interface succeeded
-#                    (sysfs charge_behaviour read-back == want, incl. the
-#                    already-set case; ectool rc 0 when ectool is present.
-#                    Fan has no EC read-back, so rc 0 means ectool accepted.
-#                    Kblight: sysfs write succeeded, or ectool rc 0 when
-#                    no sysfs node exists.)
-#   rc 1 FAIL        an applicable interface existed but failed; a
-#                    "RESULT: failed action=<name> detail=..." line is
-#                    printed to stderr and no success line is printed.
-#                    (Usage errors also exit 1 — documented overlap.)
-#   rc 2 UNSUPPORTED no applicable interface (battery: no sysfs
-#                    charge_behaviour and no ectool; fan: no ectool;
-#                    kblight: no sysfs node and no ectool); a
-#                    "RESULT: unsupported action=<name> ..." line is
-#                    printed to stderr and no success line is printed.
-# Test seams (production defaults unchanged): C640_EC_BAT0_DIR overrides
-# the BAT0 sysfs dir; C640_EC_KBD_BACKLIGHT_DIR overrides the keyboard
-# backlight sysfs dir; C640_EC_ECTOOL_LOCAL_BIN overrides the absolute
-# /usr/local/bin/ectool fallback path consulted by check_ectool.
-BAT0_DIR="${C640_EC_BAT0_DIR:-/sys/class/power_supply/BAT0}"
-KBD_BACKLIGHT_DIR="${C640_EC_KBD_BACKLIGHT_DIR:-/sys/class/leds/chromeos::kbd_backlight}"
+#   rc 0 DONE        success criteria met: at least one applicable
+#                    interface succeeded and no applicable interface
+#                    failed. When sysfs charge_behaviour is applicable,
+#                    rc 0 additionally requires a final READ-ONLY
+#                    read-back == want after any ectool call. When only
+#                    ectool is applicable, rc 0 means ectool accepted
+#                    the command and the hardware state is unverified
+#                    (no read-back is claimed). Fan has no EC read-back,
+#                    so rc 0 means ectool accepted. Kblight: sysfs
+#                    write + read-back == requested when the sysfs node
+#                    exists; otherwise ectool accepted (unverified).
+#   rc 1 FAIL        an applicable interface existed but failed, a
+#                    final read-back mismatched, or an argument was
+#                    invalid; a "RESULT: failed action=<name>
+#                    detail=..." line is printed to stderr and no
+#                    success line is printed. (Usage errors also exit
+#                    1 — documented overlap.)
+#   rc 2 UNSUPPORTED no applicable interface or sensor reading
+#                    (battery: no sysfs charge_behaviour and no
+#                    ectool, or an unknown AC/capacity sensor needed
+#                    for the decision; fan: no ectool; kblight: no
+#                    sysfs node and no ectool); a "RESULT:
+#                    unsupported action=<name> ..." line is printed
+#                    to stderr and no success line is printed.
+# Test seams (production defaults unchanged; HEAD-style name wins):
+#   C640_BAT0_DIR / legacy C640_EC_BAT0_DIR: BAT0 sysfs dir.
+#   C640_AC_DIR / legacy C640_EC_AC_DIR: AC sysfs dir holding
+#     "online"; when either is set, ONLY that dir is consulted.
+#     When neither is set, the production candidates
+#     /sys/class/power_supply/AC, .../ADP1 and .../ACAD are probed
+#     in that order (first existing "online" file wins).
+#   C640_KBD_BACKLIGHT_DIR / legacy C640_EC_KBD_BACKLIGHT_DIR:
+#     keyboard backlight sysfs dir.
+#   C640_ECTOOL: ectool path/name, or "none"/"" to hard-disable
+#     every fallback (PATH, legacy local bin and the repo ELF are
+#     never consulted). When unset, the legacy chain applies:
+#     PATH ectool, then C640_EC_ECTOOL_LOCAL_BIN (default
+#     /usr/local/bin/ectool), then the repo ec/bin/ectool in the
+#     repo/dev layout only.
+#   C640_BATTERY_DAEMON_INTERVAL / legacy
+#     C640_EC_BATTERY_DAEMON_INTERVAL: daemon poll seconds
+#     (default 30, test seam; bounded 1-86400 after a length check).
+#   C640_EC_EVAL_QUIET=1 suppresses eval_battery_limit's per-poll
+#     RESULT/WARN lines (the daemon sets it around its eval call;
+#     its transition logging is then the sole output). One-shot
+#     commands leave it empty (verbose).
+BAT0_DIR="${C640_BAT0_DIR:-${C640_EC_BAT0_DIR:-/sys/class/power_supply/BAT0}}"
+KBD_BACKLIGHT_DIR="${C640_KBD_BACKLIGHT_DIR:-${C640_EC_KBD_BACKLIGHT_DIR:-/sys/class/leds/chromeos::kbd_backlight}}"
+AC_DIR_SEAM="${C640_AC_DIR:-${C640_EC_AC_DIR:-}}"
 ECTOOL_LOCAL_BIN="${C640_EC_ECTOOL_LOCAL_BIN:-/usr/local/bin/ectool}"
+C640_EC_EVAL_QUIET="${C640_EC_EVAL_QUIET:-}"
+_APPLY_FINAL_VERIFIED=0
 
 # Resolve symlinks in the invocation path before deriving SCRIPT_DIR: a
 # symlink in e.g. ~/bin/c640-ec-control must not manufacture ~/ as a fake
@@ -93,30 +123,65 @@ show_help() {
     echo "  battery-eval [PCT]   One-shot evaluation of charge limit (used by sleep hooks)"
     echo "  battery-daemon [PCT] Run charge limit protection daemon loop (used by systemd)"
     echo "  battery-full         Restore 100% full charging mode"
-    echo "  battery-idle         Bypass battery and run strictly on AC power"
+    echo "  battery-idle         Inhibit battery charging (on AC only if AC is present)"
     echo "  fan-silent           Set fan to zero-RPM silent mode for quiet typing"
     echo "  fan-auto             Restore automatic EC thermal fan control"
     echo "  fan-speed [RPM]      Set target fan speed in RPM (e.g. 3000)"
     echo "  kblight [PCT]        Set keyboard backlight brightness percentage (0-100)"
     echo "  help                 Show this help message"
+    echo ""
+    echo "Write-command exit codes (battery-*, fan-*, kblight):"
+    echo "  0  DONE (final sysfs read-back verified when sysfs is applicable;"
+    echo "     ectool-only success means ectool accepted, hardware state unverified)"
+    echo "  1  failed (applicable interface or argument failed; RESULT line on stderr)"
+    echo "  2  unsupported (no applicable interface/sensor; RESULT line on stderr)"
+}
+
+# Resolve ECTOOL_BIN silently. An explicit C640_ECTOOL seam wins over
+# PATH and over every fallback (including the repo ec/bin/ectool ELF):
+# "none"/"" hard-disables ectool, and tests must never accidentally
+# execute the real bundled binary. When C640_ECTOOL is unset, keep the
+# base legacy chain: PATH, then $ECTOOL_LOCAL_BIN, then the repo ELF
+# in the repo/dev layout only.
+_resolve_ectool() {
+    ECTOOL_BIN=""
+    if [ -n "${C640_ECTOOL+x}" ]; then
+        if [ -z "$C640_ECTOOL" ] || [ "$C640_ECTOOL" = "none" ]; then
+            return 1
+        fi
+        if [ -x "$C640_ECTOOL" ]; then
+            ECTOOL_BIN="$C640_ECTOOL"
+            return 0
+        fi
+        if command -v "$C640_ECTOOL" > /dev/null 2>&1; then
+            ECTOOL_BIN="$C640_ECTOOL"
+            return 0
+        fi
+        return 1
+    fi
+    if command -v ectool > /dev/null 2>&1; then
+        ECTOOL_BIN="ectool"
+        return 0
+    fi
+    if [ -x "$ECTOOL_LOCAL_BIN" ]; then
+        ECTOOL_BIN="$ECTOOL_LOCAL_BIN"
+        return 0
+    fi
+    if [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then
+        ECTOOL_BIN="$ROOT_DIR/ec/bin/ectool"
+        return 0
+    fi
+    return 1
 }
 
 check_ectool() {
-    if ! command -v ectool > /dev/null 2>&1; then
-        if [ -x "$ECTOOL_LOCAL_BIN" ]; then
-            ECTOOL_BIN="$ECTOOL_LOCAL_BIN"
-        elif [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then
-            ECTOOL_BIN="$ROOT_DIR/ec/bin/ectool"
-        else
-            log_warn "ectool binary not found in PATH."
-            log_info "Basic sysfs readings will be used. To enable direct EC controls, run: ./ec/install-ec.sh"
-            ECTOOL_BIN=""
-            return 1
-        fi
-    else
-        ECTOOL_BIN="ectool"
+    if _resolve_ectool; then
+        return 0
     fi
-    return 0
+    log_warn "ectool binary not found in PATH."
+    log_info "Basic sysfs readings will be used. To enable direct EC controls, run: ./ec/install-ec.sh"
+    ECTOOL_BIN=""
+    return 1
 }
 
 # Run ectool without sudo if /dev/cros_ec is writable via uaccess/plugdev
@@ -132,19 +197,26 @@ show_status() {
     log_section "HP Pro c640 ChromeOS EC Health Dashboard"
     check_dmi_board || true
 
-    log_info "=== Battery Status (/sys/class/power_supply/BAT0) ==="
-    if [ -d "/sys/class/power_supply/BAT0" ]; then
+    log_info "=== Battery Status ($BAT0_DIR) ==="
+    if [ -d "$BAT0_DIR" ]; then
         local status capacity health energy_full energy_design behaviour
-        status=$(cat /sys/class/power_supply/BAT0/status 2> /dev/null || echo "Unknown")
-        capacity=$(cat /sys/class/power_supply/BAT0/capacity 2> /dev/null || echo "Unknown")
-        energy_full=$(cat /sys/class/power_supply/BAT0/energy_full 2> /dev/null || echo "0")
-        energy_design=$(cat /sys/class/power_supply/BAT0/energy_full_design 2> /dev/null || echo "0")
-        behaviour=$(cat /sys/class/power_supply/BAT0/charge_behaviour 2> /dev/null || echo "N/A")
+        status=$(cat "$BAT0_DIR/status" 2> /dev/null || echo "Unknown")
+        capacity=$(cat "$BAT0_DIR/capacity" 2> /dev/null || echo "Unknown")
+        energy_full=$(cat "$BAT0_DIR/energy_full" 2> /dev/null || echo "0")
+        energy_design=$(cat "$BAT0_DIR/energy_full_design" 2> /dev/null || echo "0")
+        behaviour="N/A"
+        if ! _file_has_nul "$BAT0_DIR/charge_behaviour"; then
+            behaviour=$(cat "$BAT0_DIR/charge_behaviour" 2> /dev/null || echo "N/A")
+        fi
 
         echo "  - Charge Status: $status ($capacity%)"
         echo "  - Charge Behaviour: $behaviour"
-        [[ "$energy_design" =~ ^[0-9]+$ ]] || energy_design=0
-        [[ "$energy_full" =~ ^[0-9]+$ ]] || energy_full=0
+        [[ "$energy_design" =~ ^[0-9]{1,15}$ ]] || energy_design=0
+        [[ "$energy_full" =~ ^[0-9]{1,15}$ ]] || energy_full=0
+        # Decimal-normalize before arithmetic (10# defeats the bash octal
+        # trap for leading-zero values like "08"/"050").
+        energy_design=$((10#$energy_design))
+        energy_full=$((10#$energy_full))
         if [ "$energy_design" -gt 0 ]; then
             health=$((energy_full * 100 / energy_design))
             echo "  - Battery Health: $health% ($((energy_full / 1000)) mWh / $((energy_design / 1000)) mWh design)"
@@ -182,32 +254,124 @@ _charge_behaviour_active() {
     printf '%s' "$active"
 }
 
+# Overflow-safe battery-percent validation: a short digit string is
+# length-bound BEFORE any arithmetic, so a huge digit string can never
+# wrap bash's signed 64-bit arithmetic or trip the octal trap on a
+# leading-zero value ("050" -> 50, "08" -> 8). Valid range: 20-95.
+_valid_battery_pct() {
+    [[ "${1:-}" =~ ^[0-9]{1,3}$ ]] || return 1
+    local n
+    n=$((10#$1))
+    [ "$n" -ge 20 ] && [ "$n" -le 95 ]
+}
+
+# Byte-level NUL check for a file, BEFORE any $(cat) of it: bash
+# command substitution silently drops NUL bytes (and warns on
+# stderr), so "9<NUL>5" would otherwise parse as 95 and
+# "inhibit<NUL>-charge" as inhibit-charge. od(1) (coreutils, essential
+# on the supported distros) hex-dumps the raw bytes and a "00" token
+# means a NUL is present; the dump is flattened first so a NUL at
+# od's 16-byte line boundary cannot hide behind a newline.
+# rc 0 = NUL present OR the check itself failed (fail closed: callers
+#        must treat the file as unreadable/unverifiable);
+# rc 1 = check ran and the file contains no NUL byte.
+_file_has_nul() {
+    local file="$1" hex=""
+    hex="$(od -An -tx1 "$file" 2> /dev/null)" || return 0
+    hex=" $hex "
+    hex="${hex//$'\n'/ }"
+    case "$hex" in
+        *" 00 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# Read a sysfs attribute and print it with leading/trailing whitespace
+# (space/tab/CR/LF) trimmed — and nothing else. Internal whitespace,
+# multi-line content or multi-token junk survives the trim and is
+# rejected by the caller's exact-match validation. Returns 1 (printing
+# nothing) when the file is missing, unreadable, or contains a NUL
+# byte. Never invents a 0.
+_trimmed_file_value() {
+    local file="$1" raw="" trimmed=""
+    if [ ! -f "$file" ]; then
+        return 1
+    fi
+    if _file_has_nul "$file"; then
+        return 1
+    fi
+    raw="$(cat "$file" 2> /dev/null)" || return 1
+    trimmed="$raw"
+    while [ -n "$trimmed" ]; do
+        case "$trimmed" in
+            ' '*) trimmed="${trimmed#?}" ;;
+            $'\t'*) trimmed="${trimmed#?}" ;;
+            $'\r'*) trimmed="${trimmed#?}" ;;
+            $'\n'*) trimmed="${trimmed#?}" ;;
+            *) break ;;
+        esac
+    done
+    while [ -n "$trimmed" ]; do
+        case "$trimmed" in
+            *' ') trimmed="${trimmed%?}" ;;
+            *$'\t') trimmed="${trimmed%?}" ;;
+            *$'\r') trimmed="${trimmed%?}" ;;
+            *$'\n') trimmed="${trimmed%?}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "$trimmed"
+}
+
+# Write one sysfs value and propagate the writer's rc (no `|| true`):
+# direct tee when writable, sudo tee otherwise. The pipeline rc is tee's.
+_write_sysfs_value() {
+    local file="$1" value="$2"
+    if [ -w "$file" ]; then
+        printf '%s\n' "$value" | tee "$file" > /dev/null
+    else
+        printf '%s\n' "$value" | sudo tee "$file" > /dev/null
+    fi
+}
+
 # Drive sysfs charge_behaviour to "$1" and PROVE it by read-back.
 # rc 0 = verified (already set, or written and re-read == want);
 # rc 1 = applicable but failed (write error or read-back mismatch);
 # rc 2 = unsupported (no charge_behaviour file under BAT0_DIR).
 set_sysfs_charge_behaviour() {
-    local want="$1"
-    local bat="$BAT0_DIR"
-    if [ ! -f "$bat/charge_behaviour" ]; then
+    local want="$1" file="$BAT0_DIR/charge_behaviour"
+    local cur="" active="" read_rc=0 write_rc=0
+    if [ ! -f "$file" ]; then
         return 2
     fi
-    local cur active
-    cur=$(cat "$bat/charge_behaviour" 2> /dev/null || echo "")
+    # NUL byte: treat as unreadable (rc 1, no write, never verified)
+    # rather than letting $(cat) silently drop it into a match.
+    if _file_has_nul "$file"; then
+        return 1
+    fi
+    cur=$(cat "$file" 2> /dev/null) || read_rc=$?
+    if [ "$read_rc" -ne 0 ]; then
+        return 1
+    fi
     active="$(_charge_behaviour_active "$cur")"
+    if [ -z "$active" ]; then
+        return 1
+    fi
     if [ "$active" = "$want" ]; then
         return 0
     fi
-    local write_ok=1
-    if [ -w "$bat/charge_behaviour" ]; then
-        echo "$want" > "$bat/charge_behaviour" 2> /dev/null || write_ok=0
-    else
-        echo "$want" | sudo tee "$bat/charge_behaviour" > /dev/null 2>&1 || write_ok=0
-    fi
-    if [ "$write_ok" -eq 0 ]; then
+    _write_sysfs_value "$file" "$want" || write_rc=$?
+    if [ "$write_rc" -ne 0 ]; then
         return 1
     fi
-    cur=$(cat "$bat/charge_behaviour" 2> /dev/null || echo "")
+    if _file_has_nul "$file"; then
+        return 1
+    fi
+    read_rc=0
+    cur=$(cat "$file" 2> /dev/null) || read_rc=$?
+    if [ "$read_rc" -ne 0 ]; then
+        return 1
+    fi
     active="$(_charge_behaviour_active "$cur")"
     if [ "$active" = "$want" ]; then
         return 0
@@ -215,25 +379,100 @@ set_sysfs_charge_behaviour() {
     return 1
 }
 
-# Aggregate one battery mode across both interfaces (sysfs + ectool) for
-# action "$3": DONE (rc 0) iff at least one interface is applicable and
-# none failed; any applicable failure is FAIL (rc 1, conservative
-# dual-track: sysfs-ok + ectool-fail still fails); no applicable
-# interface is UNSUPPORTED (rc 2). Prints the RESULT line on rc 1/2.
+# READ-ONLY final probe of sysfs charge_behaviour (no write attempt):
+# rc 0 = file present, readable and active token == want;
+# rc 1 = unreadable, unparseable or mismatched;
+# rc 2 = no charge_behaviour file at all.
+_probe_sysfs_charge_behaviour() {
+    local want="$1" file="$BAT0_DIR/charge_behaviour"
+    local cur="" active="" read_rc=0
+    if [ ! -f "$file" ]; then
+        return 2
+    fi
+    if _file_has_nul "$file"; then
+        return 1
+    fi
+    cur=$(cat "$file" 2> /dev/null) || read_rc=$?
+    if [ "$read_rc" -ne 0 ]; then
+        return 1
+    fi
+    active="$(_charge_behaviour_active "$cur")"
+    if [ -n "$active" ] && [ "$active" = "$want" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Quiet mode: the daemon sets C640_EC_EVAL_QUIET=1 around each poll so
+# per-poll RESULT/WARN lines are suppressed and only its
+# transition-only degraded/recovery lines remain. One-shot callers
+# (battery-limit, battery-eval, sleep hook) stay verbose.
+_eval_quiet() {
+    [ "${C640_EC_EVAL_QUIET:-}" = "1" ]
+}
+
+_eval_warn() {
+    if _eval_quiet; then
+        return 0
+    fi
+    log_warn "$@"
+}
+
+_emit_result() {
+    # $1 = full RESULT line. Suppressed in quiet poll mode.
+    if _eval_quiet; then
+        return 0
+    fi
+    printf '%s\n' "$1" >&2
+}
+
+# Display form of an untrusted argument for a diagnostic line: every
+# non-printable byte (CR/LF/TAB and other controls, C locale) becomes
+# "_", so a crafted argument can never inject a second RESULT/log
+# line. Printable arguments are shown unchanged. Fail-soft: if tr is
+# unavailable or fails, prints the single printable placeholder "?"
+# and returns 0, so a bare `disp="$(_result_disp ...)"` assignment
+# under set -e can never abort before its RESULT line is emitted.
+_result_disp() {
+    local out=""
+    out="$(printf '%s' "${1:-}" | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null)" || out='?'
+    printf '%s' "$out"
+}
+
+# Aggregate one battery mode across both interfaces (sysfs + ectool)
+# for action "$3", in a fixed order: sysfs write+verify first, then
+# the ectool call, then — when sysfs is applicable — a READ-ONLY
+# final probe. Sysfs is never rewritten after the ectool call, so an
+# ectool (or firmware) side effect that clobbers the sysfs mode is
+# caught by the final probe instead of being reported as success.
+# DONE (rc 0) iff at least one interface is applicable and none
+# failed; any applicable failure is FAIL (rc 1, conservative
+# dual-track: sysfs-ok + ectool-fail still fails, and an ectool
+# failure still fails even when the final sysfs probe matches);
+# no applicable interface is UNSUPPORTED (rc 2). Prints the RESULT
+# line on rc 1/2 unless quiet. Sets _APPLY_FINAL_VERIFIED=1 iff the
+# final sysfs probe matched, which is the only case in which a
+# caller may claim the resulting state was read back.
 _apply_battery_mode() {
     local want="$1" ec_arg="$2" action="$3"
     local applicable=0 failed=0 sysfs_rc=0 ectool_rc=0 detail=""
+    local sysfs_applicable=0 probe_rc=0
+    _APPLY_FINAL_VERIFIED=0
     set_sysfs_charge_behaviour "$want" || sysfs_rc=$?
     case "$sysfs_rc" in
-        0) applicable=1 ;;
+        0)
+            applicable=1
+            sysfs_applicable=1
+            ;;
         2) ;;
         *)
             applicable=1
+            sysfs_applicable=1
             failed=1
             detail="sysfs-failed"
             ;;
     esac
-    if check_ectool 2> /dev/null; then
+    if _resolve_ectool; then
         applicable=1
         run_ec chargecontrol "$ec_arg" > /dev/null 2>&1 || ectool_rc=$?
         if [ "$ectool_rc" -ne 0 ]; then
@@ -245,84 +484,160 @@ _apply_battery_mode() {
             fi
         fi
     fi
+    if [ "$sysfs_applicable" -eq 1 ]; then
+        _probe_sysfs_charge_behaviour "$want" || probe_rc=$?
+        if [ "$probe_rc" -eq 0 ]; then
+            _APPLY_FINAL_VERIFIED=1
+        else
+            failed=1
+            applicable=1
+            if [ -n "$detail" ]; then
+                detail="${detail}+final-readback-mismatch"
+            else
+                detail="final-readback-mismatch"
+            fi
+        fi
+    fi
     if [ "$failed" -eq 1 ]; then
-        echo "RESULT: failed action=${action} detail=${detail} (want=${want} ectool=${ec_arg})" >&2
+        _emit_result "RESULT: failed action=${action} detail=${detail} (want=${want} ectool=${ec_arg})"
         return 1
     fi
     if [ "$applicable" -eq 0 ]; then
-        echo "RESULT: unsupported action=${action} detail=no-sysfs-no-ectool (want=${want} ectool=${ec_arg})" >&2
+        _emit_result "RESULT: unsupported action=${action} detail=no-sysfs-no-ectool (want=${want} ectool=${ec_arg})"
         return 2
     fi
     return 0
 }
 
+# One-shot charge-limit evaluation. RETURNS the aggregated status
+# (0 applied / 1 failed / 2 unavailable or unknown sensor); it never
+# exits, so the daemon loop and one-shot callers can each handle
+# failures honestly. $2 is the action name used in RESULT lines
+# (default "battery-eval"; battery-limit passes its own name).
+# Unknown sensors are unsupported, never a fabricated 0: no write is
+# attempted on any channel unless the AC state is an exact "0"/"1"
+# after trimming — and, when on AC (exact "1"), the capacity is a
+# single 0-100 integer after trimming. Known online=0 (unplugged)
+# may still reset-to-auto without a capacity reading, because the
+# decision needs no capacity (intentional exact-0 path).
 eval_battery_limit() {
-    local pct="${1:-90}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
-        log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
-        exit 1
+    local pct_raw="${1:-90}" action="${2:-battery-eval}" pct="" disp=""
+    if ! _valid_battery_pct "$pct_raw"; then
+        if ! _eval_quiet; then
+            disp="$(_result_disp "$pct_raw")"
+            log_error "Battery limit must be an integer between 20 and 95 (got: $disp)."
+            _emit_result "RESULT: failed action=${action} detail=invalid-pct pct=${disp}"
+        fi
+        return 1
+    fi
+    pct=$((10#$pct_raw))
+
+    local online="" online_rc=0 ac_path=""
+    if [ -n "$AC_DIR_SEAM" ]; then
+        online="$(_trimmed_file_value "$AC_DIR_SEAM/online")" || online_rc=$?
+    else
+        for ac_path in /sys/class/power_supply/AC /sys/class/power_supply/ADP1 /sys/class/power_supply/ACAD; do
+            if [ -f "$ac_path/online" ]; then
+                online="$(_trimmed_file_value "$ac_path/online")" || online_rc=$?
+                break
+            fi
+        done
+    fi
+    if [ "$online_rc" -ne 0 ] || { [ "$online" != "0" ] && [ "$online" != "1" ]; }; then
+        _eval_warn "AC online state unknown/unreadable (got: '$(_result_disp "${online:-<missing>}")'); charge limit unavailable, no mode written."
+        _emit_result "RESULT: unsupported action=${action} detail=ac-online-unknown pct=${pct}"
+        return 2
     fi
 
-    local online="0"
-    for ac_path in /sys/class/power_supply/AC /sys/class/power_supply/ADP1 /sys/class/power_supply/ACAD; do
-        if [ -f "$ac_path/online" ]; then
-            online=$(cat "$ac_path/online" 2> /dev/null || echo "0")
-            break
-        fi
-    done
-
-    local cap
-    cap=$(cat "$BAT0_DIR/capacity" 2> /dev/null || echo "0")
-    [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
-    [[ "$online" =~ ^[0-9]+$ ]] || online=0
-
-    # Pick the mode, then apply it on both interfaces. Returns the
-    # tristate (0 applied+verified / 1 an applicable interface failed /
-    # 2 no applicable interface); tolerant callers (daemon loop, sleep
-    # hook) wrap this with || true and ignore it, one-shot callers
-    # (set_battery_limit) propagate it.
     local want ec_arg
-    if [ "$online" = "1" ] && [ "$cap" -ge "$pct" ]; then
-        # Target reached/exceeded: switch to AC bypass (stop charging)
-        want="inhibit-charge"
-        ec_arg="idle"
+    if [ "$online" = "1" ]; then
+        local cap="" cap_rc=0
+        cap="$(_trimmed_file_value "$BAT0_DIR/capacity")" || cap_rc=$?
+        if [ "$cap_rc" -ne 0 ] || ! [[ "$cap" =~ ^[0-9]{1,3}$ ]]; then
+            _eval_warn "Battery capacity unknown/unreadable (got: '$(_result_disp "${cap:-<missing>}")'); charge limit unavailable, no mode written."
+            _emit_result "RESULT: unsupported action=${action} detail=capacity-unknown pct=${pct}"
+            return 2
+        fi
+        cap=$((10#$cap))
+        if [ "$cap" -gt 100 ]; then
+            _eval_warn "Battery capacity unknown/unreadable (got: '$cap'); charge limit unavailable, no mode written."
+            _emit_result "RESULT: unsupported action=${action} detail=capacity-unknown pct=${pct}"
+            return 2
+        fi
+        if [ "$cap" -ge "$pct" ]; then
+            # Target reached/exceeded: switch to AC bypass (stop charging)
+            want="inhibit-charge"
+            ec_arg="idle"
+        else
+            # Below target: charge normally
+            want="auto"
+            ec_arg="normal"
+        fi
     else
-        # Below target, or unplugged: charge normally / reset to auto.
+        # Known exact online=0 (unplugged): reset to auto/normal so it
+        # is ready when AC is reconnected. Capacity is irrelevant to
+        # this decision and is not consulted, so a missing/junk
+        # capacity file cannot block the reset.
         want="auto"
         ec_arg="normal"
     fi
-    local applicable=0 failed=0 sysfs_rc=0 ectool_rc=0
-    set_sysfs_charge_behaviour "$want" || sysfs_rc=$?
-    case "$sysfs_rc" in
-        0) applicable=1 ;;
-        2) ;;
-        *)
-            applicable=1
-            failed=1
-            ;;
-    esac
-    if check_ectool 2> /dev/null; then
-        applicable=1
-        run_ec chargecontrol "$ec_arg" > /dev/null 2>&1 || ectool_rc=$?
-        [ "$ectool_rc" -eq 0 ] || failed=1
+
+    local rc=0
+    _apply_battery_mode "$want" "$ec_arg" "$action" || rc=$?
+    return "$rc"
+}
+
+# Degraded-operation logging for the daemon: visible on stderr (journal
+# under systemd) and best-effort via logger(1) to the system journal.
+_daemon_log_degraded() {
+    local msg="$1"
+    log_warn "$msg"
+    if command -v logger > /dev/null 2>&1; then
+        logger -t c640-ec-control -p user.warning "$msg" > /dev/null 2>&1 || true
     fi
-    if [ "$failed" -eq 1 ]; then
-        return 1
-    fi
-    if [ "$applicable" -eq 0 ]; then
-        return 2
-    fi
-    return 0
 }
 
 daemon_battery_limit() {
-    local pct="${1:-90}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
-        log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
-        exit 1
+    local pct_raw="${1:-90}" pct="" disp=""
+    if ! _valid_battery_pct "$pct_raw"; then
+        disp="$(_result_disp "$pct_raw")"
+        log_error "Battery limit must be an integer between 20 and 95 (got: $disp)."
+        printf '%s\n' "RESULT: failed action=battery-daemon detail=invalid-pct pct=${disp}" >&2
+        return 1
+    fi
+    pct=$((10#$pct_raw))
+
+    # Interval seam (HEAD-style name wins over the legacy EC-prefixed
+    # alias). Length-bound before any arithmetic, then range-checked
+    # on the decimal-normalized value (1-86400 seconds).
+    local interval_raw="${C640_BATTERY_DAEMON_INTERVAL:-${C640_EC_BATTERY_DAEMON_INTERVAL:-30}}"
+    local interval=""
+    if ! [[ "$interval_raw" =~ ^[0-9]{1,9}$ ]]; then
+        disp="$(_result_disp "$interval_raw")"
+        log_error "Battery daemon interval must be a positive integer (got: $disp)."
+        printf '%s\n' "RESULT: failed action=battery-daemon detail=invalid-interval interval=${disp}" >&2
+        return 1
+    fi
+    interval=$((10#$interval_raw))
+    if [ "$interval" -lt 1 ] || [ "$interval" -gt 86400 ]; then
+        disp="$(_result_disp "$interval_raw")"
+        log_error "Battery daemon interval must be between 1 and 86400 seconds (got: $disp)."
+        printf '%s\n' "RESULT: failed action=battery-daemon detail=invalid-interval interval=${disp}" >&2
+        return 1
     fi
 
+    local daemon_sleep_pid=""
+    local daemon_prev_quiet="${C640_EC_EVAL_QUIET:-}"
     cleanup_daemon() {
+        trap - SIGTERM SIGINT
+        if [ -n "$daemon_sleep_pid" ]; then
+            kill "$daemon_sleep_pid" 2> /dev/null || true
+            wait "$daemon_sleep_pid" 2> /dev/null || true
+            daemon_sleep_pid=""
+        fi
+        # The restore attempt must stay verbose even when SIGTERM
+        # arrived while a quiet poll was in flight.
+        C640_EC_EVAL_QUIET=""
         log_info "Stopping battery daemon; restoring normal charging..."
         # Best-effort on stop: a failed/unsupported reset is reported
         # (RESULT line from set_battery_full) but never changes the
@@ -330,41 +645,80 @@ daemon_battery_limit() {
         local stop_rc=0
         set_battery_full || stop_rc=$?
         if [ "$stop_rc" -ne 0 ]; then
-            log_warn "battery-full during daemon stop returned rc=${stop_rc} (see RESULT line above); continuing daemon stop."
+            log_error "Battery daemon shutdown: restoring full charging FAILED (rc=$stop_rc); battery may not have been restored to normal charging."
+            _daemon_log_degraded "c640 battery daemon shutdown restore failed rc=$stop_rc"
         fi
+        # Deliberate exit 0 on a handled SIGTERM/SIGINT: this runs
+        # because the service is being stopped (systemctl stop /
+        # shutdown), and the unit also runs `battery-full` as
+        # ExecStop. A non-zero exit here would misreport a requested
+        # stop as a crash; honesty is carried by the ERROR/degraded
+        # log above, not the exit code.
         exit 0
     }
     trap cleanup_daemon SIGTERM SIGINT
 
     log_info "Starting c640 battery protection daemon (Limit: $pct%)..."
+    # Log-once-per-transition: a repeated identical failure stays
+    # silent (polling continues), a change into failure or between
+    # distinct failure codes logs degraded once, and recovery to
+    # rc 0 logs one info line. prev_rc=-1 means "no iteration yet".
+    local prev_rc=-1 rc=0
     while true; do
-        eval_battery_limit "$pct" || true
-        sleep 30
+        rc=0
+        # Quiet eval: suppress eval's per-poll RESULT/WARN lines; the
+        # transition degraded/recovery lines below are the sole output.
+        C640_EC_EVAL_QUIET=1
+        eval_battery_limit "$pct" "battery-daemon" || rc=$?
+        C640_EC_EVAL_QUIET="$daemon_prev_quiet"
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" != "$prev_rc" ]; then
+                _daemon_log_degraded "Battery protection degraded: evaluation failed rc=$rc (limit $pct%); retrying next interval."
+            fi
+        elif [ "$prev_rc" != 0 ] && [ "$prev_rc" != -1 ]; then
+            if [ "$_APPLY_FINAL_VERIFIED" -eq 1 ]; then
+                log_info "Battery protection recovered: evaluation succeeded (rc=0); charge limit verified."
+            else
+                log_info "Battery protection recovered: evaluation succeeded (rc=0)."
+            fi
+        fi
+        prev_rc="$rc"
+        # Sleep in the background and `wait` for it so a trapped
+        # SIGTERM/SIGINT interrupts the wait immediately (and the
+        # trap fires promptly) instead of waiting out a long poll
+        # interval in a foreground sleep.
+        sleep "$interval" &
+        daemon_sleep_pid=$!
+        wait "$daemon_sleep_pid" 2> /dev/null || true
+        daemon_sleep_pid=""
     done
 }
 
 set_battery_limit() {
-    local pct="${1:-90}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
-        log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
-        exit 1
-    fi
-
-    log_info "Evaluating and applying battery limit ($pct%)..."
-    # One-shot: propagate the eval tristate instead of claiming success.
-    # (Captured explicitly; a bare call under set -e would also abort,
-    # but the RESULT line + exact rc are clearer here.)
-    local eval_rc=0
-    eval_battery_limit "$pct" || eval_rc=$?
-    if [ "$eval_rc" -eq 2 ]; then
-        echo "RESULT: unsupported action=battery-limit detail=no-sysfs-no-ectool pct=${pct}" >&2
-        return 2
-    fi
-    if [ "$eval_rc" -ne 0 ]; then
-        echo "RESULT: failed action=battery-limit detail=eval-failed pct=${pct}" >&2
+    local pct_raw="${1:-90}" pct="" disp=""
+    if ! _valid_battery_pct "$pct_raw"; then
+        disp="$(_result_disp "$pct_raw")"
+        log_error "Battery limit must be an integer between 20 and 95 (got: $disp)."
+        printf '%s\n' "RESULT: failed action=battery-limit detail=invalid-pct pct=${disp}" >&2
         return 1
     fi
-    log_success "Battery limit set to $pct%. AC Bypass active when capacity >= $pct%."
+    pct=$((10#$pct_raw))
+
+    log_info "Evaluating and applying battery limit ($pct%)..."
+    # One-shot: propagate the eval tristate instead of claiming
+    # success. Eval/_apply already printed the RESULT line on
+    # failure; do not print a second one here.
+    local rc=0
+    eval_battery_limit "$pct" "battery-limit" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "Battery limit $pct% NOT applied/verified (rc=$rc); see RESULT/WARN above."
+        return "$rc"
+    fi
+    if [ "$_APPLY_FINAL_VERIFIED" -eq 1 ]; then
+        log_success "Battery limit set to $pct%. AC Bypass active when capacity >= $pct%."
+    else
+        log_success "Battery limit set to $pct% via ectool accepted (hardware state unverified); bypass applies only if AC is present and the EC accepted the mode."
+    fi
     return 0
 }
 
@@ -375,18 +729,26 @@ set_battery_full() {
     if [ "$rc" -ne 0 ]; then
         return "$rc"
     fi
-    log_success "Battery charge control restored to 100% standard mode."
+    if [ "$_APPLY_FINAL_VERIFIED" -eq 1 ]; then
+        log_success "Battery charge control restored to 100% standard mode."
+    else
+        log_success "Battery charge control via ectool accepted (hardware state unverified) for 100% standard mode; not verified restored."
+    fi
     return 0
 }
 
 set_battery_idle() {
-    log_info "Switching to pure AC Bypass mode (battery idle)..."
+    log_info "Switching to battery idle (charging inhibited)..."
     local rc=0
     _apply_battery_mode "inhibit-charge" "idle" "battery-idle" || rc=$?
     if [ "$rc" -ne 0 ]; then
         return "$rc"
     fi
-    log_success "Battery charging paused; running strictly on AC power."
+    if [ "$_APPLY_FINAL_VERIFIED" -eq 1 ]; then
+        log_success "Battery charging paused. Battery charging inhibited; running on AC only if AC is present (sysfs charge_behaviour verified)."
+    else
+        log_success "Battery charging inhibited; running on AC only if AC is present; ectool accepted (hardware state unverified)."
+    fi
     return 0
 }
 
@@ -416,55 +778,94 @@ _apply_fan_mode() {
 
 set_fan_silent() {
     log_info "Setting fan to zero-RPM silent mode..."
+    local rc=0
     _apply_fan_mode "fan-silent" \
         "Fan set to 0% duty (Silent Mode, ectool accepted fanduty 0). EC thermal safeguards remain active." \
-        fanduty 0
+        fanduty 0 || rc=$?
+    return "$rc"
 }
 
 set_fan_auto() {
     log_info "Restoring automatic EC thermal fan control..."
+    local rc=0
     _apply_fan_mode "fan-auto" \
         "Automatic EC fan control restored (ectool accepted autofanctrl)." \
-        autofanctrl
+        autofanctrl || rc=$?
+    return "$rc"
 }
 
 set_fan_speed() {
     local rpm="${1:-3000}"
-    if ! [[ "$rpm" =~ ^[1-9][0-9]*$ ]]; then
-        log_error "Fan speed must be a positive integer (got: $rpm)."
-        exit 1
+    # Length-bounded before any use: a huge digit string is an invalid
+    # argument (rc 1), never passed on to ectool. The leading [1-9]
+    # also rejects "0" and leading-zero forms without any arithmetic.
+    if ! [[ "$rpm" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        local disp=""
+        disp="$(_result_disp "$rpm")"
+        log_error "Fan speed must be a positive integer (got: $disp)."
+        echo "RESULT: failed action=fan-speed detail=invalid-rpm rpm=${disp}" >&2
+        return 1
     fi
     log_info "Setting fan target speed to $rpm RPM..."
+    local rc=0
     _apply_fan_mode "fan-speed" \
         "Fan target speed set to $rpm RPM (ectool accepted pwmsetfanrpm ${rpm})." \
-        pwmsetfanrpm "$rpm"
+        pwmsetfanrpm "$rpm" || rc=$?
+    return "$rc"
 }
 
 set_kblight() {
-    local pct="${1:-50}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 0 ] || [ "$pct" -gt 100 ]; then
-        log_error "Keyboard backlight must be an integer between 0 and 100 (got: $pct)."
-        exit 1
+    local pct_raw="${1:-50}" pct="" disp=""
+    if ! [[ "$pct_raw" =~ ^[0-9]{1,3}$ ]]; then
+        disp="$(_result_disp "$pct_raw")"
+        log_error "Keyboard backlight must be an integer between 0 and 100 (got: $disp)."
+        echo "RESULT: failed action=kblight detail=invalid-pct pct=${disp}" >&2
+        return 1
+    fi
+    pct=$((10#$pct_raw))
+    if [ "$pct" -gt 100 ]; then
+        disp="$(_result_disp "$pct_raw")"
+        log_error "Keyboard backlight must be an integer between 0 and 100 (got: $disp)."
+        echo "RESULT: failed action=kblight detail=invalid-pct pct=${disp}" >&2
+        return 1
     fi
     if [ -f "$KBD_BACKLIGHT_DIR/brightness" ]; then
-        local max
-        max=$(cat "$KBD_BACKLIGHT_DIR/max_brightness" 2> /dev/null || echo "100")
-        local val
-        val=$((pct * max / 100))
-        local write_ok=1
-        if [ -w "$KBD_BACKLIGHT_DIR/brightness" ]; then
-            echo "$val" 2> /dev/null > "$KBD_BACKLIGHT_DIR/brightness" || write_ok=0
-        else
-            echo "$val" | sudo tee "$KBD_BACKLIGHT_DIR/brightness" > /dev/null 2>&1 || write_ok=0
+        # Strict max_brightness scaling: missing/junk/zero is a
+        # failure (rc 1, no write) — never invent a scale of 100.
+        local max="" max_rc=0 max_n=0
+        max="$(_trimmed_file_value "$KBD_BACKLIGHT_DIR/max_brightness")" || max_rc=$?
+        if [ "$max_rc" -eq 0 ] && [[ "$max" =~ ^[0-9]{1,9}$ ]]; then
+            max_n=$((10#$max))
         fi
-        if [ "$write_ok" -eq 0 ]; then
+        if [ "$max_rc" -ne 0 ] || [ "$max_n" -eq 0 ]; then
+            log_error "Keyboard backlight max_brightness unknown/unreadable; refusing to invent a scale."
+            echo "RESULT: failed action=kblight detail=max-brightness-unknown pct=${pct}" >&2
+            return 1
+        fi
+        local val
+        val=$((pct * max_n / 100))
+        local write_rc=0
+        _write_sysfs_value "$KBD_BACKLIGHT_DIR/brightness" "$val" || write_rc=$?
+        if [ "$write_rc" -ne 0 ]; then
             echo "RESULT: failed action=kblight detail=sysfs-write-failed pct=${pct}" >&2
             return 1
         fi
-        log_success "Keyboard backlight set to $pct% ($val/$max)."
+        # Read the resulting brightness back and require an exact
+        # match with the requested value (decimal-normalized).
+        local got="" got_rc=0 got_n=-1 got_display="<invalid>"
+        got="$(_trimmed_file_value "$KBD_BACKLIGHT_DIR/brightness")" || got_rc=$?
+        if [ "$got_rc" -eq 0 ] && [[ "$got" =~ ^[0-9]{1,15}$ ]]; then
+            got_n=$((10#$got))
+            got_display="$got"
+        fi
+        if [ "$got_n" -ne "$val" ]; then
+            echo "RESULT: failed action=kblight detail=sysfs-readback-mismatch pct=${pct} val=${val} got=${got_display}" >&2
+            return 1
+        fi
+        log_success "Keyboard backlight set to $pct% ($val/$max_n)."
         return 0
     fi
-    if ! check_ectool 2> /dev/null; then
+    if ! _resolve_ectool; then
         echo "RESULT: unsupported action=kblight detail=no-sysfs-no-ectool pct=${pct}" >&2
         return 2
     fi
@@ -474,7 +875,7 @@ set_kblight() {
         echo "RESULT: failed action=kblight detail=ectool-failed rc=${rc} pct=${pct}" >&2
         return 1
     fi
-    log_success "Keyboard backlight set to $pct% via ectool."
+    log_success "Keyboard backlight set to $pct% via ectool accepted (hardware state unverified)."
     return 0
 }
 

@@ -24252,7 +24252,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control ectool-only: rc 0"
     assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log")" \
         "#73 6a ec-control ectool-only: ectool chargecontrol called"
-    assert_contains "restored to 100% standard mode" "$err" "#73 6a ec-control ectool-only: success line"
+    assert_contains "via ectool accepted (hardware state unverified)" "$err" "#73 6a ec-control ectool-only: success line"
 
     # 5. sysfs absent + no ectool: UNSUPPORTED rc 2, no success.
     _ec_unit_set_behaviour "$sandbox" absent
@@ -24361,7 +24361,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control kblight ectool-ok: rc 0"
     assert_contains "pwmsetkblight 50" "$(cat "$sandbox/ectool.log")" \
         "#73 6a ec-control kblight ectool-ok: ectool pwmsetkblight called"
-    assert_contains "Keyboard backlight set to 50% via ectool." "$err" \
+    assert_contains "Keyboard backlight set to 50% via ectool accepted (hardware state unverified)." "$err" \
         "#73 6a ec-control kblight ectool-ok: success line"
     assert_not_contains "RESULT:" "$err" "#73 6a ec-control kblight ectool-ok: no RESULT failure line"
 

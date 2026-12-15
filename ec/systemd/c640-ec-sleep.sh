@@ -8,13 +8,39 @@
 # Why: During S3 deep sleep, userspace polling is frozen. While the ChromeOS EC keeps
 # its hardware state across S3, re-evaluating immediately upon resume ensures zero-window
 # protection if the AC state changed or if charge control requires re-assertion.
+#
+# Honest state (#59): a failing battery-eval is logged (stderr/journal)
+# instead of being swallowed to /dev/null, but the hook still exits 0
+# deliberately -- systemd-sleep hooks must not fail resume, and a failed
+# resume hook must never block waking the machine. The battery daemon
+# keeps polling and re-asserts the limit on its next interval; the
+# degraded line here is what makes the gap visible. The control binary
+# path may be overridden with C640_CONTROL_BIN or C640_EC_CONTROL_BIN
+# (HEAD-style name wins; test seam; default is the installed location).
+# The BAT0/AC/ectool seams understood by the control script are
+# inherited from the environment unchanged.
+
+control_bin="${C640_CONTROL_BIN:-${C640_EC_CONTROL_BIN:-/usr/local/bin/c640-ec-control}}"
 
 case "$1" in
     post)
-        if [ -x "/usr/local/bin/c640-ec-control" ]; then
-            /usr/local/bin/c640-ec-control battery-eval 90 > /dev/null 2>&1 || true
+        if [ -x "$control_bin" ]; then
+            rc=0
+            "$control_bin" battery-eval 90 || rc=$?
+            if [ "$rc" -ne 0 ]; then
+                echo "c640-ec-sleep: battery-eval degraded on resume (rc=$rc); charge limit NOT re-asserted, daemon will retry" >&2
+                if command -v logger > /dev/null 2>&1; then
+                    logger -t c640-ec-sleep -p user.warning "battery-eval degraded on resume rc=$rc" 2> /dev/null || true
+                fi
+            fi
+        else
+            echo "c640-ec-sleep: $control_bin not executable; battery-eval skipped on resume (degraded)" >&2
+            if command -v logger > /dev/null 2>&1; then
+                logger -t c640-ec-sleep -p user.warning "c640-ec-control missing; battery-eval skipped rc=unavailable" 2> /dev/null || true
+            fi
         fi
         ;;
 esac
 
+# Deliberate exit 0 (see header): never fail resume.
 exit 0
