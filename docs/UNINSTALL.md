@@ -440,16 +440,21 @@ above).` instead:
   does not redeploy the binary, so the retry still fails the same
   trust gate until the redeploy happens. A reset never claimed
   successful without its proven result is never reported as done.
-* **The generic backup-restore entry point never rolls back EC
-  directly.** `scripts/backup-restore.sh --rollback ec` — and the
-  default/`all` rollback — route EC through the staged EC uninstall
-  subprocess **first**; on failure the entry point exits non-success
+* **The generic backup-restore entry point never rolls back EC or
+  keyboard directly.** `scripts/backup-restore.sh --rollback ec` — and
+  the default/`all` rollback — route EC through the staged EC uninstall
+  subprocess **first**, then keyboard through the staged keyboard
+  uninstall; on either failure the entry point exits non-success
   **before any generic rollback runs**, so other components stay
   untouched and no `all`-restored/`finished!` claim is made (a missing
-  `ec/install-ec.sh` fails closed the same way). Only after the staged
-  uninstall succeeds does the generic rollback run for the remaining
-  components; an explicit `--rollback ec` then exits without running
-  the generic rollback at all.
+  `ec/install-ec.sh` or `keyboard/install-keyboard.sh` fails closed the
+  same way). Only after both staged uninstalls succeed does the generic
+  rollback run, and its `all` pass **excludes `ec,keyboard`** (their
+  records are retained verbatim); an explicit `--rollback ec` or
+  `--rollback keyboard` then exits without running the generic rollback
+  at all. A direct `rollback_component keyboard`/`all` call likewise
+  refuses while deferred-restore evidence is pending — finish via the
+  keyboard uninstall instead.
 * **Keyboard backlight cleanup is scope-exact, ownership-gated and
   quiescence-gated.** The
   user/global and system `c640-kbd-backlight-sync.service` disables each

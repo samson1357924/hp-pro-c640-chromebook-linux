@@ -141,31 +141,31 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-15 — both suites re-measured at HEAD `4caed70` + this fix pending (CI combined-input capture commit `4caed70`, plus the uncommitted simulate-stderr fix); local pre-push; docs commit follows)
+#### Current status and unit-test totals (as of 2026-12-15 — both suites re-measured at HEAD `4ee2176` + this docs fix pending (Round-4 stack `0caaa9a`..`4ee2176`: CI dnf-singular/SUSE fixture, `systemctl cat` error classification, EC migration unverified, EC post-restore stage, service owner capture, keyboard deferred-restore binding/verified reload, dispatcher keyboard routing); local pre-push; docs commit follows)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | local pre-push on this HEAD (1189 + 51 new: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases); stub |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on this HEAD; stub |
-| `tests/rollback-test.sh` | **7550 passed, 3 failed (7553 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `4caed70` + this fix pending on this machine; the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (state/selection/byte copies) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
-| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root; measured 2026-12-15 at HEAD `4caed70` + this fix pending on this machine (re-run for this fix: simulate-stderr handling in the guarded-removal path); sandboxed (stubbed privileged tools, redirected host paths) |
+| `tests/rollback-test.sh` | **8038 passed, 3 failed (8041 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `4ee2176` + this docs fix pending on this machine; the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (state/selection/byte copies) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
+| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root; measured 2026-12-15 at HEAD `4ee2176` + this docs fix pending on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
 that HEAD). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)** are post-CI local additions on
 this machine and will be covered by CI on the next push. The local rollback run at
-HEAD `4caed70` + this fix pending (CI combined-input capture commit
-`4caed70`, plus the uncommitted simulate-stderr fix; 2026-12-15, this machine) is
-**7550 passed / 3 failed
-(7553 total)** on a
+HEAD `4ee2176` + this docs fix pending (Round-4 stack `0caaa9a`..`4ee2176`;
+2026-12-15, this machine) is
+**8038 passed / 3 failed
+(8041 total)** on a
 `0750` home; the traversable-copy variant has not been re-measured at this SHA
 (pending CI) — the **3271/0** above is the historical `c840c01` CI run. Real-S3
 evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
 
 **Provenance:** the four numbers above are **local pre-push runs, not CI results** and **not
-real-S3 evidence**. At HEAD `4caed70` + this fix pending (CI combined-input capture
-commit `4caed70`, plus the uncommitted simulate-stderr fix) on this non-traversable
-`0750` home the rollback suite reports **7550/3 (7553 total)** — only the
+real-S3 evidence**. At HEAD `4ee2176` + this docs fix pending (Round-4 stack
+`0caaa9a`..`4ee2176`) on this non-traversable
+`0750` home the rollback suite reports **8038/3 (8041 total)** — only the
 3× PAM-164 same-uid sudo-backed helper probes
 (state/selection/byte copies) fail, because uid 65534 cannot traverse the `0750` home to
 source `lib/pam.sh`; the traversable-copy variant is not re-measured at this SHA (pending
@@ -174,7 +174,7 @@ from a byte-identical traversable copy, and a non-traversable `0750` run at that
 instead reported **SEVEN** local-environment failures — **3× PAM-164 uid-65534 probes +
 4× PAM-167 restore-seam fault injection**; the real PAM helper + libpam oracle CI job
 passed at the review baseline, and a real libpam self-test passed at the ownership stage. No CI
-numbers exist yet for current HEAD `4caed70` + this fix pending (the Fedora/SUSE real-tool
+numbers exist yet for current HEAD `4ee2176` + this docs fix pending (the Fedora/SUSE real-tool
 round-trips, EC smoke, plan capture/parser steps, actionlint and rollback jobs
 included — all pending the final push; the previous SHA's full rollback CI
 passed, but that is not evidence for this SHA): **only the final
@@ -189,11 +189,22 @@ disclosed at that review: the keyboard uninstall now verifies quiescence at
 gate-1 and gate-2, binds retry evidence to the capturing uid, defers the
 backlight service restore until after the verified cleanup, and refuses
 install while cleanup is pending; EC service records now carry explicit scope
-(with lone legacy user-scope migration and both-scope refusal), the generic
-`backup-restore` entry point routes EC through the staged uninstall, and EC
-install/enable plus retry-entry live-quiescence are gated as documented in
-UNINSTALL.md (all fixed at the static/unit level and covered by the local
-suites above; distro CI still pending). The one Round-3 item that remains
+(with lone legacy user-scope migration flagged unverified and both-scope
+refusal), the generic `backup-restore` entry point routes EC through the
+staged uninstall, and EC install/enable plus retry-entry live-quiescence are
+gated as documented in UNINSTALL.md (all fixed at the static/unit level and
+covered by the local suites above; distro CI still pending). Round-4 further
+supersedes residuals from that review: the CI dnf-singular grep and SUSE sudo
+PAM fixture are fixed, `systemctl cat` query errors are classified apart from
+confirmed-absent units, the migrated EC scope record stays flagged
+`scope_migrated_unverified` and refuses until the operator confirms its
+`was_*` system-scope values, EC gains a durable post-restore stage, user-scope
+service records capture their owner uid/user at creation, the keyboard
+deferred restore is bound to that original user and consumes evidence last
+after a verified reload, and the dispatcher routes keyboard through its
+staged uninstall with the generic `all` pass excluding `ec,keyboard` (all
+fixed at the static/unit level and covered by the local suites above; distro
+CI still pending). The one Round-3 item that remains
 **CI-probe pending** is the dnf auto-confirm disable on executing removes:
 Fedora CI must prove `--setopt=assumeyes=False`/`defaultyes=False`/
 `assumeno=False` holds on the pushed SHA, with manual-only removal as the
@@ -992,7 +1003,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   rollback with byte-identical PAM files (+5 assertions, bringing the total to
   **1392** at that point; the rollback suite was **2508** cases at that point
   (historical at that point; current totals are in the current block above; the
-  current rollback suite is **7553** cases)).
+  current rollback suite is **8041** cases)).
 
 #### Twelfth re-review fixes (2026-11-24, unit-tested)
 

@@ -317,13 +317,16 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   pending gate 會拒絕 `install-ec.sh`，直到該 uninstall 完成）。從相符的 checkout 手動執行
   `scripts/c640-ec-control.sh battery-full` 只會重置充電狀態；它本身不會部署 binary，
   因此在完成部署前，retry 仍會被同一個信任 gate 擋下。未經證明的重置絕不回報為已完成。
-* **通用 backup-restore 入口絕不直接 rollback EC。**
+* **通用 backup-restore 入口絕不直接 rollback EC 或鍵盤。**
   `scripts/backup-restore.sh --rollback ec`——以及預設／`all` rollback——會**先**把 EC
-  路由到分階段 EC uninstall 子行程；失敗時該入口以非成功結束，**且不會執行任何 generic
-  rollback**，其他元件保持不變，也不會宣稱 `all` 已還原／`finished!`（缺少
-  `ec/install-ec.sh` 時同樣 fail closed）。只有分階段 uninstall 成功後，generic
-  rollback 才會執行於其餘元件；明確指定 `--rollback ec` 時，成功後直接結束，不執行
-  generic rollback。
+  路由到分階段 EC uninstall 子行程，**接著**把鍵盤路由到分階段鍵盤 uninstall；任一
+  失敗時該入口以非成功結束，**且不會執行任何 generic rollback**，其他元件保持不變，
+  也不會宣稱 `all` 已還原／`finished!`（缺少 `ec/install-ec.sh` 或
+  `keyboard/install-keyboard.sh` 時同樣 fail closed）。只有兩個分階段 uninstall 皆成功後
+  generic rollback 才會執行，且其 `all` pass **排除 `ec,keyboard`**（相關紀錄原文保留）；
+  明確指定 `--rollback ec` 或 `--rollback keyboard` 時，成功後直接結束，不執行 generic
+  rollback。直接呼叫 `rollback_component keyboard`／`all` 時，若遞延還原證據仍 pending
+  亦會拒絕——請改走鍵盤 uninstall 完成。
 * **鍵盤背光清理 scope 精確、需歸屬證據且受 quiescence 把關。** user／global 與 system 的
   `c640-kbd-backlight-sync.service` disable 各自需要其自身 scope 的 manifest service
   紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：pending 的清理會先
