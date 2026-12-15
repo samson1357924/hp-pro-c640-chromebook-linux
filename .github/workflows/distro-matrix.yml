@@ -505,8 +505,11 @@ jobs:
           visudo -cf /etc/sudoers.d/ci-root-nopasswd
           sudo -n true
 
-          if ! command -v authselect > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1; then
-            dnf install -y authselect python3
+          # diffutils provides cmp (lib/pam.sh snapshot compare,
+          # fail-closed when absent) and diff (final assert below);
+          # the minimal Fedora container ships neither.
+          if ! command -v authselect > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1 || ! command -v cmp > /dev/null 2>&1; then
+            dnf install -y authselect python3 diffutils
           fi
           authselect select sssd
           tmpdir="$(mktemp -d)"
