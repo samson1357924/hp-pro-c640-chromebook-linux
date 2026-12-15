@@ -18,6 +18,7 @@ if str(SRC_DIR) not in sys.path:
 from agent_orchestrator import (  # noqa: E402
     AgentOrchestrator,
     ReviewContext,
+    _diff_header_b_path,
     _neutralize_role_report,
     extract_suggested_labels,
     parse_review_verdict,
@@ -2575,6 +2576,14 @@ class TestPinnedRefValidation(unittest.TestCase):
         self.assertEqual(_diff_b_paths(header, [" lead.txt"]), [" lead.txt"])
         self.assertEqual(_diff_b_paths(header), [" lead.txt"])
 
+    def test_diff_b_paths_trailing_space_filename_preserved(self) -> None:
+        from github_runner import _diff_b_paths
+
+        # Two spaces between the paths: the a-side trailing space plus the separator.
+        header = "diff --git a/trail.txt  b/trail.txt \n"
+        self.assertEqual(_diff_b_paths(header, ["trail.txt "]), ["trail.txt "])
+        self.assertEqual(_diff_b_paths(header), ["trail.txt "])
+
     def test_decode_c_quoted_path_lone_surrogate_does_not_raise(self) -> None:
         from github_runner import _decode_c_quoted_path
 
@@ -2723,6 +2732,120 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
 
         self.assertIn("❌ **NEEDS CHANGES**", report)
         self.assertNotIn("✅ **APPROVED**", report)
+
+    def test_quoted_non_ascii_sh_blocker_is_needs_changes(self) -> None:
+        # Git C-quotes the header for scripts/café.sh (é -> \303\251 octal).
+        quoted_blocker_diff = (
+            'diff --git "a/scripts/caf\\303\\251.sh" "b/scripts/caf\\303\\251.sh"\n'
+            "@@ -0,0 +1,2 @@\n"
+            " context\n"
+            "+rm -rf $TARGET/\n"
+        )
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context(diff_text=quoted_blocker_diff, changed_files=["scripts/café.sh"]))
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("BLOCKER", report)
+        self.assertIn("scripts/café.sh", report)
+
+    def test_quoted_tab_in_filename_sh_blocker_is_needs_changes(self) -> None:
+        # Git quotes a tab in the filename as a literal \t escape in the header.
+        quoted_blocker_diff = (
+            r'diff --git "a/scripts/tab\tname.sh" "b/scripts/tab\tname.sh"' + "\n"
+            "@@ -0,0 +1,2 @@\n"
+            " context\n"
+            "+rm -rf $TARGET/\n"
+        )
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context(diff_text=quoted_blocker_diff, changed_files=["scripts/tab\tname.sh"]))
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("BLOCKER", report)
+        self.assertIn("scripts/tab\tname.sh", report)
+
+    def test_diff_header_b_path_cases(self) -> None:
+        cases = [
+            (r'diff --git "a/scripts/caf\303\251.sh" "b/scripts/caf\303\251.sh"', "scripts/café.sh"),
+            # Scanner-loop chunk form: the "diff --git " prefix was already consumed by split().
+            (r'"a/scripts/caf\303\251.sh" "b/scripts/caf\303\251.sh"', "scripts/café.sh"),
+            (r'diff --git "a/scripts/tab\tname.sh" "b/scripts/tab\tname.sh"', "scripts/tab\tname.sh"),
+            ('diff --git "a/a\'b.py" b/a\'b.py', "a'b.py"),
+            ("diff --git a/a'b.py b/a'b.py", "a'b.py"),
+            ("diff --git a/dir b/x.sh b/dir b/x.sh", "dir b/x.sh"),
+            ("diff --git a/plain.txt b/dir b/file.py", "dir b/file.py"),
+            ("diff --git a/scripts/x.sh b/scripts/x.sh", "scripts/x.sh"),
+            ("diff --git a/scripts/x.sh b/scripts/y.sh", "scripts/y.sh"),
+            ("not a diff header", "unknown"),
+        ]
+        for header, expected in cases:
+            with self.subTest(header=header):
+                self.assertEqual(_diff_header_b_path(header), expected)
+
+    def test_trailing_space_sh_blocker_is_needs_changes(self) -> None:
+        # Unquoted header: filename "scripts/trail.sh " (trailing space) gives
+        # a double space before b/ (trailing space + separator) and a trailing
+        # space at end of line. Scanner matching rstrips, so .sh rules apply.
+        trail_blocker_diff = (
+            "diff --git a/scripts/trail.sh  b/scripts/trail.sh \n"
+            "@@ -0,0 +1,2 @@\n"
+            " context\n"
+            "+rm -rf $TARGET/\n"
+        )
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(
+            _review_context(diff_text=trail_blocker_diff, changed_files=["scripts/trail.sh "])
+        )
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("C640-SH-001", report)
+        self.assertIn("BLOCKER", report)
+
+    def test_trailing_space_hwdb_blocker_is_needs_changes(self) -> None:
+        trail_hwdb_diff = (
+            "diff --git a/keyboard/90-chromebook-keyboard.hwdb  b/keyboard/90-chromebook-keyboard.hwdb \n"
+            "@@ -0,0 +1 @@\n"
+            "+KEYBOARD_KEY_ea=back\n"
+        )
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(
+            _review_context(diff_text=trail_hwdb_diff, changed_files=["keyboard/90-chromebook-keyboard.hwdb "])
+        )
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("C640-HWDB-001", report)
+        self.assertIn("BLOCKER", report)
+
+    def test_trailing_space_benign_txt_still_approves(self) -> None:
+        benign_trail_diff = (
+            "diff --git a/docs/trail.txt  b/docs/trail.txt \n"
+            "@@ -0,0 +1 @@\n"
+            "+hello\n"
+        )
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(
+            _review_context(diff_text=benign_trail_diff, changed_files=["docs/trail.txt "])
+        )
+
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertNotIn("BLOCKER", report)
+
+    def test_leading_space_sh_blocker_is_needs_changes(self) -> None:
+        leading_space_diff = (
+            "diff --git a/ lead.sh b/ lead.sh\n"
+            "@@ -0,0 +1,2 @@\n"
+            " context\n"
+            "+rm -rf $TARGET/\n"
+        )
+        orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])
+        report = orch.run_pr_review(_review_context(diff_text=leading_space_diff, changed_files=[" lead.sh"]))
+
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("C640-SH-001", report)
 
     def test_empty_diff_is_incomplete_even_with_unanimous_approve(self) -> None:
         orch, _stub = _make_stub_orchestrator([_APPROVE_REPLY, _APPROVE_REPLY, _APPROVE_REPLY])

@@ -574,7 +574,9 @@ def _diff_b_paths(diff_text: str, changed_files: list[str] | None = None) -> lis
     for line in diff_text.splitlines():
         if not line.startswith("diff --git "):
             continue
-        rest = line[len("diff --git ") :].strip()
+        # Never strip spaces: filenames may legitimately end with a space.
+        # splitlines() already handles line endings; only drop a trailing CR.
+        rest = line[len("diff --git ") :].removesuffix("\r")
         quoted_b_path = None
         for quoted in _GIT_QUOTED_RE.findall(rest):
             decoded = _decode_c_quoted_path(quoted)
