@@ -77,6 +77,17 @@ c640-ec-control battery-limit 90
 c640-ec-control fan-silent
 ```
 
+> **`c640-ec-control` 寫入指令的結果合約**（`battery-*`、`fan-*`、
+> `kblight`）：結束碼 `0` 為 DONE、`1` 為 failed、`2` 為 unsupported；
+> 回 `1`／`2` 時 stderr 會印出 `RESULT: failed ...`／
+> `RESULT: unsupported ...` detail 行。sysfs `charge_behaviour`
+> 適用時，電池 DONE 必須經最終 read-back 與請求相符——狀態唯有在該
+> 最終 read-back 才算 **verified**。僅有 `ectool` 的 DONE（以及任何
+> 風扇 DONE，因其無 EC read-back）僅代表 `ectool` **accepted** 該
+> 指令、硬體狀態未經驗證，成功措辭亦會明示。若決策所需的感測讀數
+> （AC online，或交流電下的 capacity）未知或無法讀取，指令會完全
+> 拒絕寫入並回 `2`，不猜測。
+
 ---
 
 ## 📖 下一步閱讀

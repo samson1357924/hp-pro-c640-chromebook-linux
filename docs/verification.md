@@ -141,14 +141,30 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-15 — rollback suite re-measured at HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on top of `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code), the Round-5 base); the other three suites were measured at `123cd23` and are unaffected by the meson fix; local pre-push; docs commit follows)
+#### Current status and unit-test totals (as of 2026-12-15 — rollback suite re-measured at HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on top of `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code), the Round-5 base); the keyboard daemon/hook suites were measured at `123cd23` and are unaffected by the meson fix; in this docs pass at HEAD `a1e49f6` + this docs fix pending, `tests/fingerprint-install-test.sh` and `tests/ec-control-test.sh` were re-measured on this machine, while the rollback total below was **not** re-measured at `a1e49f6` in this environment and remains pending CI measurement, keeping its last measured value at the SHA stated in its row; local pre-push; docs commit follows)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine (1240 = 1189 + 51 post-CI cases: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases) |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine |
 | `tests/rollback-test.sh` | **8660 passed, 3 failed (8663 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `422aa21` + this docs fix pending on this machine, CI-like env-cleared (private mount namespace hiding the host `/etc/systemd/user` user unit, `SUDO_USER` cleared; worktree still under the `0750` home) — a plain host run aborts earlier in `test_kbd_backlight_sync_install` (see provenance below); the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (`PAM-164: same uid compares state via the sudo-backed helper`, `... selection ...`, `... byte copies ...`, each expected `0`, got `3`) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
-| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root (`sudo -n`); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
+| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root (`sudo -n`); measured 2026-12-15 at HEAD `a1e49f6` + this docs fix pending on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
+| `tests/ec-control-test.sh` | **284 passed, 0 failed** | stub run (`bash tests/ec-control-test.sh`); measured 2026-12-15 at HEAD `a1e49f6` + this docs fix pending on this machine |
+
+**This docs pass (HEAD `a1e49f6` + this docs fix pending, 2026-12-15, this
+machine):** `tests/ec-control-test.sh` re-measured **284 passed, 0 failed**
+and `tests/fingerprint-install-test.sh` re-measured **1698 passed, 0 failed**
+(root via `sudo -n`, sandboxed as in its row). The rollback total above is
+**not** re-measured at `a1e49f6`: the one sandboxed attempt (private
+`unshare -rm` mount namespace, tmpfs over `/run/user`, `/dev/null`
+bind-mounted over the host `/etc/systemd/user/c640-kbd-backlight-sync.service`,
+`SUDO_USER` cleared) failed to start — the mapped-root shell could not `cd`
+into the worktree under the `0750` home (operation not permitted traversing
+the unmapped-uid home), so the suite never ran and no rollback count is
+claimed for this HEAD. That total remains the last measured value at
+`422aa21` in its row, **pending CI measurement** on the pushed HEAD; the
+3× PAM-164 caveat in that row/provenance is accurate only for that
+`422aa21` run, not for `a1e49f6`.
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
@@ -165,8 +181,11 @@ table above) is
 (pending CI) — the **3271/0** above is the historical `c840c01` CI run. Real-S3
 evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
 
-**Provenance:** the four numbers above are **local pre-push runs, not CI results** and **not
-real-S3 evidence**. At HEAD `422aa21` + this docs fix pending (Stages 1-6
+**Provenance:** the five numbers above are **local pre-push runs, not CI results** and **not
+real-S3 evidence** (daemon/hook/rollback at the SHAs stated in their rows;
+fingerprint/ec-control re-measured at `a1e49f6` in this docs pass — see the
+docs-pass paragraph above; the rollback total is not re-measured at
+`a1e49f6`, pending CI measurement). At HEAD `422aa21` + this docs fix pending (Stages 1-6
 `0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on the Round-5 base `ac2235d` + `b2e9e87` (docs) +
 `c93b0ec` (code)) on this non-traversable
 `0750` home the rollback suite reports **8660/3 (8663 total)** in the CI-like

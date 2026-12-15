@@ -128,14 +128,29 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-15 — rollback suite 於 HEAD `422aa21` + 本次 docs 修正待提交（Stage 1-6 `0fc8148`..`123cd23` 加上最終 review 的 meson NUL 修正 `422aa21`，其基底為第五輪基底 `ac2235d` + `b2e9e87`（docs）+ `c93b0ec`（code））重新實測；其他三個 suite 於 `123cd23` 實測且不受該 meson 修正影響；push 前本機；docs commit 在其後）
+#### 現況與測試總數（截至 2026-12-15 — rollback suite 於 HEAD `422aa21` + 本次 docs 修正待提交（Stage 1-6 `0fc8148`..`123cd23` 加上最終 review 的 meson NUL 修正 `422aa21`，其基底為第五輪基底 `ac2235d` + `b2e9e87`（docs）+ `c93b0ec`（code））重新實測；鍵盤 daemon／hook suite 於 `123cd23` 實測且不受該 meson 修正影響；本次 docs pass 於 HEAD `a1e49f6` + 本次 docs 修正待提交在本機重新實測了 `tests/fingerprint-install-test.sh` 與 `tests/ec-control-test.sh`，而下方 rollback 總數未於此環境在 `a1e49f6` 重新實測、仍待 CI 量測，保留其 row 所載 SHA 的最後實測值；push 前本機；docs commit 在其後）
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
 | `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` + 本次 docs 修正待提交在本機實測（1240 = 1189 + 51 個 post-CI 案例：48 R27-T + 3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例） |
 | `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` + 本次 docs 修正待提交在本機實測 |
 | `tests/rollback-test.sh` | **8660 通過、3 失敗（共 8663，0750 家目錄）**／**可 traversal 副本未於此 SHA 重新實測** | root；2026-12-15 於 HEAD `422aa21` + 本次 docs 修正待提交在本機實測，CI-like env-cleared（私人 mount namespace 遮蔽 host `/etc/systemd/user` user unit、清除 `SUDO_USER`；worktree 仍在 `0750` 家目錄下）——plain host 執行會較早於 `test_kbd_backlight_sync_install` abort（見下方出處）；3 個失敗是文件已註記的 3× PAM-164 同 uid sudo-backed helper 探測（`PAM-164: same uid compares state via the sudo-backed helper`、`... selection ...`、`... byte copies ...`，各 expected `0`、got `3`）——uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`；PAM-19 隔離於此執行通過 |
-| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root（`sudo -n`）；2026-12-15 於 HEAD `123cd23` + 本次 docs 修正待提交在本機實測；sandboxed（特權工具 stub、host 路徑重導） |
+| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root（`sudo -n`）；2026-12-15 於 HEAD `a1e49f6` + 本次 docs 修正待提交在本機實測；sandboxed（特權工具 stub、host 路徑重導） |
+| `tests/ec-control-test.sh` | **284 通過、0 失敗** | stub 執行（`bash tests/ec-control-test.sh`）；2026-12-15 於 HEAD `a1e49f6` + 本次 docs 修正待提交在本機實測 |
+
+**本次 docs pass（HEAD `a1e49f6` + 本次 docs 修正待提交，2026-12-15，
+本機）：**`tests/ec-control-test.sh` 重新實測為 **284 通過、0 失敗**，
+`tests/fingerprint-install-test.sh` 重新實測為 **1698 通過、0 失敗**
+（經 `sudo -n` 以 root 執行，依其 row 所述 sandboxed）。上方 rollback
+總數**未**於 `a1e49f6` 重新實測：唯一的 sandboxed 嘗試（私人
+`unshare -rm` mount namespace、於 `/run/user` 掛 tmpfs、將 host 的
+`/etc/systemd/user/c640-kbd-backlight-sync.service` 以 `/dev/null`
+bind-mount 遮蔽、清除 `SUDO_USER`）未能啟動——mapped-root shell 無法
+`cd` 進入 `0750` 家目錄下的 worktree（traversal 未被映射 uid 的家目錄
+時 operation not permitted），suite 因此從未執行，本 HEAD 不宣稱任何
+rollback 計數。該總數仍為其 row 所載 `422aa21` 的最後實測值，**待
+pushed HEAD 的 CI 量測**；該 row／出處中的 3× PAM-164 caveat 僅正確
+描述該次 `422aa21` 執行，不適用於 `a1e49f6`。
 
 **出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
@@ -147,7 +162,10 @@ push 會再被 CI 覆蓋。本機 rollback 於 HEAD `422aa21` + 本次 docs 修�
 重新實測（待 CI）——上方 **3271/0** 是歷史上 `c840c01` 的 CI 結果。下方真實 S3 是本台 HP Pro c640 的
 實機執行，與所有 stub 測試不同，不可混為一談。
 
-**出處：**上述四個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**。於
+**出處：**上述五個數字都是 **push 前本機執行，不是 CI 結果**，**不是真實 S3 證據**
+（daemon／hook／rollback 為其 row 所載 SHA；fingerprint／ec-control 於本次
+docs pass 在 `a1e49f6` 重新實測，見上方 docs-pass 段落；rollback 總數未於
+`a1e49f6` 重新實測，待 CI 量測）。於
 HEAD `422aa21` + 本次 docs 修正待提交（Stage 1-6 `0fc8148`..`123cd23` 加上最終 review 的 meson NUL 修正 `422aa21`，基底為
 第五輪基底 `ac2235d` + `b2e9e87`（docs）+ `c93b0ec`（code））在
 本台不可 traversal 的 `0750` 家目錄上，rollback suite 在上方表格所述 CI-like

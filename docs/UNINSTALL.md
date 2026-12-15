@@ -110,6 +110,39 @@ above).` instead:
   already achieved the target state, so it does not emit `SERVICE_RESTORE_FAILED`,
   keep the record or fail the rollback — the sibling verb is still attempted on its
   own, and any other failure still keeps the record.
+* **Power service baselines are captured before any package is installed, with
+  mutation provenance.** The power installer records the `thermald` and `tlp`
+  system-scope baselines **before** `install_packages` can run a package
+  `postinst` that might enable/start either unit, so a snapshot taken after
+  packaging cannot masquerade as the pre-install state. Those records carry
+  `was_present` and `project_mutated` provenance: a confirmed-absent unit is
+  minted as `was_present=false` with `was_enabled`/`was_active=false` and
+  `project_mutated=false`, and a present unit mints its captured
+  enabled/active state, also unpromoted. A record is promoted
+  (`project_mutated=true`) only when this install verifiably mutates the unit —
+  a reconcile (after package installation, or after a failed post-enable
+  verification) sees its live state differ from the baseline (a partial
+  mutation such as enabled-but-not-active), or a verified `enable --now`
+  leaves it enabled+active. At uninstall a promoted
+  record restores the original enabled/active state — or, for an originally
+  absent unit, the absent-goal of `disable`/`stop`. That absent-goal restore
+  is only partial restoration: the `thermald`/`tlp` package itself is **not**
+  removed. A never-promoted record (`project_mutated=false`) is consumed at
+  uninstall with **no** `systemctl` verbs at all, so a unit an administrator
+  installed/enabled externally after a failed install attempt is left exactly
+  as they left it (provided no intervening install retry promoted it).
+  Legacy service records minted without `was_present`/
+  `project_mutated` (including other components' records) are unchanged: an
+  absent `was_present` reads as present and an absent `project_mutated` reads
+  as proven, so their previous restore behaviour is kept; power config-file
+  records/rollback likewise keep their existing backup-and-restore behaviour.
+  The power installer also validates the distro family **before** any
+  baseline capture, probe, package call or manifest write: only `debian`,
+  `fedora`, `arch` and `suse` (imperative package installation) proceed.
+  An unknown family and NixOS now **refuse** with rc 1 before any change —
+  previously the installer proceeded with a warning and no package step;
+  NixOS needs declarative `configuration.nix` configuration instead, which
+  this imperative installer does not mutate.
 * **Group membership is recorded before it is changed.** The installer snapshots the
   original `plugdev` membership first and only then checks `usermod` rc explicitly. If
   the change fails it removes the record it just wrote (unless an older one existed), so
@@ -483,6 +516,30 @@ above).` instead:
   does not redeploy the binary, so the retry still fails the same
   trust gate until the redeploy happens. A reset never claimed
   successful without its proven result is never reported as done.
+  That retention covers both failure codes of the reset command:
+  `battery-full` rc 1 (failed) and rc 2 (unsupported/unavailable — no
+  sysfs `charge_behaviour` and no `ectool`) alike keep the binary, stage
+  markers and records for a retry; neither is reported as done.
+  Sensor-unknown rc 2 is a separate path, not a `battery-full` case: an
+  unknown AC-online reading, or an unknown capacity reading while on
+  AC, makes `battery-limit`/`battery-eval` (via `eval_battery_limit`)
+  refuse to write and return rc 2 — `battery-full` does not consult AC
+  or capacity at all, so it has no sensor-unknown rc 2. On a non-zero
+  reset the uninstaller logs the first 300 bytes of the reset command's
+  stderr (all of its captured stderr, not a `RESULT:` extraction),
+  flattened as one bounded line (`c640-ec-control battery-full
+  output: ...`, NUL/CR/LF/TAB/backslash/ESC flattened to spaces) next
+  to the `battery-full failed (rc=...)` error; that captured prefix
+  carries the `RESULT:` detail line, following the preceding INFO
+  line in the same stderr. Wording matters for a successful reset too:
+  when sysfs `charge_behaviour` is applicable, the charging state is
+  verified only by the final read-only read-back after any `ectool`
+  call (sysfs is never rewritten after `ectool`, so an `ectool`/
+  firmware clobber is caught there). An ectool-only rc 0 is therefore
+  **accepted (hardware state unverified)**, not read-back verified —
+  the binary's own success wording says so explicitly instead of
+  claiming a verified reset (the staged uninstall itself discards a
+  successful reset's captured stderr and logs no success line for it).
 * **The generic backup-restore entry point never rolls back EC or
   keyboard directly.** `scripts/backup-restore.sh --rollback ec` — and
   the default/`all` rollback — route EC through the staged EC uninstall

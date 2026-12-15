@@ -91,6 +91,33 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   該次呼叫已達成目標狀態，因此不會發出
   `SERVICE_RESTORE_FAILED`、不會保留紀錄、也不會讓 rollback 失敗——另一動詞仍會各自
   嘗試，其他任何失敗仍會保留紀錄。
+* **電源服務 baseline 於安裝任何套件之前擷取，並帶 mutation
+  provenance。** 電源安裝器會在 `install_packages` 執行可能啟用／啟動
+  任一 unit 的套件 `postinst` **之前**，先記錄 `thermald` 與 `tlp` 的
+  system-scope baseline，因此套件安裝後才擷取的快照不可能冒充安裝前
+  狀態。這些紀錄帶有 `was_present` 與 `project_mutated` provenance：經確認
+  不存在的 unit 會以 `was_present=false`、`was_enabled`／`was_active=false`
+  與 `project_mutated=false` mint，存在中的 unit 則以其擷取到的
+  enabled／active 狀態 mint，兩者皆為未 promote。僅當本次安裝可驗證地
+  mutation 了該 unit 時紀錄才會被 promote（`project_mutated=true`）——
+  reconcile（套件安裝後，或 post-enable verification 失敗後）發現即時
+  狀態與 baseline 不同（例如 enabled 但未 active 的 partial mutation），
+  或已驗證的 `enable --now` 使其 enabled＋active。Uninstall 時，已 promote 的紀錄會
+  還原原始 enabled／active 狀態；原先不存在的 unit 則還原至 absent-goal
+  的 `disable`／`stop`。此 absent-goal 還原僅屬局部還原：`thermald`／`tlp`
+  套件本身**不會**被移除。從未 promote 的紀錄（`project_mutated=false`）
+  在 uninstall 時以**零** `systemctl` 動詞消耗，因此管理員在安裝失敗後
+  自行安裝／啟用的 unit 會原樣保留（前提是期間沒有後續 install retry
+  將其 promote）。未帶 `was_present`／`project_mutated`
+  所 mint 的 legacy 服務紀錄（包括其他元件的紀錄）維持不變：欄位缺席的
+  `was_present` 讀為 present，欄位缺席的 `project_mutated` 讀為 proven，
+  故其先前的還原行為不變；電源設定檔紀錄／rollback 亦維持既有
+  backup-and-restore 行為。電源安裝器也會在任何 baseline 擷取、probe、
+  套件呼叫或 manifest 寫入**之前**驗證發行版系列：僅 `debian`、`fedora`、
+  `arch` 與 `suse`（imperative package installation）可繼續。未知系列與
+  NixOS 現在會在任何變更**之前**以 rc 1 拒絕——先前安裝器會發出警告後
+  繼續執行、且不執行套件步驟；NixOS 需要宣告式的 `configuration.nix`，
+  而此 imperative 安裝器不會 mutation 它。
 * **先記錄群組 membership 再變更。** 安裝器先把原始 `plugdev` 成員資格寫入 manifest，
   之後才明確檢查 `usermod` 的 rc。若變更失敗，就移除剛寫入的紀錄（除非已有較早的
   紀錄），以免日後 uninstall 移除使用者自行取得的成員資格。
@@ -350,6 +377,26 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   pending gate 會拒絕 `install-ec.sh`，直到該 uninstall 完成）。從相符的 checkout 手動執行
   `scripts/c640-ec-control.sh battery-full` 只會重置充電狀態；它本身不會部署 binary，
   因此在完成部署前，retry 仍會被同一個信任 gate 擋下。未經證明的重置絕不回報為已完成。
+  此保留涵蓋重置指令的兩種失敗碼：`battery-full` rc 1（failed）與 rc 2
+  （unsupported／unavailable——無 sysfs `charge_behaviour` 且無 `ectool`）
+  皆會保留 binary、stage marker 與紀錄供重試，兩者皆不回報為已完成。
+  Sensor-unknown rc 2 是另一條路徑，不是 `battery-full` 的情況：AC online
+  讀數未知，或 AC 存在時 capacity 讀數未知，會使 `battery-limit`／
+  `battery-eval`（經 `eval_battery_limit`）拒絕寫入並回 rc 2——
+  `battery-full` 根本不讀取 AC 與 capacity，故不存在 sensor-unknown rc 2。
+  重置回傳非 0 時，uninstall 會在 `battery-full failed (rc=...)` 錯誤旁，
+  將重置指令 stderr 的前 300 bytes 以一條有界、flattened 的日誌記錄
+  （`c640-ec-control battery-full output: ...`，並將 NUL／CR／LF／TAB／
+  backslash／ESC flatten 為空白；取自其完整擷取的 stderr，而非抽取
+  `RESULT:` 行），該擷取 prefix 帶有 `RESULT:` detail 行，位於同一
+  stderr 中其前 INFO 行之後。成功重置的措辭同樣重要：sysfs
+  `charge_behaviour` 適用時，充電狀態只有在 `ectool` 呼叫之後的最終
+  唯讀 read-back（final read-back）才算已驗證（sysfs 絕不在 `ectool`
+  之後重寫，故 `ectool`／韌體的 clobber 會在此被抓到）。僅有 `ectool`
+  的 rc 0 因此是 **accepted（hardware state unverified）**，不是
+  read-back verified——該 binary 自身的成功措辭會明示這點，不宣稱已
+  驗證的重置（分階段 uninstall 本身會丟棄成功重置所擷取的 stderr，
+  不為其記錄任何成功行）。
 * **通用 backup-restore 入口絕不直接 rollback EC 或鍵盤。**
   `scripts/backup-restore.sh --rollback ec`——以及預設／`all` rollback——會**先**把 EC
   路由到分階段 EC uninstall 子行程，**接著**把鍵盤路由到分階段鍵盤 uninstall；任一

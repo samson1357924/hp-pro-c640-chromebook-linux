@@ -78,6 +78,20 @@ c640-ec-control battery-limit 90
 c640-ec-control fan-silent
 ```
 
+> **Result contract for the `c640-ec-control` write commands**
+> (`battery-*`, `fan-*`, `kblight`): exit `0` is DONE, `1` is failed
+> and `2` is unsupported; a `RESULT: failed ...` /
+> `RESULT: unsupported ...` detail line is printed to stderr on
+> `1`/`2`. When sysfs `charge_behaviour` applies, battery DONE
+> requires the final read-back to match the request — the state is
+> **verified** only on that final read-back. An ectool-only DONE
+> (and any fan DONE, which has no EC read-back) means ectool
+> **accepted** the command with the hardware state unverified, and
+> the success wording says so. If a sensor reading needed for the
+> decision (AC online, or capacity while on AC) is unknown or
+> unreadable, the command refuses to write at all and returns `2`
+> instead of guessing.
+
 ---
 
 ## 📖 What's Next
