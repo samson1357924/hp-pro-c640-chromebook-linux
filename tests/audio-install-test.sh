@@ -13,9 +13,10 @@
 # CROS_ENABLEMENT_RUN_USER_DIR / manifest+backup dirs in lib/backup.sh).
 # PATH is stubbin:farm where farm is a symlink farm of real coreutils, so
 # no host systemctl/wpctl/aplay/alsactl/sudo is ever reachable. sudo is a
-# passthrough stub (strips -u/env assignments -- XDG_RUNTIME_DIR only,
-# mimicking sudoers env_check so bare LC_ALL= assignments are rejected;
-# escapes to host paths exit 99). manifest_lock/manifest_unlock are depth-counter no-ops in the
+# passthrough stub (strips -u, rejects ALL bare VAR=val assignments for
+# lack of the sudoers SETENV tag -- production routes them through env(1);
+# exports the secure PATH securebin:farm before exec; escapes to host
+# paths exit 99). manifest_lock/manifest_unlock are depth-counter no-ops in the
 # runner (non-root CI cannot satisfy lib/backup.sh's root-owned lock);
 # all manifest WRITES still run for real against the sandbox manifest.
 set -u
@@ -99,14 +100,18 @@ for _t in bash env sh cat date dirname basename grep head tail ls mkdir rmdir \
 done
 
 # ---------------------------------------------------------------------------
-# Stub template. Per-case env knobs:
+# Stub templates. Per-case env knobs:
 #   STUB_SYSTEMCTL_RC    systemctl exit code (default 0)
 #   STUB_ALSACTL_RC      alsactl exit code (default 0)
 #   STUB_APLAY_SOFR      1 -> aplay -l lists sofrt5682 (default 1)
 #   STUB_WPCTL_SPEAKER   1 -> wpctl status lists Speaker (default 1)
+#   STUB_SUDO_PROBE      ok | auth-fail | sh-missing (default ok)
+# stubbin is the caller PATH; securebin is sudo's secure_path (alsactl
+# lives only there, so the probe/init decision uses sudo's PATH only).
 # ---------------------------------------------------------------------------
 TEMPLATE_STUB="$SANDBOX/template-stubbin"
-mkdir -p "$TEMPLATE_STUB"
+TEMPLATE_SECUREBIN="$SANDBOX/template-securebin"
+mkdir -p "$TEMPLATE_STUB" "$TEMPLATE_SECUREBIN"
 
 cat > "$TEMPLATE_STUB/sudo" << 'EOF'
 #!/usr/bin/env bash
@@ -125,23 +130,28 @@ if [ "${1:-}" = "-u" ]; then
     shift 2
 fi
 while case "${1:-}" in *=*) true ;; *) false ;; esac; do
-    case "$1" in
-        XDG_RUNTIME_DIR=*) ;;
-        *)
-            printf 'sudo: %s: command not permitted (stubbed sudoers env_check)\n' "${1%%=*}" >&2
-            exit 1
-            ;;
-    esac
-    export "$1"
-    shift
+    printf 'sudo: %s: command not permitted (stubbed sudoers SETENV policy)\n' "${1%%=*}" >&2
+    exit 1
 done
-if [ "${1:-}" = "command" ] && [ "${2:-}" = "-v" ]; then
-    if [ -n "${3:-}" ] && command -v "$3" > /dev/null 2>&1; then
-        command -v "$3"
-        exit 0
-    fi
+if [ "${1:-}" = "command" ]; then
+    printf "sudo: 'command': command not found\n" >&2
     exit 1
 fi
+if [ "${1:-}" = "sh" ] && [ "${STUB_SUDO_PROBE:-ok}" != "ok" ]; then
+    case "${STUB_SUDO_PROBE:-ok}" in
+        auth-fail)
+            printf 'sudo: a password is required\n' >&2
+            ;;
+        sh-missing)
+            printf "sudo: 'sh': command not found\n" >&2
+            ;;
+        *)
+            printf 'sudo: a password is required\n' >&2
+            ;;
+    esac
+    exit 1
+fi
+export PATH="$STUB_CASE_DIR/securebin:${STUB_FARM_DIR:?}"
 exec "$@"
 EOF
 
@@ -152,7 +162,7 @@ printf 'stub systemctl: %s\n' "$*" >&2
 exit "${STUB_SYSTEMCTL_RC:-0}"
 EOF
 
-cat > "$TEMPLATE_STUB/alsactl" << 'EOF'
+cat > "$TEMPLATE_SECUREBIN/alsactl" << 'EOF'
 #!/usr/bin/env bash
 printf 'alsactl %s\n' "$*" >> "${STUB_CASE_DIR:?}/alsactl.log"
 exit "${STUB_ALSACTL_RC:-0}"
@@ -190,7 +200,10 @@ cat > "$TEMPLATE_STUB/lsmod" << 'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-chmod +x "$TEMPLATE_STUB"/*
+cp "$TEMPLATE_STUB/systemctl" "$TEMPLATE_SECUREBIN/systemctl"
+cp "$TEMPLATE_STUB/aplay" "$TEMPLATE_SECUREBIN/aplay"
+cp "$TEMPLATE_STUB/wpctl" "$TEMPLATE_SECUREBIN/wpctl"
+chmod +x "$TEMPLATE_STUB"/* "$TEMPLATE_SECUREBIN"/*
 
 # Installer copy: real script, dispatcher stripped, dirs pinned to repo.
 INSTALL_COPY="$SANDBOX/install-audio-sandbox.sh"
@@ -230,9 +243,10 @@ LAST_OUT=""
 new_case() {
     # $1=case name (unique)
     CASE_DIR="$SANDBOX/$1"
-    mkdir -p "$CASE_DIR/stubbin" "$CASE_DIR/tmp" "$CASE_DIR/manifest" \
+    mkdir -p "$CASE_DIR/stubbin" "$CASE_DIR/securebin" "$CASE_DIR/tmp" "$CASE_DIR/manifest" \
         "$CASE_DIR/backups" "$CASE_DIR/run-user" "$CASE_DIR/ucm-dst"
     cp "$TEMPLATE_STUB"/* "$CASE_DIR/stubbin/"
+    cp "$TEMPLATE_SECUREBIN"/* "$CASE_DIR/securebin/"
     : > "$CASE_DIR/sudo.log"
     : > "$CASE_DIR/systemctl.log"
     : > "$CASE_DIR/alsactl.log"
@@ -244,6 +258,7 @@ new_case() {
 invoke_audio() {
     # $1=case dir. Knobs come from the caller's environment:
     # STUB_SYSTEMCTL_RC STUB_ALSACTL_RC STUB_APLAY_SOFR STUB_WPCTL_SPEAKER
+    # STUB_SUDO_PROBE
     # CASE_DRY_RUN (1 -> DRY_RUN=1) CASE_SESSION (1 -> run-user/1000 exists)
     # CASE_STUBBIN (stubbin dir; default $1/stubbin)
     local case_dir="$1"
@@ -265,6 +280,8 @@ invoke_audio() {
         STUB_ALSACTL_RC="${STUB_ALSACTL_RC:-0}" \
         STUB_APLAY_SOFR="${STUB_APLAY_SOFR:-1}" \
         STUB_WPCTL_SPEAKER="${STUB_WPCTL_SPEAKER:-1}" \
+        STUB_SUDO_PROBE="${STUB_SUDO_PROBE:-ok}" \
+        STUB_FARM_DIR="$FARM" \
         REAL_CP="$REAL_CP" \
         "$REAL_BASH" "$RUNNER" > "$case_dir/out.txt" 2> "$case_dir/err.txt" || LAST_RC=$?
     LAST_OUT="$(cat "$case_dir/out.txt" "$case_dir/err.txt" 2> /dev/null || true)"
@@ -275,6 +292,7 @@ reset_knobs() {
     STUB_ALSACTL_RC=0
     STUB_APLAY_SOFR=1
     STUB_WPCTL_SPEAKER=1
+    STUB_SUDO_PROBE=ok
     CASE_DRY_RUN=0
     CASE_SESSION=0
     CASE_STUBBIN=""
@@ -331,8 +349,9 @@ test_restart_success() {
     assert_contains "installed and restarted; routing verified" "$LAST_OUT" "restart-ok: banner distinguishes restarted"
     assert_contains "PipeWire Speaker sink verified!" "$LAST_OUT" "restart-ok: wpctl verification positive"
     assert_contains "ALSA card 'sofrt5682' is active." "$LAST_OUT" "restart-ok: aplay verification positive"
-    assert_contains "-u testuser XDG_RUNTIME_DIR=" "$(cat "$CASE_DIR/sudo.log")" "restart-ok: wpctl ran as session user with XDG_RUNTIME_DIR"
-    assert_contains "env LC_ALL=C wpctl status" "$(cat "$CASE_DIR/sudo.log")" "restart-ok: wpctl via sudo session, LC_ALL behind env(1) (bare sudo LC_ALL= is not in sudoers env_check)"
+    assert_contains "-u testuser env XDG_RUNTIME_DIR=" "$(cat "$CASE_DIR/sudo.log")" "restart-ok: restart ran as session user with XDG_RUNTIME_DIR via env(1)"
+    assert_contains "env XDG_RUNTIME_DIR=" "$(cat "$CASE_DIR/sudo.log")" "restart-ok: XDG_RUNTIME_DIR routed through env(1) (bare sudo VAR= needs SETENV)"
+    assert_contains "LC_ALL=C wpctl status" "$(cat "$CASE_DIR/sudo.log")" "restart-ok: wpctl via sudo session, LC_ALL behind env(1)"
     assert_eq "8" "$(installed_count "$CASE_DIR")" "restart-ok: all 8 UCM files installed"
 }
 
@@ -375,8 +394,8 @@ test_alsactl_failure() {
 test_alsactl_missing() {
     reset_knobs
     new_case alsactl-missing
-    rm -f "$CASE_DIR/stubbin/alsactl"
-    export CASE_SESSION=1 CASE_STUBBIN="$CASE_DIR/stubbin"
+    rm -f "$CASE_DIR/securebin/alsactl"
+    export CASE_SESSION=1
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "alsactl-missing: rc 0 (missing binary is warn-only)"
     assert_contains "alsactl not found; skipping ALSA control initialization" "$LAST_OUT" "alsactl-missing: visible warn"
@@ -431,19 +450,22 @@ test_deferred_verify_failure() {
     assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-verify-fail: no FAIL banner"
 }
 
-# (ii) Deferred + alsactl present-but-failing -> rc1 FAIL banner: alsactl
-# wins over deferred. Verify misses stay warn-only.
+# (ii) Deferred + alsactl present-but-failing -> rc0 deferred banner:
+# alsactl init failure is warn-only (not separately fatal) with no
+# restarted session to verify against. Verify misses stay warn-only too.
+# (Distinct from a probe failure, which is always fatal; see below.)
 test_deferred_alsactl_failure() {
     reset_knobs
     new_case deferred-alsactl-fail
     export CASE_SESSION=0 STUB_SYSTEMCTL_RC=1 STUB_ALSACTL_RC=1 STUB_WPCTL_SPEAKER=0 STUB_APLAY_SOFR=0
     invoke_audio "$CASE_DIR"
-    assert_rc_nonzero "$LAST_RC" "deferred-alsactl-fail: rc nonzero (alsactl wins over deferred)"
+    assert_eq "0" "$LAST_RC" "deferred-alsactl-fail: rc 0 (alsactl init failure warn-only when deferred)"
     assert_contains "alsactl init failed (rc=1)" "$LAST_OUT" "deferred-alsactl-fail: alsactl error printed"
+    assert_contains "alsactl init failure is not separately fatal" "$LAST_OUT" "deferred-alsactl-fail: alsactl deferred warn-only wording"
     assert_contains "(not separately fatal: no restarted session to verify against)" "$LAST_OUT" "deferred-alsactl-fail: verify misses warn-only"
     assert_not_contains "Verification failed:" "$LAST_OUT" "deferred-alsactl-fail: no verification error lines"
-    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-alsactl-fail: FAIL banner printed"
-    assert_not_contains "(deferred activation)" "$LAST_OUT" "deferred-alsactl-fail: no deferred success banner"
+    assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-alsactl-fail: no FAIL banner"
+    assert_contains "(deferred activation)" "$LAST_OUT" "deferred-alsactl-fail: deferred success banner present"
 }
 
 # (iii) Fallback restart rc0 (restarted via fallback) + verify fail ->
@@ -460,6 +482,70 @@ test_fallback_verify_failure() {
     assert_not_contains "completed successfully" "$LAST_OUT" "fallback-verify-fail: no final success banner"
 }
 
+# (iv) sudo probe auth failure -> always fatal rc1 even though the
+# session restart+verify succeed: could-not-probe is not alsactl-missing.
+test_probe_auth_failure() {
+    reset_knobs
+    new_case probe-auth-fail
+    export CASE_SESSION=1 STUB_SUDO_PROBE=auth-fail
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "probe-auth-fail: rc nonzero on sudo probe auth failure"
+    assert_contains "Could not probe alsactl via sudo" "$LAST_OUT" "probe-auth-fail: probe error printed"
+    assert_contains "a password is required" "$LAST_OUT" "probe-auth-fail: sudo stderr surfaced"
+    assert_not_contains "alsactl not found" "$LAST_OUT" "probe-auth-fail: not misreported as missing alsactl"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "probe-auth-fail: FAIL banner printed"
+    assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "probe-auth-fail: alsactl init never attempted"
+    assert_eq "0" "$(find "$CASE_DIR/tmp" -type f 2> /dev/null | wc -l | tr -d ' ')" "probe-auth-fail: no leftover probe temp files"
+}
+
+# (v) sudo probe sh-missing -> always fatal rc1, probe error printed.
+test_probe_sh_missing() {
+    reset_knobs
+    new_case probe-sh-missing
+    export CASE_SESSION=1 STUB_SUDO_PROBE=sh-missing
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "probe-sh-missing: rc nonzero on sudo probe sh failure"
+    assert_contains "Could not probe alsactl via sudo" "$LAST_OUT" "probe-sh-missing: probe error printed"
+    assert_contains "'sh': command not found" "$LAST_OUT" "probe-sh-missing: sudo stderr surfaced"
+    assert_not_contains "alsactl not found" "$LAST_OUT" "probe-sh-missing: not misreported as missing alsactl"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "probe-sh-missing: FAIL banner printed"
+    assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "probe-sh-missing: alsactl init never attempted"
+    assert_eq "0" "$(find "$CASE_DIR/tmp" -type f 2> /dev/null | wc -l | tr -d ' ')" "probe-sh-missing: no leftover probe temp files"
+}
+
+# (v-bis) Deferred + probe failure -> always fatal rc1: probe failure is
+# NOT routed through alsactl_failed (warn-only when deferred). Kills the
+# mutant setting alsactl_failed=1 instead of result_rc=1 in the probe
+# branch: that mutant would report deferred success rc0 here while still
+# passing the restarted probe tests above (alsactl_failed is fatal there).
+test_deferred_probe_failure() {
+    reset_knobs
+    new_case deferred-probe-fail
+    export CASE_SESSION=0 STUB_SYSTEMCTL_RC=1 STUB_SUDO_PROBE=auth-fail
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "deferred-probe-fail: rc nonzero on probe failure even when deferred"
+    assert_contains "Could not probe alsactl via sudo" "$LAST_OUT" "deferred-probe-fail: probe error printed"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-probe-fail: FAIL banner printed"
+    assert_not_contains "(deferred activation)" "$LAST_OUT" "deferred-probe-fail: no deferred success banner"
+    assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "deferred-probe-fail: alsactl init never attempted"
+    assert_eq "0" "$(find "$CASE_DIR/tmp" -type f 2> /dev/null | wc -l | tr -d ' ')" "deferred-probe-fail: no leftover probe temp files"
+}
+
+# (vi) alsactl only on caller PATH (stubbin), absent from sudo's secure
+# PATH (securebin) -> probe MISSING, init never attempted, rc0.
+# Kills the caller-PATH probe mutant.
+test_alsactl_caller_only() {
+    reset_knobs
+    new_case alsactl-caller-only
+    cp "$CASE_DIR/securebin/alsactl" "$CASE_DIR/stubbin/alsactl"
+    rm -f "$CASE_DIR/securebin/alsactl"
+    export CASE_SESSION=1
+    invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "alsactl-caller-only: rc 0 (caller-PATH alsactl ignored under sudo)"
+    assert_contains "alsactl not found; skipping" "$LAST_OUT" "alsactl-caller-only: probe reports missing in secure PATH"
+    assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "alsactl-caller-only: alsactl stub never invoked"
+}
+
 test_restart_failure
 test_no_session_deferred
 test_restart_success
@@ -472,6 +558,10 @@ test_fallback_restart_success
 test_deferred_verify_failure
 test_deferred_alsactl_failure
 test_fallback_verify_failure
+test_probe_auth_failure
+test_probe_sh_missing
+test_deferred_probe_failure
+test_alsactl_caller_only
 
 echo "audio-install-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

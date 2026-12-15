@@ -160,37 +160,72 @@ _install_audio_body() {
     # Honest result tracking (#67), mirroring _uninstall_audio_body: capture
     # each rc, report success only on rc0, propagate at the end. Matrix:
     #   restarted + routing verified  -> success banner, rc0
-    #   no session (deferred)          -> qualified success banner, rc0 (unless alsactl failed)
-    #   restart / alsactl / verify fail -> FAIL banner, rc1 (no success line)
+    #   no session (deferred)          -> qualified success banner, rc0
+    #     (alsactl-init-fail deferred is warn-only rc0; see below)
+    #   restart / alsactl-init (restarted) / verify fail -> FAIL banner, rc1
+    #   alsactl probe failure (could not probe via sudo) -> always rc1
     #   dry-run                        -> dry-run lines only, rc0
     local result_rc=0
+    local alsactl_failed=0
 
     log_step 2 4 "Initializing ALSA controls..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "sudo alsactl init"
     else
         # Probe alsactl in sudo's secure_path context (the caller's PATH can
-        # differ from sudo's), capturing the rc explicitly. `sh -c` because
-        # sudo cannot exec the `command` builtin directly.
-        local alsactl_probe_rc=0
-        sudo sh -c 'command -v alsactl' > /dev/null 2>&1 || alsactl_probe_rc=$?
-        if [ "$alsactl_probe_rc" -ne 0 ]; then
-            # Missing alsa-utils is an environment gap, not an install
-            # failure: the UCM profiles are deployed and PipeWire needs no
-            # alsactl state.
-            log_warn "alsactl not found; skipping ALSA control initialization (install alsa-utils to enable it)."
+        # differ from sudo's) via a sentinel protocol: sh always echoes
+        # FOUND or MISSING and exits 0 iff sudo+sh ran, so stdout is a pure
+        # sentinel and a bare nonzero rc never conflates sudo/sh failure
+        # with a missing binary. Probe failure is unconditionally fatal
+        # (result_rc=1) even when deferred: sudo already worked for the
+        # step-1 installs seconds earlier, so a probe failure here is an
+        # inconsistent environment, distinct from a present-but-failing
+        # alsactl init (deferred policy applied after step 3 below).
+        local alsactl_probe_err="" probe_out="" probe_rc=0
+        alsactl_probe_err="$(mktemp "${TMPDIR:-/tmp}/c640-alsactl-probe.XXXXXX" 2> /dev/null)" || alsactl_probe_err=""
+        if [ -n "$alsactl_probe_err" ]; then
+            probe_out="$(sudo sh -c 'if command -v alsactl >/dev/null 2>&1; then echo FOUND; else echo MISSING; fi' 2> "$alsactl_probe_err")" || probe_rc=$?
         else
-            # alsactl stderr stays visible; a present-but-failing alsactl
-            # init means ALSA hardware controls were not initialized, so it
-            # fails the install even if the session restart below succeeds.
-            local alsactl_rc=0
-            sudo alsactl init || alsactl_rc=$?
-            if [ "$alsactl_rc" -ne 0 ]; then
-                log_error "alsactl init failed (rc=$alsactl_rc); ALSA hardware controls were NOT initialized (see alsactl output above)."
+            # No err file (mktemp failed): sudo stderr inherits so probe diagnostics stay visible.
+            probe_out="$(sudo sh -c 'if command -v alsactl >/dev/null 2>&1; then echo FOUND; else echo MISSING; fi')" || probe_rc=$?
+        fi
+        case "$probe_rc:$probe_out" in
+            0:FOUND)
+                # alsactl stderr stays visible; a present-but-failing alsactl
+                # init means ALSA hardware controls were not initialized.
+                # Fatality is deferred until restart_state is known (step 3).
+                local alsactl_rc=0
+                sudo alsactl init || alsactl_rc=$?
+                if [ "$alsactl_rc" -ne 0 ]; then
+                    log_error "alsactl init failed (rc=$alsactl_rc); ALSA hardware controls were NOT initialized (see alsactl output above)."
+                    alsactl_failed=1
+                else
+                    log_success "ALSA controls initialized via alsactl init."
+                fi
+                ;;
+            0:MISSING)
+                # Missing alsa-utils is an environment gap, not an install
+                # failure: the UCM profiles are deployed and PipeWire needs
+                # no alsactl state.
+                log_warn "alsactl not found; skipping ALSA control initialization (install alsa-utils to enable it)."
+                ;;
+            *)
+                log_error "Could not probe alsactl via sudo (rc=$probe_rc); ALSA initialization NOT attempted."
+                if [ -n "$probe_out" ]; then
+                    log_error "sudo probe output: $probe_out"
+                fi
+                if [ -n "$alsactl_probe_err" ] && [ -s "$alsactl_probe_err" ]; then
+                    local probe_err_text=""
+                    probe_err_text="$(cat "$alsactl_probe_err" 2> /dev/null || true)"
+                    if [ -n "$probe_err_text" ]; then
+                        log_error "sudo probe output: $probe_err_text"
+                    fi
+                fi
                 result_rc=1
-            else
-                log_success "ALSA controls initialized via alsactl init."
-            fi
+                ;;
+        esac
+        if [ -n "$alsactl_probe_err" ]; then
+            rm -f -- "$alsactl_probe_err" || true
         fi
     fi
 
@@ -212,7 +247,7 @@ _install_audio_body() {
         session_uid="$real_uid"
         # systemctl stderr stays visible so a failed restart is diagnosable.
         local restart_rc=0
-        sudo -u "$real_user" XDG_RUNTIME_DIR="$RUN_USER_DIR/$real_uid" systemctl --user restart pipewire wireplumber || restart_rc=$?
+        sudo -u "$real_user" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$real_uid" systemctl --user restart pipewire wireplumber || restart_rc=$?
         if [ "$restart_rc" -eq 0 ]; then
             restart_state="restarted"
             log_success "PipeWire & WirePlumber restarted for session user '$real_user'."
@@ -233,6 +268,18 @@ _install_audio_body() {
         fi
     fi
 
+    # Deferred alsactl-init policy: a present-but-failing alsactl init is
+    # fatal only against a restarted session; with no restarted session
+    # there is nothing to verify it against, so it stays warn-only rc0.
+    # (An alsactl probe failure above is distinct and always fatal.)
+    if [ "$alsactl_failed" -ne 0 ]; then
+        if [ "$restart_state" = "restarted" ]; then
+            result_rc=1
+        else
+            log_warn "alsactl init failure is not separately fatal here: no restarted session to verify against (ALSA controls may initialize after the next login/boot when the session actually starts)."
+        fi
+    fi
+
     log_step 4 4 "Verifying Audio Routing..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Verification skipped in dry-run."
@@ -244,7 +291,7 @@ _install_audio_body() {
     # verified. When no session was (re)started (deferred, or restart
     # already failed) a missing card/sink is a warning only: there is no
     # restarted session to verify against, and deferred stays rc0 (unless
-    # alsactl init already failed the install above).
+    # the alsactl probe itself failed above).
     local verify_failed=0
     if LC_ALL=C aplay -l 2> /dev/null | grep -q "sofrt5682"; then
         log_success "ALSA card 'sofrt5682' is active."
@@ -258,13 +305,13 @@ _install_audio_body() {
     fi
     # wpctl talks to the user session's PipeWire: run it as the session user
     # (same -u/env shape as the restart) when the primary session branch was
-    # taken; the fallback/deferred path keeps caller-context wpctl. LC_ALL
-    # goes through env(1): it is not in sudo's compiled-in env_check list
-    # (XDG_RUNTIME_DIR is) and Ubuntu's %sudo has no SETENV, so a bare
-    # `LC_ALL=C` sudo assignment aborts with "command not permitted".
+    # taken; the fallback/deferred path keeps caller-context wpctl. Bare
+    # VAR=val assignments under sudo require the SETENV tag (not implied by
+    # env_check, which governs inherited environment), so both
+    # XDG_RUNTIME_DIR and LC_ALL go through env(1) to avoid needing SETENV.
     local wpctl_status=""
     if [ -n "$session_user" ]; then
-        wpctl_status="$(sudo -u "$session_user" XDG_RUNTIME_DIR="$RUN_USER_DIR/$session_uid" env LC_ALL=C wpctl status 2> /dev/null || true)"
+        wpctl_status="$(sudo -u "$session_user" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$session_uid" LC_ALL=C wpctl status 2> /dev/null || true)"
     elif command -v wpctl > /dev/null 2>&1; then
         wpctl_status="$(LC_ALL=C wpctl status 2> /dev/null || true)"
     fi
