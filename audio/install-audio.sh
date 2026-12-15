@@ -65,14 +65,23 @@ check_audio_status() {
 
     if command -v wpctl > /dev/null 2>&1; then
         log_info "PipeWire Audio Sinks & Sources:"
-        if wpctl status 2> /dev/null | grep -q "Speaker"; then
-            log_success "  PipeWire Speaker sink is active!"
+        local wpctl_rc=0 wpctl_out=""
+        wpctl_out="$(LC_ALL=C wpctl status 2> /dev/null)" || wpctl_rc=$?
+        if [ "$wpctl_rc" -ne 0 ]; then
+            log_warn "  wpctl status failed (rc=$wpctl_rc); cannot check PipeWire sinks."
         else
-            log_warn "  Speaker sink not found in wpctl status."
+            _parse_wpctl_status "$wpctl_out"
+            if [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "present-not-default" ]; then
+                log_success "  PipeWire Speaker sink is active!"
+            else
+                log_warn "  Speaker sink not found in wpctl status."
+            fi
+            if [ "$WPCTL_MIC_PRESENT" = "1" ]; then
+                log_success "  PipeWire Microphone source is active!"
+            fi
         fi
-        if wpctl status 2> /dev/null | grep -q "Mic"; then
-            log_success "  PipeWire Microphone source is active!"
-        fi
+    else
+        log_warn "  wpctl is not available; cannot check PipeWire sinks."
     fi
 
     return "$missing"
@@ -138,11 +147,188 @@ _manager_probe_state() {
         return 0
     fi
     case "${2:-}" in
-        *"Failed to connect"*bus* | *DBUS_SESSION_BUS_ADDRESS*XDG_RUNTIME_DIR*not\ defined*)
+        *"Failed to connect"*bus* | *DBUS_SESSION_BUS_ADDRESS*XDG_RUNTIME_DIR*not\ defined* | *"Failed to get D-Bus connection"* | *"Failed to connect to socket"* | *"System has not been booted with systemd"*)
             printf 'absent\n'
             ;;
         *) printf 'indeterminate\n' ;;
     esac
+}
+
+# Parse `wpctl status` output ($1) for the sofrt5682 Speaker sink.
+# Sets WPCTL_SINK_STATE (verified-default|present-not-default|
+# default-unassociated|absent), WPCTL_SINK_ID, WPCTL_SINK_LINE (raw
+# line), WPCTL_SINK_DESC, and WPCTL_MIC_PRESENT. Always returns 0 and
+# is set -e-safe: it runs as a plain statement in the installer.
+# Leading box-drawing glyphs are stripped byte/char-wise until the
+# first [A-Za-z0-9*] character, so section lines become `Audio` /
+# `Sinks:` etc. and entries become an optional `*` then digits.
+_parse_wpctl_status() {
+    local _line="" _rest="" _first="" _entry="" _after="" _desc="" _id=""
+    local _in_audio=0 _in_sinks=0 _in_sources=0 _is_default=0
+    local _cur_tier=0 _tier=0 _line_assoc=0 _speaker=0
+    WPCTL_SINK_STATE="absent"
+    WPCTL_SINK_ID=""
+    WPCTL_SINK_LINE=""
+    WPCTL_SINK_DESC=""
+    WPCTL_MIC_PRESENT=0
+    while IFS= read -r _line; do
+        _rest="$_line"
+        while [ -n "$_rest" ]; do
+            _first="${_rest:0:1}"
+            case "$_first" in
+                [A-Za-z0-9*]) break ;;
+                *) _rest="${_rest#?}" ;;
+            esac
+        done
+        if [ "$_rest" = "Audio" ]; then
+            _in_audio=1
+            _in_sinks=0
+            _in_sources=0
+            continue
+        fi
+        if [ "$_rest" = "Video" ]; then
+            _in_audio=0
+            _in_sinks=0
+            _in_sources=0
+            continue
+        fi
+        if [ "$_in_audio" -eq 0 ]; then
+            continue
+        fi
+        case "$_rest" in
+            Sinks:*)
+                _in_sinks=1
+                _in_sources=0
+                continue
+                ;;
+            Sources:*)
+                _in_sources=1
+                _in_sinks=0
+                continue
+                ;;
+            "Sink endpoints:"* | "Source endpoints:"* | Filters:* | Streams:* | Devices:*)
+                _in_sinks=0
+                _in_sources=0
+                continue
+                ;;
+        esac
+        if [ "$_in_sinks" -eq 0 ] && [ "$_in_sources" -eq 0 ]; then
+            continue
+        fi
+        _entry="$_rest"
+        _is_default=0
+        case "$_entry" in
+            \**)
+                _is_default=1
+                _entry="${_entry#?}"
+                ;;
+        esac
+        while [ -n "$_entry" ]; do
+            _first="${_entry:0:1}"
+            case "$_first" in
+                " " | $'\t') _entry="${_entry#?}" ;;
+                *) break ;;
+            esac
+        done
+        case "$_entry" in
+            *". "*)
+                _id="${_entry%%.*}"
+                _after="${_entry#*. }"
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        case "$_id" in
+            *[!0-9]* | "")
+                continue
+                ;;
+        esac
+        case "$_after" in
+            *" [vol:"*) _desc="${_after%%" [vol:"*}" ;;
+            *) _desc="$_after" ;;
+        esac
+        while [ -n "$_desc" ]; do
+            case "$_desc" in
+                *" " | *$'\t') _desc="${_desc%?}" ;;
+                *) break ;;
+            esac
+        done
+        if [ "$_in_sources" -eq 1 ]; then
+            case "$_desc" in
+                *Mic*) WPCTL_MIC_PRESENT=1 ;;
+            esac
+            continue
+        fi
+        _speaker=0
+        case "$_desc" in
+            *Speaker*) _speaker=1 ;;
+        esac
+        if [ "$_speaker" -eq 0 ]; then
+            continue
+        fi
+        _line_assoc=0
+        case "$_desc" in
+            *cAVS* | *"Comet Lake"* | *"400 Series"* | *"On-Package"*) _line_assoc=1 ;;
+            Speaker | Speakers) _line_assoc=1 ;;
+        esac
+        _tier=0
+        if [ "$_line_assoc" -eq 1 ]; then
+            if [ "$_is_default" -eq 1 ]; then
+                _tier=3
+            else
+                _tier=2
+            fi
+        elif [ "$_is_default" -eq 1 ]; then
+            _tier=1
+        fi
+        if [ "$_tier" -gt "$_cur_tier" ]; then
+            _cur_tier="$_tier"
+            case "$_tier" in
+                3) WPCTL_SINK_STATE="verified-default" ;;
+                2) WPCTL_SINK_STATE="present-not-default" ;;
+                1) WPCTL_SINK_STATE="default-unassociated" ;;
+            esac
+            WPCTL_SINK_ID="$_id"
+            WPCTL_SINK_LINE="$_line"
+            # shellcheck disable=SC2034 # set as parser API global for callers
+            WPCTL_SINK_DESC="$_desc"
+        fi
+    done <<< "${1:-}"
+    return 0
+}
+
+# Run wpctl in the configured context. The caller sets WPCTL_CTX_MODE
+# (session|caller), WPCTL_CTX_USER/WPCTL_CTX_UID (session mode), and
+# WPCTL_ERR_FILE (may be ""). Sets WPCTL_RC, WPCTL_OUT, and
+# WPCTL_ERR_TEXT; always returns 0. Assignments go through env(1)
+# only (sudoers SETENV is not assumed).
+_run_wpctl() {
+    WPCTL_RC=0
+    WPCTL_OUT=""
+    WPCTL_ERR_TEXT=""
+    local _err_target="/dev/null"
+    if [ -n "${WPCTL_ERR_FILE:-}" ]; then
+        _err_target="$WPCTL_ERR_FILE"
+    fi
+    if [ "${WPCTL_CTX_MODE:-caller}" = "session" ]; then
+        WPCTL_OUT="$(sudo -u "$WPCTL_CTX_USER" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$WPCTL_CTX_UID" LC_ALL=C wpctl "$@" 2> "$_err_target")" || WPCTL_RC=$?
+    else
+        WPCTL_OUT="$(LC_ALL=C wpctl "$@" 2> "$_err_target")" || WPCTL_RC=$?
+    fi
+    if [ -n "${WPCTL_ERR_FILE:-}" ] && [ -f "$WPCTL_ERR_FILE" ]; then
+        WPCTL_ERR_TEXT="$(cat "$WPCTL_ERR_FILE" 2> /dev/null || true)"
+        : > "$WPCTL_ERR_FILE" || true
+    fi
+    return 0
+}
+
+_run_wpctl_status() {
+    _run_wpctl status
+}
+
+_run_wpctl_inspect() {
+    _run_wpctl inspect "${1:-}"
 }
 
 _install_audio_body() {
@@ -271,9 +457,10 @@ _install_audio_body() {
     # manager proves reachable, so the wpctl verification can run in that
     # same session (F1).
     local session_user="" session_uid=""
+    local wpctl_context_unavailable=0
     if [ "${DRY_RUN:-0}" = "1" ]; then
         restart_state="dry-run"
-        log_dryrun "Would restart PipeWire & WirePlumber for user '$real_user' (or WirePlumber in the caller's session if no user runtime dir exists)"
+        log_dryrun "Would restart PipeWire & WirePlumber for user '$real_user' (or WirePlumber in the caller's session; deferred to next login if no user manager is reachable)"
     elif [ -n "$real_user" ] && [ -n "$real_uid" ] && [ -d "$RUN_USER_DIR/$real_uid" ]; then
         # Probe stderr only (stdout env dump discarded): 2>&1 before
         # >/dev/null inside $() captures stderr into probe_err.
@@ -298,11 +485,13 @@ _install_audio_body() {
                 ;;
             absent)
                 restart_state="deferred"
+                wpctl_context_unavailable=1
                 log_warn "User runtime directory exists for '$real_user' but its user manager is unreachable (systemctl rc=$probe_rc: $probe_err); no restart attempted — changes will take effect after next login or reboot."
                 ;;
             *)
                 restart_state="failed"
                 result_rc=1
+                wpctl_context_unavailable=1
                 log_error "Could not probe user manager for session user '$real_user' (systemctl rc=$probe_rc: $probe_err); PipeWire/WirePlumber NOT restarted (restart not attempted). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
                 ;;
         esac
@@ -334,7 +523,12 @@ _install_audio_body() {
             *)
                 restart_state="failed"
                 result_rc=1
-                log_error "Could not probe user manager for caller '$caller_user' (systemctl rc=$probe_rc: $probe_err); WirePlumber NOT restarted (restart not attempted). Log out/reboot, or re-run: systemctl --user restart wireplumber"
+                local remediation=""
+                case "$probe_err" in
+                    *"No such file"* | *"command not found"*) remediation="" ;;
+                    *) remediation=" Log out/reboot, or re-run: systemctl --user restart wireplumber" ;;
+                esac
+                log_error "Could not probe user manager for caller '$caller_user' (systemctl rc=$probe_rc: $probe_err); WirePlumber NOT restarted (restart not attempted).$remediation"
                 ;;
         esac
     fi
@@ -358,44 +552,283 @@ _install_audio_body() {
         return 0
     fi
 
-    # Both routing positives are required to call a restarted install
-    # verified. When no session was (re)started (deferred, or restart
-    # already failed) a missing card/sink is a warning only: there is no
-    # restarted session to verify against, and deferred stays rc0 (unless
-    # the alsactl probe itself failed above).
+    # Step 4 checks enumeration, not playback: aplay proves the kernel
+    # card exists and wpctl status/inspect prove a PipeWire sink is
+    # enumerated and associated with sofrt5682. Sink tiers (see
+    # _parse_wpctl_status): verified-default (default + line-associated)
+    # > present-not-default > default-unassociated > absent; a negative
+    # `wpctl inspect` card_name downgrades a line-tier default.
+    # Bounded polling runs only when a session was restarted (the sink
+    # may still be enumerating); otherwise a single attempt is made.
+    # Tool missing/failed is reported distinctly from a sink that is
+    # genuinely absent. Both routing positives are required to call a
+    # restarted install verified. When no session was (re)started
+    # (deferred, or restart already failed) a missing card/sink is a
+    # warning only: there is no restarted session to verify against,
+    # and deferred stays rc0 (unless the alsactl probe failed above).
     local verify_failed=0
-    if LC_ALL=C aplay -l 2> /dev/null | grep -q "sofrt5682"; then
-        log_success "ALSA card 'sofrt5682' is active."
+    local verify_err_file=""
+    verify_err_file="$(mktemp "${TMPDIR:-/tmp}/c640-verify-err.XXXXXX" 2> /dev/null)" || verify_err_file=""
+    local poll_attempts="${CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS:-10}"
+    local poll_interval="${CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL:-1}"
+    local poll_interval_int=""
+    # Length-cap before any arithmetic: uncapped digit strings wrap
+    # bash arithmetic ("integer expected" / negative values). The
+    # regexes bound attempts to <=4 digits and the interval integer
+    # part to <=4 digits, so the arithmetic below only ever sees
+    # capped values (<=9999).
+    if ! printf '%s' "$poll_attempts" | grep -Eq '^[0-9]{1,4}$'; then
+        log_warn "Invalid CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS '$poll_attempts'; using default 10"
+        poll_attempts=10
+    elif [ "$((10#$poll_attempts))" -lt 1 ] || [ "$((10#$poll_attempts))" -gt 3600 ]; then
+        log_warn "Invalid CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS '$poll_attempts'; using default 10"
+        poll_attempts=10
     else
-        verify_failed=1
-        if [ "$restart_state" = "restarted" ]; then
-            log_error "Verification failed: ALSA card 'sofrt5682' not found in 'aplay -l' output; verify manually: wpctl status; aplay -l."
-        else
-            log_warn "ALSA card 'sofrt5682' not found in 'aplay -l' output (not separately fatal: no restarted session to verify against)."
+        poll_attempts=$((10#$poll_attempts))
+    fi
+    if ! printf '%s' "$poll_interval" | grep -Eq '^[0-9]{1,4}([.][0-9]{1,3})?$'; then
+        log_warn "Invalid CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL '$poll_interval'; using default 1"
+        poll_interval=1
+    else
+        poll_interval_int="${poll_interval%%.*}"
+        if [ "$((10#$poll_interval_int))" -gt 3600 ]; then
+            log_warn "Invalid CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL '$poll_interval'; using default 1"
+            poll_interval=1
         fi
     fi
-    # wpctl talks to the user session's PipeWire: run it as the session user
-    # (same -u/env shape as the restart) when the primary session branch was
-    # taken; the fallback/deferred path keeps caller-context wpctl. Bare
-    # VAR=val assignments under sudo require the SETENV tag (not implied by
-    # env_check, which governs inherited environment), so both
-    # XDG_RUNTIME_DIR and LC_ALL go through env(1) to avoid needing SETENV.
-    local wpctl_status=""
-    if [ -n "$session_user" ]; then
-        wpctl_status="$(sudo -u "$session_user" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$session_uid" LC_ALL=C wpctl status 2> /dev/null || true)"
-    elif command -v wpctl > /dev/null 2>&1; then
-        wpctl_status="$(LC_ALL=C wpctl status 2> /dev/null || true)"
-    fi
-    if printf '%s' "$wpctl_status" | grep -q "Speaker"; then
-        log_success "PipeWire Speaker sink verified!"
+
+    # aplay: the kernel card is not asynchronous, so a single shot is
+    # enough. Missing tool, failing tool, and absent card are distinct.
+    local aplay_state="absent" aplay_rc=0 aplay_out="" aplay_err_text="" aplay_err_first=""
+    if ! command -v aplay > /dev/null 2>&1; then
+        aplay_state="missing"
     else
-        verify_failed=1
-        if [ "$restart_state" = "restarted" ]; then
-            log_error "Verification failed: PipeWire Speaker sink not found in 'wpctl status' output; verify manually: wpctl status; aplay -l."
+        if [ -n "$verify_err_file" ]; then
+            aplay_out="$(LC_ALL=C aplay -l 2> "$verify_err_file")" || aplay_rc=$?
+            aplay_err_text="$(cat "$verify_err_file" 2> /dev/null || true)"
+            : > "$verify_err_file" || true
         else
-            log_warn "PipeWire Speaker sink not found in 'wpctl status' output (not separately fatal: no restarted session to verify against)."
+            aplay_out="$(LC_ALL=C aplay -l 2> /dev/null)" || aplay_rc=$?
+        fi
+        if [ "$aplay_rc" -ne 0 ]; then
+            aplay_state="failed"
+            aplay_err_first="$(printf '%s\n' "$aplay_err_text" | head -n 1)"
+        elif printf '%s\n' "$aplay_out" | grep -Eq '^card [0-9]+: sofrt5682[[:space:]]'; then
+            aplay_state="ok"
+        else
+            aplay_state="absent"
         fi
     fi
+    case "$aplay_state" in
+        ok)
+            log_success "ALSA card 'sofrt5682' is active."
+            ;;
+        missing)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: aplay is not available (install alsa-utils to enable verification); verify manually after installing it: aplay -l."
+            else
+                log_warn "aplay is not available (install alsa-utils to enable verification); verify manually after installing it: aplay -l (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        failed)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: 'aplay -l' failed (rc=$aplay_rc: $aplay_err_first); verify manually: wpctl status; aplay -l."
+            else
+                log_warn "'aplay -l' failed (rc=$aplay_rc: $aplay_err_first); verify manually: wpctl status; aplay -l (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        *)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: ALSA card 'sofrt5682' not found in 'aplay -l' output; verify manually: wpctl status; aplay -l."
+            else
+                log_warn "ALSA card 'sofrt5682' not found in 'aplay -l' output (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+    esac
+
+    # wpctl talks to the user session's PipeWire: run it as the session
+    # user (same -u/env shape as the restart) when the primary session
+    # branch was taken; the fallback/deferred path keeps caller-context
+    # wpctl. When the primary session's manager was unreachable
+    # (wpctl_context_unavailable), caller-context wpctl would query
+    # the wrong session, so verification is skipped instead. Bare
+    # VAR=val assignments under sudo require the SETENV tag (not
+    # implied by env_check, which governs inherited environment), so
+    # XDG_RUNTIME_DIR and LC_ALL go through env(1) (see _run_wpctl).
+    local wpctl_mode="" wpctl_outcome="" wpctl_last_state=""
+    local wpctl_last_rc=0 wpctl_last_err="" wpctl_matched_line=""
+    local wpctl_bound=1 wpctl_attempt=1 _has_rt=0 _has_card=0
+    if [ "$restart_state" = "restarted" ]; then
+        wpctl_bound="$poll_attempts"
+    fi
+    if [ "$wpctl_context_unavailable" -ne 0 ]; then
+        wpctl_mode="none"
+    elif [ -n "$session_user" ]; then
+        wpctl_mode="session"
+        WPCTL_CTX_MODE="session"
+        WPCTL_CTX_USER="$session_user"
+        WPCTL_CTX_UID="$session_uid"
+    else
+        wpctl_mode="caller"
+        WPCTL_CTX_MODE="caller"
+        WPCTL_CTX_USER=""
+        WPCTL_CTX_UID=""
+    fi
+    WPCTL_ERR_FILE="$verify_err_file"
+    if [ "$wpctl_mode" = "none" ]; then
+        wpctl_outcome="skipped"
+    elif [ "$wpctl_mode" = "caller" ] && ! command -v wpctl > /dev/null 2>&1; then
+        wpctl_outcome="missing"
+    else
+        while [ "$wpctl_attempt" -le "$wpctl_bound" ]; do
+            _run_wpctl_status
+            if [ "$WPCTL_RC" -eq 127 ]; then
+                wpctl_outcome="missing"
+                break
+            fi
+            case "$WPCTL_ERR_TEXT" in
+                *"command not found"*) wpctl_outcome="missing" ;;
+            esac
+            if [ "$wpctl_outcome" = "missing" ]; then
+                break
+            fi
+            if [ "$WPCTL_RC" -ne 0 ]; then
+                wpctl_last_state="tool-failed"
+                wpctl_last_rc="$WPCTL_RC"
+                wpctl_last_err="$WPCTL_ERR_TEXT"
+                if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
+                    sleep "$poll_interval" || true
+                fi
+                wpctl_attempt=$((wpctl_attempt + 1))
+                continue
+            fi
+            _parse_wpctl_status "$WPCTL_OUT"
+            if [ "$WPCTL_SINK_STATE" = "verified-default" ]; then
+                wpctl_matched_line="$WPCTL_SINK_LINE"
+                _run_wpctl_inspect "$WPCTL_SINK_ID"
+                if [ "$WPCTL_RC" -eq 0 ]; then
+                    _has_rt=0
+                    _has_card=0
+                    case "$WPCTL_OUT" in
+                        *rt5682*) _has_rt=1 ;;
+                    esac
+                    case "$WPCTL_OUT" in
+                        *alsa.card_name*) _has_card=1 ;;
+                    esac
+                    if [ "$_has_card" -eq 1 ] && [ "$_has_rt" -eq 0 ]; then
+                        wpctl_last_state="unassociated"
+                        if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
+                            sleep "$poll_interval" || true
+                        fi
+                        wpctl_attempt=$((wpctl_attempt + 1))
+                        continue
+                    fi
+                    wpctl_outcome="verified"
+                    break
+                fi
+                if [ "$WPCTL_RC" -eq 127 ]; then
+                    wpctl_outcome="missing"
+                    break
+                fi
+                case "$WPCTL_ERR_TEXT" in
+                    *"command not found"*) wpctl_outcome="missing" ;;
+                esac
+                if [ "$wpctl_outcome" = "missing" ]; then
+                    break
+                fi
+                case "$WPCTL_ERR_TEXT" in
+                    *"Could not connect"*)
+                        wpctl_last_state="tool-failed"
+                        wpctl_last_rc="$WPCTL_RC"
+                        wpctl_last_err="$WPCTL_ERR_TEXT"
+                        if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
+                            sleep "$poll_interval" || true
+                        fi
+                        wpctl_attempt=$((wpctl_attempt + 1))
+                        continue
+                        ;;
+                esac
+                wpctl_outcome="verified"
+                break
+            fi
+            wpctl_last_state="$WPCTL_SINK_STATE"
+            wpctl_matched_line="$WPCTL_SINK_LINE"
+            case "$wpctl_last_state" in
+                default-unassociated) wpctl_last_state="unassociated" ;;
+            esac
+            if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
+                sleep "$poll_interval" || true
+            fi
+            wpctl_attempt=$((wpctl_attempt + 1))
+        done
+        if [ "$wpctl_outcome" = "" ]; then
+            wpctl_outcome="$wpctl_last_state"
+        fi
+    fi
+    if [ -n "$verify_err_file" ]; then
+        rm -f -- "$verify_err_file" || true
+    fi
+    case "$wpctl_outcome" in
+        verified)
+            log_success "PipeWire Speaker sink verified!"
+            log_info "Verified sink: $WPCTL_SINK_LINE"
+            ;;
+        skipped)
+            verify_failed=1
+            log_warn "PipeWire verification skipped: the session user's manager was not reachable, so caller-context wpctl would query the wrong session (not separately fatal: no restarted session to verify against)."
+            ;;
+        missing)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: PipeWire Speaker sink could not be verified: wpctl is not available in the $wpctl_mode context (wpctl ships with wireplumber; install it and re-run)."
+            else
+                log_warn "Could not verify PipeWire Speaker sink: wpctl is not available in the $wpctl_mode context (wpctl ships with wireplumber; install it and re-run) (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        tool-failed)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: PipeWire Speaker sink not ready after $wpctl_bound attempt(s) (last wpctl rc=$wpctl_last_rc: $wpctl_last_err); verify manually: wpctl status; aplay -l."
+            else
+                log_warn "Could not verify PipeWire Speaker sink: wpctl failed (rc=$wpctl_last_rc: $wpctl_last_err) (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        present-not-default)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: PipeWire Speaker sink present but not the default sink (matched: $wpctl_matched_line); verify manually: wpctl status; aplay -l."
+            else
+                log_warn "Could not verify PipeWire Speaker sink present but not the default sink (matched: $wpctl_matched_line) (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        unassociated)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: PipeWire Speaker sink present but not associated with sofrt5682 (matched: $wpctl_matched_line); verify manually: wpctl status; aplay -l."
+            else
+                log_warn "PipeWire Speaker sink present but not associated with sofrt5682 (matched: $wpctl_matched_line) (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        absent)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: PipeWire Speaker sink timed out after $wpctl_bound attempt(s): PipeWire Speaker sink (default sink associated with sofrt5682) not found in Audio Sinks of 'wpctl status'; verify manually: wpctl status; aplay -l."
+            else
+                log_warn "Could not verify PipeWire Speaker sink (default sink associated with sofrt5682) not found in Audio Sinks of 'wpctl status' (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+        *)
+            verify_failed=1
+            if [ "$restart_state" = "restarted" ]; then
+                log_error "Verification failed: PipeWire Speaker sink (default sink associated with sofrt5682) not found in Audio Sinks of 'wpctl status'; verify manually: wpctl status; aplay -l."
+            else
+                log_warn "Could not verify PipeWire Speaker sink (default sink associated with sofrt5682) not found in Audio Sinks of 'wpctl status' (not separately fatal: no restarted session to verify against)."
+            fi
+            ;;
+    esac
     if [ "$verify_failed" -ne 0 ] && [ "$restart_state" = "restarted" ]; then
         result_rc=1
     fi
