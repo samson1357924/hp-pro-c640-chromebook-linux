@@ -117,6 +117,7 @@ for svc in data.get("services", []) or []:
             and svc.get("component") == "keyboard"
             and svc.get("scope", "system") != "user"
             and svc.get("was_present") is not False
+            and svc.get("project_mutated") is not False
             and isinstance(svc.get("was_enabled"), bool)
             and isinstance(svc.get("was_active"), bool)):
         print(1)

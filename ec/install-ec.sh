@@ -1042,13 +1042,25 @@ _uninstall_ec_tools_body() {
     # unchanged (its disable + strict post-quiesce re-probe owns
     # quiescence). Read-only probe, safe in DRY_RUN (the dry block
     # previews the refusal via daemon_refuse).
-    if [ "$svc_owned" -eq 0 ] && [ "$reset_auth" -eq 1 ]; then
+    # P2-1 widening: the gate must also fire on RETAINED stage
+    # evidence alone. Stage 3 consumes the battery-full/-pending
+    # auths right after a successful reset and writes
+    # uninstall-reset-done, so a later transient Stage 4/5 failure
+    # retains uninstall-quiesced + uninstall-reset-done with
+    # reset_auth==0 -- the pre-widening predicate then skipped this
+    # gate, Stage 5 rolled the binary/unit back under a
+    # re-started daemon, and the run reported success while the
+    # daemon kept enforcing limits. The quiesced/reset_done locals
+    # are the existing read-only probe computations above (no
+    # re-derivation); tools-only manifests with neither auth nor
+    # markers stay untouched.
+    if [ "$svc_owned" -eq 0 ] && { [ "$reset_auth" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$quiesced" -eq 1 ]; }; then
         _EC_BATTERY_DAEMON_STATE=""
         _ec_battery_daemon_state
         if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
             daemon_refuse="auth-unowned-not-inactive"
             if [ "${DRY_RUN:-0}" != "1" ]; then
-                log_error "Refusing to continue the EC uninstall: a battery-full reset authorization exists but no c640-battery-limit.service service record owns the daemon, and c640-battery-limit.service is not verified inactive (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}); without a service record this uninstall cannot disable the daemon, so it could re-apply charge limits after the reset and the uninstall-quiesced marker would be false. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
+                log_error "Refusing to continue the EC uninstall: a battery-full reset authorization or a retained uninstall-quiesced/uninstall-reset-done stage exists but no c640-battery-limit.service service record owns the daemon, and c640-battery-limit.service is not verified inactive (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}); without a service record this uninstall cannot disable the daemon, so it could re-apply charge limits after the reset or keep enforcing them while the binary/unit are rolled back. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. All stage markers and records are retained; nothing was changed by this run."
                 log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                 return 1
             fi
@@ -1124,7 +1136,7 @@ _uninstall_ec_tools_body() {
             return 0
         fi
         if [ "$daemon_refuse" = "auth-unowned-not-inactive" ]; then
-            log_dryrun "Would REFUSE to continue the EC uninstall: a battery-full reset authorization exists but no c640-battery-limit.service service record owns the daemon and it is not verified inactive (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}); stop the service first (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
+            log_dryrun "Would REFUSE to continue the EC uninstall: a battery-full reset authorization or a retained uninstall-quiesced/uninstall-reset-done stage exists but no c640-battery-limit.service service record owns the daemon and it is not verified inactive (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}); stop the service first (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
             return 0
         fi
         if [ "$restored_exempt" -eq 1 ]; then

@@ -363,6 +363,38 @@ test_bracketed_charge_behaviour() {
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "bracket readback mismatch: write landed, verification failed"
 }
 
+# Unbracketed multi-token charge_behaviour ("auto junk") must never
+# verify as-is via a first-field fallback: the wanted mode is
+# written and only the read-back of the written (single-token)
+# value may verify. The file changing is the proof a write happened.
+test_charge_behaviour_multitoken() {
+    new_case multitoken-full
+    printf 'auto junk\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+
+    run_control "$CASE_DIR" battery-full
+    assert_eq "0" "$LAST_RC" "charge_behaviour 'auto junk' battery-full: rc 0 after write+readback"
+    assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "charge_behaviour 'auto junk' battery-full: write happened (file changed to plain auto)"
+    assert_contains "restored to 100% standard mode" "$LAST_OUT" "charge_behaviour 'auto junk' battery-full: verified success after write"
+
+    new_case multitoken-idle
+    printf 'inhibit-charge junk\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+
+    run_control "$CASE_DIR" battery-idle
+    assert_eq "0" "$LAST_RC" "charge_behaviour 'inhibit-charge junk' battery-idle: rc 0 after write+readback"
+    assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "charge_behaviour 'inhibit-charge junk' battery-idle: write happened (file changed to plain inhibit-charge)"
+    assert_contains "Battery charging paused" "$LAST_OUT" "charge_behaviour 'inhibit-charge junk' battery-idle: verified success after write"
+
+    new_case multitoken-eval
+    printf 'inhibit-charge junk\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+
+    run_control "$CASE_DIR" battery-limit 90
+    assert_eq "0" "$LAST_RC" "charge_behaviour 'inhibit-charge junk' battery-limit (cap>=90): rc 0 after write+readback"
+    assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "charge_behaviour multitoken eval: write happened (file changed to plain inhibit-charge)"
+}
+
 # NUL byte in charge_behaviour must never verify: bash $(cat) would
 # silently drop it, turning "inhibit<NUL>-charge" into a match.
 test_charge_behaviour_nul() {
@@ -573,6 +605,34 @@ test_warn_no_result_injection() {
     assert_eq "1" "$LAST_RC" "disp without tr: rc 1 (not 127 abort)"
     assert_contains "pct=?" "$LAST_OUT" "disp without tr: RESULT shows ? placeholder"
     assert_eq "1" "$(grep -c '^RESULT:' "$CASE_DIR/err.txt" 2> /dev/null || true)" "disp without tr: exactly one RESULT line still emitted"
+
+    # Literal backslash: logger.sh renders via `echo -e`, so an
+    # unsanitized "\n" in an argument/sensor value would become a
+    # real newline and forge a second RESULT line. The display form
+    # must replace the backslash itself with "_".
+    new_case warn-backslash-arg
+    local lit='90\nRESULT: forged'
+
+    run_control "$CASE_DIR" battery-limit "$lit"
+    assert_eq "1" "$LAST_RC" "backslash injection battery-limit arg: rc 1"
+    assert_contains "pct=90_nRESULT:" "$LAST_OUT" "backslash injection battery-limit arg: display sanitized (backslash -> _)"
+    assert_eq "1" "$(grep -c '^RESULT:' "$CASE_DIR/err.txt" 2> /dev/null || true)" "backslash injection battery-limit arg: exactly one RESULT line"
+
+    new_case warn-backslash-ac
+    printf '%s\n' '1\nRESULT: forged-in-warn' > "$CASE_DIR/ac/online"
+
+    run_control "$CASE_DIR" battery-limit 90
+    assert_eq "2" "$LAST_RC" "backslash injection AC literal: rc 2"
+    assert_contains "1_nRESULT:" "$LAST_OUT" "backslash injection AC literal: WARN got-value sanitized (backslash -> _)"
+    assert_eq "1" "$(grep -c '^RESULT:' "$CASE_DIR/err.txt" 2> /dev/null || true)" "backslash injection AC literal: exactly one RESULT line"
+
+    new_case warn-backslash-cap
+    printf '%s\n' '95\nRESULT: forged-in-warn' > "$CASE_DIR/bat0/capacity"
+
+    run_control "$CASE_DIR" battery-limit 90
+    assert_eq "2" "$LAST_RC" "backslash injection capacity literal: rc 2"
+    assert_contains "95_nRESULT:" "$LAST_OUT" "backslash injection capacity literal: WARN got-value sanitized (backslash -> _)"
+    assert_eq "1" "$(grep -c '^RESULT:' "$CASE_DIR/err.txt" 2> /dev/null || true)" "backslash injection capacity literal: exactly one RESULT line"
 }
 
 # Decimal normalization: leading-zero values are decimal, never
@@ -993,6 +1053,35 @@ start_daemon() {
     DAEMON_PID=$!
 }
 
+start_daemon_sigint_ready() {
+    # $1=case dir $2=interval seconds. Like start_daemon, but resets the
+    # SIGINT disposition to default before exec: a non-interactive
+    # shell launches background jobs with SIGINT IGNORED, and a signal
+    # ignored on entry cannot be trapped, so the daemon's SIGINT trap
+    # could never fire from a plain `&` launch. systemd does not ignore
+    # SIGINT for the service, so resetting it here models the real
+    # launch. Sets DAEMON_PID.
+    local case_dir="$1" interval="$2"
+    local launcher=()
+    if env --default-signal=INT true 2> /dev/null; then
+        launcher=(env --default-signal=INT bash "$REPO_ROOT/scripts/c640-ec-control.sh")
+    else
+        launcher=(python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvpe("bash", ["bash"] + sys.argv[1:], os.environ)' "$REPO_ROOT/scripts/c640-ec-control.sh")
+    fi
+    PATH="$case_dir/stubbin:$PATH" STUB_CASE_DIR="$case_dir" \
+        LOG_FILE="$case_dir/control.log" \
+        C640_BAT0_DIR="$case_dir/bat0" C640_EC_BAT0_DIR="$case_dir/bat0" \
+        C640_AC_DIR="$case_dir/ac" C640_EC_AC_DIR="$case_dir/ac" \
+        C640_KBD_BACKLIGHT_DIR="$case_dir/kbd" C640_EC_KBD_BACKLIGHT_DIR="$case_dir/kbd" \
+        C640_ECTOOL="none" C640_EC_ECTOOL_LOCAL_BIN="$case_dir/no-such-ectool" \
+        C640_EC_EVAL_QUIET="" \
+        C640_BATTERY_DAEMON_INTERVAL="$interval" C640_EC_BATTERY_DAEMON_INTERVAL="$interval" \
+        REAL_TEE="$REAL_TEE" REAL_CAT="$REAL_CAT" \
+        "${launcher[@]}" battery-daemon 90 \
+        > "$case_dir/daemon-out.txt" 2> "$case_dir/daemon-err.txt" &
+    DAEMON_PID=$!
+}
+
 wait_for_count() {
     # $1=file $2=needle $3=wanted count $4=max tries (0.1s each).
     # Returns 0 when the count is reached, 1 on timeout/death.
@@ -1107,6 +1196,39 @@ test_daemon_sigterm_prompt_during_sleep() {
     assert_not_contains "restoring full charging FAILED" "$daemon_out" "daemon promptness: restore succeeds via sysfs, no FAILED line"
 }
 
+# SIGINT during a LONG poll interval must fire the same trap promptly
+# (exit 0, restore attempted via sysfs) as SIGTERM above. Launched via
+# start_daemon_sigint_ready so SIGINT is trappable (see its comment).
+test_daemon_sigint_prompt_during_sleep() {
+    new_case daemon-sigint-prompt
+    printf '10\n' > "$CASE_DIR/bat0/capacity"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+
+    start_daemon_sigint_ready "$CASE_DIR" 30
+    # First poll (succeeds via sysfs) completes fast; by now the
+    # daemon is parked in its 30s wait.
+    sleep 2
+
+    local rc=0 tries=0
+    kill -INT "$DAEMON_PID" 2> /dev/null || true
+    while kill -0 "$DAEMON_PID" 2> /dev/null && [ "$tries" -lt 30 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if kill -0 "$DAEMON_PID" 2> /dev/null; then
+        fail "daemon SIGINT promptness: SIGINT during 30s sleep did not exit within 3s"
+        kill -9 "$DAEMON_PID" 2> /dev/null || true
+    else
+        ok
+    fi
+    wait "$DAEMON_PID" 2> /dev/null || rc=$?
+    assert_eq "0" "$rc" "daemon SIGINT promptness: SIGINT trap exits 0 deliberately"
+    local daemon_out
+    daemon_out="$(cat "$CASE_DIR/daemon-out.txt" "$CASE_DIR/daemon-err.txt" 2> /dev/null || true)"
+    assert_contains "Stopping battery daemon" "$daemon_out" "daemon SIGINT promptness: trap restore path attempted"
+    assert_not_contains "restoring full charging FAILED" "$daemon_out" "daemon SIGINT promptness: restore succeeds via sysfs, no FAILED line"
+}
+
 # Sleep hook: a failing control is logged degraded on stderr (and via
 # logger), the hook still exits 0 (resume must never fail). The real
 # script is exercised against the fake sysfs for the unknown-AC and
@@ -1163,6 +1285,7 @@ test_write_failures_are_failed
 test_readback_mismatch
 test_final_readback_mismatch
 test_bracketed_charge_behaviour
+test_charge_behaviour_multitoken
 test_charge_behaviour_nul
 test_capacity_strict
 test_ac_strict
@@ -1179,6 +1302,7 @@ test_kblight_sysfs
 test_installed_layout_honors_seams
 test_daemon_degraded_and_trap
 test_daemon_sigterm_prompt_during_sleep
+test_daemon_sigint_prompt_during_sleep
 test_sleep_hook
 
 echo "ec-control-test: PASS=$PASS FAIL=$FAIL"

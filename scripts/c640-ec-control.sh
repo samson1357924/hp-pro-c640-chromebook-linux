@@ -243,13 +243,40 @@ show_status() {
     fi
 }
 
-# Print the active (bracketed, else first-field) charge_behaviour token
-# from a raw charge_behaviour value; empty when unparseable.
+# Print the active charge_behaviour token from a raw value; empty
+# when unparseable. The bracketed kernel form ("[auto]
+# inhibit-charge balanced") is extracted with the greedy bracket
+# match, unchanged. The unbracketed fallback is accepted only when
+# the whole trimmed content is a SINGLE token (no internal
+# whitespace): multi-token unbracketed content such as "auto junk"
+# is unparseable here, so it can never verify without a write.
 _charge_behaviour_active() {
-    local cur="$1" active
+    local cur="$1" active="" trimmed=""
     active=$(printf '%s\n' "$cur" | sed -n 's/.*\[\(.*\)\].*/\1/p')
     if [ -z "$active" ]; then
-        active=$(printf '%s\n' "$cur" | awk '{print $1}')
+        trimmed="$cur"
+        while [ -n "$trimmed" ]; do
+            case "$trimmed" in
+                ' '*) trimmed="${trimmed#?}" ;;
+                $'\t'*) trimmed="${trimmed#?}" ;;
+                $'\r'*) trimmed="${trimmed#?}" ;;
+                $'\n'*) trimmed="${trimmed#?}" ;;
+                *) break ;;
+            esac
+        done
+        while [ -n "$trimmed" ]; do
+            case "$trimmed" in
+                *' ') trimmed="${trimmed%?}" ;;
+                *$'\t') trimmed="${trimmed%?}" ;;
+                *$'\r') trimmed="${trimmed%?}" ;;
+                *$'\n') trimmed="${trimmed%?}" ;;
+                *) break ;;
+            esac
+        done
+        case "$trimmed" in
+            "" | *' '* | *$'\t'* | *$'\r'* | *$'\n'*) active="" ;;
+            *) active="$trimmed" ;;
+        esac
     fi
     printf '%s' "$active"
 }
@@ -354,9 +381,10 @@ set_sysfs_charge_behaviour() {
         return 1
     fi
     active="$(_charge_behaviour_active "$cur")"
-    if [ -z "$active" ]; then
-        return 1
-    fi
+    # Already-set only when the active token IS the wanted mode. An
+    # empty active token (unparseable/multi-token unbracketed
+    # content) or a different token falls through to the write +
+    # read-back verification below — it must never verify as-is.
     if [ "$active" = "$want" ]; then
         return 0
     fi
@@ -427,15 +455,18 @@ _emit_result() {
 }
 
 # Display form of an untrusted argument for a diagnostic line: every
-# non-printable byte (CR/LF/TAB and other controls, C locale) becomes
-# "_", so a crafted argument can never inject a second RESULT/log
-# line. Printable arguments are shown unchanged. Fail-soft: if tr is
+# non-printable byte (CR/LF/TAB and other controls, C locale) and
+# every literal backslash becomes "_", so a crafted argument can
+# never inject a second RESULT/log line — neither via a real newline
+# nor via a backslash escape sequence (logger.sh uses `echo -e`,
+# which would turn a literal "\n" into a real newline). Other
+# printable arguments are shown unchanged. Fail-soft: if tr is
 # unavailable or fails, prints the single printable placeholder "?"
 # and returns 0, so a bare `disp="$(_result_disp ...)"` assignment
 # under set -e can never abort before its RESULT line is emitted.
 _result_disp() {
     local out=""
-    out="$(printf '%s' "${1:-}" | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null)" || out='?'
+    out="$(printf '%s' "${1:-}" | LC_ALL=C tr -c '[:print:]' '_' 2> /dev/null | LC_ALL=C tr '\\' '_' 2> /dev/null)" || out='?'
     printf '%s' "$out"
 }
 
