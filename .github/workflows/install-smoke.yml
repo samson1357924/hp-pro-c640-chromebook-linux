@@ -11,8 +11,10 @@ on:
       - 'setup.sh'
       - 'tests/**'
       - '.github/workflows/install-smoke.yml'
+  # No branches filter on pull_request (R73 CI evidence gap): stacked PRs
+  # targeting a non-main base must still run this suite. Push stays
+  # main/master-only above; the paths filter below still gates both.
   pull_request:
-    branches: [ main, master ]
     paths:
       - 'ec/**'
       - 'keyboard/**'
@@ -36,6 +38,7 @@ jobs:
   ec-install-smoke:
     name: EC Install / Runtime / Uninstall Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
       options: --user root
@@ -52,10 +55,35 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
-          # systemctl: is-enabled/is-active must FAIL like on a fresh system
-          # (unit not yet enabled/started), so manifest service records are
-          # truthful; everything else (incl. daemon-reload) is a no-op.
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          # systemctl stub modelling a fresh system with NO user unit:
+          # --global cat FAILS (no user-scope unit exists), while the
+          # plain/system cat succeeds with stub unit content below
+          # (a bare empty rc 0 is a query error since R73-03A2);
+          # is-active prints "inactive" rc 3 and is-enabled prints
+          # "disabled" rc 1, like on a fresh system (unit not yet
+          # enabled/started), so manifest service records are
+          # truthful (0/0 capture preserved: the worded forms prove
+          # disabled/inactive to the strict capture classifier) and
+          # the uninstaller's strict is-active probes classify
+          # inactive, not unknown.
+          # The --quiet is-active form stays silent rc 3 (rc-only
+          # callers are unaffected).
+          # `show` for the battery unit returns the installed
+          # system unit verbatim (the EC uninstall trust check parses
+          # it: FragmentPath must be the system unit path, DropInPaths
+          # empty, and ExecStart/ExecStop must carry the
+          # /usr/local/bin/c640-ec-control argv the installer deployed);
+          # everything else (incl. daemon-reload) is a no-op success.
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' \
+            '  *show*c640-battery-limit.service*)' \
+            '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
+            '  *is-active*--quiet*|*--quiet*is-active*) exit 3;;' \
+            '  *is-active*) printf "%s\n" "inactive"; exit 3;;' \
+            '  *is-enabled*) printf "%s\n" "disabled"; exit 1;;' \
+            '  *--global*cat*|*is-system-running*|*is-failed*) exit 1;;' \
+            '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' \
+            '  *) exit 0;;' \
+            'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
@@ -86,6 +114,17 @@ jobs:
           /usr/local/bin/c640-ec-control status > /dev/null 2>&1 || true
           test -f /etc/systemd/system/c640-battery-limit.service
           test -f /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
+          # R73-03A: exactly one EC service record, in system scope
+          # (a user-scope record here previously survived uninstall).
+          # Formatting-tolerant grep (no jq/python): field spacing
+          # around ":" is allowed to vary.
+          manifest=/var/lib/cros-enablement/install-manifest.json
+          test "$(grep -Ec '"name"[[:space:]]*:[[:space:]]*"c640-battery-limit\.service"' "$manifest")" = "1"
+          grep -Eq '"scope"[[:space:]]*:[[:space:]]*"system"' "$manifest"
+          if grep -Eq '"scope"[[:space:]]*:[[:space:]]*"user"' "$manifest"; then
+            echo "::error::EC service record was recorded in user scope (expected system)"
+            exit 1
+          fi
 
       - name: Assert CLI Validation
         run: |
@@ -128,11 +167,11 @@ jobs:
             echo "::error::plugdev membership created by installer was not removed"
             exit 1
           fi
-          # manifest must be fully drained (no records/services/groups left)
+          # manifest must be fully drained (no records/services/groups/actions left)
           python3 -c '
           import json, sys
           d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
-          for key in ("records", "services", "groups"):
+          for key in ("records", "services", "groups", "actions"):
               if d.get(key):
                   print(f"::error::manifest {key} not empty after uninstall: {d[key]}")
                   sys.exit(1)
@@ -141,6 +180,7 @@ jobs:
   keyboard-install-smoke:
     name: Keyboard Install / Backlight Sync Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
       options: --user root
@@ -156,7 +196,7 @@ jobs:
       - name: Stub Boot-Time Tools (systemctl / udevadm / systemd-hwdb)
         run: |
           set -euo pipefail
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-active*--quiet*|*--quiet*is-active*) exit 3;;' '  *is-enabled*--quiet*|*--quiet*is-enabled*) exit 1;;' '  *is-enabled*) printf "%s\n" "disabled"; exit 1;;' '  *is-active*) printf "%s\n" "inactive"; exit 3;;' '  *is-system-running*|*is-failed*) exit 1;;' '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
@@ -456,6 +496,9 @@ jobs:
   rollback-tests:
     name: Backup / Rollback Sandbox Tests
     runs-on: ubuntu-latest
+    # Full local runs take ~30-40 min; bound generously so a hang fails the
+    # job instead of burning the 6h default.
+    timeout-minutes: 60
     container:
       image: ubuntu@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb
       options: --user root
@@ -475,7 +518,7 @@ jobs:
           # shellcheck disable=SC2016 # $1 is literal stub content
           # systemctl stub so rollback_component's service restore works
           # (container has no systemd; python subprocess.run needs systemctl)
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          printf '%s\n' '#!/bin/bash' 'case "$*" in' '  *is-active*--quiet*|*--quiet*is-active*) exit 3;;' '  *is-enabled*--quiet*|*--quiet*is-enabled*) exit 1;;' '  *is-enabled*) printf "%s\n" "disabled"; exit 1;;' '  *is-active*) printf "%s\n" "inactive"; exit 3;;' '  *is-system-running*|*is-failed*) exit 1;;' '  *cat*) printf "%s\n" "[Unit]"; exit 0;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           # Defense in depth: the PAM sandbox snippets strip /usr/sbin from
           # PATH, so an absent stub resolves to "not found" rather than to the
@@ -488,6 +531,7 @@ jobs:
   pam-profile-reversibility-e2e:
     name: lib/pam.sh helper round-trip with real pam-auth-update
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -559,7 +603,7 @@ jobs:
           printf '#!/bin/bash\nexec "$@"\n' > /usr/local/bin/sudo
           chmod +x /usr/local/bin/sudo
           # rollback_component asks systemctl about restored services.
-          printf '#!/bin/bash\ncase "$*" in *is-enabled*|*is-active*|*is-system-running*|*is-failed*) exit 1;; *) exit 0;; esac\n' > /usr/local/bin/systemctl
+          printf '#!/bin/bash\ncase "$*" in *is-active*--quiet*|*--quiet*is-active*) exit 3;; *is-enabled*--quiet*|*--quiet*is-enabled*) exit 1;; *is-enabled*) printf "disabled\\n"; exit 1;; *is-active*) printf "inactive\\n"; exit 3;; *is-system-running*|*is-failed*) exit 1;; *) exit 0;; esac\n' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
 
           # INDEPENDENT oracle: talk to debconf directly through its protocol,

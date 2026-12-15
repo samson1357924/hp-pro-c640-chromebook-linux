@@ -118,3 +118,12 @@ SPDX-FileCopyrightText = [
     "2026 Samson <https://github.com/samson1357924>"
 ]
 SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# Real package-manager remove-plan captures (CI job logs, run
+# 49208071475; see tests/fixtures/plan-formats/README.md). These
+# files must stay byte-verbatim parser input, so they carry no
+# in-file SPDX lines and are annotated here instead.
+[[annotations]]
+path = "tests/fixtures/plan-formats/*.txt"
+SPDX-FileCopyrightText = "2026 Samson <https://github.com/samson1357924>"
+SPDX-License-Identifier = "CC0-1.0"

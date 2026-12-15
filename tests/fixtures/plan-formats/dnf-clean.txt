@@ -1,0 +1,9 @@
+Package      Arch   Version       Repository      Size
+Removing:
+ libfprint-crfpmoc   x86_64 1.94.9-1.fc42 fedora     839.0 KiB
+
+Transaction Summary:
+ Removing:           1 packages
+
+After this operation, 4 MiB will be freed (install 0 B, remove 4 MiB).
+Operation aborted by the user.

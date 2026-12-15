@@ -85,8 +85,11 @@ chmod +x install-fingerprint.sh
 * `./install-fingerprint.sh --release-tag <TAG>`: Specify release tag to fetch from.
 * `./install-fingerprint.sh --check` (or `-c`): Inspect fingerprint device status and list registered prints.
 * `./install-fingerprint.sh --dry-run` (or `-n`): Preview installation steps without making system changes.
-* `./install-fingerprint.sh --uninstall` (or `-u`): Revert udev rules, remove packages,
-  and restore distro stock packages.
+* `./install-fingerprint.sh --uninstall` (or `-u`): Revert udev rules and tracked
+  files and restore backed-up system files. The `libfprint-crfpmoc` package is
+  removed only when this project recorded owning it (`packages[]`); otherwise it
+  is left in place with a manual-removal warning — see
+  [UNINSTALL.md](../docs/UNINSTALL.md).
 
 ---
 

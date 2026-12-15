@@ -89,10 +89,11 @@ untouched`、原檔保持位元組不變，並讓備份/寫入路徑拒絕繼續
 因此真正向後相容的只有頂層陣列缺席、keyd record 缺 `component`（回填）或缺 `scope`。
 字串 `"false"` 與數字 `1` 會被拒絕，不會被轉換；service 的 `name`/`component`、group 的
 `group`/`user`/`component` 為必填，其他選用欄位可缺席，未知 key 忽略。型別錯誤是新的
-`MANIFEST_INVALID` 原因（不只是 JSON 損毀），原檔位元組保持不變。非絕對的 pseudo-target
-（例如指紋的 `package:libfprint-crfpmoc`）在寫入紀錄前會被略過並記錄
-`skipping manifest entry with non-absolute target`（Meson install plan 的目的路徑也必須
-是絕對路徑），讓安裝器不會寫出自己驗證器日後會拒絕的紀錄。
+`MANIFEST_INVALID` 原因（不只是 JSON 損毀），原檔位元組保持不變。非絕對 target
+會在寫入紀錄前被拒絕：`manifest_add_entry` 會記錄 `refusing manifest entry with
+non-absolute target: …` 並回傳 rc 1（Meson install plan 的目的路徑也必須是絕對
+路徑），讓安裝器不會寫出自己驗證器日後會拒絕的紀錄；指紋的 package ownership
+改用 `manifest_add_package`／`packages[]`。
 
 **整個元件操作與 manifest 寫入跨程序序列化：** `install_keyboard()`、
 `uninstall_keyboard()` 與 `install_keyd_step()` 各自透過 `run_manifest_operation()`
@@ -172,8 +173,8 @@ remain for retry)` 並回傳 rc 1，而不是謊稱成功。
   會把 selection 與 `/var/lib/pam/*` 快照到 first-wins sidecar，並自行執行
   `pam-auth-update --package` 收斂；uninstall 在 rollback 完成後以
   `debconf-set-selections` + `--package` 還原並驗證 selection 後才消耗快照。
-  Debian 的 Tier 2 備份、管理員覆寫取捨、唯讀的 stale-record 檢查與 authselect/pam-config
-  限制見 [UNINSTALL.md](../docs/UNINSTALL.md)。
+  Debian 的 Tier 2 備份、管理員覆寫取捨、唯讀的 stale-record 檢查與 Fedora/openSUSE
+  baseline 擷取與還原合約見 [UNINSTALL.md](../docs/UNINSTALL.md)。
 * **PAM stack 依 management group 個別建模（第十九次 re-review）。** awk 解析器現在只輸出
   原始 rule facts；`lib/pam_stack_model.py` 為 auth/account/password/session 建立**各自的**
   handler stack、展開 `@include`、把 substack 視為不透明 frame，並在任何編輯**之前**於
@@ -637,8 +638,8 @@ deterministic H6 inode reuse／同 inode 改值 fixture、
 選出單一 active local graphical session 並在 root journal fail closed、uid 釘住與沿用、
 0700 runtime dir 檢查、不寫 LED）。另有唯讀的
 `keyboard/tests/loginctl-contract-check.sh`（systemd host 為 `CONTRACT OK`、其他為 `SKIP`
-——不是真實 S3 測試）。rollback 測試（`tests/rollback-test.sh`，需 root）有 3271 個案例，包含損毀
-與欄位型別錯誤的 manifest fail-closed、副作用前的 rollback gate、pseudo-target 略過、
+——不是真實 S3 測試）。rollback 測試（`tests/rollback-test.sh`，需 root）有 8275 個案例，包含損毀
+與欄位型別錯誤的 manifest fail-closed、副作用前的 rollback gate、非絕對 target 拒絕（rc 1）、
 unknown 狀態 fail closed、目標缺席時從第一份備份還原、取代失敗時保留目標的原子還原、
 找不到備份回 rc 1、root-only `0600` holder 鎖的絕對路徑/canonical/字面 symlink/inode/
 祖先/父目錄拒絕與 fd 8 釘住、跨元件 plugdev 歸屬（含選用的逐次安裝 `added_by_project`
@@ -655,7 +656,7 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1240 個案例（1189＋48 R27-T＋3 R29）
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
-sudo bash tests/rollback-test.sh                       # 3271 個案例（需 root）
+sudo bash tests/rollback-test.sh                       # 8275 個案例（需 root）
 ```
 
 #### Handoff 發布與協調合約（第十七次 re-review）

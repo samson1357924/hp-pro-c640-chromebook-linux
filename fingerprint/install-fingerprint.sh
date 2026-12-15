@@ -28,6 +28,9 @@ INSTALL_MODE="auto" # "auto" (Hybrid), "source" (Plan A), "prebuilt" (Plan C)
 # never silently opt in to deleting /usr/local artifacts, so this is reset
 # unconditionally here rather than defaulted from the environment.
 CLEAN_LOCAL_LIBFPRINT=0
+# Encryption seed created by the crfpmoc driver at first device open
+# (R73-02): ownership is recorded at install time, before first use.
+_FP_SEED_PATH="/var/lib/fprint/crfpmoc.key"
 
 # Validate PKG_VERSION format (e.g. 1.94.10 or 1.94.10-2) to prevent path traversal
 if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
@@ -128,9 +131,1041 @@ _fingerprint_recovery_gate() {
     return 0
 }
 
+# Package-manager state probe for libfprint-crfpmoc (uninstall side):
+#   0 = present, 1 = strictly absent, 2 = query error / unknown family.
+# R73-06: this is a thin delegate to query_prebuilt_package_state (the
+# single strict allowlist parser shared with the install side), so the
+# uninstaller can never diverge from the installer's absence contract:
+# exact-stream equality for rpm/pacman absence lines, exact dpkg-query
+# "no packages found" stderr, structured Status triples, rc0 with any
+# stderr = unknown, and never a bare-rc or substring inference. Bash
+# resolves the delegate at call time (the whole file is sourced before
+# any uninstall entry runs), so its later definition is fine.
+# On a decidable present result, _FP_PKG_EVRA/_FP_PKG_ARCH expose the
+# queried identity (for the Stage-4b externally-replaced check); they
+# are cleared on every call otherwise.
+_FP_PKG_EVRA=""
+_FP_PKG_ARCH=""
+# Set by configure_service_and_pam only when the fprintd restart AND the
+# fprintd-list probe both succeed; consumed as the $2 argument of
+# _fp_complete_seed_ownership to gate seed-ownership promotion.
+_FP_ACTIVATION_VERIFIED=0
+_fp_pkg_query_state() {
+    local pkg_type="" qrc=0
+    _FP_PKG_EVRA=""
+    _FP_PKG_ARCH=""
+    case "$DISTRO_FAMILY" in
+        debian) pkg_type="deb" ;;
+        fedora | suse) pkg_type="rpm" ;;
+        arch) pkg_type="arch" ;;
+        *) return 2 ;;
+    esac
+    query_prebuilt_package_state "$pkg_type" || qrc=$?
+    [ "$qrc" -eq 2 ] && return 2
+    case "$PREBUILT_QUERY_CLASS" in
+        present-healthy | present-dirty)
+            _FP_PKG_EVRA="$PREBUILT_QUERY_EVRA"
+            _FP_PKG_ARCH="$PREBUILT_QUERY_ARCH"
+            return 0
+            ;;
+        absent-clean | config-files-only) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+_fp_pkg_manager_name() {
+    case "$DISTRO_FAMILY" in
+        debian) echo "apt" ;;
+        fedora) echo "dnf" ;;
+        arch) echo "pacman" ;;
+        suse) echo "zypper" ;;
+        *) echo "your package manager" ;;
+    esac
+}
+
+_fp_manual_remove_cmd() {
+    # Exact manual removal command for the current family (printed when
+    # automated removal refuses, e.g. the non-TTY gate below). Keep in
+    # sync with the executing commands in _fp_guarded_remove_package.
+    case "$DISTRO_FAMILY" in
+        debian) echo "sudo apt-get remove libfprint-crfpmoc" ;;
+        fedora) echo "sudo dnf remove libfprint-crfpmoc" ;;
+        suse) echo "sudo zypper remove libfprint-crfpmoc" ;;
+        arch) echo "sudo pacman -R libfprint-crfpmoc" ;;
+        *) echo "sudo $(_fp_pkg_manager_name) remove libfprint-crfpmoc" ;;
+    esac
+}
+
+_fp_remove_tty_ok() {
+    # Function seam for tests (harnesses override this after sourcing,
+    # following the get_real_user idiom); deliberately NO env backdoor.
+    [ -t 0 ]
+}
+
+# --- R73-05 transaction-plan gate -------------------------------------------
+# apt/dnf/zypper removals can cascade to untracked reverse dependencies
+# (e.g. stock libfprint consumers such as fprintd conflict with the
+# custom package). _fp_guarded_remove_package therefore simulates the
+# removal first and proceeds ONLY when the simulated plan removes
+# exactly libfprint-crfpmoc and nothing else — no other removal names,
+# no non-removal action sections (dnf Installing*/Upgrading* sections
+# or counts, zypper will-be-installed/upgraded/... sections), and no
+# unknown/unparseable plan; any violation rejects with NOTHING
+# removed, naming the extra packages where the plan named them.
+#
+# TRANSACTION BINDING (R73-05): the simulate above is an ADVISORY
+# pre-check only. No supported manager has a CLI to execute a saved
+# plan (`apt-get -s` is informational; `dnf --assumeno` resolves and
+# aborts; `zypper --dry-run` only reports), and the dependency
+# database can change between the simulate and the real invocation —
+# so a clean simulate is NOT proof of the actual transaction. The
+# binding is instead the EXECUTING invocation's own approval: the
+# real removal is forced interactive PER MANAGER, because merely
+# omitting the auto-confirm flag does not guarantee a prompt — a
+# manager config file can set it (apt APT::Get::Assume-Yes=true,
+# dnf [main] assumeyes=True). Guarantee basis per manager:
+#   apt:    `-o APT::Get::Assume-Yes=false
+#           -o APT::Get::Assume-No=false` on the command line
+#           override every apt config file, so apt must prompt.
+#   dnf:    `--setopt=assumeyes=False
+#           --setopt=defaultyes=False
+#           --setopt=assumeno=False` override any [main]
+#           assumeyes/defaultyes/assumeno, so dnf must prompt.
+#           Evidence level (honest): dnf documentation plus the
+#           Fedora CI probe in distro-matrix.yml, which fails
+#           loudly if the override does not hold on Fedora's dnf5;
+#           if that probe ever fails, dnf removal falls back to
+#           manual-only (see the probe comment there).
+#   zypper: no auto-confirm config mechanism exists (upstream
+#           zypper.conf has no transaction auto-confirm key; the
+#           CLI-only --non-interactive is absent here), so flag
+#           omission plus the TTY gate below guarantees the prompt.
+# Stdin is inherited untouched (never piped, never /dev/null), so
+# the prompt that executes presents the plan that actually
+# executes and requires an affirmative answer (apt default [Y/n];
+# dnf/zypper default n — stated in the log). A plan that gained
+# collateral by execution time is seen and must be declined by the
+# user at that prompt; nothing is auto-confirmed.
+# TTY gate: without a terminal on stdin the executing prompt could
+# not be answered interactively, so automated removal refuses
+# (rc 1, _FP_REMOVE_PLAN_REJECTED=1, exact manual command printed)
+# and never reads non-TTY stdin (it cannot hang on a prompt).
+# SIMULATE STDERR POLICY: the simulate's stderr is captured
+# separately and judged line-by-line against a tight per-manager
+# benign allowlist of anchored full-line patterns. fedora admits
+# exactly "Operation aborted by the user." (dnf5 generation
+# anchor), "Operation aborted." (dnf4 generation anchor), and
+# "After this operation, ..." (the size line real dnf5 prints on
+# stderr); debian admits exactly the apt stable-CLI warning
+# ("WARNING: apt does not have a stable CLI interface...."); suse
+# admits nothing (its dry-run stderr is empty in CI evidence).
+# Parser input is stdout plus the allowlisted stderr lines
+# appended in order, so the dnf generation anchor that real dnf5
+# emits on stderr counts and the parsers see the
+# terminal-equivalent plan. ANY other stderr line (incl. a sudo
+# prompt) rejects exactly as the former empty-stderr gate did
+# (rc 1, _FP_REMOVE_PLAN_REJECTED=1, nothing removed).
+# Pacman is EXEMPT from both the simulate and the TTY gate: a single
+# `pacman -R --noconfirm` resolves and executes one libalpm
+# transaction in the same invocation and refuses to break
+# dependencies rather than cascading, so plan and execution are
+# already bound; it still runs only behind the Stage-2 identity
+# guard in the caller and never with -s/-n/-u.
+# Contract:
+#   rc 0  plan clean, real remove executed rc 0 (_FP_REMOVE_RC=0)
+#   rc 1  plan rejected/unknown OR non-TTY gate, nothing removed
+#         (_FP_REMOVE_PLAN_REJECTED=1, _FP_REMOVE_PLAN_EXTRA=extra names)
+#   rc 2  plan clean, real remove executed rc != 0 (_FP_REMOVE_RC set;
+#         includes declined-at-prompt: the manager's own rc governs)
+#   rc 3  unknown distro family (no removal command known)
+# Stage-5 interface: an rc1 rejection retains the caller's state (for
+# the owned caller, the packages[] record) — the uninstaller's PAM
+# finalize must stay deferred while that record is retained. The
+# cleanup caller maps rc1 to its rc 3 (manual recovery) path.
+_FP_REMOVE_PLAN_REJECTED=0
+_FP_REMOVE_PLAN_EXTRA=""
+_FP_REMOVE_RC=0
+_FP_REMOVE_TTY_REFUSED=0
+
+# Validate one apt package token ("name" or "name:arch"): at most
+# one colon, a non-empty name in the pre-existing header charset,
+# and — when the colon is present — a non-empty arch suffix of
+# [A-Za-z0-9_-] only. Multiple colons (or an invalid arch) reject.
+_fp_plan_apt_token_valid() {
+    local tok="$1" name_part="" arch_part=""
+    case "$tok" in
+        *:*)
+            name_part="${tok%%:*}"
+            arch_part="${tok#*:}"
+            case "$arch_part" in
+                *:* | "" | *[!A-Za-z0-9_-]*) return 1 ;;
+            esac
+            ;;
+        *) name_part="$tok" ;;
+    esac
+    [ -n "$name_part" ] || return 1
+    case "$name_part" in
+        *[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    return 0
+}
+
+_fp_plan_parse_apt() {
+    # $1 = `apt-get -s remove` parser input (stdout plus any
+    # allowlisted stderr lines appended — see the simulate stderr
+    # policy in the contract above). Strict allowlist, fail-safe by
+    # design (a false reject only routes to the manual flow): blank
+    # lines, the inert apt stable-CLI WARNING line,
+    # Reading.../Building... progress lines, the REMOVED
+    # header, indented header names, the summary, the autoremove
+    # advisory block (below), and Remv/Purg/Inst/Conf lines —
+    # anything else rejects. Accept iff exactly one REMOVED header
+    # and exactly one anchored summary
+    # "0 upgraded, 0 newly installed, 1 to remove and N not upgraded."
+    # (any N >= 0 — packages held back from upgrade are unrelated to
+    # this removal), the header name set and the Remv name set are
+    # each exactly {libfprint-crfpmoc} (a header-only extra rejects
+    # by name; a summary-shaped line with any other counts rejects),
+    # no other Remv/Purg line, no Inst/Conf line at all, and any
+    # autoremove advisory block is well paired (see below). The
+    # advisory names are inert annotations — apt only prints them to
+    # suggest `apt autoremove`, which this code NEVER executes — so
+    # they are token-validated and DISCARDED, never collected into
+    # the header/Remv sets; an invalid advisory token still rejects.
+    local plan_out="$1" line="" rest="" tok="" name="" extra="" not_upgraded=""
+    local -a header_names=() remv_names=() toks=()
+    local target_count=0 summary_count=0 header_count=0 in_header=0 reject=0
+    local advisory_header_count=0 advisory_use_count=0 in_advisory=0
+    local i=0
+    while IFS= read -r line; do
+        case "$line" in
+            "")
+                in_header=0
+                in_advisory=0
+                ;;
+            "WARNING: apt does not have a stable CLI interface."*)
+                # Inert allowlisted stderr line (production appends
+                # it to the parser input); never a plan element.
+                in_header=0
+                in_advisory=0
+                ;;
+            Reading\ * | Building\ *)
+                in_header=0
+                in_advisory=0
+                ;;
+            "The following packages will be REMOVED:" | "The following package will be REMOVED:")
+                header_count=$((header_count + 1))
+                in_header=1
+                in_advisory=0
+                ;;
+            "The following packages were automatically installed and are no longer required:" | \
+                "The following package was automatically installed and is no longer required:")
+                advisory_header_count=$((advisory_header_count + 1))
+                in_advisory=1
+                in_header=0
+                ;;
+            "Use 'apt autoremove' to remove them." | "Use 'apt autoremove' to remove it." | \
+                "Use 'apt-get autoremove' to remove them." | "Use 'apt-get autoremove' to remove it.")
+                advisory_use_count=$((advisory_use_count + 1))
+                in_advisory=0
+                in_header=0
+                ;;
+            "0 upgraded, 0 newly installed, 1 to remove and "*" not upgraded.")
+                not_upgraded="${line#* and }"
+                not_upgraded="${not_upgraded% not upgraded.}"
+                case "$not_upgraded" in
+                    "" | *[!0-9]*) reject=1 ;;
+                    *) summary_count=$((summary_count + 1)) ;;
+                esac
+                in_header=0
+                in_advisory=0
+                ;;
+            *" upgraded, "*" newly installed, "*" to remove and "*" not upgraded.")
+                reject=1
+                in_header=0
+                in_advisory=0
+                ;;
+            Remv\ *)
+                rest="${line#* }"
+                tok="${rest%% *}"
+                if ! _fp_plan_apt_token_valid "$tok"; then
+                    reject=1
+                fi
+                name="${tok%%:*}"
+                remv_names+=("$name")
+                if [ "$name" = "libfprint-crfpmoc" ]; then
+                    target_count=$((target_count + 1))
+                else
+                    case " $extra " in
+                        *" $tok "*) ;;
+                        *) extra="${extra}${tok} " ;;
+                    esac
+                fi
+                in_header=0
+                in_advisory=0
+                ;;
+            Purg\ * | Inst\ * | Conf\ *)
+                rest="${line#* }"
+                tok="${rest%% *}"
+                case " $extra " in
+                    *" $tok "*) ;;
+                    *) extra="${extra}${tok} " ;;
+                esac
+                in_header=0
+                in_advisory=0
+                ;;
+            [[:space:]]*)
+                if [ "$in_advisory" -eq 1 ]; then
+                    # Autoremove advisory names: validate every token
+                    # but DISCARD them — they never join the header or
+                    # Remv sets (apt would only remove them via a
+                    # separate `apt autoremove` run, which is never
+                    # executed here). An invalid token rejects.
+                    read -r -a toks <<< "$line" || true
+                    i=0
+                    while [ "$i" -lt "${#toks[@]}" ]; do
+                        if ! _fp_plan_apt_token_valid "${toks[$i]}"; then
+                            reject=1
+                        fi
+                        i=$((i + 1))
+                    done
+                elif [ "$in_header" -eq 1 ]; then
+                    read -r -a toks <<< "$line" || true
+                    i=0
+                    while [ "$i" -lt "${#toks[@]}" ]; do
+                        tok="${toks[$i]}"
+                        if ! _fp_plan_apt_token_valid "$tok"; then
+                            reject=1
+                        else
+                            name="${tok%%:*}"
+                            header_names+=("$name")
+                            if [ "$name" != "libfprint-crfpmoc" ]; then
+                                case " $extra " in
+                                    *" $tok "*) ;;
+                                    *) extra="${extra}${tok} " ;;
+                                esac
+                            fi
+                        fi
+                        i=$((i + 1))
+                    done
+                else
+                    reject=1
+                fi
+                ;;
+            *)
+                reject=1
+                in_header=0
+                in_advisory=0
+                ;;
+        esac
+    done <<< "$plan_out"
+    _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    # Advisory pairing: every advisory header must be matched by its
+    # "Use 'apt autoremove'..." line, and at most one advisory block
+    # may appear (0 headers == 0 use-lines is the no-advisory case).
+    [ "$reject" -eq 0 ] && [ "$header_count" -eq 1 ] \
+        && [ "$summary_count" -eq 1 ] && [ "$target_count" -eq 1 ] \
+        && [ "${#remv_names[@]}" -eq 1 ] && [ "${#header_names[@]}" -eq 1 ] \
+        && [ "${header_names[0]:-}" = "libfprint-crfpmoc" ] \
+        && [ "${remv_names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ] \
+        && [ "$advisory_use_count" -eq "$advisory_header_count" ] \
+        && [ "$advisory_header_count" -le 1 ]
+}
+
+_fp_plan_parse_dnf() {
+    # $1 = `dnf remove --assumeno` parser input (stdout plus any
+    # allowlisted stderr lines appended — see the simulate stderr
+    # policy in the contract above); $2 = aborted-line kind
+    # (dnf5: "Operation aborted by the user."; dnf4: "Operation
+    # aborted."). Collect first-token names under the Removing:/
+    # Removing dependent packages:/Removing unused dependencies:
+    # sections; tokens under ANY non-removal action section
+    # (Installing*, Reinstalling:, Upgrading:, Downgrading:,
+    # Replacing:) reject by name, as do non-zero Install*/Upgrade*
+    # summary counts. Summary contract differs by generation:
+    #   dnf5: "Removing: N packages" is REQUIRED, numeric, == the
+    #         collected count (absent/non-numeric/mismatch rejects).
+    #   dnf4: the dnf5 summary is not required (wording differs);
+    #         a present "Remove N Package" count must match the
+    #         collected names, and no contradictory count may appear.
+    # More than one Removing:/Remove summary line, or any unlisted
+    # `...:` section header before the summary, rejects (fail-safe).
+    # Blank lines never terminate a section (an indented name after
+    # a blank line still counts toward the current section), and a
+    # header-shaped non-empty line after the summary (a new unknown
+    # section) likewise rejects.
+    local plan_out="$1" aborted_kind="${2:-}"
+    local line="" tok="" trimmed="" rest="" word1="" word2=""
+    local -a names=() bad_names=()
+    local in_section=0 summary_seen=0 collected=0 extra="" i=0
+    local summary_remove="" summary_bad=0 summary_ok=1
+    local summary_remove_count=0 unknown_section=0
+    while IFS= read -r line; do
+        case "$line" in
+            "Transaction Summary" | "Transaction Summary:")
+                summary_seen=1
+                in_section=0
+                continue
+                ;;
+        esac
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        if [ "$summary_seen" -eq 1 ]; then
+            # Post-summary unknown section: a header-shaped line
+            # (non-space first char, no other colon, colon then only
+            # blanks) rejects. Summary lines such as the indented
+            # " Removing: N packages" never match this shape.
+            if [[ "$line" =~ ^[^[:space:]][^:]*:[[:space:]]*$ ]]; then
+                unknown_section=1
+                continue
+            fi
+            word1="${trimmed%%[[:space:]]*}"
+            rest="${trimmed#"$word1"}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+            word2="${rest%%[[:space:]]*}"
+            case "$word1" in
+                Removing: | Remove)
+                    summary_remove="$word2"
+                    summary_remove_count=$((summary_remove_count + 1))
+                    ;;
+                Installing: | Upgrading: | Downgrading: | Reinstalling: | Replacing: | \
+                    Install | Upgrade | Downgrade | Reinstall | Replace)
+                    case "$word2" in
+                        "" | *[!0-9]* | [!0]*) summary_bad=1 ;;
+                    esac
+                    ;;
+            esac
+            continue
+        fi
+        case "$line" in
+            "Removing:" | "Removing dependent packages:" | "Removing unused dependencies:")
+                in_section=1
+                continue
+                ;;
+            "Installing:" | "Installing dependencies:" | "Installing weak dependencies:" | \
+                "Reinstalling:" | "Upgrading:" | "Downgrading:" | "Replacing:")
+                in_section=2
+                continue
+                ;;
+        esac
+        # Catch-all (fail-safe): any other non-indented line ending in
+        # ':' before the summary is an unlisted section header (e.g.
+        # "Upgrading dependent packages:"). Treat its indented names
+        # as bad (in_section=2, mirroring the enumerated non-removal
+        # sections) and reject overall via unknown_section — never
+        # silently end the current section and ignore its names.
+        case "$line" in
+            [[:space:]]* | "") ;;
+            *:)
+                unknown_section=1
+                in_section=2
+                continue
+                ;;
+        esac
+        # A blank line does not terminate the current section: an
+        # indented name after blank lines still counts toward the
+        # section above them (whitespace-only lines already behave
+        # this way via the [[:space:]]* arms below).
+        case "$line" in
+            "") continue ;;
+        esac
+        if [ "$in_section" -eq 1 ]; then
+            case "$line" in
+                [[:space:]]*)
+                    tok="${trimmed%%[[:space:]]*}"
+                    if [ -n "$tok" ]; then
+                        names+=("$tok")
+                    fi
+                    ;;
+                *) in_section=0 ;;
+            esac
+        elif [ "$in_section" -eq 2 ]; then
+            case "$line" in
+                [[:space:]]*)
+                    tok="${trimmed%%[[:space:]]*}"
+                    if [ -n "$tok" ]; then
+                        bad_names+=("$tok")
+                    fi
+                    ;;
+                *) in_section=0 ;;
+            esac
+        fi
+    done <<< "$plan_out"
+    collected="${#names[@]}"
+    i=0
+    while [ "$i" -lt "$collected" ]; do
+        tok="${names[$i]}"
+        case "$tok" in
+            *[!A-Za-z0-9._+-]*) extra="${extra}${tok} " ;;
+            libfprint-crfpmoc) ;;
+            *) extra="${extra}${tok} " ;;
+        esac
+        i=$((i + 1))
+    done
+    i=0
+    while [ "$i" -lt "${#bad_names[@]}" ]; do
+        extra="${extra}${bad_names[$i]} "
+        i=$((i + 1))
+    done
+    _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    if [ "$aborted_kind" = "dnf5" ] && [ -z "$summary_remove" ]; then
+        summary_ok=0
+    fi
+    if [ -n "$summary_remove" ]; then
+        case "$summary_remove" in
+            *[!0-9]*) summary_ok=0 ;;
+        esac
+        if [ "$summary_ok" -eq 1 ] && [ "$summary_remove" -ne "$collected" ]; then
+            summary_ok=0
+        fi
+    fi
+    [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] \
+        && [ -z "$extra" ] && [ "$summary_ok" -eq 1 ] && [ "$summary_bad" -eq 0 ] \
+        && [ "$summary_remove_count" -le 1 ] && [ "$unknown_section" -eq 0 ]
+}
+
+_fp_plan_parse_zypper() {
+    # $1 = `zypper remove --dry-run` parser input (stdout plus any
+    # allowlisted stderr lines appended — none are allowlisted for
+    # zypper; see the contract above). Collect every name token
+    # on the indented lines under any REMOVED header form —
+    # "The following package(s) will be REMOVED:" (older zypper) or
+    # "The following package is going to be REMOVED:" /
+    # "The following packages are going to be REMOVED:" (current
+    # Leap 16 zypper, observed in CI capture); accept iff exactly
+    # the target once, under exactly one REMOVED header whose
+    # singular/plural form matches the count.
+    # Tokens under any non-removal action section ("... will be
+    # installed:", "... NEW packages ...", upgraded/downgraded/
+    # replaced variants) reject by name, mirroring the apt Inst/Conf
+    # and dnf Installing guards; any other will-be/going-to-be section
+    # header not enumerated rejects via the catch-all below.
+    local plan_out="$1" line="" tok="" extra=""
+    local -a names=() toks=() bad_names=()
+    local in_section=0 collected=0 i=0 j=0
+    local removed_header_count=0 removed_singular=0 unknown_will_be=0 plural_ok=1
+    while IFS= read -r line; do
+        case "$line" in
+            "The following package will be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=1
+                in_section=1
+                continue
+                ;;
+            "The following packages will be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=0
+                in_section=1
+                continue
+                ;;
+            "The following package is going to be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=1
+                in_section=1
+                continue
+                ;;
+            "The following packages are going to be REMOVED:")
+                removed_header_count=$((removed_header_count + 1))
+                removed_singular=0
+                in_section=1
+                continue
+                ;;
+            "The following package will be installed:" | "The following packages will be installed:" | \
+                "The following NEW package will be installed:" | "The following NEW packages will be installed:" | \
+                "The following package is going to be installed:" | "The following packages are going to be installed:" | \
+                "The following NEW package is going to be installed:" | "The following NEW packages are going to be installed:" | \
+                "The following package will be upgraded:" | "The following packages will be upgraded:" | \
+                "The following package is going to be upgraded:" | "The following packages are going to be upgraded:" | \
+                "The following package will be downgraded:" | "The following packages will be downgraded:" | \
+                "The following package is going to be downgraded:" | "The following packages are going to be downgraded:" | \
+                "The following package will be replaced:" | "The following packages will be replaced:" | \
+                "The following package is going to be replaced:" | "The following packages are going to be replaced:")
+                in_section=2
+                continue
+                ;;
+            *"will be "*: | *"going to be "*:)
+                # Catch-all (fail-safe): any other will-be/going-to-be
+                # section header not enumerated above (e.g. a locked/
+                # downgraded variant). Its indented names collect as
+                # bad and the plan rejects overall — never ignored.
+                # No trailer/total shape is required: only observed
+                # duplicate-header and unknown-section shapes reject.
+                unknown_will_be=1
+                in_section=2
+                continue
+                ;;
+        esac
+        # A blank line does not terminate the current section: an
+        # indented name after blank lines still counts toward the
+        # section above them.
+        case "$line" in
+            "") continue ;;
+        esac
+        if [ "$in_section" -eq 1 ] || [ "$in_section" -eq 2 ]; then
+            case "$line" in
+                [[:space:]]*)
+                    read -r -a toks <<< "$line" || true
+                    j=0
+                    while [ "$j" -lt "${#toks[@]}" ]; do
+                        if [ "$in_section" -eq 1 ]; then
+                            names+=("${toks[$j]}")
+                        else
+                            bad_names+=("${toks[$j]}")
+                        fi
+                        j=$((j + 1))
+                    done
+                    ;;
+                *) in_section=0 ;;
+            esac
+        fi
+    done <<< "$plan_out"
+    collected="${#names[@]}"
+    i=0
+    while [ "$i" -lt "$collected" ]; do
+        tok="${names[$i]}"
+        case "$tok" in
+            *[!A-Za-z0-9._+-]*) extra="${extra}${tok} " ;;
+            libfprint-crfpmoc) ;;
+            *) extra="${extra}${tok} " ;;
+        esac
+        i=$((i + 1))
+    done
+    i=0
+    while [ "$i" -lt "${#bad_names[@]}" ]; do
+        extra="${extra}${bad_names[$i]} "
+        i=$((i + 1))
+    done
+    _FP_REMOVE_PLAN_EXTRA="${extra% }"
+    # Singular/plural consistency: the singular header form takes
+    # exactly one name; the plural form must not take exactly one.
+    if [ "$removed_singular" -eq 0 ] && [ "$collected" -eq 1 ]; then
+        plural_ok=0
+    fi
+    [ "$collected" -eq 1 ] && [ "${names[0]:-}" = "libfprint-crfpmoc" ] && [ -z "$extra" ] \
+        && [ "$removed_header_count" -eq 1 ] && [ "$unknown_will_be" -eq 0 ] \
+        && [ "$plural_ok" -eq 1 ]
+}
+
+_fp_guarded_remove_package() {
+    # $1 = owned|cleanup (tunes only the retention clause of the
+    # rejection log). See the contract above.
+    local context="${1:-owned}" manager="" plan_rc=0 plan_out="" plan_err=""
+    local err_file="" plan_ok=0 aborted_kind="" reason="" retained_note=""
+    local plan_parse_input="" plan_err_ok=1 err_line=""
+    _FP_REMOVE_PLAN_REJECTED=0
+    _FP_REMOVE_PLAN_EXTRA=""
+    _FP_REMOVE_RC=0
+    _FP_REMOVE_TTY_REFUSED=0
+    manager="$(_fp_pkg_manager_name)"
+    case "$DISTRO_FAMILY" in
+        debian | fedora | suse)
+            err_file="$(mktemp -t crfpmoc-plan-XXXXXX 2> /dev/null)" || err_file=""
+            if [ -n "$err_file" ] && [ -f "$err_file" ]; then
+                case "$DISTRO_FAMILY" in
+                    debian)
+                        plan_out="$(sudo env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s remove -y libfprint-crfpmoc 2> "$err_file")" || plan_rc=$?
+                        ;;
+                    fedora)
+                        plan_out="$(sudo env LC_ALL=C dnf remove --assumeno libfprint-crfpmoc 2> "$err_file")" || plan_rc=$?
+                        ;;
+                    suse)
+                        plan_out="$(sudo env LC_ALL=C zypper --non-interactive remove --dry-run libfprint-crfpmoc 2> "$err_file")" || plan_rc=$?
+                        ;;
+                esac
+                plan_err="$(cat "$err_file" 2> /dev/null)" || plan_err=""
+                rm -f "$err_file"
+                # Simulate stderr policy (see contract above): judge
+                # stderr line-by-line against the tight per-manager
+                # benign allowlist; allowlisted lines append to the
+                # parser input in order, ANY other line (incl. a sudo
+                # prompt) makes the plan unknown — the same reject
+                # path the former empty-stderr gate took.
+                plan_parse_input="$plan_out"
+                plan_err_ok=1
+                if [ -n "$plan_err" ]; then
+                    while IFS= read -r err_line; do
+                        case "$DISTRO_FAMILY" in
+                            debian)
+                                case "$err_line" in
+                                    "WARNING: apt does not have a stable CLI interface."*)
+                                        plan_parse_input="${plan_parse_input}"$'\n'"${err_line}"
+                                        ;;
+                                    *) plan_err_ok=0 ;;
+                                esac
+                                ;;
+                            fedora)
+                                case "$err_line" in
+                                    "Operation aborted by the user." | "Operation aborted." | "After this operation, "*)
+                                        plan_parse_input="${plan_parse_input}"$'\n'"${err_line}"
+                                        ;;
+                                    *) plan_err_ok=0 ;;
+                                esac
+                                ;;
+                            *)
+                                # suse: no allowlist — stderr must be
+                                # empty, as before.
+                                plan_err_ok=0
+                                ;;
+                        esac
+                    done <<< "$plan_err"
+                fi
+                if [ "$plan_err_ok" -eq 1 ]; then
+                    case "$DISTRO_FAMILY" in
+                        debian)
+                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_apt "$plan_parse_input"; then
+                                plan_ok=1
+                            fi
+                            ;;
+                        fedora)
+                            # dnf5 aborts with the exact anchored line
+                            # "Operation aborted by the user.", dnf4 with
+                            # "Operation aborted."; rc is 0 or 1 for both
+                            # (--assumeno). The parser's summary contract
+                            # differs per generation (see there).
+                            case $'\n'"$plan_parse_input"$'\n' in
+                                *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
+                                *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
+                            esac
+                            if { [ "$plan_rc" -eq 0 ] || [ "$plan_rc" -eq 1 ]; } \
+                                && [ -n "$aborted_kind" ] \
+                                && _fp_plan_parse_dnf "$plan_parse_input" "$aborted_kind"; then
+                                plan_ok=1
+                            fi
+                            ;;
+                        suse)
+                            if [ "$plan_rc" -eq 0 ] && _fp_plan_parse_zypper "$plan_parse_input"; then
+                                plan_ok=1
+                            fi
+                            ;;
+                    esac
+                fi
+            fi
+            ;;
+        arch)
+            # No cascade possible: pacman -R without -s/-n/-u only.
+            plan_ok=1
+            ;;
+        *)
+            log_error "Refusing to remove libfprint-crfpmoc: unknown distro family '${DISTRO_FAMILY:-}' (no removal command known); no packages were removed."
+            return 3
+            ;;
+    esac
+    if [ "$plan_ok" -ne 1 ]; then
+        _FP_REMOVE_PLAN_REJECTED=1
+        reason="unknown or unparseable"
+        if [ -n "$_FP_REMOVE_PLAN_EXTRA" ]; then
+            reason="would also remove: ${_FP_REMOVE_PLAN_EXTRA}"
+        fi
+        if [ "$context" = "cleanup" ]; then
+            retained_note="manual recovery is required"
+        else
+            retained_note="its ownership record is retained for retry"
+        fi
+        log_error "Refusing to remove libfprint-crfpmoc: package-manager transaction plan is ${reason}; no packages were removed and ${retained_note} — inspect reverse dependencies (e.g. stock libfprint consumers such as fprintd) and remove manually via ${manager} if desired: $(_fp_manual_remove_cmd)"
+        return 1
+    fi
+    # TTY gate (apt/dnf/zypper only; pacman exempt — see contract):
+    # the executing invocation must be able to present its own plan
+    # for interactive confirmation. Without a terminal we refuse
+    # BEFORE the real remove (never read non-TTY stdin, never hang)
+    # and print the exact manual command. The cleanup caller maps
+    # this rc 1 to its existing rc 3 manual-recovery path.
+    if [ "$DISTRO_FAMILY" != "arch" ] && ! _fp_remove_tty_ok; then
+        _FP_REMOVE_PLAN_REJECTED=1
+        _FP_REMOVE_TTY_REFUSED=1
+        if [ "$context" = "cleanup" ]; then
+            retained_note="manual recovery is required"
+        else
+            retained_note="its ownership record is retained for retry"
+        fi
+        log_error "Refusing automated removal of libfprint-crfpmoc: stdin is not a terminal, so the executing package-manager invocation cannot obtain interactive confirmation of its actual transaction plan (the earlier simulate is advisory only and cannot bind the executing transaction; apt prompt default is [Y/n], dnf/zypper default is n); no packages were removed and ${retained_note} — remove manually if desired: $(_fp_manual_remove_cmd)"
+        return 1
+    fi
+    case "$DISTRO_FAMILY" in
+        debian)
+            log_info "Removing libfprint-crfpmoc package via apt (interactive confirmation required: review the plan presented by the following executing apt-get invocation and confirm; apt prompt default is [Y/n])..."
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+        fedora)
+            log_info "Removing libfprint-crfpmoc package via dnf (interactive confirmation required: review the plan presented by the following executing dnf invocation and confirm; dnf prompt default is n [y/N])..."
+            sudo dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+        arch)
+            log_info "Removing libfprint-crfpmoc package via pacman..."
+            sudo pacman -R --noconfirm libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+        suse)
+            log_info "Removing libfprint-crfpmoc package via zypper (interactive confirmation required: review the plan presented by the following executing zypper invocation and confirm; zypper prompt default is n [y/N])..."
+            sudo zypper remove libfprint-crfpmoc || _FP_REMOVE_RC=$?
+            ;;
+    esac
+    [ "$_FP_REMOVE_RC" -eq 0 ] && return 0
+    # Manager rc != 0 (declined at the executing prompt, or a genuine
+    # manager error — the interactive output is deliberately not
+    # captured, so the two are logged together): existing rc 2
+    # mapping; the caller retains its record while the package is
+    # still present (verified by its post-removal query).
+    if [ "$DISTRO_FAMILY" = "arch" ]; then
+        log_error "libfprint-crfpmoc removal via ${manager} failed (rc=$_FP_REMOVE_RC); remove manually if desired: $(_fp_manual_remove_cmd)"
+    else
+        log_error "libfprint-crfpmoc removal via ${manager} did not complete (rc=$_FP_REMOVE_RC): the transaction was declined at the manager prompt or the manager reported an error; remove manually if desired: $(_fp_manual_remove_cmd)"
+    fi
+    return 2
+}
+
+# Remove libfprint-crfpmoc ONLY when the manifest's packages[] section
+# proves this project installed it (#55). The removal rc is captured and
+# absence is verified with the same manager query before the ownership
+# entry is consumed; any failure retains the entry for retry and returns
+# 1. A present package with no ownership record (pre-existing, or
+# installed before packages[] tracking existed) is left untouched.
+_fp_remove_owned_package() {
+    local state_rc=0 probe_rc=0 remove_rc=0 manager=""
+    local identity_out="" identity_rc=0 recorded_evra="" recorded_arch=""
+    manager="$(_fp_pkg_manager_name)"
+    case "$DISTRO_FAMILY" in
+        debian | fedora | arch | suse) ;;
+        *)
+            # Probe ownership FIRST (A-m6): an unknown family must not
+            # report success while stranding an owned package. Only the
+            # PAM side (lib/pam.sh) judges PAM-pending state, so no
+            # pending-path check belongs here.
+            probe_rc=0
+            manifest_has_package "libfprint-crfpmoc" "fingerprint" || probe_rc=$?
+            case "$probe_rc" in
+                0)
+                    log_error "Unknown distro family '$DISTRO_FAMILY'; libfprint-crfpmoc is owned by this project (packages[] ownership record present) but cannot be removed without a known package manager — remove libfprint-crfpmoc manually via your package manager; its ownership record is retained for retry."
+                    return 1
+                    ;;
+                2)
+                    log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to remove the libfprint-crfpmoc package."
+                    return 1
+                    ;;
+                *)
+                    log_warn "Unknown distro family '$DISTRO_FAMILY'; cannot verify libfprint-crfpmoc state, leaving the package and its ownership record untouched."
+                    return 0
+                    ;;
+            esac
+            ;;
+    esac
+    _fp_pkg_query_state || state_rc=$?
+    manifest_has_package "libfprint-crfpmoc" "fingerprint" || probe_rc=$?
+    case "$probe_rc" in
+        2)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to remove the libfprint-crfpmoc package."
+            return 1
+            ;;
+        1)
+            # No ownership record: never remove. Warn only on a STRICTLY
+            # present package (on the PAM-strand retry path the package
+            # is normally already gone, where a "leaving package" warn
+            # would be misleading); a query error warns unverified.
+            if [ "$state_rc" -eq 0 ]; then
+                log_warn "libfprint-crfpmoc is installed but has no package-ownership record in the manifest (no ownership record: pre-ownership-tracking install or a failed record write); leaving package; remove manually via $manager if desired."
+            elif [ "$state_rc" -eq 2 ]; then
+                log_warn "Cannot determine whether libfprint-crfpmoc is installed (package-manager query failed); leaving the package untouched — verify manually via $manager if desired."
+            else
+                log_info "libfprint-crfpmoc package is not installed; nothing to remove."
+            fi
+            return 0
+            ;;
+    esac
+    # probe_rc 0: this project installed the package. Read the recorded
+    # identity BEFORE any removal decision (R73-01 continuity): removal
+    # is authorised only when the live package is PROVEN to still carry
+    # the recorded identity — a full (evra AND arch) recorded identity
+    # plus a successful live query that matches it. An unreadable or
+    # corrupt identity record (rc!=0) fails closed: retain, no removal.
+    # Identity match proves only that the same EVRA/arch is installed,
+    # NOT provenance: an external reinstall of the identical EVRA/arch
+    # is indistinguishable via the package databases. (Install-date
+    # alternatives were rejected: unreliable and clock-dependent.)
+    identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || identity_rc=$?
+    if [ "$identity_rc" -ne 0 ]; then
+        log_error "Cannot read the recorded libfprint-crfpmoc package identity (manifest_package_identity rc=$identity_rc); refusing to remove the package and keeping its ownership record for retry."
+        return 1
+    fi
+    recorded_evra="${identity_out%%$'\t'*}"
+    recorded_arch="${identity_out#*$'\t'}"
+    if [ "$state_rc" -eq 1 ]; then
+        # Strictly absent (verified by the query): consume the stale
+        # ownership record without a removal attempt.
+        log_info "libfprint-crfpmoc is already absent (verified by package-manager query); consuming its stale package-ownership record."
+        if ! manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+            log_error "Could not consume the libfprint-crfpmoc package-ownership record; keeping it for retry."
+            return 1
+        fi
+        return 0
+    fi
+    # From here the package is present (state_rc 0) or its state is
+    # unverified (state_rc 2, query error). Either way a removal needs
+    # proven identity continuity with the record:
+    #   - legacy (both fields empty) or partial (one field empty)
+    #     recorded identity: untrusted — evra/arch recording was
+    #     introduced in this PR stack, the writer (lib/backup.sh)
+    #     writes both-or-neither, so a partial record is hand-corrupted
+    #     and an empty-evidence record proves nothing about what was
+    #     installed. Fail closed (retain, zero removal); manual
+    #     removal followed by a rerun unblocks via the strict-absent
+    #     consume above.
+    #   - full recorded identity but the live query failed (rc2): the
+    #     current package cannot be proven to still be the recorded
+    #     one (it may have been externally replaced while the query
+    #     was erroring). Fail closed (retain, zero removal).
+    #   - full recorded identity, live query ok, identity differs:
+    #     externally replaced — refuse, retain, manual guidance.
+    #   - full recorded identity, live query ok, identity matches:
+    #     proceed to the transaction-plan gate below.
+    # The Stage-4c transaction-plan check (_fp_guarded_remove_package)
+    # runs after this guard, immediately before the real remove; a
+    # plan rejection retains the record (Stage 5 defers PAM finalize
+    # while it is retained).
+    if [ -z "$recorded_evra" ] || [ -z "$recorded_arch" ]; then
+        log_error "libfprint-crfpmoc package-ownership record has no complete recorded identity (evra='${recorded_evra:-}' arch='${recorded_arch:-}'; legacy or partial record), so it cannot prove the installed package is the one this project installed; refusing to remove it and retaining its ownership record for retry — remove libfprint-crfpmoc manually via $manager if desired, then rerun uninstall (the strict-absence query will then consume the stale record)."
+        return 1
+    fi
+    if [ "$state_rc" -eq 2 ]; then
+        log_error "Package-manager query for libfprint-crfpmoc failed (state unverified); cannot prove the installed package still carries the recorded identity (${recorded_evra} (${recorded_arch})), so refusing to remove it and retaining its ownership record for retry — remove libfprint-crfpmoc manually via $manager if desired, then rerun uninstall."
+        return 1
+    fi
+    if [ "$_FP_PKG_EVRA" != "$recorded_evra" ] || [ "$_FP_PKG_ARCH" != "$recorded_arch" ]; then
+        log_error "libfprint-crfpmoc was externally replaced: recorded identity is ${recorded_evra} (${recorded_arch}), current identity is ${_FP_PKG_EVRA} (${_FP_PKG_ARCH}); refusing to remove a package this project did not install in its recorded form — remove libfprint-crfpmoc manually via $manager if desired; its ownership record is retained for retry."
+        return 1
+    fi
+    # Stage-4c transaction-plan gate: simulate first, remove only an
+    # exactly-target plan. rc1 (rejected/unknown, helper logged) and
+    # the defensive rc3 retain the ownership record, no removal ran.
+    local guarded_rc=0
+    _fp_guarded_remove_package owned || guarded_rc=$?
+    case "$guarded_rc" in
+        0) remove_rc=0 ;;
+        2) remove_rc="$_FP_REMOVE_RC" ;;
+        *) return 1 ;;
+    esac
+    state_rc=0
+    _fp_pkg_query_state || state_rc=$?
+    if [ "$state_rc" -eq 0 ]; then
+        log_error "libfprint-crfpmoc is still installed after the removal attempt (rc=$remove_rc); keeping its ownership record for retry."
+        return 1
+    fi
+    if [ "$state_rc" -eq 2 ]; then
+        log_error "Cannot verify libfprint-crfpmoc absence after the removal attempt (package-manager query error); keeping its ownership record for retry."
+        return 1
+    fi
+    # Absence verified by the manager query. A non-zero removal rc that
+    # still reached the goal state is a warning (the PR2 cleanup pattern),
+    # not a retained-record failure.
+    if [ "$remove_rc" -ne 0 ]; then
+        log_warn "Removal command exited rc=$remove_rc, but the package-manager query confirms libfprint-crfpmoc is no longer installed"
+    fi
+    if ! manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+        log_error "Could not consume the libfprint-crfpmoc package-ownership record; keeping it for retry."
+        return 1
+    fi
+    log_info "Removed libfprint-crfpmoc package and consumed its ownership record."
+    return 0
+}
+
+# Record seed ownership BEFORE first driver/device use (R73-02, Stage-4
+# two-phase): the seed file is created by the driver at first device open,
+# so install time is the only point where "pre-existing" vs "absent" is
+# knowable — but absence at install START is not proof this lifecycle
+# created a later seed (the deployment may fail before the driver ever
+# runs, and an external driver may create the seed afterwards). Phase 1
+# therefore records only an INTENT: the added_by_project flag argument is
+# deliberately dropped, so an absent seed yields {was_existing:false}
+# with NO flag key (provenance `legacy`), while a present seed yields
+# {was_existing:true, backup} (provenance `existing`, unchanged).
+# Phase 2 (_fp_complete_seed_ownership, after configure_service_and_pam
+# succeeds) upgrades the intent to `created` only when the seed was still
+# absent immediately before that restart AND activation was verified
+# (fprintd restart + fprintd-list both succeeded); otherwise the intent
+# is retained. First-wins on reinstall.
+# Failure refuses the install before udev/package/fprintd mutation; retry
+# is idempotent. DRY_RUN is a read-only probe + logger via the aware
+# helper. Migration: was_existing=false+added_by_project=true records
+# minted by the pre-Stage-4 PR code are grandfathered as created
+# (indistinguishable from a genuinely completed install; that minting
+# only exists on unmerged PR #73, so the population is PR testers).
+# Downgrade-safe: pre-flag readers treat an intent record as legacy and
+# keep the seed.
+_fp_record_seed_ownership() {
+    if ! backup_file_manifest_aware "$_FP_SEED_PATH" "fingerprint"; then
+        log_error "Could not record fingerprint seed ownership for $_FP_SEED_PATH; refusing to install before any driver/device use (a seed created later without this record is treated conservatively and kept on uninstall)"
+        return 1
+    fi
+    return 0
+}
+
+# Phase-2 seed ownership completion (R73-02 Stage 4): called from
+# _install_fp_body AFTER configure_service_and_pam succeeds, with $1 =
+# seed_seen_before_pam (1 when the seed lexisted immediately BEFORE that
+# call — captured in _install_fp_body between the installed_ok check and
+# the configure call) and $2 = activation_verified (1 only when that
+# call's fprintd restart AND fprintd-list probe both succeeded; default
+# 0 fail-safe). Discriminator 0 + verified (seed absent at first
+# restart): the deployed driver is the only plausible creator of a seed
+# appearing from now on, so upgrade the Phase-1 intent via
+# manifest_mark_record_added (the writer itself no-ops on
+# was_existing=true records and refuses missing/duplicate/corrupt
+# shapes). Discriminator 1 (seed appeared before the new driver ran):
+# do NOT upgrade — it may be external — and warn when its provenance is
+# still legacy/intent. Discriminator 0 but unverified: do NOT upgrade
+# either — successful package/PAM setup is not evidence the driver ever
+# ran, so a later external seed must stay indistinguishable from intent
+# and be kept on uninstall; warn and return 0 (the install itself still
+# succeeds; its rc contract is unchanged). DRY_RUN is a log-only no-op
+# rc0 (no manifest mutation, no lock) and precedes every gate below.
+_fp_complete_seed_ownership() {
+    local seed_seen_before_pam="${1:-1}" activation_verified="${2:-0}"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Fingerprint seed ownership completion is a dry-run no-op (no manifest change): $_FP_SEED_PATH (seed_seen_before_pam=$seed_seen_before_pam)"
+        return 0
+    fi
+    if [ "$seed_seen_before_pam" = "1" ]; then
+        local seed_token=""
+        # Provenance tokens print on stdout even on rc!=0 (untracked/
+        # corrupt/duplicate), so only a legacy token matters here and a
+        # probe failure simply leaves seed_token empty (no upgrade).
+        seed_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || true
+        if [ "$seed_token" = "legacy" ]; then
+            log_warn "Fingerprint seed $_FP_SEED_PATH appeared before completed deployment; kept on uninstall — remove manually if desired (no ownership upgrade; intent record retained)"
+        fi
+        return 0
+    fi
+    if [ "$activation_verified" != "1" ]; then
+        log_warn "Fingerprint activation unverified (fprintd restart and/or fprintd-list probe did not both succeed); seed ownership intent retained for $_FP_SEED_PATH — the seed will be kept on uninstall, remove manually if desired (no ownership upgrade)"
+        return 0
+    fi
+    if ! manifest_mark_record_added "$_FP_SEED_PATH" "fingerprint"; then
+        log_error "Could not complete fingerprint seed ownership for $_FP_SEED_PATH (manifest_mark_record_added failed; intent record retained unchanged)"
+        return 1
+    fi
+    return 0
+}
+
+# True when a PAM restore snapshot survives next to the manifest (the
+# Debian selection sidecar halves, or a Fedora/SUSE baseline). Uses
+# lib/pam.sh's env-seam variables (this installer sources lib/pam.sh, and
+# the variables share the same manifest-dir derivation); falls back to
+# the same derived defaults when a variable is unset.
+_fp_pam_restore_pending() {
+    local sidecar="${_PAM_SEL_SIDECAR:-${MANIFEST_FILE%/*}/pam-selection}"
+    local saved="${_PAM_SAVED_SNAPSHOT_DIR:-${sidecar}.saved}"
+    local common="${_PAM_COMMON_SNAPSHOT_DIR:-${sidecar}.common}"
+    local fedora="${_PAM_FEDORA_BASELINE:-${MANIFEST_FILE%/*}/pam-fedora-baseline}"
+    local suse="${_PAM_SUSE_BASELINE:-${MANIFEST_FILE%/*}/pam-suse-baseline}"
+    local f=""
+    for f in "$sidecar" "$saved" "$common" "$fedora" "$suse"; do
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 _uninstall_fp_body() {
     # Global operation-entry recovery gate (see _fingerprint_recovery_gate).
-    # It MUST run before the crfpmoc.key ownership record, rollback_component,
+    # It MUST run before the crfpmoc.key seed gate, rollback_component,
     # group removal, package removal and udev/PAM/ldconfig cleanup below: an
     # ambiguous pending source transaction must refuse the WHOLE uninstall
     # before anything (especially package removal) can mutate the destinations
@@ -141,80 +1176,300 @@ _uninstall_fp_body() {
         return 1
     fi
     log_section "Uninstalling Custom crfpmoc Driver"
-    # The encryption seed is created at driver runtime (first device open),
-    # not at install time, so it can only be cleaned up on uninstall.
-    if [ -f /var/lib/fprint/crfpmoc.key ]; then
-        manifest_add_entry /var/lib/fprint/crfpmoc.key "fingerprint" "0"
-        log_warn "Will remove /var/lib/fprint/crfpmoc.key (enrolled prints must be re-enrolled after reinstall)"
+    # Ownership gate (#55) BEFORE any side effect: a corrupt manifest
+    # fails closed with zero mutations, and a manifest with no fingerprint
+    # entries (or no manifest at all) is a no-op — EXCEPT when a PAM
+    # restore snapshot is still pending (#55 strand): an earlier partial
+    # uninstall may have drained every manifest record while its PAM
+    # restore failed, and a no-op here would strand that restore forever.
+    # In that case run a PAM-ONLY retry (R73-02): seed/rollback/group/
+    # package/udev/ldconfig steps are scoped out entirely (they would no-op
+    # on the drained manifest, except the old seed-record mint, which could
+    # delete a seed this lifecycle never owned). A mismatched-kind pending
+    # snapshot also enters here, solely so the PAM restore phase's
+    # preflight can fail closed rc1 with recovery guidance instead of a
+    # false-success no-op. This probe is read-only.
+    local probe_rc=0 pam_only=0
+    manifest_component_state "fingerprint" || probe_rc=$?
+    case "$probe_rc" in
+        0) ;;
+        1)
+            if _fp_pam_restore_pending; then
+                pam_only=1
+                log_info "No fingerprint records in the manifest, but a PAM restore snapshot is pending; proceeding in PAM-only mode so the PAM restore can complete (manifest records already drained by an earlier partial uninstall)."
+            else
+                log_info "Fingerprint component was not installed by this project; nothing to do (no fingerprint records in the manifest)."
+                return 0
+            fi
+            ;;
+        *)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall fingerprint (no side effects performed)."
+            return 1
+            ;;
+    esac
+    # Seed ownership gate (R73-02), BEFORE rollback_component: the seed is
+    # created at driver runtime, but its ownership was recorded at install
+    # time (before first driver use, see _fp_record_seed_ownership). NEVER
+    # mint a record here — existence alone is not evidence. created ->
+    # rollback deletes; existing -> rollback restores the install-time
+    # backup (seed kept); legacy (no-evidence record — a pre-tracking
+    # record OR an incomplete-install intent record left by a failed
+    # Stage-4 Phase-1 install) -> strip the record first so rollback
+    # cannot delete, seed KEPT; untracked -> keep seed.
+    # duplicate/corrupt/unrestorable/strip-failure fail closed: seed_rc=1,
+    # rollback skipped entirely, every record retained for retry. In
+    # DRY_RUN the gate is read-only (no strip) and failure tokens only
+    # change the preview wording, never the dry-run rc.
+    local seed_rc=0 seed_skip_rollback=0 seed_token="" seed_probe_rc=0
+    local seed_state_rc=0 seed_state="" reprobe_token="" reprobe_rc=0
+    if [ "$pam_only" != "1" ]; then
+        seed_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || seed_probe_rc=$?
+        case "$seed_token" in
+            created)
+                if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
+                    log_warn "Will remove $_FP_SEED_PATH (enrolled prints must be re-enrolled after reinstall)"
+                fi
+                ;;
+            existing)
+                seed_state="$(manifest_target_state "$_FP_SEED_PATH")" || seed_state_rc=$?
+                if [ "$seed_state_rc" -eq 0 ]; then
+                    log_info "Pre-existing fingerprint seed $_FP_SEED_PATH will be restored from its install-time backup (seed kept)"
+                else
+                    log_error "Pre-existing fingerprint seed $_FP_SEED_PATH has no restorable install-time backup (manifest_target_state rc=$seed_state_rc token=${seed_state:-none}); keeping the seed and all records for retry/manual recovery"
+                    seed_skip_rollback=1
+                    [ "${DRY_RUN:-0}" = "1" ] || seed_rc=1
+                fi
+                ;;
+            legacy)
+                if [ "${DRY_RUN:-0}" != "1" ]; then
+                    # Strip first, then RE-PROBE (defense in depth): a
+                    # zero-row strip (legacy record under another
+                    # component, or a record rewritten after the first
+                    # probe) still reads legacy/duplicate here and must
+                    # fail closed exactly like a writer failure, so
+                    # rollback can never see a no-evidence seed record.
+                    # Scope-alias duplicates need no gate of their own:
+                    # rollback's scope grouping retains duplicates
+                    # untouched, so the seed cannot be deleted through one.
+                    if manifest_remove_record "$_FP_SEED_PATH" "fingerprint"; then
+                        reprobe_token="$(manifest_record_provenance "$_FP_SEED_PATH")" || reprobe_rc=$?
+                        case "$reprobe_token" in
+                            legacy | duplicate | corrupt)
+                                log_error "Legacy or incomplete-install intent fingerprint seed record for $_FP_SEED_PATH still present after consume attempt (re-probe provenance=$reprobe_token rc=$reprobe_rc); keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
+                                seed_rc=1
+                                seed_skip_rollback=1
+                                ;;
+                            *)
+                                log_warn "Fingerprint seed $_FP_SEED_PATH has no install-time ownership evidence (legacy record consumed; an incomplete-install intent record reads the same way and is consumed identically); keeping it on disk — remove it manually if desired (enrolled prints must be re-enrolled after reinstall)"
+                                ;;
+                        esac
+                    else
+                        log_error "Could not consume the legacy or incomplete-install intent fingerprint seed record for $_FP_SEED_PATH; keeping the seed and all records for retry (rollback skipped so the seed cannot be deleted)"
+                        seed_rc=1
+                        seed_skip_rollback=1
+                    fi
+                fi
+                ;;
+            untracked)
+                if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
+                    log_warn "Fingerprint seed $_FP_SEED_PATH has no install-time ownership record; keeping it on disk — remove it manually if desired (enrolled prints must be re-enrolled after reinstall)"
+                fi
+                ;;
+            *)
+                log_error "Cannot establish fingerprint seed ownership for $_FP_SEED_PATH (provenance=${seed_token:-none} rc=$seed_probe_rc); keeping the seed and all records for retry/manual recovery"
+                seed_skip_rollback=1
+                [ "${DRY_RUN:-0}" = "1" ] || seed_rc=1
+                ;;
+        esac
     fi
     # rollback_component now returns non-zero when a service/file could not be
-    # restored. With `set -e` an unguarded call would abort here and SKIP the
-    # group removal and the udev/PAM cleanup below. Capture the rc, finish
-    # every cleanup step, and propagate it at the very end of the function.
+    # restored. With `set -e` an unguarded call would abort here. Capture
+    # the rc and propagate it at the very end. When rollback (or the seed
+    # gate) failed, the group/package/udev/ldconfig steps are SKIPPED
+    # (#55): their records stay in the manifest for a later retry instead
+    # of being consumed by cleanup that assumes the files were restored.
+    # The PAM restore phase below is still attempted in that case:
+    # lib/pam.sh self-gates it via _pam_rollback_complete (it refuses to
+    # run while PAM manifest records survive), so a purely non-PAM
+    # rollback failure no longer strands the PAM sidecar/baseline.
     local rollback_rc=0
-    rollback_component "fingerprint" || rollback_rc=$?
-    # gpasswd -d failure is reported by the helper as rc 1; capture it here so
-    # `set -e` does not skip the udev/PAM cleanup below, then fold it in.
-    local group_rc=0
-    remove_group_membership "plugdev" "$(get_real_user)" "fingerprint" || group_rc=$?
-    [ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"
+    if [ "$pam_only" = "1" ]; then
+        : # PAM-only retry: no rollback (manifest already drained for fp)
+    elif [ "$seed_skip_rollback" = "1" ] && [ "${DRY_RUN:-0}" != "1" ]; then
+        # Real path only: in DRY_RUN the seed gate must never fold rc1
+        # (failure tokens change preview wording only, contract above);
+        # fall through to rollback_component's dry-run logger below.
+        rollback_rc=1
+    else
+        rollback_component "fingerprint" || rollback_rc=$?
+    fi
+    local cleanup_ok=0
+    if [ "$rollback_rc" -eq 0 ] && [ "$seed_rc" -eq 0 ] && [ "$pam_only" != "1" ]; then
+        cleanup_ok=1
+    fi
 
-    # Remove prebuilt package if installed via package manager
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        case "$DISTRO_FAMILY" in
-            debian)
-                if dpkg -s libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via apt..."
-                    sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || true
-                fi
-                ;;
-            fedora)
-                if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via dnf..."
-                    sudo dnf remove -y libfprint-crfpmoc || true
-                fi
-                ;;
-            arch)
-                if pacman -Q libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via pacman..."
-                    sudo pacman -R --noconfirm libfprint-crfpmoc || true
-                fi
-                ;;
-            suse)
-                if rpm -q libfprint-crfpmoc > /dev/null 2>&1; then
-                    log_info "Removing libfprint-crfpmoc package via zypper..."
-                    sudo zypper --non-interactive remove -y libfprint-crfpmoc || true
-                fi
-                ;;
-        esac
+        if [ "$cleanup_ok" = "1" ]; then
+            # gpasswd -d failure is reported by the helper as rc 1; capture
+            # it here so `set -e` does not skip the udev/PAM cleanup below,
+            # then fold it in.
+            local group_rc=0
+            remove_group_membership "plugdev" "$(get_real_user)" "fingerprint" || group_rc=$?
+            [ "$group_rc" -eq 0 ] || rollback_rc="$group_rc"
 
-        sudo udevadm control --reload-rules 2> /dev/null || true
-        log_info "Reloaded udev rules."
+            # Remove the prebuilt package only with recorded ownership
+            # (packages[]); the rc is folded and absence is verified.
+            local pkg_rc=0
+            _fp_remove_owned_package || pkg_rc=$?
+            [ "$pkg_rc" -eq 0 ] || rollback_rc="$pkg_rc"
 
-        # Revert PAM. Do not swallow a restore failure: fold its rc into the
-        # final rollback_rc, but only AFTER all cleanup below has run.
+            sudo udevadm control --reload-rules 2> /dev/null || true
+            log_info "Reloaded udev rules."
+        elif [ "$pam_only" != "1" ]; then
+            log_error "Skipping group/package/udev/ldconfig cleanup because fingerprint rollback (or the seed record) failed; records are retained for retry. Attempting the PAM restore, which itself refuses to run while PAM manifest records survive."
+        fi
+
+        # Revert PAM (restore phase, R73-05b). Hoisted out of the
+        # cleanup_ok gate above: lib/pam.sh self-gates the sidecar/baseline
+        # restore via _pam_rollback_complete, so it is safe (and necessary,
+        # lest a non-PAM rollback failure strand it) to attempt it even when
+        # rollback failed, while it still refuses to run whenever a PAM
+        # manifest record survives. The restore phase replays live PAM
+        # state to the snapshot but does NOT consume it: consumption is
+        # deferred to disable_pam_fingerprint_finalize at the very end,
+        # after package operations can no longer re-mutate PAM, so a
+        # package-removal failure retains the snapshot for the retry's
+        # re-restore. Do not swallow a restore failure: fold its rc.
         local pam_rc=0
-        disable_pam_fingerprint || pam_rc=$?
+        disable_pam_fingerprint_restore || pam_rc=$?
         [ "$pam_rc" -eq 0 ] || rollback_rc="$pam_rc"
 
-        # Re-register restored stock libraries
-        sudo ldconfig
+        if [ "$cleanup_ok" = "1" ]; then
+            # Re-register restored stock libraries
+            sudo ldconfig
 
-        log_info "To restore your distribution's stock libfprint package, run:"
-        case "$DISTRO_FAMILY" in
-            debian) echo "  sudo apt install --reinstall -y libfprint-2-2" ;;
-            fedora) echo "  sudo dnf reinstall -y libfprint" ;;
-            arch) echo "  sudo pacman -S --overwrite='*' libfprint" ;;
-            suse) echo "  sudo zypper install --force libfprint-2-2" ;;
-            *) echo "  Reinstall libfprint package via your distribution's package manager." ;;
-        esac
+            log_info "To restore your distribution's stock libfprint package, run:"
+            case "$DISTRO_FAMILY" in
+                debian) echo "  sudo apt install --reinstall -y libfprint-2-2" ;;
+                fedora) echo "  sudo dnf reinstall -y libfprint" ;;
+                arch) echo "  sudo pacman -S --overwrite='*' libfprint" ;;
+                suse) echo "  sudo zypper install --force libfprint-2-2" ;;
+                *) echo "  Reinstall libfprint package via your distribution's package manager." ;;
+            esac
+        fi
+
+        # Finalize PAM (consume): only now — after rollback, seed gate,
+        # group and package operations have ALL succeeded and PAM was
+        # re-verified against the retained snapshot by the finalize phase.
+        # Any pre-PAM failure (rollback/seed/group/package/restore) defers
+        # consumption; the retained snapshot (or the surviving manifest
+        # records) re-enters the retry, PAM-only if fully drained.
+        if [ "$pam_rc" -eq 0 ] && [ "$seed_rc" -eq 0 ] && [ "$rollback_rc" -eq 0 ]; then
+            local pam_fin_rc=0
+            disable_pam_fingerprint_finalize || pam_fin_rc=$?
+            [ "$pam_fin_rc" -eq 0 ] || rollback_rc="$pam_fin_rc"
+        fi
     else
-        log_dryrun "Remove package libfprint-crfpmoc if present"
-        log_dryrun "udevadm control --reload-rules"
-        log_dryrun "disable_pam_fingerprint"
-        log_dryrun "ldconfig"
-        log_dryrun "Reinstall stock libfprint package via your distribution's package manager"
+        # Owned-aware preview: manifest_has_package is read-only and
+        # lock-free, so it is safe to probe in DRY_RUN; a corrupt manifest
+        # was already refused closed by the probe gate above, but stay
+        # fail-closed in wording if that state is somehow reached here.
+        # Package-known set mirrors the real path by construction:
+        # package removal (_fp_remove_owned_package /
+        # _fp_pkg_query_state) knows debian|fedora|arch|suse only —
+        # nixos falls into its `*)' unknown branch and fails closed
+        # rc1 for an owned package. The PAM note instead uses lib/pam.sh's
+        # kind-mismatch probe (R73-10): any pending snapshot kind the
+        # current family cannot restore fails closed rc1 in a real run,
+        # on every family (arch/nixos included).
+        if [ "$pam_only" = "1" ]; then
+            log_dryrun "PAM-only retry: would restore then finalize the pending PAM snapshot (no seed/rollback/group/package/udev/ldconfig steps)"
+            if _pam_pending_mismatch_paths > /dev/null; then
+                case "${DISTRO_FAMILY:-}" in
+                    debian | fedora | suse | arch | nixos)
+                        log_dryrun "PAM restore would fail closed rc1: a PAM restore snapshot pending does not match distro family '${DISTRO_FAMILY:-}' (snapshot retained for manual recovery)"
+                        ;;
+                    *)
+                        log_dryrun "PAM restore would fail closed rc1 on unknown distro family '${DISTRO_FAMILY:-}' with a PAM restore snapshot pending (snapshot retained for retry/manual recovery)"
+                        ;;
+                esac
+            fi
+        else
+            local pkg_probe_rc=0 fp_pkg_family_known=0
+            local pkg_identity_out="" pkg_identity_rc=0 pkg_rec_evra="" pkg_rec_arch=""
+            case "${DISTRO_FAMILY:-}" in
+                debian | fedora | arch | suse)
+                    fp_pkg_family_known=1
+                    ;;
+            esac
+            manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_probe_rc=$?
+            case "$pkg_probe_rc" in
+                0)
+                    if [ "$fp_pkg_family_known" = "1" ]; then
+                        # Read-only identity probe (same probe class as
+                        # the has_package check above): a legacy or
+                        # partial recorded identity cannot prove the
+                        # installed package is ours, so a real run
+                        # would retain it — preview that refusal
+                        # instead of promising a removal. A complete
+                        # identity previews the removal below exactly
+                        # as before.
+                        pkg_identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || pkg_identity_rc=$?
+                        if [ "$pkg_identity_rc" -eq 0 ]; then
+                            pkg_rec_evra="${pkg_identity_out%%$'\t'*}"
+                            pkg_rec_arch="${pkg_identity_out#*$'\t'}"
+                        fi
+                        if [ "$pkg_identity_rc" -ne 0 ]; then
+                            log_dryrun "Cannot preview package identity for libfprint-crfpmoc (manifest_package_identity rc=$pkg_identity_rc); a real uninstall would fail closed and retain the ownership record instead of removing it"
+                        elif [ -z "$pkg_rec_evra" ] || [ -z "$pkg_rec_arch" ]; then
+                            log_dryrun "Leave package libfprint-crfpmoc in place (owned, but would retain: no complete recorded identity — legacy or partial record; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
+                        else
+                            case "${DISTRO_FAMILY:-}" in
+                                arch)
+                                    log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run executes pacman -R --noconfirm directly — single-transaction bound, no interactive confirmation or TTY required"
+                                    ;;
+                                *)
+                                    log_dryrun "Remove package libfprint-crfpmoc (owned: packages[] ownership record present); a real run requires interactive confirmation at the executing package-manager prompt — apt default [Y/n], dnf/zypper default n — and refuses automated removal without a terminal; manual alternative: $(_fp_manual_remove_cmd)"
+                                    ;;
+                            esac
+                        fi
+                    else
+                        log_dryrun "Leave package libfprint-crfpmoc in place (owned, but distro family '${DISTRO_FAMILY:-}' is unknown; a real uninstall would fail closed rc1 and retain the ownership record instead of removing it)"
+                    fi
+                    ;;
+                1) log_dryrun "Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)" ;;
+                *) log_dryrun "Cannot preview package ownership for libfprint-crfpmoc (manifest corrupt); a real uninstall would fail closed before any package removal" ;;
+            esac
+            case "$seed_token" in
+                created) log_dryrun "Would remove fingerprint seed $_FP_SEED_PATH via rollback (install-time ownership record)" ;;
+                existing)
+                    if [ "$seed_state_rc" -eq 0 ]; then
+                        log_dryrun "Would restore pre-existing fingerprint seed $_FP_SEED_PATH from its install-time backup (seed kept)"
+                    else
+                        log_dryrun "Would NOT restore pre-existing fingerprint seed $_FP_SEED_PATH (no restorable install-time backup; a real uninstall would skip rollback, keep the seed and retain all records, rc1)"
+                    fi
+                    ;;
+                legacy) log_dryrun "Would keep fingerprint seed $_FP_SEED_PATH in place (legacy or incomplete-install intent record without install-time ownership evidence; remove manually if desired)" ;;
+                untracked) log_dryrun "Leave fingerprint seed $_FP_SEED_PATH untouched (no install-time ownership record)" ;;
+                *) log_dryrun "Cannot preview fingerprint seed ownership for $_FP_SEED_PATH (provenance=${seed_token:-none}); a real uninstall would fail closed and retain all records" ;;
+            esac
+            log_dryrun "udevadm control --reload-rules"
+            log_dryrun "disable_pam_fingerprint"
+            if _pam_pending_mismatch_paths > /dev/null; then
+                case "${DISTRO_FAMILY:-}" in
+                    debian | fedora | suse | arch | nixos)
+                        log_dryrun "PAM restore would fail closed rc1: a PAM restore snapshot pending does not match distro family '${DISTRO_FAMILY:-}' (snapshot retained for manual recovery)"
+                        ;;
+                    *)
+                        log_dryrun "PAM restore would fail closed rc1 on unknown distro family '${DISTRO_FAMILY:-}' with a PAM restore snapshot pending (snapshot retained for retry/manual recovery)"
+                        ;;
+                esac
+            fi
+            log_dryrun "ldconfig"
+            log_dryrun "Reinstall stock libfprint package via your distribution's package manager"
+        fi
     fi
+    [ "$seed_rc" -eq 0 ] || rollback_rc="$seed_rc"
     # Only report success after EVERY cleanup step (rollback, group removal,
     # PAM disable) has run AND rollback succeeded. A failed rollback retains
     # state for a later retry, so a SUCCESS line here would
@@ -303,7 +1558,10 @@ configure_udev_and_sleep_hook() {
 }
 
 configure_service_and_pam() {
-    local real_user
+    local real_user restart_ok=0 list_ok=0
+    # Activation evidence is per-call: reset before anything (the
+    # DRY_RUN branch below never verifies, so the global stays 0).
+    _FP_ACTIVATION_VERIFIED=0
     real_user="$(get_real_user)"
 
     log_info "Configuring fprintd service & PAM integration..."
@@ -320,17 +1578,29 @@ configure_service_and_pam() {
         # (this runs in an errexit-suppressed tested context when called
         # from _install_fp_body): a silent failure here must not fall
         # through to the success banner. The fprintd restart and the
-        # fprintd-list probe stay best-effort (#71-5 deferred).
+        # fprintd-list probe stay best-effort for THIS function's rc
+        # contract (their failure never fails the install, #71-5
+        # deferred), but their outcomes are captured explicitly: only
+        # restart_ok AND list_ok set _FP_ACTIVATION_VERIFIED=1, which is
+        # the evidence _fp_complete_seed_ownership requires before
+        # promoting a seed intent to created ownership.
         if ! sudo systemctl daemon-reload; then
             log_error "systemctl daemon-reload failed; refusing to continue with fprintd/PAM configuration"
             return 1
         fi
-        sudo systemctl restart fprintd.service 2> /dev/null || sudo systemctl restart fprintd 2> /dev/null || true
+        if sudo systemctl restart fprintd.service 2> /dev/null || sudo systemctl restart fprintd 2> /dev/null; then
+            restart_ok=1
+        fi
         if ! configure_pam_fingerprint; then
             log_error "PAM fingerprint configuration failed; refusing to claim a successful fingerprint setup"
             return 1
         fi
-        fprintd-list "$real_user" || true
+        if fprintd-list "$real_user"; then
+            list_ok=1
+        fi
+        if [ "$restart_ok" = "1" ] && [ "$list_ok" = "1" ]; then
+            _FP_ACTIVATION_VERIFIED=1
+        fi
     fi
     return 0
 }
@@ -377,6 +1647,8 @@ configure_service_and_pam() {
 #         manual guidance). Never fall back blindly.
 #   rc 3  fail-closed stop: a dependency failure (always, cause
 #         dep-failed), an unknown pre-candidate snapshot (precand-unknown),
+#         a stale-record revocation that cannot be persisted before the
+#         candidate transaction (revoke-failed),
 #         an unknown initial snapshot (snapshot-unknown), an unknown final
 #         query, an attempted transaction ending absent-clean
 #         (attempted-absent), candidate identity recorded but not proven
@@ -405,8 +1677,9 @@ PREBUILT_POST_ARCH=""
 # succeed, immediately before the candidate transaction), deb-only
 # post-dpkg observation D (only when dpkg fails, before apt repair), the
 # attempted flag, and the failure cause recorded for rc-3 dispatch
-# guidance ("", dep-failed, precand-unknown, snapshot-unknown,
-# attempted-absent). All are reset at try_install_prebuilt_package entry.
+# guidance ("", dep-failed, precand-unknown, revoke-failed,
+# snapshot-unknown, attempted-absent). All are reset at
+# try_install_prebuilt_package entry.
 PREBUILT_PRECAND_CLASS="unknown"
 PREBUILT_PRECAND_EVRA=""
 PREBUILT_PRECAND_ARCH=""
@@ -434,7 +1707,10 @@ query_prebuilt_package_state() {
     # LC_ALL=C so the absent message matching is locale-independent:
     #   rc 0  decidable present; PREBUILT_QUERY_CLASS is present-healthy or
     #         present-dirty and PREBUILT_QUERY_EVRA/_ARCH hold its identity
-    #   rc 1  proven absent-clean (strict allowlist per family, below)
+    #   rc 1  proven absent: absent-clean, or (deb only) config-files-only
+    #         (exact */ok/config-files Status; binaries gone, remnant kept.
+    #         Classification rows keyed on "absent-clean" do NOT match it,
+    #         so a config-files-only state degrades to preserved/manual)
     #   rc 2  unknown/query-error (any other rc/stderr, empty or multi-line
     #         or malformed output); PREBUILT_QUERY_CLASS is "unknown"
     # A query error is never treated as absence (R72-04).
@@ -479,6 +1755,11 @@ query_prebuilt_package_state() {
                     PREBUILT_QUERY_CLASS="absent-clean"
                     return 1
                 fi
+                return 2
+            fi
+            # R73-06: rc 0 with any stderr is unknown, never a guessed
+            # presence (a diagnostic alongside a plausible Status line).
+            if [ -n "$err" ]; then
                 return 2
             fi
             case "$out" in
@@ -531,13 +1812,25 @@ query_prebuilt_package_state() {
                     PREBUILT_QUERY_CLASS="present-healthy"
                     return 0
                     ;;
-                deinstall/ok/not-installed | deinstall/ok/config-files | purge/ok/not-installed | purge/ok/config-files | unknown/ok/not-installed | unknown/ok/config-files)
+                deinstall/ok/not-installed | purge/ok/not-installed | unknown/ok/not-installed)
                     # Clear the identity: every absent-clean state compares
                     # equal (as rpm/arch already do), regardless of any
                     # version retained for config-file remnants.
                     PREBUILT_QUERY_EVRA=""
                     PREBUILT_QUERY_ARCH=""
                     PREBUILT_QUERY_CLASS="absent-clean"
+                    return 1
+                    ;;
+                deinstall/ok/config-files | purge/ok/config-files | unknown/ok/config-files)
+                    # R73-06: binaries are gone but a config remnant stays.
+                    # Still rc 1 (absent for removal/consume purposes),
+                    # but a distinct class so absent-clean-keyed install
+                    # classification and cleanup eligibility degrade to
+                    # preserved/manual instead of treating the remnant
+                    # as a proven-clean slate.
+                    PREBUILT_QUERY_EVRA=""
+                    PREBUILT_QUERY_ARCH=""
+                    PREBUILT_QUERY_CLASS="config-files-only"
                     return 1
                     ;;
             esac
@@ -562,6 +1855,10 @@ query_prebuilt_package_state() {
                 return 2
             fi
             if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            # R73-06: rc 0 with any stderr is unknown (see deb branch).
+            if [ -n "$err" ]; then
                 return 2
             fi
             case "$out" in
@@ -637,6 +1934,10 @@ query_prebuilt_package_state() {
                 return 2
             fi
             if [ "$qrc" -ne 0 ]; then
+                return 2
+            fi
+            # R73-06: rc 0 with any stderr is unknown (see deb branch).
+            if [ -n "$err" ]; then
                 return 2
             fi
             # pacman -Qi prints padded "Key : value" lines (R2-P3); require
@@ -1159,7 +2460,7 @@ verify_prebuilt_package_installed() {
     local expected_evra="$PREBUILT_EXPECTED_EVRA" expected_arch="$PREBUILT_EXPECTED_ARCH" qrc=0
     query_prebuilt_package_state "$pkg_type" || qrc=$?
     if [ "$qrc" -eq 1 ]; then
-        log_error "Prebuilt postcondition failed: libfprint-crfpmoc is absent-clean, expected version $expected_evra (candidate $base)"
+        log_error "Prebuilt postcondition failed: libfprint-crfpmoc is ${PREBUILT_QUERY_CLASS} (absent), expected version $expected_evra (candidate $base)"
         return 1
     fi
     if [ "$qrc" -ne 0 ]; then
@@ -1210,6 +2511,12 @@ cleanup_failed_prebuilt_package() {
     # errexit.
     local pkg_type="${1:-${PREBUILT_SNAP_PKG_TYPE:-}}"
     PREBUILT_CLEANUP_REMOVE_RC=""
+    # Clear the guarded-removal outcome flags so an rc 3 returned
+    # before the guarded helper runs is never mislabeled by the
+    # reporter below from a stale earlier call (the helper resets
+    # and sets them itself when it does run).
+    _FP_REMOVE_PLAN_REJECTED=0
+    _FP_REMOVE_TTY_REFUSED=0
     if [ -z "$pkg_type" ]; then
         case "${DISTRO_FAMILY:-}" in
             debian) pkg_type="deb" ;;
@@ -1241,7 +2548,7 @@ cleanup_failed_prebuilt_package() {
         return 3
     fi
     if [ "$post_rc" -eq 1 ]; then
-        log_info "Cleanup skipped: libfprint-crfpmoc is already absent-clean; no removal necessary"
+        log_info "Cleanup skipped: libfprint-crfpmoc is already ${post_class} (absent); no removal necessary"
         return 2
     fi
     if [ "$post_rc" -eq 2 ]; then
@@ -1262,24 +2569,21 @@ cleanup_failed_prebuilt_package() {
         log_error "Cleanup skipped: libfprint-crfpmoc state ${post_class} ${post_evra} ${post_arch} changed from the recorded failed-candidate state (${PREBUILT_POST_CLASS:-unknown} ${PREBUILT_POST_EVRA:-} ${PREBUILT_POST_ARCH:-}); no removal will be attempted — manual recovery required, no automatic removal"
         return 3
     fi
-    local remove_rc=0
-    case "${DISTRO_FAMILY:-}" in
-        debian)
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        fedora)
-            sudo dnf remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        suse)
-            sudo zypper --non-interactive remove -y libfprint-crfpmoc || remove_rc=$?
-            ;;
-        arch)
-            sudo pacman -R --noconfirm libfprint-crfpmoc || remove_rc=$?
-            ;;
-        *)
-            log_error "Cleanup skipped: unknown distro family '${DISTRO_FAMILY:-}' (no removal command known)"
-            return 3
-            ;;
+    # Stage-4c transaction-plan gate (same helper as the owned
+    # uninstall path): a rejected/unknown plan removes nothing and
+    # maps to cleanup rc 3 (manual guidance via the reporter); a
+    # clean plan runs the real remove and the final-query mapping
+    # below decides, exactly as before. R73-05 TTY binding applies
+    # uniformly here too: apt/dnf/zypper execute interactively (no
+    # -y, stdin inherited), a non-TTY stdin refuses with the manual
+    # command (guarded rc 1 -> cleanup rc 3 below), and a prompt
+    # decline surfaces as guarded rc 2 -> final-query mapping.
+    local remove_rc=0 guarded_rc=0
+    _fp_guarded_remove_package cleanup || guarded_rc=$?
+    case "$guarded_rc" in
+        0) remove_rc=0 ;;
+        2) remove_rc="$_FP_REMOVE_RC" ;;
+        *) return 3 ;;
     esac
     PREBUILT_CLEANUP_REMOVE_RC="$remove_rc"
     local final_rc=0
@@ -1313,16 +2617,27 @@ report_failed_prebuilt_cleanup() {
             ;;
         2)
             if [ "${PREBUILT_SNAP_CLASS:-}" = "absent-clean" ]; then
-                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already absent-clean at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already ${PREBUILT_QUERY_CLASS:-absent-clean} (absent) at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
             else
-                log_error "Prebuilt install failed (rc=2); previous version ${PREBUILT_SNAP_EVRA:-unknown} preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
+                log_error "Prebuilt install failed (rc=2); previous libfprint-crfpmoc state (${PREBUILT_SNAP_CLASS:-unknown} ${PREBUILT_SNAP_EVRA:-unknown}) preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
             fi
             ;;
         1)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup removal was attempted but the package is still present/dirty; a clean package state could not be verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
             ;;
         3)
-            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager query error); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            # A guarded-helper refusal (plan rejected, or the TTY gate
+            # refusing automated removal) is distinguished from a
+            # generic package-manager failure: the helper already
+            # logged the exact manual command, referenced here rather
+            # than repeating a misleading generic failure.
+            if [ "${_FP_REMOVE_TTY_REFUSED:-0}" = "1" ]; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (guarded removal refused: stdin is not a terminal, so no automated removal ran — the exact manual command was already logged by the guarded removal helper above; run that command manually, then inspect the package state); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying."
+            elif [ "${_FP_REMOVE_PLAN_REJECTED:-0}" = "1" ]; then
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (guarded removal refused: transaction plan rejected or unparseable, so no packages were removed — the exact manual command was already logged by the guarded removal helper above; remove manually using that command if desired); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying."
+            else
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and the cleanup outcome is unknown (package-manager operation failed); no clean state was verified. Inspect the libfprint-crfpmoc package state manually before retrying (or remove it with your package manager)."
+            fi
             ;;
         4)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
@@ -1355,6 +2670,10 @@ log_prebuilt_rc3_guidance() {
             ;;
         precand-unknown)
             log_error "Prebuilt install failed (rc=3); the pre-candidate snapshot is unknown (precand-unknown; snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the dependency transaction may have partially mutated other packages; health unproven, so no preserved state is claimed and the candidate transaction was never attempted. Refusing candidate install, source fallback and PAM; inspect the package state manually before retrying."
+            return 0
+            ;;
+        revoke-failed)
+            log_error "Prebuilt install failed (rc=3); ownership continuity for libfprint-crfpmoc could not be proven and its stale package-ownership record could not be revoked before the candidate transaction (revoke-failed; snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the ownership record is intact and the candidate transaction was never attempted, so the package state is exactly the pre-candidate snapshot. Refusing candidate install, source fallback and PAM; fix the manifest write access/corruption and retry, or inspect the manifest and package state manually before retrying."
             return 0
             ;;
         attempted-absent)
@@ -1622,6 +2941,31 @@ try_install_prebuilt_package() {
         return 3
     fi
     log_info "Prebuilt package snapshot before installation: ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA} ${PREBUILT_SNAP_ARCH}"
+    # R73-01: capture pre-transaction packages[] ownership now (read-only
+    # probes, DRY_RUN-safe), beside the initial snapshot I and before any
+    # mutation (runtime deps below). Row 2 uses them for identity
+    # CONTINUITY (see the row-2 comment): an already-owned package may
+    # refresh its recorded identity on a verified candidate install only
+    # when the live package at I and at P still equals the recorded
+    # identity; a not-owned pre-existing package must never gain
+    # ownership merely by being reinstalled/upgraded, and a stale record
+    # whose continuity cannot be proven is revoked outright BEFORE the
+    # candidate transaction once P is known (row C below; it would
+    # otherwise block the uninstall finalize forever while granting no
+    # delete right — and could match the candidate identity again).
+    # Corrupt (2) is not ownership and stays fail-safe: record nothing,
+    # delete nothing (warn-only in row 2, no pre-revoke attempt).
+    local pkg_owned_rc=0 old_identity_out="" old_identity_rc=0
+    local old_recorded_evra="" old_recorded_arch="" old_identity_full=0
+    manifest_has_package "libfprint-crfpmoc" "fingerprint" || pkg_owned_rc=$?
+    old_identity_out="$(manifest_package_identity "libfprint-crfpmoc" "fingerprint")" || old_identity_rc=$?
+    if [ "$old_identity_rc" -eq 0 ]; then
+        old_recorded_evra="${old_identity_out%%$'\t'*}"
+        old_recorded_arch="${old_identity_out#*$'\t'}"
+        if [ -n "$old_recorded_evra" ] && [ -n "$old_recorded_arch" ]; then
+            old_identity_full=1
+        fi
+    fi
 
     # 3. Install runtime dependencies. Explicit rc capture: this function
     # runs in an errexit-suppressed context at the call site, so a bare
@@ -1677,6 +3021,66 @@ try_install_prebuilt_package() {
             log_error "Failed to install $pkg_type package $pkg_file: pre-candidate snapshot is unknown after runtime dependencies (precand-unknown; query rc=$precand_rc, snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); refusing to attempt the candidate transaction (rc=3)"
             return 3
         fi
+        # R73-01 (re-review 3): ownership continuity is decidable NOW
+        # that P is known, and BEFORE any candidate transaction can make
+        # a stale identity match again. The classification below uses
+        # exactly the post-success Row 2 predicates, computed ONCE here
+        # (pkg_ownership_row) and reused there — never re-derived:
+        #   A  I absent-clean && P absent-clean (P taken)
+        #   Corrupt  pkg_owned_rc==2 || old_identity_rc==2
+        #   B  old full identity && I present==old && P present==old
+        #   C  old_identity_rc==0 && !A && !B (continuity unproven)
+        #   D  otherwise (no old record, package pre-existed)
+        # Row C durably revokes the stale record BEFORE the candidate
+        # runs: the old post-success-only removal was warn-only on
+        # writer failure, so a failed removal left the V1 record alive
+        # while the successful candidate made F==V1 again, and a later
+        # uninstall would have removed a package whose continuity this
+        # very install had already disproven. If the revoke cannot be
+        # persisted, refuse the candidate mutation outright (rc 3
+        # revoke-failed, POST := P mirroring precand-unknown above:
+        # deps already ran, so the rc-1 no-mutation contract would be
+        # false here). Rows A/B/D keep their post-success timing.
+        # Corrupt keeps warn-only post-success handling with NO
+        # pre-revoke attempt: a corrupt probe (rc 2) cannot establish
+        # that a removable record exists at all, uninstall already
+        # fail-closes while the manifest is corrupt, and a full-body
+        # corrupt manifest already failed earlier at seed recording.
+        local pkg_live_is_old=0 pkg_row_c_revoked=0 pkg_ownership_row="D"
+        case "$PREBUILT_SNAP_CLASS" in present-healthy | present-dirty) ;; *) pkg_live_is_old=-1 ;; esac
+        if [ "$pkg_live_is_old" -eq 0 ] && { [ "$PREBUILT_SNAP_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_SNAP_ARCH" != "$old_recorded_arch" ]; }; then
+            pkg_live_is_old=-1
+        fi
+        case "$PREBUILT_PRECAND_CLASS" in present-healthy | present-dirty) ;; *) pkg_live_is_old=-1 ;; esac
+        if [ "$pkg_live_is_old" -eq 0 ] && { [ "$PREBUILT_PRECAND_EVRA" != "$old_recorded_evra" ] || [ "$PREBUILT_PRECAND_ARCH" != "$old_recorded_arch" ]; }; then
+            pkg_live_is_old=-1
+        fi
+        if [ "$PREBUILT_SNAP_CLASS" = "absent-clean" ] \
+            && [ "$PREBUILT_PRECAND_CLASS" = "absent-clean" ] \
+            && [ "${PREBUILT_PRECAND_TAKEN:-0}" = "1" ]; then
+            pkg_ownership_row="A"
+        elif [ "$pkg_owned_rc" -eq 2 ] || [ "$old_identity_rc" -eq 2 ]; then
+            pkg_ownership_row="corrupt"
+        elif [ "$old_identity_rc" -eq 0 ]; then
+            if [ "$old_identity_full" -eq 1 ] && [ "$pkg_live_is_old" -eq 0 ]; then
+                pkg_ownership_row="B"
+            else
+                pkg_ownership_row="C"
+            fi
+        fi
+        if [ "$pkg_ownership_row" = "C" ]; then
+            if manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+                pkg_row_c_revoked=1
+                log_warn "Prebuilt candidate not yet installed, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); the stale package-ownership record was revoked before the candidate transaction, so the package stays installed with no automatic-removal right (remove it manually via your package manager if desired)."
+            else
+                PREBUILT_POST_CLASS="$PREBUILT_PRECAND_CLASS"
+                PREBUILT_POST_EVRA="$PREBUILT_PRECAND_EVRA"
+                PREBUILT_POST_ARCH="$PREBUILT_PRECAND_ARCH"
+                PREBUILT_FAILURE_CAUSE="revoke-failed"
+                log_error "Failed to install $pkg_type package $pkg_file: ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}) and its stale package-ownership record could not be revoked before the candidate transaction (revoke-failed); refusing to attempt the candidate transaction while that record is intact (rc=3). Fix the manifest write access/corruption and retry; no candidate transaction was attempted and the package state is exactly the pre-candidate snapshot."
+                return 3
+            fi
+        fi
         PREBUILT_ATTEMPTED=1
         log_info "Installing package ($pkg_type): $pkg_file..."
         # Capture every manager rc explicitly, run the verified
@@ -1717,7 +3121,11 @@ try_install_prebuilt_package() {
                 fi
                 # Explicit final-ok assignment: dpkg success alone counts;
                 # otherwise only a successful apt repair (which ran only
-                # because dpkg failed) counts.
+                # because dpkg failed) counts. The verify/classification
+                # below (manager_final_ok + verify_ok + applied evidence)
+                # decides success; only its row 2 records packages[]
+                # ownership (#55) — recording here would claim ownership
+                # for installs the classification later rejects.
                 if [ "$dpkg_rc" -eq 0 ]; then
                     manager_final_ok=1
                 elif [ "$apt_rc" -eq 0 ]; then
@@ -1832,6 +3240,8 @@ try_install_prebuilt_package() {
             arch)
                 if [ "$arch_rc" -eq 0 ]; then
                     manager_applied=1
+                # (packages[] ownership is recorded only in the row-2
+                # classification success branch below, #55.)
                 fi
                 ;;
         esac
@@ -1854,11 +3264,92 @@ try_install_prebuilt_package() {
         #     F not absent-clean && F!=desired              -> rc 2 cleanup-eligible
         #  11 else                                           -> rc 3 manual
         # Classification NEVER returns rc 1 (see the contract above).
+        # R73-06: deb config-files-only is not absent-clean for any row;
+        # an unchanged config remnant lands in row 6/11 (rc 3 preserved/
+        # manual) and a post-attempt config remnant from a clean slate
+        # lands in row 10 (rc 2, cleanup then no-ops on the fresh query).
         if [ "$post_rc" -eq 2 ]; then
             log_error "Failed to install $pkg_type package $pkg_file: post-install libfprint-crfpmoc state query is unknown (snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}); refusing to claim success (rc=3)"
             return 3
         elif [ "$manager_final_ok" -eq 1 ] && [ "$verify_ok" -eq 1 ] && [ "$post_is_desired" -eq 1 ] && [ "$manager_applied" -eq 1 ]; then
-            manifest_add_entry "package:libfprint-crfpmoc" "fingerprint" "0"
+            # Real packages[] ownership (#55), replacing the old
+            # "package:libfprint-crfpmoc" pseudo-record that
+            # manifest_add_entry used to silently discard.
+            # R73-01 acquisition + continuity gate (F==desired is the
+            # row precondition; I = initial snapshot beside which the
+            # old record probe was taken, P = pre-candidate snapshot):
+            #   A New acquisition: I AND P both absent-clean (P taken)
+            #     => the candidate introduced the package; record it
+            #     via manifest_add_package(F), regardless of any stale
+            #     record (the writer refreshes a matched entry).
+            #   B Continuity refresh: the old record carries a FULL
+            #     identity and I present with evra/arch == old AND P
+            #     present == old => ownership continuity is proven;
+            #     refresh the record to F via the same writer.
+            #   C Continuity unproven: an old record exists but A/B do
+            #     not hold (legacy/partial old identity, I!=old, P!=old)
+            #     => the record was already REVOKED before the candidate
+            #     transaction (see the pre-candidate classification above;
+            #     a failed revoke refuses the transaction with rc 3, so
+            #     this branch never retries a doomed removal): removal
+            #     reaches the stable no-record fixed point and the
+            #     candidate stays installed with no delete right;
+            #     warn-only, install and PAM still succeed (rc 0).
+            #   D No old record and I/P present => the pre-existing
+            #     package gains NO delete right: warn-only, as before.
+            #   Corrupt old identity (probe rc2): warn-only — record
+            #     nothing, delete nothing (a corrupt manifest is left
+            #     exactly as found for manual recovery; no pre-revoke
+            #     was attempted either — see above).
+            # The A/B/C/D/corrupt classification is pkg_ownership_row,
+            # computed once before the candidate transaction with these
+            # same predicates and reused here unchanged.
+            # Recording failures on the A/B paths are likewise
+            # warn-only: the classification already proved the candidate
+            # bytes were applied, so PAM must not be denied over a
+            # manifest write.
+            if [ "${pkg_ownership_row:-D}" = "A" ]; then
+                # A: new acquisition (candidate introduced the package).
+                # An add failure leaving a stale record that happens to
+                # match F is legitimate, not a continuity wash: I and P
+                # both absent-clean proved THIS lifecycle introduced the
+                # instance, so the delete right matches provenance.
+                if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
+                    log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                fi
+            elif [ "${pkg_ownership_row:-D}" = "corrupt" ]; then
+                log_warn "Prebuilt package installed and verified, but the existing libfprint-crfpmoc package-ownership record could not be read (corrupt manifest?); no ownership record was added or removed, so uninstall will leave this package in place (inspect/repair the manifest manually if desired)."
+            elif [ "${pkg_ownership_row:-D}" = "B" ]; then
+                # B: proven continuity — refresh the record to F. An add
+                # failure leaves the OLD record untouched, which is safe:
+                # uninstall removes only on an exact live==old match, and
+                # B proved I==P==old, so a still-old package carries
+                # proven continuity while any different live identity
+                # fails closed (retain, zero removal).
+                if ! manifest_add_package "libfprint-crfpmoc" "fingerprint" "$post_evra" "$post_arch"; then
+                    log_warn "Prebuilt package installed and verified, but recording its package ownership in the manifest failed; uninstall will leave this package in place."
+                fi
+            elif [ "${pkg_ownership_row:-D}" = "C" ]; then
+                # C: continuity unproven — the stale record was revoked
+                # before the candidate transaction and warned about
+                # there (pkg_row_c_revoked); do NOT call
+                # manifest_remove_package a second time here.
+                if [ "${pkg_row_c_revoked:-0}" -ne 1 ]; then
+                    # Defensive fallback only (unreachable on the
+                    # non-dry flow above, where C is pre-revoked or the
+                    # function already returned rc 3): keep the old
+                    # warn-only removal attempt rather than silently
+                    # retaining a disproven record.
+                    if manifest_remove_package "libfprint-crfpmoc" "fingerprint"; then
+                        log_warn "Prebuilt package installed and verified, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); the stale package-ownership record was removed and the package stays installed with no automatic-removal right (remove it manually via your package manager if desired)."
+                    else
+                        log_warn "Prebuilt package installed and verified, but ownership continuity for libfprint-crfpmoc could not be proven (recorded identity '${old_recorded_evra:-}'/'${old_recorded_arch:-}', initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}) and its stale package-ownership record could not be removed; the package stays installed and uninstall will leave it in place (remove it and the stale record manually if desired)."
+                    fi
+                fi
+            else
+                # D: no record, package pre-existed — no delete right.
+                log_warn "Prebuilt package installed and verified, but libfprint-crfpmoc was already present before the candidate transaction (initial snapshot ${PREBUILT_SNAP_CLASS} ${PREBUILT_SNAP_EVRA}, pre-candidate ${PREBUILT_PRECAND_CLASS} ${PREBUILT_PRECAND_EVRA}); no package-ownership record was added, so uninstall will leave this package in place (remove it manually via your package manager if desired)."
+            fi
         elif [ "$post_is_desired" -eq 1 ] && { [ "$manager_final_ok" -ne 1 ] || [ "$manager_applied" -ne 1 ]; }; then
             log_error "Failed to install $pkg_type package $pkg_file: libfprint-crfpmoc already recorded at desired version $expected_evra but candidate not confirmed installed (the attempted transaction does not prove candidate bytes were applied — manager success may reflect a pre-existing or dependency-transaction package, and for deb an unknown post-dpkg observation or a post-dpkg state that is not the exact candidate proves nothing either); not claiming success (rc=3)"
             return 3
@@ -1893,7 +3384,7 @@ try_install_prebuilt_package() {
                     return 3
                     ;;
                 *)
-                    log_error "Failed to install $pkg_type package $pkg_file: package state unchanged from an unknown snapshot; refusing to claim success (rc=3)"
+                    log_error "Failed to install $pkg_type package $pkg_file: package state unchanged from snapshot ${PREBUILT_SNAP_CLASS}; refusing to claim success (rc=3)"
                     return 3
                     ;;
             esac
@@ -3348,6 +4839,14 @@ _install_fp_body() {
         fi
     fi
 
+    # Record the encryption-seed ownership before udev trigger, package
+    # deployment and the fprintd restart below (first driver/device use):
+    # afterwards the driver may create _FP_SEED_PATH at first open.
+    if ! _fp_record_seed_ownership; then
+        log_error "Fingerprint seed ownership recording failed; refusing to continue"
+        return 1
+    fi
+
     # Configure udev & sleep hook first (explicit rc capture: wrapping the
     # call suppresses errexit inside it, so its mutating steps are checked
     # explicitly — see configure_udev_and_sleep_hook).
@@ -3448,11 +4947,36 @@ _install_fp_body() {
         return 1
     fi
 
+    # R73-02 Stage 4 discriminator: capture seed presence IMMEDIATELY
+    # BEFORE configure_service_and_pam (whose fprintd restart is the
+    # first post-deployment driver use). Absent here + a completed
+    # configure below with verified activation (restart + fprintd-list
+    # both ok) upgrades the Phase-1 intent to created evidence; absent
+    # but unverified retains the intent; present here means the seed
+    # appeared before the new driver ran and must never be upgraded on
+    # this lifecycle's say-so.
+    local seed_seen_before_pam=0
+    if [ -e "$_FP_SEED_PATH" ] || [ -L "$_FP_SEED_PATH" ]; then
+        seed_seen_before_pam=1
+    fi
+
     # Configure PAM & restart fprintd service. Explicit rc capture
     # (tested context suppresses errexit): a daemon-reload or PAM
     # failure must not fall through to the success banner below.
+    _FP_ACTIVATION_VERIFIED=0
     if ! configure_service_and_pam; then
         log_error "fprintd service/PAM configuration failed; refusing to claim a successful fingerprint setup"
+        return 1
+    fi
+
+    # Phase-2 seed completion (R73-02 Stage 4), between the PAM success
+    # above and the success/dry-run banner below: upgrade the intent
+    # only on discriminator 0 with verified activation (see
+    # _fp_complete_seed_ownership). A write failure fails the install
+    # rc1 with the intent record retained, so uninstall keeps the seed
+    # meanwhile and a retry can complete it.
+    if ! _fp_complete_seed_ownership "$seed_seen_before_pam" "$_FP_ACTIVATION_VERIFIED"; then
+        log_error "Fingerprint seed ownership completion failed; retry install to complete seed ownership; uninstall will keep the seed meanwhile"
         return 1
     fi
 

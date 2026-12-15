@@ -154,7 +154,7 @@ get_fingerprint_build_deps() {
             echo "base-devel git meson ninja pkgconf glib2 glib2-devel libgusb pixman libgudev json-glib gobject-introspection fprintd"
             ;;
         suse)
-            echo "patterns-devel-base-devel_basis git meson ninja pkg-config glib2-devel libgusb-devel libpixman-1-0-devel libgudev-1_0-devel json-glib-devel gobject-introspection-devel fprintd fprintd-pam"
+            echo "gcc gcc-c++ git meson ninja pkg-config glib2-devel libgusb-devel libpixman-1-0-devel libgudev-1_0-devel json-glib-devel gobject-introspection-devel fprintd fprintd-pam"
             ;;
         *)
             echo "meson ninja gcc git pkg-config glib2 libgusb pixman libgudev fprintd"

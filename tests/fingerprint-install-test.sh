@@ -111,6 +111,7 @@ prepare_fp_sandbox_script() {
             -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
             -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
             -e "s|/usr/local|$sandbox/usrlocal|g" \
+            -e "s|/var/lib/fprint/crfpmoc.key|$sandbox/fp/crfpmoc.key|g" \
             -e '/^ACTION=/,$d' \
             "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
     else
@@ -118,6 +119,7 @@ prepare_fp_sandbox_script() {
             -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$sandbox/fingerprint\"|" \
             -e "s|^ROOT_DIR=.*|ROOT_DIR=\"$REPO_ROOT\"|" \
             -e "s|/usr/local|$sandbox/usrlocal|g" \
+            -e "s|/var/lib/fprint/crfpmoc.key|$sandbox/fp/crfpmoc.key|g" \
             -e "s|/proc/self/mountinfo|$sandbox/mountinfo.fixture|g" \
             -e '/^ACTION=/,$d' \
             "$REPO_ROOT/fingerprint/install-fingerprint.sh" > "$sandbox/install-fp-sandbox.sh"
@@ -160,6 +162,12 @@ write_stubs() {
     #   apt-get: update rc (STUB_APT_UPDATE_RC), regular install rc
     #     (STUB_APT_INSTALL_RC), remove effects removed|unchanged|half|
     #     config-files (STUB_APT_REMOVE_EFFECT).
+    #   R73-05 simulate plans (apt -s / dnf --assumeno / zypper
+    #     --dry-run, matched BEFORE *remove* in each stub, never
+    #     mutating): STUB_<MGR>_PLAN_EFFECT=only-target|extra|unknown|
+    #     malformed (+STUB_<MGR>_PLAN_RC override), default only-target.
+    #     STUB_APT_SIM_STDERR=warning|junk emits the apt stable-CLI
+    #     WARNING line (or an unknown line) on simulate stderr.
     #   R2-P2 dependency-transaction effects (install_packages override
     #     in write_runner_header; env-gated, applied BEFORE the forced
     #     STUB_INSTALL_PACKAGES_RC return so effect + rc 1 models a
@@ -534,6 +542,7 @@ EOF
 printf 'systemctl %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
     *daemon-reload*) exit "${STUB_DAEMON_RELOAD_RC:-0}" ;;
+    *restart*) exit "${STUB_SYSTEMCTL_RESTART_RC:-0}" ;;
 esac
 exit 0
 EOF
@@ -686,6 +695,32 @@ EOF
 #!/usr/bin/env bash
 printf 'apt-get %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *"-s remove"* | *--simulate* | *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove* so the
+        # simulate argv never triggers a remove effect; never mutates.
+        case "${STUB_APT_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  fprintd libfprint-crfpmoc\n0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\nRemv fprintd [1.94.10]\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+                ;;
+            unknown)
+                printf 'E: stub apt simulate failure\n' >&2
+                exit "${STUB_APT_PLAN_RC:-100}"
+                ;;
+            malformed)
+                printf 'Reading package lists... Done\n'
+                ;;
+            *)
+                printf 'Reading package lists... Done\nBuilding dependency tree... Done\nReading state information... Done\nThe following packages will be REMOVED:\n  libfprint-crfpmoc\n0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\nRemv libfprint-crfpmoc [1.94.10-2]\n'
+                ;;
+        esac
+        # Simulate-stderr seam (see write_stubs header): warning is
+        # the benign apt stable-CLI line; junk is an unknown line.
+        case "${STUB_APT_SIM_STDERR:-}" in
+            warning) printf 'WARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n' >&2 ;;
+            junk) printf 'stub apt simulate junk stderr\n' >&2 ;;
+        esac
+        exit "${STUB_APT_PLAN_RC:-0}"
+        ;;
     *"install -f"*)
         case "${STUB_APT_EFFECT:-unchanged}" in
             removed)
@@ -747,6 +782,26 @@ EOF
 #!/usr/bin/env bash
 printf 'dnf %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *--assumeno*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
+        # mutates. --assumeno aborts rc1 with the exact aborted line.
+        case "${STUB_DNF_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\nRemoving dependent packages:\n fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB\n\nTransaction Summary:\n Removing: 2 packages\n\nOperation aborted by the user.\n'
+                ;;
+            unknown)
+                printf 'Error: stub solver failure\n' >&2
+                exit "${STUB_DNF_PLAN_RC:-1}"
+                ;;
+            malformed)
+                printf 'stub dnf plan garbage\n'
+                ;;
+            *)
+                printf 'Package              Arch      Version              Repository           Size\nRemoving:\n libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB\n\nTransaction Summary:\n Removing: 1 packages\n\nOperation aborted by the user.\n'
+                ;;
+        esac
+        exit "${STUB_DNF_PLAN_RC:-1}"
+        ;;
     *install*)
         if [ "${STUB_DNF_EFFECT:-installed}" = "installed" ]; then
             printf '%s' "${STUB_RPM_Q:-libfprint-crfpmoc-1.94.10-2.fc42.x86_64}" > "${STUB_RPM_Q_FILE:?}"
@@ -775,6 +830,26 @@ EOF
 #!/usr/bin/env bash
 printf 'zypper %s\n' "$*" >> "${STUB_CALL_LOG:?STUB_CALL_LOG unset}"
 case "$*" in
+    *--dry-run*)
+        # R73-05 simulate (Stage 4c): matched BEFORE *remove*; never
+        # mutates.
+        case "${STUB_ZYPPER_PLAN_EFFECT:-only-target}" in
+            extra)
+                printf 'Loading repository data...\nReading installed packages...\nThe following packages will be REMOVED:\n  fprintd libfprint-crfpmoc\n'
+                ;;
+            unknown)
+                printf 'stub zypper solver failure\n' >&2
+                exit "${STUB_ZYPPER_PLAN_RC:-4}"
+                ;;
+            malformed)
+                printf 'Loading repository data...\n'
+                ;;
+            *)
+                printf 'Loading repository data...\nReading installed packages...\nThe following package will be REMOVED:\n  libfprint-crfpmoc\n'
+                ;;
+        esac
+        exit "${STUB_ZYPPER_PLAN_RC:-0}"
+        ;;
     *install*)
         if [ "${STUB_DNF_EFFECT:-installed}" = "installed" ]; then
             printf '%s' "${STUB_RPM_Q:-libfprint-crfpmoc-1.94.10-2.x86_64}" > "${STUB_RPM_Q_FILE:?}"
@@ -1147,6 +1222,11 @@ EOF
     fi
     cat >> "$sandbox/run.sh" << 'EOF'
 get_real_user() { echo testuser; }
+# R73-05 Stage 3: the guarded cleanup/uninstall removal is TTY-bound
+# (apt/dnf/zypper execute interactively); this harness has no terminal,
+# so claim one via the function seam (a snippet may re-override after
+# this header to model the no-TTY refusal).
+_fp_remove_tty_ok() { return 0; }
 EOF
 }
 
@@ -1305,6 +1385,103 @@ assert_manifest_unchanged() {
     else
         fail "manifest unchanged byte-for-byte (sandbox $1)"
     fi
+}
+
+# Tristate probe of the manifest's packages[] record for
+# libfprint-crfpmoc/fingerprint (#55): rc 0 = recorded, 1 = absent in a
+# valid manifest, 2 = invalid (unparseable / wrong shape), 3 = manifest
+# file missing. The old boolean helper conflated 1/2/3 into exit 1, so
+# negative assertions built on it false-passed on a corrupt or missing
+# manifest (B-m3).
+manifest_package_state() {
+    python3 - "$1/manifest/install-manifest.json" << 'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except FileNotFoundError:
+    sys.exit(3)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+pkgs = data.get("packages", [])
+if not isinstance(pkgs, list):
+    sys.exit(2)
+for p in pkgs:
+    if not isinstance(p, dict):
+        sys.exit(2)
+    if p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# True iff the manifest's packages[] section records libfprint-crfpmoc
+# ownership for the fingerprint component (#55). Safe for positive
+# sites only: every non-zero state (absent/invalid/missing) fails.
+manifest_package_record_ok() {
+    local rc=0
+    manifest_package_state "$1" || rc=$?
+    [ "$rc" -eq 0 ]
+}
+
+# Assert NO package record in a manifest that exists and parses: the
+# tristate must be exactly 1 (absent-in-valid). A recorded (0), invalid
+# (2) or missing (3) manifest fails — seed a valid manifest first with
+# seed_empty_manifest where the fixture would otherwise have none.
+assert_no_package_record() {
+    # $1 = sandbox, $2 = label
+    local rc=0
+    manifest_package_state "$1" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        ok
+    else
+        fail "$2 (manifest_package_state rc=$rc; want 1 absent-in-valid, got recorded/invalid/missing)"
+    fi
+}
+
+# Seed a minimal valid empty manifest (the shape manifest_load itself
+# synthesizes for a missing file, lib/backup.sh) so the
+# exists-and-parses half of assert_no_package_record is meaningful.
+seed_empty_manifest() {
+    # $1 = sandbox (its manifest/ dir must already exist).
+    printf '%s\n' '{"records":[],"services":[],"version":"2.0","groups":[],"packages":[]}' \
+        > "$1/manifest/install-manifest.json"
+}
+
+seed_fingerprint_package_record() {
+    # $1 = sandbox, $2 = recorded evra, $3 = recorded arch (either may
+    # be empty to seed a legacy (both empty) or partial (one empty)
+    # packages[] record for libfprint-crfpmoc/fingerprint).
+    python3 - "$1/manifest/install-manifest.json" "$2" "$3" << 'PY'
+import json, sys
+mp, evra, arch = sys.argv[1:4]
+entry = {"name": "libfprint-crfpmoc", "component": "fingerprint"}
+if evra:
+    entry["evra"] = evra
+if arch:
+    entry["arch"] = arch
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [],
+           "packages": [entry]}, open(mp, "w"))
+PY
+}
+
+package_record_field() {
+    # $1 = sandbox, $2 = field (evra|arch). Prints the recorded field
+    # for libfprint-crfpmoc/fingerprint (empty when absent).
+    python3 - "$1/manifest/install-manifest.json" "$2" << 'PY'
+import json, sys
+mp, field = sys.argv[1:3]
+try:
+    data = json.load(open(mp))
+except Exception:
+    sys.exit(1)
+for p in data.get("packages", []) or []:
+    if isinstance(p, dict) and p.get("name") == "libfprint-crfpmoc" and p.get("component") == "fingerprint":
+        print(p.get(field) or "")
+        sys.exit(0)
+sys.exit(1)
+PY
 }
 
 assert_conflicts_backed_up() {
@@ -1551,6 +1728,7 @@ test_source_no_conflicts_proceeds() {
     setup_case_sandbox "src-clean"
     local s="$CASE_SANDBOX"
     setup_source_fixture "$s" valid
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 export CRFPMOC_DIR="$SANDBOX/crfpmoc"
@@ -1561,6 +1739,8 @@ EOF
 
     assert_eq "0" "$(cat "$s/run.rc")" "#56 no conflicts: install proceeds rc 0"
     assert_present "$s/ninja-install.called" "#56 no conflicts: ninja install invoked"
+    # #55: a source install records NO package ownership.
+    assert_no_package_record "$s" "#55 source install: no package record may be written"
 }
 
 test_source_invalid_plan_blocks_everything() {
@@ -3880,7 +4060,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 apt repair removes: body rc 1 (try rc3 attempted-absent, stops)"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair removes: apt repair attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (direct rc3, already absent)"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "#60 apt repair removes: no cleanup removal (direct rc3, already absent)"
     assert_not_contains "source" "$(cat "$s/body.log")" "#60 apt repair removes: source fallback NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "#60 apt repair removes: PAM configuration NEVER invoked"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 apt repair removes: attempted-transaction refusal logged"
@@ -3901,6 +4081,7 @@ test_auto_apt_repair_noop_after_dpkg_reject_rc3() {
     setup_case_sandbox "pkg-auto-apt-repair-noop"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -3928,7 +4109,7 @@ EOF
     assert_contains "not claiming success" "$(run_log "$s")" "#60 apt repair noop: not-claiming-success logged"
     assert_contains "Status" "$(calls_log "$s")" "#60 apt repair noop: dpkg-query Status postcondition ran"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "#60 apt repair noop: apt repair attempted"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 apt repair noop: no manifest package record added"
+    assert_no_package_record "$s" "#60 apt repair noop: no manifest package record added"
 }
 
 test_auto_preserved_healthy_old_deb() {
@@ -3963,7 +4144,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: body rc 1 (fail, no fallback)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-01 preserved deb: NO removal of the healthy old package"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-01 preserved deb: NO removal of the healthy old package"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: seed status intact"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-01 preserved deb: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved deb: source build NEVER invoked"
@@ -4059,6 +4240,44 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy deb: rc 0"
     assert_contains "Status" "$(calls_log "$s")" "#60 happy deb: dpkg-query Status postcondition ran"
+    # #55: the postcondition-verified install records real package ownership.
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy deb: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
+    # R73-01: the recorded identity is the verified post-install identity.
+    assert_eq "1.94.10-2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy deb: recorded evra is the candidate identity"
+    assert_eq "amd64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy deb: recorded arch is amd64"
+}
+
+test_prebuilt_deb_happy_add_package_failure_warn_only() {
+    # C-NIT1: row 2 proved the candidate applied, so a failing
+    # manifest_add_package is warn-only (installer fp:2007): try still
+    # returns 0 and PAM is not denied, but no ownership record exists
+    # afterwards — the uninstaller will leave the package in place.
+    setup_case_sandbox "pkg-deb-happy-addpkg-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+manifest_add_package() { return 1; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy deb addpkg-fail: rc 0 (record failure is warn-only)"
+    assert_contains "Status" "$(calls_log "$s")" "#60 happy deb addpkg-fail: dpkg-query Status postcondition ran"
+    assert_contains "recording its package ownership in the manifest failed" "$(run_log "$s")" "#60 happy deb addpkg-fail: warn-only failure logged"
+    assert_contains "uninstall will leave this package in place" "$(run_log "$s")" "#60 happy deb addpkg-fail: leave-in-place consequence logged"
+    assert_no_package_record "$s" "#60 happy deb addpkg-fail: no package ownership record written"
 }
 
 test_prebuilt_rpm_happy() {
@@ -4080,6 +4299,13 @@ EOF
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy rpm: rc 0"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 happy rpm: rpm -q postcondition ran"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy rpm: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
+    assert_eq "1.94.10-2.fc42.x86_64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy rpm: recorded evra is the candidate identity"
+    assert_eq "x86_64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy rpm: recorded arch is x86_64"
 }
 
 test_prebuilt_rpm_not_installed_stops_no_fallback() {
@@ -4089,6 +4315,7 @@ test_prebuilt_rpm_not_installed_stops_no_fallback() {
     setup_case_sandbox "pkg-rpm-missing"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=fedora
@@ -4103,7 +4330,7 @@ EOF
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 rpm manager ok but not recorded unchanged absent: rc 3 (attempted-absent, stops)"
     assert_not_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "#60 rpm not installed: no rc1 safe-fallback claim"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 rpm not installed: attempted-transaction refusal logged"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 rpm not installed: no manifest package record added"
+    assert_no_package_record "$s" "#60 rpm not installed: no manifest package record added"
     assert_contains "rpm -q" "$(calls_log "$s")" "#60 rpm not installed: rpm -q postcondition ran"
 }
 
@@ -4123,10 +4350,18 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "#60 happy arch: rc 0"
     assert_contains "pacman -Qip" "$(calls_log "$s")" "#60 happy arch: pacman -Qip candidate metadata query ran"
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "#60 happy arch: pacman -Qi installed query ran"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "#55 happy arch: packages[] must contain libfprint-crfpmoc/fingerprint"
+    fi
+    assert_eq "1.94.10-2" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("evra","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy arch: recorded evra is the candidate identity"
+    assert_eq "x86_64" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([p.get("arch","") for p in d.get("packages",[]) if p.get("name")=="libfprint-crfpmoc"][0])' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" "R73-01 happy arch: recorded arch is x86_64"
 
     setup_case_sandbox "pkg-arch-missing"
     s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=arch
@@ -4141,7 +4376,7 @@ EOF
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "#60 arch missing: attempted-transaction refusal logged"
     assert_contains "pacman -Qip" "$(calls_log "$s")" "#60 arch missing: pacman -Qip candidate metadata query ran"
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "#60 arch missing: pacman -Qi installed query ran"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "#60 arch missing: no manifest package record added"
+    assert_no_package_record "$s" "#60 arch missing: no manifest package record added"
 }
 
 test_auto_preserved_healthy_old_rpm() {
@@ -4169,7 +4404,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-01 preserved rpm: body rc 1 (fail, no fallback)"
-    assert_not_contains "dnf remove" "$(calls_log "$s")" "R72-01 preserved rpm: NO removal of the healthy old package"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-01 preserved rpm: NO removal of the healthy old package"
     assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R72-01 preserved rpm: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-01 preserved rpm: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "R72-01 preserved rpm: PAM configuration NEVER invoked"
@@ -4241,12 +4476,131 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup ok: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup ok: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "absent+half cleanup ok: removal attempted"
     assert_absent "$s/pkg.status" "absent+half cleanup ok: package files removed"
     assert_contains "absence verified" "$(run_log "$s")" "absent+half cleanup ok: verified-absence guidance logged"
     assert_not_contains "source" "$(cat "$s/body.log")" "absent+half cleanup ok: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "absent+half cleanup ok: PAM configuration NEVER invoked"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "absent+half cleanup ok: no prebuilt success log"
+}
+
+test_prebuilt_cleanup_apt_sim_stderr_warning_removes_verified() {
+    # R73-05 simulate-stderr (cleanup site): same absent+half flow as
+    # test_auto_absent_half_cleanup_removes_verified, but the apt
+    # simulate also emits the benign stable-CLI WARNING line on
+    # stderr — allowlisted, so the guarded cleanup still proceeds.
+    setup_case_sandbox "pkg-auto-absent-half-cleanup-sim-warning"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_REMOVE_RC=0
+export STUB_APT_SIM_STDERR=warning
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05 sim-stderr apt warning: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 sim-stderr apt warning: simulate ran"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 sim-stderr apt warning: removal attempted"
+    assert_absent "$s/pkg.status" "R73-05 sim-stderr apt warning: package files removed"
+    assert_contains "absence verified" "$(run_log "$s")" "R73-05 sim-stderr apt warning: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R73-05 sim-stderr apt warning: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05 sim-stderr apt warning: PAM configuration NEVER invoked"
+}
+
+test_prebuilt_cleanup_transaction_plan_extra_blocks_removal() {
+    # R73-05 (cleanup site): I/P absent-clean, candidate leaves a
+    # half-configured partial (rc 2); the snapshot-gated cleanup now
+    # simulates first — stub plan would also remove fprintd, so the
+    # real remove must NEVER run, the partial state stays intact,
+    # and cleanup lands rc 3 (manual guidance, no fallback/PAM).
+    setup_case_sandbox "pkg-auto-cleanup-plan-extra"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+export STUB_APT_PLAN_EFFECT=extra
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: simulate ran"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05 cleanup plan-extra: real remove NEVER ran"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05 cleanup plan-extra: half-configured state intact"
+    assert_contains "would also remove: fprintd" "$(run_log "$s")" "R73-05 cleanup plan-extra: extra package named in refusal"
+    assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 manual guidance logged"
+    assert_contains "transaction plan rejected or unparseable" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 reporter distinguishes the plan refusal"
+    assert_contains "exact manual command was already logged by the guarded removal helper" "$(run_log "$s")" "R73-05 cleanup plan-extra: rc3 reporter references the already-logged manual command"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R73-05 cleanup plan-extra: no verified-absence claim"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05 cleanup plan-extra: PAM configuration NEVER invoked"
+}
+
+test_prebuilt_cleanup_no_tty_blocks_removal_rc3() {
+    # R73-05 Stage 3 (cleanup site): same TTY-bound path as the owned
+    # uninstall. With _fp_remove_tty_ok forced false (overriding the
+    # runner-header seam), the clean simulate still runs but the real
+    # remove must NEVER run; cleanup lands rc 3 (manual guidance,
+    # exact manual command), partial state intact, no fallback/PAM.
+    setup_case_sandbox "pkg-auto-cleanup-no-tty"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=half
+export STUB_APT_REMOVE_EFFECT=removed
+_fp_remove_tty_ok() { return 1; }
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: body rc 1 (fail, no fallback)"
+    assert_contains "apt-get -s remove -y libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: advisory simulate ran"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-05s3 cleanup no-tty: real remove NEVER ran"
+    assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R73-05s3 cleanup no-tty: half-configured state intact"
+    assert_contains "sudo apt-get remove libfprint-crfpmoc" "$(run_log "$s")" "R73-05s3 cleanup no-tty: exact manual command logged"
+    assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 manual guidance logged"
+    assert_contains "guarded removal refused: stdin is not a terminal, so no automated removal ran" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 reporter distinguishes the TTY refusal"
+    assert_contains "exact manual command was already logged by the guarded removal helper" "$(run_log "$s")" "R73-05s3 cleanup no-tty: rc3 reporter references the already-logged manual command"
+    assert_not_contains "absence verified" "$(run_log "$s")" "R73-05s3 cleanup no-tty: no verified-absence claim"
+    assert_not_contains "source" "$(cat "$s/body.log")" "R73-05s3 cleanup no-tty: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "R73-05s3 cleanup no-tty: PAM configuration NEVER invoked"
 }
 
 test_auto_absent_half_cleanup_remove_fails() {
@@ -4276,7 +4630,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup fails: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup fails: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "absent+half cleanup fails: removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "absent+half cleanup fails: half-configured state remains"
     assert_not_contains "absence verified" "$(run_log "$s")" "absent+half cleanup fails: no verified-absence claim"
     assert_contains "still present" "$(run_log "$s")" "absent+half cleanup fails: still-present guidance logged"
@@ -4312,7 +4666,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "absent+half cleanup qerr: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "absent+half cleanup qerr: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "absent+half cleanup qerr: removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "absent+half cleanup qerr: half-configured state remains"
     assert_not_contains "absence verified" "$(run_log "$s")" "absent+half cleanup qerr: no verified-absence claim"
     assert_contains "cleanup outcome is unknown" "$(run_log "$s")" "absent+half cleanup qerr: unknown-outcome guidance logged"
@@ -4348,7 +4702,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "same-version manager fail: body rc 1 (rc3, not masked success)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "same-version manager fail: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "same-version manager fail: NO removal attempted"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "same-version manager fail: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "same-version manager fail: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "same-version manager fail: PAM configuration NEVER invoked"
@@ -4371,6 +4725,7 @@ test_prebuilt_deb_apt_noop_same_version_rc3() {
     setup_case_sandbox "pkg-deb-apt-noop-same-version"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
@@ -4393,7 +4748,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "apt noop same-version deb: body rc 1 (try rc3, not masked success)"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "apt noop same-version deb: apt repair attempted rc0"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "apt noop same-version deb: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "apt noop same-version deb: NO removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "apt noop same-version deb: seed status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "apt noop same-version deb: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "apt noop same-version deb: source build NEVER invoked"
@@ -4403,7 +4758,7 @@ EOF
     assert_contains "1.94.10-2" "$(run_log "$s")" "apt noop same-version deb: desired EVR logged"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "apt noop same-version deb: no prebuilt success log"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "apt noop same-version deb: no final success banner (stderr, not log.txt)"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "apt noop same-version deb: no manifest package record added"
+    assert_no_package_record "$s" "apt noop same-version deb: no manifest package record added"
 }
 
 test_prebuilt_rpm_dnf_noop_same_version_rc3() {
@@ -4416,6 +4771,7 @@ test_prebuilt_rpm_dnf_noop_same_version_rc3() {
     setup_case_sandbox "pkg-rpm-dnf-noop-same-version"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
     seed_rpm_pkg "$s" $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64'
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
@@ -4436,7 +4792,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dnf noop same-version rpm: body rc 1 (try rc3, not masked success)"
     assert_contains "dnf install" "$(calls_log "$s")" "dnf noop same-version rpm: dnf install attempted rc0"
-    assert_not_contains "dnf remove" "$(calls_log "$s")" "dnf noop same-version rpm: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dnf noop same-version rpm: NO removal attempted"
     assert_eq $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64' "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dnf noop same-version rpm: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dnf noop same-version rpm: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dnf noop same-version rpm: PAM configuration NEVER invoked"
@@ -4444,7 +4800,7 @@ EOF
     assert_contains "not claiming success" "$(run_log "$s")" "dnf noop same-version rpm: not-claiming-success logged"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "dnf noop same-version rpm: no prebuilt success log"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "dnf noop same-version rpm: no final success banner (stderr, not log.txt)"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "dnf noop same-version rpm: no manifest package record added"
+    assert_no_package_record "$s" "dnf noop same-version rpm: no manifest package record added"
 }
 
 test_prebuilt_arch_pacman_reinstall_same_version_rc0() {
@@ -4456,6 +4812,7 @@ test_prebuilt_arch_pacman_reinstall_same_version_rc0() {
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
     seed_arch_pkg "$s" "1.94.10-2"
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=arch
@@ -4482,6 +4839,11 @@ EOF
     assert_not_contains "source" "$(cat "$s/body.log")" "pacman reinstall same-version arch: source build NEVER invoked"
     assert_contains "pam" "$(cat "$s/body.log")" "pacman reinstall same-version arch: PAM configuration invoked"
     assert_contains "Prebuilt package installed successfully" "$(run_log "$s")" "pacman reinstall same-version arch: prebuilt success log"
+    # R73-01: a same-version reinstall of a pre-existing package the
+    # project never owned must NOT acquire uninstall delete rights.
+    assert_no_package_record "$s" "R73-01 pacman same-version reinstall: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 pacman same-version reinstall: no-ownership warn logged"
+    assert_contains "uninstall will leave this package in place" "$(run_log "$s")" "R73-01 pacman same-version reinstall: leave-in-place consequence logged"
 }
 
 test_prebuilt_hold_accepted() {
@@ -4492,6 +4854,7 @@ test_prebuilt_hold_accepted() {
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
     seed_deb_pkg "$s" "hold ok installed" "1.94.10-2" "amd64"
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -4506,6 +4869,570 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "hold ok installed + dpkg rc0: rc 0"
     assert_eq "hold ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "hold ok installed: seed status still hold"
     assert_contains "Status" "$(calls_log "$s")" "hold ok installed: dpkg-query Status postcondition ran"
+    # R73-01: reinstalling a held pre-existing package grants no ownership.
+    assert_no_package_record "$s" "R73-01 hold reinstall: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 hold reinstall: no-ownership warn logged"
+}
+
+# R73-01: row-2 ownership acquisition requires proof this project
+# introduced the package (already owned, or I+P both absent-clean).
+# A pre-existing package that is reinstalled/upgraded, or one the
+# dependency transaction introduced, installs successfully (rc 0,
+# PAM proceeds) but must never gain packages[] delete rights.
+
+test_prebuilt_deb_same_version_reinstall_not_owned() {
+    setup_case_sandbox "pkg-deb-same-version-reinstall"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-2" "amd64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 deb same-version reinstall: rc 0 (install itself succeeds)"
+    assert_no_package_record "$s" "R73-01 deb same-version reinstall: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 deb same-version reinstall: no-ownership warn logged"
+    assert_contains "uninstall will leave this package in place" "$(run_log "$s")" "R73-01 deb same-version reinstall: leave-in-place consequence logged"
+}
+
+test_prebuilt_deb_preexisting_upgrade_not_owned() {
+    setup_case_sandbox "pkg-deb-preexisting-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 deb pre-existing upgrade: rc 0"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 deb pre-existing upgrade: candidate version recorded installed"
+    assert_no_package_record "$s" "R73-01 deb pre-existing upgrade: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 deb pre-existing upgrade: no-ownership warn logged"
+}
+
+test_prebuilt_rpm_upgrade_not_owned() {
+    setup_case_sandbox "pkg-rpm-preexisting-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DNF_EFFECT=installed
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: rc 0"
+    assert_eq "libfprint-crfpmoc-1.94.10-2.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 rpm pre-existing upgrade: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 rpm pre-existing upgrade: no-ownership warn logged"
+}
+
+test_prebuilt_arch_upgrade_not_owned() {
+    setup_case_sandbox "pkg-arch-preexisting-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    seed_arch_pkg "$s" "1.94.10-1"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=installed
+export STUB_PACMAN_VERSION=1.94.10-2
+export STUB_PACMAN_RC=0
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 arch pre-existing upgrade: rc 0"
+    assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "R73-01 arch pre-existing upgrade: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 arch pre-existing upgrade: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 arch pre-existing upgrade: no-ownership warn logged"
+}
+
+test_prebuilt_dep_introduced_package_not_owned() {
+    # deb subcase: I absent-clean, the dependency transaction itself
+    # supplies the desired version (P present-healthy), dpkg rc0
+    # leaves it unchanged => row 2 succeeds on applied evidence but
+    # the candidate did not introduce the package.
+    setup_case_sandbox "pkg-deb-dep-introduced"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-2
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=unchanged
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 dep-introduced deb: rc 0"
+    assert_no_package_record "$s" "R73-01 dep-introduced deb: no ownership record added"
+    assert_contains "already present before the candidate transaction" "$(run_log "$s")" "R73-01 dep-introduced deb: no-ownership warn logged"
+
+    # rpm subcase: deps introduce -1 (P present), dnf upgrades to the
+    # -2 candidate (F != P, applied) => row 2, still not eligible.
+    setup_case_sandbox "pkg-rpm-dep-introduced"
+    s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=fedora
+export STUB_DEP_EFFECT_RPM_Q="libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+export STUB_DNF_EFFECT=installed
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 dep-introduced rpm: rc 0"
+    assert_eq "libfprint-crfpmoc-1.94.10-2.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R73-01 dep-introduced rpm: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 dep-introduced rpm: no ownership record added"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 dep-introduced rpm: no-ownership warn logged"
+}
+
+test_prebuilt_configfiles_only_not_owned() {
+    # R73-06 split: a deb config-files remnant is NOT absent-clean, so
+    # installing over it grants no ownership (conservative).
+    setup_case_sandbox "pkg-deb-configfiles-not-owned"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    seed_empty_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 config-files-only install: rc 0"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 config-files-only install: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 config-files-only install: no ownership record added"
+    assert_contains "config-files-only" "$(run_log "$s")" "R73-01 config-files-only install: snapshot class in warn logged"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 config-files-only install: no-ownership warn logged"
+}
+
+test_prebuilt_already_owned_preexisting_keeps_ownership() {
+    # R73-01 continuity (inverted from the earlier refresh expectation):
+    # a LEGACY owned entry (no recorded identity) + pre-existing older
+    # package upgraded by the candidate proves NO continuity — the
+    # empty-evidence record must NOT be refreshed into a delete right.
+    # The record is revoked entirely BEFORE the candidate transaction
+    # (stable no-record fixed point), the candidate stays installed,
+    # and install still succeeds rc 0. The counting wrapper pins the
+    # flag-gated single call: no second manifest_remove_package call
+    # in the post-success Row C branch.
+    setup_case_sandbox "pkg-deb-already-owned-upgrade"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "" ""
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+eval "$(declare -f manifest_remove_package | sed '1s/^manifest_remove_package/manifest_remove_package_real/')"
+manifest_remove_package() { printf 'remove_package\n' >> "$SANDBOX/remove-calls.log"; manifest_remove_package_real "$@"; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 legacy-owned upgrade: legacy record NOT refreshed (revoked outright)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 legacy-owned upgrade: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 legacy-owned upgrade: pre-transaction revocation logged"
+    assert_eq "1" "$(grep -c . "$s/remove-calls.log" 2> /dev/null || echo MISSING)" "R73-01 legacy-owned upgrade: manifest_remove_package called exactly once (pre-transaction, flag-gated post-switch)"
+    assert_not_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 legacy-owned upgrade: not the no-record warn"
+}
+
+test_prebuilt_full_identity_continuity_refreshes() {
+    # R73-01 case B: old FULL identity (V1) == I == P, candidate V2 =>
+    # the record is refreshed to the verified candidate identity
+    # (still exactly one entry), rc 0.
+    setup_case_sandbox "pkg-deb-continuity-refresh"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity refresh: rc 0"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "R73-01 continuity refresh: ownership record kept"
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$s/manifest/install-manifest.json")" \
+        "R73-01 continuity refresh: still exactly one packages[] entry"
+    assert_eq "1.94.10-2" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 continuity refresh: identity refreshed to candidate evra"
+    assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 continuity refresh: identity refreshed to candidate arch"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 continuity refresh: no continuity-unproven warn"
+}
+
+test_prebuilt_identity_i_mismatch_removes_record() {
+    # R73-01 case C (I mismatch): old record V1, but the live package
+    # at I is already an external V9 — continuity is broken before the
+    # candidate even runs. Installing the fixture candidate (-2) must
+    # NOT wash the dead ownership back to valid: the record is
+    # removed, install still rc 0.
+    setup_case_sandbox "pkg-deb-i-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 I-mismatch: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 I-mismatch: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 I-mismatch: stale record revoked pre-transaction (ownership NOT refreshed)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 I-mismatch: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 I-mismatch: pre-transaction revocation logged"
+}
+
+test_prebuilt_identity_p_mismatch_removes_record() {
+    # R73-01 case C (P mismatch): old record V1 == I, but the runtime
+    # dependency transaction bumps the live package to V9 between I
+    # and P (STUB_DEP_EFFECT_DEB_VERSION deps seam), so P != old and
+    # continuity is broken. The candidate install must not refresh
+    # the record: it is removed, install still rc 0.
+    setup_case_sandbox "pkg-deb-p-mismatch"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DEP_EFFECT_DEB_VERSION=1.94.10-9
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 P-mismatch: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 P-mismatch: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 P-mismatch: stale record revoked pre-transaction (ownership NOT refreshed)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 P-mismatch: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 P-mismatch: pre-transaction revocation logged"
+    assert_contains "pre-candidate present-healthy 1.94.10-9" "$(run_log "$s")" "R73-01 P-mismatch: P identity in warn is the deps-bumped version"
+}
+
+test_prebuilt_partial_identity_removes_record() {
+    # R73-01 case C (partial old identity): evra recorded but arch
+    # missing. The writer writes both-or-neither, so a partial record
+    # is hand-corrupted/untrusted: even with I==P==evra, continuity is
+    # unproven and the record is removed (not refreshed), rc 0.
+    setup_case_sandbox "pkg-deb-partial-identity"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" ""
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 partial identity: rc 0 (install still succeeds)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 partial identity: candidate recorded installed"
+    assert_no_package_record "$s" "R73-01 partial identity: partial record revoked pre-transaction (ownership NOT refreshed)"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 partial identity: continuity-unproven warn logged"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 partial identity: pre-transaction revocation logged"
+}
+
+test_prebuilt_stale_record_absent_acquires() {
+    # R73-01 case A with a stale record: old record V1 exists but the
+    # package is absent-clean at both I and P, so the candidate
+    # demonstrably introduces it: record ownership via the writer
+    # (the single stale entry is refreshed to the candidate identity),
+    # rc 0.
+    setup_case_sandbox "pkg-deb-stale-record-absent"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: rc 0"
+    if manifest_package_record_ok "$s"; then
+        ok
+    else
+        fail "R73-01 stale-record absent: ownership record acquired"
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("packages", [])))' "$s/manifest/install-manifest.json")" \
+        "R73-01 stale-record absent: still exactly one packages[] entry"
+    assert_eq "1.94.10-2" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: record carries candidate evra"
+    assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 stale-record absent: record carries candidate arch"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 stale-record absent: no continuity-unproven warn"
+}
+
+test_prebuilt_rowc_revoke_failure_blocks_candidate_then_uninstall_refuses() {
+    # R73-01 re-review 3 acceptance: old owned V1 record, live I=P=V2
+    # (external replacement), the candidate would install successfully,
+    # but the pre-transaction manifest_remove_package is stubbed to
+    # FAIL. The candidate transaction must be refused (rc 3
+    # revoke-failed — deps already ran, so rc 1 would falsely claim no
+    # mutation): no dpkg -i call, live package still V2, the V1 record
+    # intact. The uninstall leg in the SAME sandbox (the real
+    # _fp_remove_owned_package identity gate) must then refuse with
+    # rc 1 and ZERO removal calls: V2 != recorded V1.
+    setup_case_sandbox "pkg-deb-rowc-revoke-fail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+manifest_remove_package() { printf 'remove_package\n' >> "$SANDBOX/remove-calls.log"; return 1; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+urc=0
+_fp_remove_owned_package || urc=$?
+printf '%s\n' "$urc" > "$SANDBOX/uninstall.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: try rc 3 (revoke-failed, deps already ran)"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "R73-01 rowC revoke-fail: candidate transaction NEVER attempted (no dpkg -i)"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: live package still V2 (candidate state unchanged)"
+    assert_eq "1.94.10-1" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: V1 ownership record intact (revoke failed)"
+    assert_eq "amd64" "$(package_record_field "$s" arch 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: V1 record arch intact"
+    assert_eq "1" "$(grep -c . "$s/remove-calls.log" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: exactly one (pre-transaction) revoke attempt"
+    assert_contains "revoke-failed" "$(run_log "$s")" "R73-01 rowC revoke-fail: revoke-failed cause logged"
+    assert_contains "ownership continuity for libfprint-crfpmoc could not be proven" "$(run_log "$s")" "R73-01 rowC revoke-fail: continuity-unproven logged"
+    assert_contains "Fix the manifest write access/corruption and retry" "$(run_log "$s")" "R73-01 rowC revoke-fail: manifest-fix guidance logged"
+    assert_eq "1" "$(cat "$s/uninstall.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: uninstall leg rc 1 (V2 != recorded V1)"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get remove)"
+    assert_not_contains "apt-get -s remove" "$(calls_log "$s")" "R73-01 rowC revoke-fail: uninstall made ZERO removal calls (no apt-get -s remove simulate)"
+    assert_contains "externally replaced" "$(run_log "$s")" "R73-01 rowC revoke-fail: uninstall identity-mismatch refusal logged"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC revoke-fail: package still V2 after uninstall leg"
+}
+
+test_prebuilt_rowc_revoked_before_failed_candidate() {
+    # R73-01 re-review 3 timing pin: Row C (record V1, live I=P=V2=1.94.10-9)
+    # with the REAL manifest writer and a FAILING candidate
+    # (STUB_DPKG_RC=1, unchanged effects) => try rc 3, but the record is
+    # already ABSENT (revoked pre-transaction; the old post-success-only
+    # removal would have left it in place on this failure path) while
+    # the live package is untouched at V2.
+    setup_case_sandbox "pkg-deb-rowc-revoke-failed-candidate"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=1
+export STUB_DPKG_EFFECT=unchanged
+export STUB_APT_EFFECT=unchanged
+export STUB_APT_RC=0
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC timing: failed candidate rc 3"
+    assert_contains "dpkg -i" "$(calls_log "$s")" "R73-01 rowC timing: candidate transaction attempted AFTER revocation"
+    assert_no_package_record "$s" "R73-01 rowC timing: record ABSENT despite candidate failure (revoked pre-transaction)"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC timing: live package still V2"
+    assert_contains "stale package-ownership record was revoked before the candidate transaction" "$(run_log "$s")" "R73-01 rowC timing: pre-transaction revocation logged"
+}
+
+test_prebuilt_corrupt_manifest_no_prerevoke_warn_only() {
+    # R73-01 re-review 3 corrupt pin: a corrupt (unparseable) manifest
+    # makes both ownership probes rc 2. There is NO pre-transaction
+    # revoke attempt and no refusal: the candidate installs rc 0, the
+    # post-success handling stays warn-only (record nothing, delete
+    # nothing), and the manifest bytes are byte-identical afterwards.
+    # (Uninstall fail-closes while the manifest is corrupt; a
+    # full-body corrupt manifest already failed earlier at seed
+    # recording.)
+    setup_case_sandbox "pkg-deb-rowc-corrupt"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    printf 'this is not json\n' > "$s/manifest/install-manifest.json"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 corrupt: rc 0 (candidate success, warn-only)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 corrupt: candidate recorded installed"
+    assert_manifest_unchanged "$s"
+    assert_contains "no ownership record was added or removed" "$(run_log "$s")" "R73-01 corrupt: warn-only no-add/no-remove logged"
+    assert_not_contains "revoked before the candidate transaction" "$(run_log "$s")" "R73-01 corrupt: NO pre-transaction revocation attempted"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 corrupt: not the row-C continuity warn"
+}
+
+test_prebuilt_rowc_dryrun_leaves_record_untouched() {
+    # R73-01 re-review 3 dry pin: a Row C setup (record V1, live
+    # I=V2; P is never taken in DRY_RUN) under DRY_RUN=1 must stay a
+    # pure preview: rc 0, no dpkg call, and the V1 record (and the
+    # whole manifest) byte-untouched — the pre-transaction revocation
+    # lives only in the non-dry branch.
+    setup_case_sandbox "pkg-deb-rowc-dryrun"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-9" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    snapshot_manifest "$s"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export DRY_RUN=1
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rowC dry: rc 0 (preview semantics)"
+    assert_contains "Would install prebuilt package" "$(run_log "$s")" "R73-01 rowC dry: would-install preview logged"
+    assert_not_contains "dpkg -i" "$(calls_log "$s")" "R73-01 rowC dry: manager NEVER called"
+    assert_eq "1.94.10-1" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 rowC dry: V1 record untouched"
+    assert_eq "1.94.10-9" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 rowC dry: live package still V2"
+    assert_manifest_unchanged "$s"
+    assert_not_contains "revoked before the candidate transaction" "$(run_log "$s")" "R73-01 rowC dry: NO revocation in dry run"
+}
+
+test_prebuilt_continuity_add_failure_then_uninstall_refuses() {
+    # R73-01 re-review 3 judgment pin (row B timing unchanged): proven
+    # continuity (record V1 == I == P) with the candidate installing V2
+    # and manifest_add_package stubbed to fail => rc 0 warn-only, the
+    # OLD V1 record kept. The uninstall leg in the same sandbox then
+    # refuses (rc 1, zero removal calls): live V2 != kept record V1.
+    # The kept record mints no new delete right on add failure — it
+    # removes only on an exact live==old match (continuity proven).
+    setup_case_sandbox "pkg-deb-continuity-addfail"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    seed_deb_pkg "$s" "install ok installed" "1.94.10-1" "amd64"
+    seed_fingerprint_package_record "$s" "1.94.10-1" "amd64"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_RC=0
+export STUB_DPKG_EFFECT=installed
+export STUB_PKG_VERSION=1.94.10-2
+manifest_add_package() { return 1; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+urc=0
+_fp_remove_owned_package || urc=$?
+printf '%s\n' "$urc" > "$SANDBOX/uninstall.rc"
+EOF
+    run_try_prebuilt "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: rc 0 (record failure is warn-only)"
+    assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: candidate recorded installed"
+    assert_eq "1.94.10-1" "$(package_record_field "$s" evra 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: old V1 record kept"
+    assert_contains "recording its package ownership in the manifest failed" "$(run_log "$s")" "R73-01 continuity add-fail: warn-only failure logged"
+    assert_not_contains "could not be proven" "$(run_log "$s")" "R73-01 continuity add-fail: no continuity-unproven warn"
+    assert_eq "1" "$(cat "$s/uninstall.rc" 2> /dev/null || echo MISSING)" "R73-01 continuity add-fail: uninstall leg rc 1 (live V2 != kept record V1)"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get remove)"
+    assert_not_contains "apt-get -s remove" "$(calls_log "$s")" "R73-01 continuity add-fail: uninstall made ZERO removal calls (no apt-get -s remove simulate)"
 }
 
 test_auto_dep_failure_preserved_rc3() {
@@ -4536,7 +5463,7 @@ EOF
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dep fail preserved: body rc 1 (rc3, no fallback)"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "dep fail preserved: candidate install NEVER attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dep fail preserved: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dep fail preserved: NO removal attempted"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dep fail preserved: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dep fail preserved: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dep fail preserved: PAM configuration NEVER invoked"
@@ -4601,7 +5528,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "prebuilt-only rc2: body rc 1"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "prebuilt-only rc2: cleanup removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "prebuilt-only rc2: cleanup removal attempted"
     assert_absent "$s/pkg.status" "prebuilt-only rc2: package files removed by cleanup"
     assert_contains "absence verified" "$(run_log "$s")" "prebuilt-only rc2: verified-absence guidance logged"
     assert_not_contains "source" "$(cat "$s/body.log")" "prebuilt-only rc2: source build NEVER invoked"
@@ -4627,7 +5554,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup direct preserved: rc 2 (no-remove)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "cleanup direct preserved: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "cleanup direct preserved: NO removal attempted"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "cleanup direct preserved: seed version intact"
 
     setup_case_sandbox "pkg-cleanup-direct-absent-skip"
@@ -4645,7 +5572,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "2" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup direct absent-skip: rc 2 (no-remove)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "cleanup direct absent-skip: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "cleanup direct absent-skip: NO removal attempted"
 }
 
 test_prebuilt_snapshot_unknown_rc3() {
@@ -4868,7 +5795,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "cleanup rc4 remove fails but absent: body rc 1 (fail, no fallback)"
-    assert_contains "apt-get remove" "$(calls_log "$s")" "cleanup rc4 remove fails but absent: removal attempted"
+    assert_contains "apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false remove libfprint-crfpmoc" "$(calls_log "$s")" "cleanup rc4 remove fails but absent: removal attempted"
     assert_absent "$s/pkg.status" "cleanup rc4 remove fails but absent: package actually absent"
     assert_contains "removal command failed (rc=1)" "$(run_log "$s")" "cleanup rc4 remove fails but absent: remove rc value logged"
     assert_contains "absent-clean by query" "$(run_log "$s")" "cleanup rc4 remove fails but absent: absent-by-query rc4 guidance logged"
@@ -4946,7 +5873,7 @@ EOF
     assert_contains "NOT intact" "$(run_log "$s")" "rc3 changed: changed-state guidance logged"
     assert_contains "current state is absent-clean" "$(run_log "$s")" "rc3 changed: current absent-clean state logged"
     assert_contains "1.94.10-1" "$(run_log "$s")" "rc3 changed: snapshot EVR logged"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "rc3 changed: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "rc3 changed: NO cleanup removal attempted"
     assert_absent "$s/pkg.status" "rc3 changed: repair really removed the package files"
     assert_not_contains "source" "$(cat "$s/body.log")" "rc3 changed: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "rc3 changed: PAM configuration NEVER invoked"
@@ -4985,7 +5912,7 @@ EOF
     assert_contains "state query is unknown" "$(run_log "$s")" "post-manager qerr: unknown postcondition logged"
     assert_contains "current state unknown" "$(run_log "$s")" "post-manager qerr: unknown-state dispatch guidance logged"
     assert_not_contains "preserved unchanged" "$(run_log "$s")" "post-manager qerr: NO preserved-unchanged claim"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "post-manager qerr: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "post-manager qerr: NO removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "post-manager qerr: package status intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "post-manager qerr: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "post-manager qerr: PAM configuration NEVER invoked"
@@ -5145,7 +6072,7 @@ EOF
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "meta invalid preserved: seed version intact"
     assert_not_contains "install_packages" "$(calls_log "$s")" "meta invalid preserved: deps NEVER installed"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "meta invalid preserved: manager NEVER called"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "meta invalid preserved: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "meta invalid preserved: NO removal attempted"
 }
 
 test_prebuilt_rpm_epoch_candidate_not_applied_rc3() {
@@ -5693,6 +6620,187 @@ EOF
     assert_not_contains "pam" "$(cat "$s/body.log")" "G3 udev fail: PAM NEVER invoked"
 }
 
+test_install_fp_body_seed_absent_recorded_before_udev() {
+    # R73-02 Stage-4 two-phase: with no seed on disk, the install-time
+    # INTENT record (was_existing=false, added_by_project flag ABSENT)
+    # must already exist when configure_udev_and_sleep_hook runs —
+    # before any driver/device use. Only after the completed body
+    # (configure stub rc0 + verified activation, seed absent before it)
+    # is the intent upgraded to added_by_project=true.
+    setup_case_sandbox "body-seed-absent"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() {
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")]; sys.exit(0 if len(r) == 1 and r[0].get("was_existing") is False and "added_by_project" not in r[0] else 1)' "$SANDBOX/manifest/install-manifest.json" 2> /dev/null; then
+        printf 'seed-before-udev\n' >> "$SANDBOX/body.log"
+    else
+        printf 'seed-MISSING-at-udev\n' >> "$SANDBOX/body.log"
+    fi
+    return 0
+}
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; _FP_ACTIVATION_VERIFIED=1; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-absent: body rc0"
+    assert_contains "seed-before-udev" "$(cat "$s/body.log")" "R73-02 seed-absent Stage4: intent record (was_existing=False, flag absent) present BEFORE udev hook ran"
+    assert_not_contains "seed-MISSING-at-udev" "$(cat "$s/body.log")" "R73-02 seed-absent Stage4: intent record not missing at udev time"
+    assert_contains "source" "$(cat "$s/body.log")" "R73-02 seed-absent Stage4: source stage ran after intent record"
+    assert_eq "False True" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-absent Stage4: after completed body record upgraded to was_existing=False + added_by_project=True"
+    if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 seed-absent: installer itself never creates the seed"; fi
+}
+
+test_install_fp_body_seed_activation_unverified_retains_intent() {
+    # R73-02 (review round 3): REAL configure_service_and_pam with the
+    # PAM helper stubbed rc0. Seed absent before the restart, but
+    # activation unverified (restart fail and/or fprintd-list fail) =>
+    # the body still returns rc0 (the PAM rc contract is unchanged)
+    # yet the Phase-1 intent is RETAINED (was_existing=False,
+    # added_by_project flag ABSENT) with an activation-unverified
+    # warning. Cases: both fail, restart-only fail, list-only fail.
+    # Both-ok promotion is covered by
+    # test_install_fp_body_seed_absent_recorded_before_udev above (its
+    # configure stub reports verified activation).
+    local mode s restart_rc list_rc
+    for mode in both-fail restart-fail list-fail; do
+        case "$mode" in
+            both-fail)
+                restart_rc=1
+                list_rc=1
+                ;;
+            restart-fail)
+                restart_rc=1
+                list_rc=0
+                ;;
+            list-fail)
+                restart_rc=0
+                list_rc=1
+                ;;
+        esac
+        setup_case_sandbox "body-seed-act-$mode"
+        s="$CASE_SANDBOX"
+        write_runner_header "$s"
+        {
+            printf 'export STUB_SYSTEMCTL_RESTART_RC=%s\n' "$restart_rc"
+            printf 'export STUB_FPRINTD_LIST_RC=%s\n' "$list_rc"
+        } >> "$s/run.sh"
+        cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; return 0; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+configure_pam_fingerprint() { printf 'pam\n' >> "$SANDBOX/body.log"; return 0; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+        run_snippet "$s"
+
+        assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 activation ($mode): body rc0 despite unverified activation"
+        assert_eq "False None" \
+            "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+            "R73-02 activation ($mode): intent retained (was_existing=False, flag absent)"
+        assert_contains "activation unverified" "$(run_log "$s")" "R73-02 activation ($mode): activation-unverified warning logged"
+        assert_contains "systemctl restart fprintd" "$(calls_log "$s")" "R73-02 activation ($mode): fprintd restart attempted"
+        assert_contains "fprintd-list" "$(calls_log "$s")" "R73-02 activation ($mode): fprintd-list probe ran"
+        assert_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R73-02 activation ($mode): success banner still printed (install rc contract unchanged)"
+        if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 activation ($mode): installer itself never creates the seed"; fi
+    done
+}
+
+test_install_fp_body_seed_preexisting_backed_up() {
+    # R73-02 Stage 4: a pre-existing seed is backed up manifest-aware at
+    # install time (was_existing=true + bound backup, flag ABSENT —
+    # provenance `existing`); a reinstall keeps the original record and
+    # backup byte-identical (first-wins).
+    setup_case_sandbox "body-seed-existing"
+    local s="$CASE_SANDBOX"
+    mkdir -p "$s/fp"
+    printf 'SEED-ORIGINAL\n' > "$s/fp/crfpmoc.key"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; return 0; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+try_install_prebuilt_package() { printf 'prebuilt\n' >> "$SANDBOX/body.log"; return 0; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0; _install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn1.rc"
+cp "$SANDBOX/manifest/install-manifest.json" "$SANDBOX/manifest.after1.json"
+find "$SANDBOX/backups" -name crfpmoc.key 2> /dev/null | wc -l > "$SANDBOX/backups.after1.count"
+rc=0; _install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn2.rc"
+find "$SANDBOX/backups" -name crfpmoc.key 2> /dev/null | wc -l > "$SANDBOX/backups.after2.count"
+EOF
+    run_snippet "$s"
+
+    assert_eq "0" "$(cat "$s/fn1.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-existing: first body rc0"
+    assert_eq "0" "$(cat "$s/fn2.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-existing: reinstall body rc0"
+    local backup_path
+    backup_path="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("backup") or "")' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)"
+    assert_eq "True None" \
+        "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=[x for x in d.get("records", []) if x.get("target","").endswith("crfpmoc.key")][0]; print(r.get("was_existing"), r.get("added_by_project"))' "$s/manifest/install-manifest.json" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing Stage4: record is was_existing=True + added_by_project absent (token existing)"
+    assert_eq "SEED-ORIGINAL" "$(cat "$backup_path" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: bound backup holds the original seed bytes"
+    if cmp -s "$s/manifest.after1.json" "$s/manifest/install-manifest.json"; then ok; else fail "R73-02 seed-existing: reinstall left manifest byte-identical (first-wins)"; fi
+    assert_eq "1" "$(cat "$s/backups.after1.count" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: exactly one seed backup after first install"
+    assert_eq "1" "$(cat "$s/backups.after2.count" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-existing: reinstall created no second backup"
+    assert_eq "SEED-ORIGINAL" "$(cat "$s/fp/crfpmoc.key")" \
+        "R73-02 seed-existing: live seed untouched by install recording"
+}
+
+test_install_fp_body_seed_record_failure_blocks_driver_use() {
+    # R73-02: if the seed record cannot be written, install refuses rc1
+    # BEFORE udev/source/prebuilt/PAM stages, leaves the seed intact, and
+    # leaves no orphan backup or claimed record behind.
+    setup_case_sandbox "body-seed-writefail"
+    local s="$CASE_SANDBOX"
+    mkdir -p "$s/fp"
+    printf 'SEED-ORIGINAL\n' > "$s/fp/crfpmoc.key"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+manifest_add_entry() { printf 'stub: manifest write refused\n' >&2; return 1; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; return 0; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+try_install_prebuilt_package() { printf 'prebuilt\n' >> "$SANDBOX/body.log"; return 0; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=source
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-02 seed-writefail: body rc1"
+    assert_eq "" "$(cat "$s/body.log" 2> /dev/null || echo MISSING)" \
+        "R73-02 seed-writefail: NO udev/source/prebuilt/PAM stage ran (no driver/device use)"
+    assert_contains "seed ownership" "$(run_log "$s")" "R73-02 seed-writefail: refusal reason logged"
+    assert_eq "SEED-ORIGINAL" "$(cat "$s/fp/crfpmoc.key")" \
+        "R73-02 seed-writefail: pre-existing seed intact"
+    assert_eq "0" "$(find "$s/backups" -name crfpmoc.key 2> /dev/null | wc -l)" \
+        "R73-02 seed-writefail: orphan seed backup removed (none claimed)"
+    assert_not_contains "crfpmoc.key" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo "")" \
+        "R73-02 seed-writefail: no seed record claimed in manifest"
+}
+
 test_source_parent_symlink_external_pkgconfig_refuses() {
     # G4: the pkgconfig parent dir is a symlink to an external dir;
     # canonical parent containment must refuse (rc 1, external intact).
@@ -6118,7 +7226,7 @@ EOF
     else
         fail "query flap: dpkg-query post query ran (calls: $dq_count, expected >= 4: initial=1 precand=2 verify=3 post=4)"
     fi
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "query flap: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "query flap: NO cleanup removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "query flap: installed status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "query flap: installed version intact"
     assert_contains "inconsistent libfprint-crfpmoc package-state reads" "$(run_log "$s")" "query flap: flap-guard refusal logged"
@@ -6163,7 +7271,7 @@ EOF
     assert_not_contains "pam" "$(cat "$s/body.log")" "config-files transition: PAM configuration NEVER invoked"
     assert_not_contains "returning rc=1 for safe fallback" "$(run_log "$s")" "config-files transition: no rc1 safe-fallback claim"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "config-files transition: attempted-transaction refusal logged"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "config-files transition: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "config-files transition: NO cleanup removal attempted"
     assert_not_contains "absence verified" "$(run_log "$s")" "config-files transition: no rc2 cleanup verified-absence messaging"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "config-files transition: no prebuilt success log"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "config-files transition: no success banner"
@@ -6417,11 +7525,12 @@ test_prebuilt_arch_installed_arch_mismatch_rc3() {
     # wrong architecture (armv7h) with a no-op manager rc 0 is NOT a
     # successful install: verify fails, the state is not desired, and
     # classification preserves it (F==P==I, row 6) with rc 3. Try-level
-    # pattern cf. the arch epoch test: no success log, and no manifest
-    # entry call (the "skipping manifest entry" warning is rc-0-only).
+    # pattern cf. the arch epoch test: no success log, and no
+    # packages[] ownership record (that write is row-2-success-only).
     setup_case_sandbox "pkg-arch-installed-arch-mismatch"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" arch
+    seed_empty_manifest "$s"
     seed_arch_pkg "$s" "1.94.10-2" "armv7h"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
@@ -6438,7 +7547,7 @@ EOF
     assert_contains "pacman -Qi libfprint-crfpmoc" "$(calls_log "$s")" "arch installed arch mismatch: pacman -Qi installed query ran"
     assert_eq "libfprint-crfpmoc 1.94.10-2" "$(cat "$s/pacman.q" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed version intact"
     assert_eq "armv7h" "$(cat "$s/pacman.arch" 2> /dev/null || echo MISSING)" "arch installed arch mismatch: seed arch intact"
-    assert_not_contains "skipping manifest entry" "$(run_log "$s")" "arch installed arch mismatch: no rc0 manifest entry call"
+    assert_no_package_record "$s" "arch installed arch mismatch: packages[] must NOT record libfprint-crfpmoc/fingerprint"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "arch installed arch mismatch: no prebuilt success claim"
     assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "arch installed arch mismatch: no final success banner (stderr, not log.txt)"
 }
@@ -6686,7 +7795,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup fails: body rc 1 (no fallback)"
-    assert_contains "dnf remove" "$(calls_log "$s")" "fedora rc2 cleanup fails: removal attempted"
+    assert_contains "dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc" "$(calls_log "$s")" "fedora rc2 cleanup fails: removal attempted"
     assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup fails: partial package still present"
     assert_not_contains "absence verified" "$(run_log "$s")" "fedora rc2 cleanup fails: no verified-absence claim"
     assert_contains "still present" "$(run_log "$s")" "fedora rc2 cleanup fails: still-present guidance logged"
@@ -6760,7 +7869,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "fedora rc2 cleanup ok: body rc 1 (no fallback)"
-    assert_contains "dnf remove" "$(calls_log "$s")" "fedora rc2 cleanup ok: removal attempted"
+    assert_contains "dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove libfprint-crfpmoc" "$(calls_log "$s")" "fedora rc2 cleanup ok: removal attempted"
     assert_absent "$s/rpm.q" "fedora rc2 cleanup ok: package files removed"
     assert_contains "absence verified" "$(run_log "$s")" "fedora rc2 cleanup ok: verified-absence guidance logged"
     assert_not_contains "source" "$(cat "$s/body.log")" "fedora rc2 cleanup ok: source build NEVER invoked"
@@ -6778,8 +7887,11 @@ test_cli_uninstall_clean_local_warns() {
     # loggers; _uninstall_fp_body's manager/udev/PAM/ldconfig steps
     # exist only in its non-dry branch (dry branch is log-only).
     # Hermetic FRESH-07 envs + LOG_FILE land in the sandbox; timeout
-    # bounds any hang. Expected: warn-and-ignore text, rc 0, the dry
-    # preview lines, and still no manifest file afterwards.
+    # bounds any hang. Expected: warn-and-ignore text, rc 0, and still
+    # no manifest file afterwards. Since #55 the empty manifest dir is
+    # an ABSENT component for the ownership probe, so the uninstaller
+    # is a logged no-op BEFORE any dry preview lines (no package
+    # removal is previewed for a component this project never tracked).
     local cli_manifest_dir="$SANDBOX_ROOT/cli-uninstall-manifest" cli_backup_dir="$SANDBOX_ROOT/cli-uninstall-backups"
     mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
     local cli_rc=0
@@ -6792,9 +7904,257 @@ test_cli_uninstall_clean_local_warns() {
         "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: warn text logged"
     assert_contains "ACTION=uninstall" \
         "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: warn names the uninstall action"
-    assert_contains "Remove package libfprint-crfpmoc if present" \
-        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: dry uninstall preview logged"
+    assert_contains "Fingerprint component was not installed by this project; nothing to do" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: absent-component no-op logged (#55 ownership gate)"
+    assert_not_contains "Remove package libfprint-crfpmoc if present" \
+        "$(cat "$SANDBOX_ROOT/cli-uninstall-clean.out")" "CLI uninstall warn: no package-removal preview for absent component"
     assert_absent "$cli_manifest_dir/install-manifest.json" "CLI uninstall warn: dry run wrote no manifest"
+}
+
+test_fp_plan_parsers_blank_and_token_edges() {
+    # Final Review A parser edges (direct parser calls in the sandbox
+    # copy): blank lines must NOT terminate the dnf/zypper sections
+    # (a name after blank lines counts toward the section above),
+    # a header-shaped line after the dnf Transaction Summary
+    # rejects, and apt name tokens accept at most one colon with a
+    # [A-Za-z0-9_-]+ arch. Positive controls pin that the same
+    # shapes without the edge still accept.
+    setup_case_sandbox "pkg-plan-parser-edges"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'RUN_EOF'
+: > "$SANDBOX/parser-results.txt"
+record_result() {
+    printf '%s rc=%s extra=%s\n' "$1" "$2" "${_FP_REMOVE_PLAN_EXTRA:-}" >> "$SANDBOX/parser-results.txt"
+}
+# dnf: extra name after a blank line under Removing: counts (and is
+# named as extra), even though the summary count matches.
+cat > "$SANDBOX/plan-dnf-blank.txt" << 'PLAN_EOF'
+Package              Arch      Version              Repository           Size
+Removing:
+ libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB
+
+ fprintd             x86_64    0:1.94.10-1.fc42     fedora               2.0 MiB
+
+Transaction Summary:
+ Removing: 2 packages
+
+Operation aborted by the user.
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-dnf-blank.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-blank-extra" "$rc"
+# dnf positive control: blank line between header and sole target.
+cat > "$SANDBOX/plan-dnf-blank-ok.txt" << 'PLAN_EOF'
+Package              Arch      Version              Repository           Size
+Removing:
+
+ libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB
+
+Transaction Summary:
+ Removing: 1 packages
+
+Operation aborted by the user.
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-dnf-blank-ok.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-blank-ok" "$rc"
+# dnf: a header-shaped line after the Transaction Summary rejects
+# (post-summary unknown section), despite a matching summary count.
+cat > "$SANDBOX/plan-dnf-postsummary.txt" << 'PLAN_EOF'
+Package              Arch      Version              Repository           Size
+Removing:
+ libfprint-crfpmoc   x86_64    0:1.94.10-2.fc42     fedora               1.0 MiB
+
+Transaction Summary:
+ Removing: 1 packages
+Frobbing:
+
+Operation aborted by the user.
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-dnf-postsummary.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-postsummary-header" "$rc"
+# zypper: extra name after a blank line under the REMOVED header
+# counts toward the section and rejects by name.
+cat > "$SANDBOX/plan-zypper-blank.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+
+  libfprint-crfpmoc
+
+  fprintd
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-zypper-blank.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-blank-extra" "$rc"
+# zypper positive control: blank line between header and sole target.
+cat > "$SANDBOX/plan-zypper-blank-ok.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+
+  libfprint-crfpmoc
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-zypper-blank-ok.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-blank-ok" "$rc"
+# apt: multi-colon header token rejects.
+cat > "$SANDBOX/plan-apt-header-multicolon.txt" << 'PLAN_EOF'
+The following packages will be REMOVED:
+  libfprint-crfpmoc:amd64:extra
+0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+Remv libfprint-crfpmoc [1.94.10-2]
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-apt-header-multicolon.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-header-multicolon" "$rc"
+# apt: multi-colon Remv token rejects.
+cat > "$SANDBOX/plan-apt-remv-multicolon.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+  libfprint-crfpmoc
+0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+Remv libfprint-crfpmoc:amd64:extra [1.94.10-2]
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-apt-remv-multicolon.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-remv-multicolon" "$rc"
+# apt positive control: single-colon name:arch tokens accept.
+cat > "$SANDBOX/plan-apt-arch-ok.txt" << 'PLAN_EOF'
+The following package will be REMOVED:
+  libfprint-crfpmoc:amd64
+0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.
+Remv libfprint-crfpmoc:amd64 [1.94.10-2]
+PLAN_EOF
+plan_out="$(cat "$SANDBOX/plan-apt-arch-ok.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-arch-ok" "$rc"
+RUN_EOF
+    run_snippet "$s"
+
+    local results=""
+    results="$(cat "$s/parser-results.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "dnf-blank-extra rc=1 extra=fprintd" "$results" "Final-A dnf blank-line: extra name after blank line counts and rejects by name"
+    assert_contains "dnf-blank-ok rc=0" "$results" "Final-A dnf blank-line: sole target after blank line still accepts"
+    assert_contains "dnf-postsummary-header rc=1" "$results" "Final-A dnf post-summary: header-shaped line after Transaction Summary rejects"
+    assert_contains "zypper-blank-extra rc=1 extra=fprintd" "$results" "Final-A zypper blank-line: extra name after blank line counts and rejects by name"
+    assert_contains "zypper-blank-ok rc=0" "$results" "Final-A zypper blank-line: sole target after blank line still accepts"
+    assert_contains "apt-header-multicolon rc=1" "$results" "Final-A apt tokens: multi-colon header token rejects"
+    assert_contains "apt-remv-multicolon rc=1" "$results" "Final-A apt tokens: multi-colon Remv token rejects"
+    assert_contains "apt-arch-ok rc=0" "$results" "Final-A apt tokens: single-colon name:arch tokens still accept"
+}
+
+test_fp_plan_format_fixtures() {
+    # Real-format fixtures (tests/fixtures/plan-formats/, provenance
+    # in that directory's README): manager stdout captured from the
+    # distro-matrix CI logs (run 49208071475), with only the stock
+    # witness package renamed to the production target
+    # libfprint-crfpmoc (see fixture README for the per-file edits).
+    # Pins the parsers against observed grammar: apt's autoremove
+    # advisory block plus a non-zero "not upgraded" count, dnf's
+    # wide-spacing Removing summary, and zypper's "is going to be
+    # REMOVED:" header with its size-change trailer. Collateral
+    # fixtures must reject with the extra packages named in
+    # _FP_REMOVE_PLAN_EXTRA; clean fixtures must accept.
+    setup_case_sandbox "pkg-plan-format-fixtures"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'RUN_EOF'
+: > "$SANDBOX/parser-results.txt"
+record_result() {
+    printf '%s rc=%s extra=%s\n' "$1" "$2" "${_FP_REMOVE_PLAN_EXTRA:-}" >> "$SANDBOX/parser-results.txt"
+}
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/apt-clean.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-clean" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/apt-collateral.txt")"
+rc=0; _fp_plan_parse_apt "$plan_out" || rc=$?
+record_result "apt-collateral" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/dnf-clean.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-clean" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/dnf-collateral.txt")"
+rc=0; _fp_plan_parse_dnf "$plan_out" dnf5 || rc=$?
+record_result "dnf-collateral" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/zypper-clean.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-clean" "$rc"
+plan_out="$(cat "$REPO_ROOT/tests/fixtures/plan-formats/zypper-collateral.txt")"
+rc=0; _fp_plan_parse_zypper "$plan_out" || rc=$?
+record_result "zypper-collateral" "$rc"
+RUN_EOF
+    run_snippet "$s"
+
+    local results=""
+    results="$(cat "$s/parser-results.txt" 2> /dev/null || echo MISSING)"
+    assert_contains "apt-clean rc=0" "$results" "fixtures apt: real advisory + 31-not-upgraded single-target plan accepts"
+    assert_contains "apt-collateral rc=1 extra=fprintd" "$results" "fixtures apt: real collateral plan rejects naming fprintd"
+    assert_contains "dnf-clean rc=0" "$results" "fixtures dnf: real-spacing single-target plan accepts"
+    assert_contains "dnf-collateral rc=1 extra=fprintd json-glib libgudev libgusb libusb1 pixman polkit-libs" "$results" "fixtures dnf: real collateral plan rejects naming every extra"
+    assert_contains "zypper-clean rc=0" "$results" "fixtures zypper: real going-to-be single-target plan with trailer accepts"
+    assert_contains "zypper-collateral rc=1 extra=fprintd" "$results" "fixtures zypper: plural going-to-be collateral plan rejects naming fprintd"
+}
+
+test_cli_uninstall_dryrun_package_preview() {
+    # C-MINOR2 CLI variant: a real --uninstall --dry-run subprocess with
+    # a pre-seeded tracked manifest previews the package step from the
+    # packages[] ownership record (owned+full identity -> "Remove ...",
+    # owned+legacy identity -> would-retain refusal, tracked-only
+    # -> "Leave ..."), rc 0, manifest bytes unchanged. Dry safety is
+    # the same audit as test_cli_uninstall_clean_local_warns above:
+    # run_manifest_operation and rollback_component return before any
+    # lock/mutation in DRY_RUN, manifest_add_entry is a dry logger at
+    # the (sandbox-irrelevant) seed path, and the new preview probe
+    # (manifest_has_package) is read-only/lock-free manifest_load only.
+    local variant cli_manifest_dir cli_backup_dir cli_out cli_log cli_mp before after cli_rc expected
+    for variant in owned legacy tracked; do
+        cli_manifest_dir="$SANDBOX_ROOT/cli-dry-preview-$variant-manifest"
+        cli_backup_dir="$SANDBOX_ROOT/cli-dry-preview-$variant-backups"
+        cli_out="$SANDBOX_ROOT/cli-dry-preview-$variant.out"
+        cli_log="$SANDBOX_ROOT/cli-dry-preview-$variant.log"
+        cli_mp="$cli_manifest_dir/install-manifest.json"
+        mkdir -p "$cli_manifest_dir" "$cli_backup_dir"
+        python3 - "$cli_mp" "$variant" "$SANDBOX_ROOT/cli-dry-preview-$variant/etc/fingerprint.conf" << 'PY'
+import json, sys
+mp, variant, target = sys.argv[1:4]
+data = {"version": "2.0",
+        "records": [{"target": target, "component": "fingerprint",
+                     "was_existing": False}],
+        "services": [], "groups": [], "packages": []}
+if variant == "owned":
+    # Full recorded identity: the Remove preview below stays valid.
+    data["packages"].append({"name": "libfprint-crfpmoc",
+                             "component": "fingerprint",
+                             "evra": "1.94.10-2", "arch": "amd64"})
+elif variant == "legacy":
+    # Ownership record without evra/arch (pre-identity-tracking):
+    # the preview must refuse (would retain) instead of promising
+    # a removal the real run would gate on identity continuity.
+    data["packages"].append({"name": "libfprint-crfpmoc",
+                             "component": "fingerprint"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+        before="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$cli_mp")"
+        cli_rc=0
+        timeout 15 env -u CLEAN_LOCAL_LIBFPRINT -u FP_FORCE_SOURCE \
+            CROS_ENABLEMENT_MANIFEST_DIR="$cli_manifest_dir" CROS_ENABLEMENT_BACKUP_DIR="$cli_backup_dir" \
+            LOG_FILE="$cli_log" bash "$REPO_ROOT/fingerprint/install-fingerprint.sh" \
+            --uninstall --dry-run > "$cli_out" 2>&1 || cli_rc=$?
+        after="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$cli_mp")"
+        assert_eq "0" "$cli_rc" "CLI dry preview ($variant): rc 0"
+        assert_eq "$before" "$after" "CLI dry preview ($variant): manifest bytes unchanged (dry run wrote nothing)"
+        if [ "$variant" = "owned" ]; then
+            expected='Remove package libfprint-crfpmoc (owned: packages[] ownership record present)'
+        elif [ "$variant" = "legacy" ]; then
+            expected='would retain: no complete recorded identity'
+        else
+            expected='Leave package libfprint-crfpmoc untouched (no packages[] ownership record; pre-existing or pre-tracking packages are not removed)'
+        fi
+        assert_contains "$expected" "$(cat "$cli_out")" "CLI dry preview ($variant): ownership-aware preview line"
+        if [ "$variant" = "legacy" ]; then
+            assert_not_contains 'Remove package libfprint-crfpmoc (owned: packages[] ownership record present)' \
+                "$(cat "$cli_out")" "CLI dry preview (legacy): no removal promise for a legacy identity"
+        fi
+        assert_not_contains "Remove package libfprint-crfpmoc if present" \
+            "$(cat "$cli_out")" "CLI dry preview ($variant): old unconditional preview gone"
+    done
 }
 
 test_setup_dryrun_all_no_success_banner() {
@@ -6873,6 +8233,7 @@ test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3() {
     setup_case_sandbox "pkg-deb-dep-desired"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -6894,7 +8255,7 @@ EOF
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb dep-desired: apt repair attempted"
     assert_contains "candidate not confirmed installed" "$(run_log "$s")" "deb dep-desired: candidate-not-confirmed logged"
     assert_contains "not claiming success" "$(run_log "$s")" "deb dep-desired: not-claiming-success logged"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb dep-desired: no manifest package record added"
+    assert_no_package_record "$s" "deb dep-desired: no manifest package record added"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb dep-desired: dep-effect status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb dep-desired: dep-effect version intact"
 }
@@ -6906,6 +8267,7 @@ test_prebuilt_rpm_dep_transaction_establishes_desired_dnf_noop_rc3() {
     setup_case_sandbox "pkg-rpm-dep-desired"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=fedora
@@ -6924,7 +8286,7 @@ EOF
     assert_contains "dnf install" "$(calls_log "$s")" "rpm dep-desired: dnf attempted"
     assert_contains "candidate not confirmed installed" "$(run_log "$s")" "rpm dep-desired: candidate-not-confirmed logged"
     assert_contains "not claiming success" "$(run_log "$s")" "rpm dep-desired: not-claiming-success logged"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "rpm dep-desired: no manifest package record added"
+    assert_no_package_record "$s" "rpm dep-desired: no manifest package record added"
     assert_eq $'libfprint-crfpmoc\t(none)\t1.94.10\t2.fc42\tx86_64' "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "rpm dep-desired: dep-effect seed intact"
 }
 
@@ -6933,10 +8295,14 @@ test_prebuilt_deb_apt_repair_positive_postdpkg_half_rc0() {
     # (P), dpkg partially unpacks the candidate then fails (post-dpkg D
     # half-configured -2 != P), apt -f genuinely repairs to installed
     # -2 rc 0 => applied evidence (apt rc 0 && D!=P && F==desired) =>
-    # try rc 0 with a manifest package record.
+    # try rc 0. R73-01: NO ownership record — the package was not
+    # candidate-introduced from absent-clean (P is present-healthy
+    # -1, introduced by the dependency transaction), so row 2 succeeds
+    # install-wise but the eligibility gate denies delete rights.
     setup_case_sandbox "pkg-deb-apt-repair-positive"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -6955,11 +8321,12 @@ EOF
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb apt repair positive: try rc 0 (genuine repair applied)"
     assert_contains "install_packages" "$(calls_log "$s")" "deb apt repair positive: dependency transaction ran"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb apt repair positive: apt repair attempted"
-    # Row 2 is the ONLY classification row that calls manifest_add_entry;
-    # lib/backup.sh deliberately skips the non-absolute pseudo-target
-    # with this warning instead of writing an invalid record, so the
-    # warning is the observable proof the manifest call happened.
-    assert_contains "skipping manifest entry with non-absolute target: package:libfprint-crfpmoc" "$(run_log "$s")" "deb apt repair positive: manifest record call reached (row 2 only)"
+    # Authorship proof for the row-2 branch is now the rc0 + repair
+    # evidence above plus the R73-01 no-ownership warn (row 2 reached,
+    # eligibility denied because P was present): previously this
+    # asserted an unconditional packages[] entry, which R73-01 removed.
+    assert_no_package_record "$s" "deb apt repair positive (R73-01): dep-introduced package gains no ownership record"
+    assert_contains "no package-ownership record was added" "$(run_log "$s")" "deb apt repair positive (R73-01): no-ownership warn logged"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "deb apt repair positive: repaired status installed"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "deb apt repair positive: candidate version recorded"
 }
@@ -7024,6 +8391,7 @@ test_prebuilt_deb_repair_fail_absent_stops() {
     setup_case_sandbox "pkg-deb-repair-fail-absent"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
+    seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -7040,8 +8408,8 @@ EOF
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "deb repair fail absent: try rc 3 (attempted-absent, stops)"
     assert_contains "candidate transaction was attempted" "$(run_log "$s")" "deb repair fail absent: attempted-transaction refusal logged"
     assert_contains "apt-get install -f" "$(calls_log "$s")" "deb repair fail absent: apt repair attempted"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "deb repair fail absent: NO cleanup removal attempted"
-    assert_not_contains "package:libfprint-crfpmoc" "$(cat "$s/manifest/install-manifest.json" 2> /dev/null || echo '')" "deb repair fail absent: no manifest package record added"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "deb repair fail absent: NO cleanup removal attempted"
+    assert_no_package_record "$s" "deb repair fail absent: no manifest package record added"
 }
 
 test_prebuilt_deb_dep_introduced_changed_no_cleanup_rc3() {
@@ -7080,7 +8448,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: body rc 1 (try rc3, no cleanup)"
     assert_contains "runtime dependency transaction introduced" "$(run_log "$s")" "R72-15 dep-introduced changed: dep-introduced refusal logged"
     assert_contains "no automatic removal" "$(run_log "$s")" "R72-15 dep-introduced changed: no-automatic-removal logged"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 dep-introduced changed: NO cleanup removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 dep-introduced changed: NO cleanup removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: half-configured status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 dep-introduced changed: half-configured version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-15 dep-introduced changed: source build NEVER invoked"
@@ -7123,7 +8491,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: body rc 1 (try rc2, cleanup rc3)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup requery unknown: NO removal attempted on unknown entry query"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 cleanup requery unknown: NO removal attempted on unknown entry query"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: half-configured status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup requery unknown: half-configured version intact"
     assert_contains "state query is unknown; no removal will be attempted" "$(run_log "$s")" "R72-15 cleanup requery unknown: unknown-entry refusal logged"
@@ -7146,7 +8514,9 @@ test_cleanup_direct_precand_and_identity_gates() {
     setup_case_sandbox "pkg-cleanup-direct-identity-gate"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
-    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    # No seed: snapshot is truly absent-clean (R73-06: a config-files
+    # remnant is config-files-only, which takes cleanup's preserved
+    # branch before these Layer-B gates).
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -7168,14 +8538,14 @@ EOF
     run_snippet "$s"
 
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup identity gate: rc 3 (fresh state != recorded F)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup identity gate: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 cleanup identity gate: NO removal attempted"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup identity gate: fresh version intact"
     assert_contains "changed from the recorded failed-candidate state" "$(run_log "$s")" "R72-15 cleanup identity gate: identity refusal logged"
 
     setup_case_sandbox "pkg-cleanup-direct-precand-gate"
     s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" deb
-    seed_deb_pkg "$s" "deinstall ok config-files" "1.94.10-1" "amd64"
+    # No seed: snapshot is truly absent-clean (see identity-gate note).
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=debian
@@ -7197,7 +8567,7 @@ EOF
     run_snippet "$s"
 
     assert_eq "3" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: rc 3 (P not absent-clean, fresh == F)"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "R72-15 cleanup precand gate: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "R72-15 cleanup precand gate: NO removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: half-configured status intact"
     assert_eq "1.94.10-2" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "R72-15 cleanup precand gate: half-configured version intact"
     assert_contains "pre-candidate snapshot was not absent-clean" "$(run_log "$s")" "R72-15 cleanup precand gate: eligibility refusal logged"
@@ -7356,7 +8726,7 @@ EOF
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb healthy: metadata NEVER queried (download failed)"
     assert_not_contains "install_packages" "$(calls_log "$s")" "dl unavail deb healthy: deps NEVER installed"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "dl unavail deb healthy: manager NEVER called"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb healthy: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail deb healthy: NO removal attempted"
     assert_eq "install ok installed" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: seed status intact"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb healthy: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb healthy: source build NEVER invoked"
@@ -7389,7 +8759,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: body rc 1 (try rc3, no fallback)"
     assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb dirty: disposition snapshot query ran"
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb dirty: metadata NEVER queried"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb dirty: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail deb dirty: NO removal attempted"
     assert_eq "install ok half-configured" "$(cat "$s/pkg.status" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: seed status intact"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb dirty: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb dirty: source build NEVER invoked"
@@ -7422,7 +8792,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail deb unknown: body rc 1 (try rc3 fail closed)"
     assert_contains "dpkg-query" "$(calls_log "$s")" "dl unavail deb unknown: disposition snapshot query ran"
     assert_not_contains "dpkg-deb" "$(calls_log "$s")" "dl unavail deb unknown: metadata NEVER queried"
-    assert_not_contains "apt-get remove" "$(calls_log "$s")" "dl unavail deb unknown: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail deb unknown: NO removal attempted"
     assert_contains "snapshot is unknown" "$(run_log "$s")" "dl unavail deb unknown: unknown-snapshot refusal logged"
     assert_eq "1.94.10-1" "$(cat "$s/pkg.version" 2> /dev/null || echo MISSING)" "dl unavail deb unknown: seed version intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail deb unknown: source build NEVER invoked"
@@ -7453,7 +8823,7 @@ EOF
     assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "dl unavail rpm healthy: body rc 1 (try rc3 preserved, no fallback)"
     assert_contains "rpm -q" "$(calls_log "$s")" "dl unavail rpm healthy: disposition snapshot query ran"
     assert_not_contains "dnf install" "$(calls_log "$s")" "dl unavail rpm healthy: manager NEVER called"
-    assert_not_contains "dnf remove" "$(calls_log "$s")" "dl unavail rpm healthy: NO removal attempted"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "dl unavail rpm healthy: NO removal attempted"
     assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "dl unavail rpm healthy: seed intact"
     assert_not_contains "source" "$(cat "$s/body.log")" "dl unavail rpm healthy: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "dl unavail rpm healthy: PAM configuration NEVER invoked"
@@ -7621,12 +8991,16 @@ test_auto_unexpected_prebuilt_rc_fails_closed
 test_prebuilt_half_configured_rc2
 test_prebuilt_version_mismatch_rc2
 test_prebuilt_deb_happy
+test_prebuilt_deb_happy_add_package_failure_warn_only
 test_prebuilt_rpm_happy
 test_prebuilt_rpm_not_installed_stops_no_fallback
 test_prebuilt_arch_happy_and_missing_stops
 test_auto_preserved_healthy_old_rpm
 test_auto_preserved_healthy_old_arch
 test_auto_absent_half_cleanup_removes_verified
+test_prebuilt_cleanup_apt_sim_stderr_warning_removes_verified
+test_prebuilt_cleanup_transaction_plan_extra_blocks_removal
+test_prebuilt_cleanup_no_tty_blocks_removal_rc3
 test_auto_absent_half_cleanup_remove_fails
 test_auto_absent_half_cleanup_query_error
 test_auto_same_version_manager_fail_rc3
@@ -7634,6 +9008,23 @@ test_prebuilt_deb_apt_noop_same_version_rc3
 test_prebuilt_rpm_dnf_noop_same_version_rc3
 test_prebuilt_arch_pacman_reinstall_same_version_rc0
 test_prebuilt_hold_accepted
+test_prebuilt_deb_same_version_reinstall_not_owned
+test_prebuilt_deb_preexisting_upgrade_not_owned
+test_prebuilt_rpm_upgrade_not_owned
+test_prebuilt_arch_upgrade_not_owned
+test_prebuilt_dep_introduced_package_not_owned
+test_prebuilt_configfiles_only_not_owned
+test_prebuilt_already_owned_preexisting_keeps_ownership
+test_prebuilt_full_identity_continuity_refreshes
+test_prebuilt_identity_i_mismatch_removes_record
+test_prebuilt_identity_p_mismatch_removes_record
+test_prebuilt_partial_identity_removes_record
+test_prebuilt_stale_record_absent_acquires
+test_prebuilt_rowc_revoke_failure_blocks_candidate_then_uninstall_refuses
+test_prebuilt_rowc_revoked_before_failed_candidate
+test_prebuilt_corrupt_manifest_no_prerevoke_warn_only
+test_prebuilt_rowc_dryrun_leaves_record_untouched
+test_prebuilt_continuity_add_failure_then_uninstall_refuses
 test_auto_dep_failure_preserved_rc3
 test_prebuilt_real_distro_apt_update_failure_rc3
 test_prebuilt_only_rc2_cleanup_guidance
@@ -7662,6 +9053,10 @@ test_cli_surface
 test_source_conflict_appearing_during_build_late_refusal
 test_source_toctou_parent_swap_aborts
 test_install_fp_body_udev_failure_blocks_all
+test_install_fp_body_seed_absent_recorded_before_udev
+test_install_fp_body_seed_activation_unverified_retains_intent
+test_install_fp_body_seed_preexisting_backed_up
+test_install_fp_body_seed_record_failure_blocks_driver_use
 test_source_parent_symlink_external_pkgconfig_refuses
 test_source_parent_symlink_external_typelib_refuses
 test_source_guard_mixed_other_component_refuses
@@ -7696,6 +9091,9 @@ test_auto_rc2_cleanup_still_installed_fedora
 test_auto_rc2_cleanup_still_installed_arch
 test_auto_rc2_cleanup_removes_verified_fedora
 test_cli_uninstall_clean_local_warns
+test_cli_uninstall_dryrun_package_preview
+test_fp_plan_parsers_blank_and_token_edges
+test_fp_plan_format_fixtures
 test_setup_dryrun_all_no_success_banner
 test_configure_service_and_pam_success_banner
 test_prebuilt_deb_dep_transaction_establishes_desired_candidate_fails_rc3

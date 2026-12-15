@@ -447,10 +447,15 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     (absent = legacy `false`, "no extra evidence"); a present field of the wrong type is
     also `MANIFEST_INVALID` and fails closed — it is never read as permission evidence.
     Repair or deliberately remove it before reinstalling; never treat an invalid manifest
-    as an empty one.
-  * `skipping manifest entry with non-absolute target` means the installer skipped a
-    pseudo-target (such as the fingerprint `package:libfprint-crfpmoc`) that cannot be a
-    record `target`; it is not an error.
+    as an empty one. A `duplicate key ...` reason means the same JSON key appears twice
+    in one object: remove the duplicated entry by hand, keeping the intended one (the
+    manifest bytes were not modified by the failed run), then re-run.
+  * `refusing manifest entry with non-absolute target: <target> (use
+    manifest_add_package for package ownership)` means a caller tried to record a
+    non-absolute pseudo-target (such as the old fingerprint
+    `package:libfprint-crfpmoc`); `manifest_add_entry` returns rc 1 and writes
+    nothing. It is a loud caller error, not a skip: package ownership belongs in
+    `packages[]` via `manifest_add_package`.
     `rollback of <component> failed; service/file state may be partial (retained records
     remain for retry)` means the restore script failed mid-run (services are restored
     before files) and rollback returned rc 1 — the retained records let a later run retry.
@@ -476,7 +481,16 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
   * `SERVICE_RESTORE_FAILED` / `ROLLBACK_INCOMPLETE` means at least one `systemctl`
     enable/disable/start/stop returned non-zero (or timed out / failed to spawn), or a
     record such as a missing backup was retained; those records are kept for retry and
-    rollback returns rc 1. Re-run uninstall after fixing the underlying issue —
+    rollback returns rc 1. The one per-call exception is `[UNIT ABSENT]`: for a
+    disabled+inactive record (`was_enabled=false`, `was_active=false`), a call that
+    returns rc 1 because the unit no longer exists (`/<unit> does not exist`,
+    `Unit <unit> does not exist` (the current short form) or
+    `Unit <unit> not found` in systemctl's message; a bare record name such as `keyd`
+    is normalized there to `keyd.service`) has already achieved the target state, so
+    that call logs `[UNIT ABSENT]`, emits no `SERVICE_RESTORE_FAILED` for that call,
+    and does not by
+    itself keep the record or return rc 1 (the sibling verb is still attempted on its
+    own). Re-run uninstall after fixing the underlying issue —
     successful restores log `[RESTORED SERVICE]`. Whenever any record is retained, each
     top-level uninstaller prints `Uninstall incomplete; retained state will be retried (see
     FAIL/WARN lines above).` and exits non-zero instead of printing `finished!`.
@@ -599,9 +613,17 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     and would otherwise lose fprintd permanently, install snapshots the selection and
     `/var/lib/pam/*` into a first-wins sidecar and runs `pam-auth-update --package` itself to
     converge to a stable "no fprintd" state (a package-triggered rerun is then a no-op).
-    Uninstall restores from that snapshot only after rollback is complete. Fedora `authselect`
-    and openSUSE `pam-config` profile state is outside the manifest, so restore any
-    pre-existing profile manually as the warning says.
+    Uninstall restores from that snapshot only after rollback is complete. Fedora and
+    openSUSE are captured the same way into first-wins baselines next to the manifest
+    (`pam-fedora-baseline`: the authselect profile plus its full enabled-feature list
+    from the real `authselect current` format; `pam-suse-baseline`: whether
+    `pam-config -q --fprintd` reported fprintd enabled — an `auth:` line, optionally
+    with options such as `debug`, means enabled and empty output means disabled) and
+    are restored on uninstall only when the baseline file exists and rollback is
+    complete (authselect by diff-replaying the feature list and verifying by
+    re-reading); with no baseline the distro tool is never called. If
+    `authselect current` cannot be parsed (for example no profile is selected),
+    configure fails closed before changing authselect state.
   * `Snapshotted the PAM profile selection to <path>` / `Keeping the existing PAM selection
     snapshot at <path> (first-wins).` are the install-time sidecar logs. The sidecar
     (`<manifest-dir>/pam-selection`) stores the original debconf `libpam-runtime/profiles`

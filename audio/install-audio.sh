@@ -78,16 +78,36 @@ check_audio_status() {
 
 _uninstall_audio_body() {
     log_section "Uninstalling ALSA UCM2 Profiles"
+    # Ownership gate (#55): a corrupt manifest fails closed before the
+    # rmdir cleanup below, and a manifest with no audio records (or none
+    # at all) is a clean no-op instead of a misleading rollback warn.
+    local probe_rc=0
+    manifest_component_state "audio" || probe_rc=$?
+    case "$probe_rc" in
+        0) ;;
+        1)
+            log_info "Audio component was not installed by this project; nothing to do (no audio records in the manifest)."
+            return 0
+            ;;
+        *)
+            log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to uninstall audio profiles (no side effects performed)."
+            return 1
+            ;;
+    esac
     # rollback_component now returns non-zero when a service/file could not be
-    # restored. With `set -e` an unguarded call would abort here and SKIP the
-    # empty-dir cleanup below. Capture the rc, finish the cleanup, and
-    # propagate it at the very end of the function.
+    # restored. With `set -e` an unguarded call would abort here. Capture
+    # the rc and propagate it at the very end of the function. The
+    # empty-dir cleanup below runs ONLY after a successful rollback
+    # (#55): on failure the directory may still hold restored files, and
+    # the retained records let a retry finish the job.
     local rollback_rc=0
     rollback_component "audio" || rollback_rc=$?
 
-    if [ "${DRY_RUN:-0}" != "1" ]; then
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$rollback_rc" -eq 0 ]; then
         # Clean up empty dirs
         sudo rmdir "$UCM_DST/conf.d/sof-rt5682" 2> /dev/null || true
+    elif [ "${DRY_RUN:-0}" != "1" ]; then
+        log_warn "Skipping empty-directory cleanup because audio rollback failed; it will run after a successful retry."
     fi
     # Only report success when rollback fully succeeded. A failed rollback
     # retains state for a later retry, so a SUCCESS line here

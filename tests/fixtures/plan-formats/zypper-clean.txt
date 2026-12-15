@@ -1,0 +1,14 @@
+Reading installed packages...
+Resolving package dependencies...
+
+The following package is going to be REMOVED:
+  libfprint-crfpmoc
+
+1 package to remove.
+
+Package install size change:
+              |         0 B    required by packages that will be installed
+  -738.0 KiB  |  -  738.0 KiB  released by packages that will be removed
+
+Backend:  classic_rpmtrans --dry-run
+Continue? [y/n/v/...? shows all options] (y): y

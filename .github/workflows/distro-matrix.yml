@@ -4,7 +4,6 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
   schedule:
     - cron: '0 8 * * 1'
   workflow_dispatch:
@@ -79,6 +78,7 @@ jobs:
   distro-matrix-test:
     name: Distro Matrix (${{ matrix.distro.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container:
       image: ${{ matrix.distro.image }}
       options: --user root
@@ -103,6 +103,20 @@ jobs:
             family: "arch"
             init_cmd: "pacman -Syu --noconfirm --needed bash coreutils sudo git"
             check_pkgs_cmd: "pacman -Sp --needed"
+
+          # R73-08 real-tool SUSE coverage. Tag-pinned only for now
+          # (digest-pin after the first green run; the entries above pin
+          # by digest). `opensuse/leap:16.0` verified present on Docker
+          # Hub under the `opensuse` org (15.6 is EOL with expired repo
+          # metadata; there is no 15.7 tag). `pam-config` is a standalone
+          # Leap 16.0 package (verified via SUSE package listings);
+          # DISTRO_ID=opensuse-leap classifies as family `suse` in
+          # lib/distro.sh.
+          - name: "openSUSE Leap 16.0"
+            image: "opensuse/leap:16.0"
+            family: "suse"
+            init_cmd: "zypper --non-interactive refresh && zypper --non-interactive install -y --no-recommends bash coreutils sudo git python3 pam-config"
+            check_pkgs_cmd: "zypper --non-interactive install -y --dry-run"
 
     steps:
       - name: Prepare Minimal Container Environment
@@ -136,3 +150,654 @@ jobs:
           ./setup.sh --all --dry-run
           ./setup.sh --check --dry-run
           ./setup.sh --uninstall --dry-run
+
+      # R73-05 Stage 3: capture the REAL manager simulate formats and
+      # exercise the REAL transaction-plan parsers (fingerprint/
+      # install-fingerprint.sh) against them, so parser correctness
+      # is anchored to observed output, not modeled text or grep-only
+      # anchors. Captures are non-mutating simulates (apt -s / dnf
+      # --assumeno / zypper --dry-run) with stdout and stderr saved
+      # to SEPARATE files for display/shape asserts. The parser is
+      # fed the COMBINED stream (stdout file followed by stderr
+      # file, the terminal-equivalent merged output): dnf5 emits
+      # its anchored "Operation aborted by the user." line on
+      # STDERR, so stdout-only input left the dnf generation
+      # undecidable before _fp_plan_parse_dnf could run (the anchor
+      # check itself is generation-wide over the whole input — see
+      # the case pattern in _fp_guarded_remove_package — and the
+      # parser ignores those post-summary lines, so appending
+      # stderr after stdout does not disturb its summary logic).
+      # Production (_fp_guarded_remove_package) captures stderr
+      # separately into a file and, per manager, admits only
+      # allowlisted benign stderr lines (dnf: the anchored
+      # Operation-aborted line and the "After this operation, ..."
+      # size line; apt: the stable-CLI WARNING line; zypper: none),
+      # feeding its parsers stdout plus those allowlisted lines
+      # appended in order — so it now parses the same combined
+      # shape this step feeds (for the observed streams: dnf's
+      # allowlisted lines are in the combined input, apt/zypper
+      # stderr is empty; any non-allowlisted production stderr
+      # would reject before parsing instead). This step therefore
+      # mirrors production parser input (stdout plus allowlisted
+      # stderr lines) for all three managers. The anchored
+      # Operation-aborted requirement is NOT weakened: the combined
+      # input must still contain that exact anchored line. The parser
+      # runs in a subshell (like the Fedora Phase A subshell below)
+      # over a sandbox copy of the installer with the CLI dispatcher
+      # stripped at the ACTION= marker; the copy's SCRIPT_DIR is
+      # rewritten to this checkout's fingerprint/ directory
+      # (mirroring prepare_fp_sandbox_script in
+      # tests/fingerprint-install-test.sh) because a copy under /tmp
+      # would compute ROOT_DIR=/ and fail its lib/ sources.
+      # set +u guards the step's pipefail mode against unset
+      # expansions at library source time; the subshell discards all
+      # source-time state on exit.
+      #
+      # Witness rename: the CI witnesses are the distro stock
+      # packages (libfprint-2-2 / libfprint) but the production
+      # parsers hardcode the project target libfprint-crfpmoc, so
+      # the captured target token is renamed before parsing. The
+      # shape-only grep anchors below only prove that a plan-shaped
+      # capture exists; accept/reject is decided by the real parser
+      # (collateral captures must REJECT naming fprintd, clean
+      # captures must ACCEPT).
+      #
+      # Mutation scope: simulates never mutate. The apt clean leg
+      # removes the fprintd witness dependent before recapturing
+      # (throwaway container only; no downstream debian step needs
+      # fprintd), and the dnf clean leg installs the leaf package
+      # sl (harmless to the authselect step below). Nothing is
+      # removed on a host distro.
+      - name: Capture real apt remove plan format and exercise parser
+        if: matrix.distro.family == 'debian'
+        run: |
+          set -euo pipefail
+          apt-get update -y
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfprint-2-2
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fprintd \
+            || echo "::warning::fprintd unavailable in this leg; dependent-cascade witness skipped"
+          apt-get -s remove -y libfprint-2-2 > /tmp/apt-plan-collateral.txt 2> /tmp/apt-plan-collateral.err
+          echo "--- apt simulate stdout (collateral capture) ---"
+          cat /tmp/apt-plan-collateral.txt
+          echo "--- apt simulate stderr (collateral capture) ---"
+          cat /tmp/apt-plan-collateral.err
+          grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' /tmp/apt-plan-collateral.txt
+          # Parser input = combined stdout+stderr (see header comment).
+          cat /tmp/apt-plan-collateral.txt /tmp/apt-plan-collateral.err > /tmp/apt-plan-collateral-combined.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-collateral-combined.txt > /tmp/apt-plan-collateral-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/apt-plan-collateral-renamed.txt)"
+            if _fp_plan_parse_apt "$plan_out"; then
+              echo "::error::apt parser ACCEPTED the collateral plan (fprintd cascade must reject)"
+              exit 1
+            fi
+            case "${_FP_REMOVE_PLAN_EXTRA:-}" in
+              *fprintd*) echo "apt parser rejected collateral plan; extra names: ${_FP_REMOVE_PLAN_EXTRA:-}" ;;
+              *) echo "::error::apt collateral rejection extra does not name fprintd: '${_FP_REMOVE_PLAN_EXTRA:-}'"; exit 1 ;;
+            esac
+          )
+          echo "real apt collateral plan rejected by production parser OK"
+          # Clean-accept leg: remove the fprintd witness dependent in
+          # this throwaway container so libfprint-2-2 is the sole
+          # removal, then recapture and require parser ACCEPT.
+          DEBIAN_FRONTEND=noninteractive apt-get remove -y fprintd
+          apt-get -s remove -y libfprint-2-2 > /tmp/apt-plan-clean.txt 2> /tmp/apt-plan-clean.err
+          echo "--- apt simulate stdout (clean capture) ---"
+          cat /tmp/apt-plan-clean.txt
+          echo "--- apt simulate stderr (clean capture) ---"
+          cat /tmp/apt-plan-clean.err
+          grep -Eq '^[0-9]+ upgraded, [0-9]+ newly installed, [0-9]+ to remove and [0-9]+ not upgraded\.$' /tmp/apt-plan-clean.txt
+          cat /tmp/apt-plan-clean.txt /tmp/apt-plan-clean.err > /tmp/apt-plan-clean-combined.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/apt-plan-clean-combined.txt > /tmp/apt-plan-clean-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/apt-plan-clean-renamed.txt)"
+            if ! _fp_plan_parse_apt "$plan_out"; then
+              echo "::error::apt parser REJECTED the clean plan (extra: '${_FP_REMOVE_PLAN_EXTRA:-}')"
+              exit 1
+            fi
+            echo "apt parser accepts clean plan"
+          )
+          echo "real apt remove plan format + parser exercise OK"
+
+      - name: Capture real dnf remove plan format and exercise parser
+        if: matrix.distro.family == 'fedora'
+        run: |
+          set -euo pipefail
+          dnf install -y libfprint
+          dnf install -y fprintd \
+            || echo "::warning::fprintd unavailable in this leg; dependent-cascade witness skipped"
+          plan_rc=0
+          dnf remove --assumeno libfprint > /tmp/dnf-plan-collateral.txt 2> /tmp/dnf-plan-collateral.err || plan_rc=$?
+          echo "dnf remove --assumeno rc=$plan_rc (0 or 1 expected; plan aborted by design)"
+          echo "--- dnf simulate stdout (collateral capture) ---"
+          cat /tmp/dnf-plan-collateral.txt
+          echo "--- dnf simulate stderr (collateral capture) ---"
+          cat /tmp/dnf-plan-collateral.err
+          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages?' /tmp/dnf-plan-collateral.txt
+          # Parser input = combined stdout+stderr: dnf5 puts the
+          # anchored "Operation aborted by the user." line on stderr
+          # (see header comment), so stdout-only input starved the
+          # generation anchor check above the parser itself.
+          cat /tmp/dnf-plan-collateral.txt /tmp/dnf-plan-collateral.err > /tmp/dnf-plan-collateral-combined.txt
+          sed -E 's/^([[:space:]]*)libfprint([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-collateral-combined.txt > /tmp/dnf-plan-collateral-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/dnf-plan-collateral-renamed.txt)"
+            aborted_kind=""
+            case $'\n'"$plan_out"$'\n' in
+              *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
+              *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
+            esac
+            if [ -z "$aborted_kind" ]; then
+              echo "::error::dnf collateral plan has no anchored Operation-aborted line (generation undecidable)"
+              exit 1
+            fi
+            if _fp_plan_parse_dnf "$plan_out" "$aborted_kind"; then
+              echo "::error::dnf parser ACCEPTED the collateral plan (fprintd cascade must reject)"
+              exit 1
+            fi
+            case "${_FP_REMOVE_PLAN_EXTRA:-}" in
+              *fprintd*) echo "dnf parser rejected collateral plan; extra names: ${_FP_REMOVE_PLAN_EXTRA:-}" ;;
+              *) echo "::error::dnf collateral rejection extra does not name fprintd: '${_FP_REMOVE_PLAN_EXTRA:-}'"; exit 1 ;;
+            esac
+          )
+          echo "real dnf collateral plan rejected by production parser OK"
+          # Clean-accept leg: sl is a tiny leaf package (libc only)
+          # in Fedora, so its remove plan should name sl alone.
+          # If a future Fedora sl gains dependents the plan cascades
+          # and the parser assert below goes red — that surfacing is
+          # intentional, and a different leaf must then be chosen.
+          # Renaming sl's first token to the target exercises the
+          # clean accept path; installing sl is harmless to the
+          # authselect step below.
+          dnf install -y sl
+          plan_rc=0
+          dnf remove --assumeno sl > /tmp/dnf-plan-clean.txt 2> /tmp/dnf-plan-clean.err || plan_rc=$?
+          echo "dnf remove --assumeno sl rc=$plan_rc (0 or 1 expected; plan aborted by design)"
+          echo "--- dnf simulate stdout (clean capture) ---"
+          cat /tmp/dnf-plan-clean.txt
+          echo "--- dnf simulate stderr (clean capture) ---"
+          cat /tmp/dnf-plan-clean.err
+          grep -Eq 'Removing:[[:space:]]+[0-9]+ packages?' /tmp/dnf-plan-clean.txt
+          cat /tmp/dnf-plan-clean.txt /tmp/dnf-plan-clean.err > /tmp/dnf-plan-clean-combined.txt
+          sed -E 's/^([[:space:]]*)sl([[:space:]])/\1libfprint-crfpmoc\2/' /tmp/dnf-plan-clean-combined.txt > /tmp/dnf-plan-clean-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/dnf-plan-clean-renamed.txt)"
+            aborted_kind=""
+            case $'\n'"$plan_out"$'\n' in
+              *$'\nOperation aborted by the user.\n'*) aborted_kind="dnf5" ;;
+              *$'\nOperation aborted.\n'*) aborted_kind="dnf4" ;;
+            esac
+            if [ -z "$aborted_kind" ]; then
+              echo "::error::dnf clean plan has no anchored Operation-aborted line (generation undecidable)"
+              exit 1
+            fi
+            if ! _fp_plan_parse_dnf "$plan_out" "$aborted_kind"; then
+              echo "::error::dnf parser REJECTED the clean plan (extra: '${_FP_REMOVE_PLAN_EXTRA:-}')"
+              exit 1
+            fi
+            echo "dnf parser accepts clean plan"
+          )
+          echo "real dnf remove plan format + parser exercise OK"
+          # R73-05 round 3 config-override probe: prove dnf5's
+          # --setopt overrides a [main] assumeyes=True drop-in, so
+          # the production real-remove argv cannot be auto-confirmed
+          # by local config. Production-shaped invocation against
+          # the still-installed sl witness with a queued "n":
+          # require a nonzero rc, the visible prompt, and sl still
+          # installed. If the "Is this ok" prompt wording ever
+          # differs this fails loud by design — adjust the grep
+          # deliberately, never silently weaken it. Non-mutating
+          # when the override works (queued n); if it does not, sl
+          # is removed in this throwaway container and the rpm -q
+          # assert below fails loud with the probe output above.
+          # If this probe ever fails on a future Fedora, the
+          # fallback is manual-only dnf removal (see the
+          # transaction-binding contract comment in
+          # fingerprint/install-fingerprint.sh).
+          mkdir -p /etc/dnf/dnf.conf.d
+          printf '[main]\nassumeyes=True\n' > /etc/dnf/dnf.conf.d/99-ci-assumeyes.conf
+          trap 'rm -f /etc/dnf/dnf.conf.d/99-ci-assumeyes.conf || true' EXIT
+          set +e
+          printf 'n\n' | DNF5_FORCE_INTERACTIVE=1 dnf --setopt=assumeyes=False --setopt=defaultyes=False --setopt=assumeno=False remove sl > /tmp/dnf-assumeyes-probe.txt 2>&1
+          probe_rc=$?
+          set -e
+          echo "dnf assumeyes-override probe rc=$probe_rc (nonzero expected: queued n declines)"
+          echo "--- dnf assumeyes-override probe output ---"
+          cat /tmp/dnf-assumeyes-probe.txt
+          if [ "$probe_rc" -eq 0 ]; then
+            echo "::error::dnf auto-confirmed despite --setopt overrides (assumeyes=True config won); production prompt guarantee broken"
+            exit 1
+          fi
+          grep -E 'Is this ok' /tmp/dnf-assumeyes-probe.txt || {
+            echo "::error::dnf assumeyes-override probe saw no prompt ('Is this ok'); wording changed or override broken — adjust deliberately"
+            exit 1
+          }
+          rpm -q sl > /dev/null || {
+            echo "::error::sl was removed by the assumeyes probe despite queued n; --setopt override broken on this dnf"
+            exit 1
+          }
+          rm -f /etc/dnf/dnf.conf.d/99-ci-assumeyes.conf || true
+          trap - EXIT
+          echo "dnf --setopt overrides [main] assumeyes probe OK"
+
+      - name: Capture real zypper remove plan format and exercise parser
+        if: matrix.distro.family == 'suse'
+        run: |
+          set -euo pipefail
+          zypper --non-interactive install -y --no-recommends libfprint-2-2
+          plan_rc=0
+          zypper --non-interactive remove --dry-run libfprint-2-2 > /tmp/zypper-plan-clean.txt 2> /tmp/zypper-plan-clean.err || plan_rc=$?
+          echo "zypper remove --dry-run rc=$plan_rc (expected 0)"
+          echo "--- zypper simulate stdout (clean capture) ---"
+          cat /tmp/zypper-plan-clean.txt
+          echo "--- zypper simulate stderr (clean capture) ---"
+          cat /tmp/zypper-plan-clean.err
+          grep -Eq '(will be|is going to be|are going to be) REMOVED:' /tmp/zypper-plan-clean.txt
+          # Parser input = combined stdout+stderr (see header comment).
+          cat /tmp/zypper-plan-clean.txt /tmp/zypper-plan-clean.err > /tmp/zypper-plan-clean-combined.txt
+          sed 's/libfprint-2-2/libfprint-crfpmoc/g' /tmp/zypper-plan-clean-combined.txt > /tmp/zypper-plan-clean-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/zypper-plan-clean-renamed.txt)"
+            if ! _fp_plan_parse_zypper "$plan_out"; then
+              echo "::error::zypper parser REJECTED the clean plan (extra: '${_FP_REMOVE_PLAN_EXTRA:-}')"
+              exit 1
+            fi
+            echo "zypper parser accepts clean plan"
+          )
+          echo "real zypper clean plan accepted by production parser OK"
+          # Collateral-reject leg (synthetic, derived from the real
+          # capture above): rename the witness to the target, switch
+          # the header to the plural going-to-be form, and insert an
+          # fprintd name line under it. The parser must REJECT
+          # naming fprintd.
+          sed -e 's/libfprint-2-2/libfprint-crfpmoc/g' \
+              -e 's/^The following package is going to be REMOVED:/The following packages are going to be REMOVED:/' \
+              -e '/^  libfprint-crfpmoc$/a\  fprintd' \
+              /tmp/zypper-plan-clean-combined.txt > /tmp/zypper-plan-collateral-renamed.txt
+          echo "--- zypper collateral derivative (sed-inserted fprintd) ---"
+          cat /tmp/zypper-plan-collateral-renamed.txt
+          (
+            set +u
+            sed -e '/^ACTION=/,$d' -e "s|^SCRIPT_DIR=.*|SCRIPT_DIR=\"$(pwd)/fingerprint\"|" \
+              fingerprint/install-fingerprint.sh > /tmp/fp-sandbox.sh
+            # shellcheck disable=SC1091
+            source /tmp/fp-sandbox.sh
+            plan_out="$(cat /tmp/zypper-plan-collateral-renamed.txt)"
+            if _fp_plan_parse_zypper "$plan_out"; then
+              echo "::error::zypper parser ACCEPTED the collateral plan (inserted fprintd must reject)"
+              exit 1
+            fi
+            case "${_FP_REMOVE_PLAN_EXTRA:-}" in
+              *fprintd*) echo "zypper parser rejected collateral plan; extra names: ${_FP_REMOVE_PLAN_EXTRA:-}" ;;
+              *) echo "::error::zypper collateral rejection extra does not name fprintd: '${_FP_REMOVE_PLAN_EXTRA:-}'"; exit 1 ;;
+            esac
+          )
+          echo "real zypper remove plan format + parser exercise OK"
+
+      # R73-07/R73-08: prove the Fedora baseline capture parser against the
+      # REAL `authselect current` output format (Phase A, isolated manifest
+      # dir in a subshell: the subshell discards Phase A's source-time
+      # MANIFEST_FILE/_PAM_FEDORA_BASELINE freezing and _LIB_PAM_SH_LOADED
+      # guard on exit, so Phase B re-sources cleanly with its own dirs and
+      # Phase A's capture cannot be mistaken for the round-trip's own), then
+      # run the full configure -> rollback -> disable round-trip with the
+      # real tool (Phase B). The container has no systemd;
+      # authselect select/enable/disable/apply are plain file writes and
+      # work without it. The /etc/pam.d/sudo handling preserves the stock
+      # stack and only ensures the anchor lib/pam.sh configures (mirroring
+      # tests/rollback-test.sh) is present; the container is throwaway.
+      # Rollback-complete gate: configure's sudo
+      # step records /etc/pam.d/sudo in the manifest via
+      # backup_file_manifest_aware, rollback_component consumes that
+      # record, and only then does disable_pam_fingerprint replay+consume
+      # the authselect baseline.
+      - name: Verify Fedora authselect configure/restore round-trip (real tool)
+        if: matrix.distro.family == 'fedora'
+        run: |
+          set -euo pipefail
+
+          # Throwaway root container: Fedora's root account is locked
+          # ('!' in /etc/shadow) with no NOPASSWD sudoers entry, so the
+          # library's unconditional `sudo` calls — including Phase A's
+          # baseline capture below — fail PAM account validation
+          # ('account validation failure, is your account locked?'); there
+          # is no CROS_ENABLEMENT_SUDO seam to route around sudo. Set a
+          # throwaway root password + NOPASSWD first (before Phase A)
+          # and fail fast. Empty/locked root (`passwd -d`) still fails
+          # the PAM account phase (pam_unix account rejects locked/
+          # empty passwords without nullok, and NOPASSWD does not skip
+          # the account phase; observed on Leap as `sudo: account
+          # validation failure, is your account locked?` despite a
+          # parsed NOPASSWD sudoers entry). A real throwaway password
+          # hash (chpasswd, else openssl-fallback usermod) leaves the
+          # account unlocked and unexpired so the account phase
+          # passes. Throwaway container only — never on a real host.
+          if ! printf 'root:ci-root-password\n' | chpasswd; then
+            usermod -p "$(openssl passwd -6 -salt ci2026 'ci-root-password')" root
+          fi
+          printf '%s\n' 'root ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ci-root-nopasswd
+          chmod 0440 /etc/sudoers.d/ci-root-nopasswd
+          visudo -cf /etc/sudoers.d/ci-root-nopasswd
+          sudo -n true
+
+          # diffutils provides cmp (lib/pam.sh snapshot compare,
+          # fail-closed when absent) and diff (final assert below);
+          # the minimal Fedora container ships neither.
+          if ! command -v authselect > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1 || ! command -v cmp > /dev/null 2>&1; then
+            dnf install -y authselect python3 diffutils
+          fi
+          authselect select sssd
+          tmpdir="$(mktemp -d)"
+
+          # Phase A: capture parser vs the real format. Runs in a subshell
+          # so its source-time freezing (MANIFEST_FILE in lib/backup.sh,
+          # _PAM_FEDORA_BASELINE in lib/pam.sh, both derived from the
+          # exported dirs at source time) and the _LIB_PAM_SH_LOADED load
+          # guard are discarded on exit; Phase B then re-sources lib/pam.sh
+          # cleanly with its own manifest/backup dirs. The exports are
+          # intentionally subshell-local (SC2030/SC2031 suppressed below).
+          # shellcheck disable=SC2030,SC2031
+          (
+            export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/parser-manifest"
+            export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/parser-backups"
+            mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+            source ./lib/pam.sh
+            _pam_capture_fedora_baseline
+            baseline="$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline"
+            test -f "$baseline"
+            profile_expected="$(authselect current | awk '/^Profile ID:/ {print $3}')"
+            grep -qx "profile=$profile_expected" "$baseline"
+            if grep -q 'with-fingerprint' "$baseline"; then
+              echo "::error::baseline must not list with-fingerprint before it is enabled"
+              exit 1
+            fi
+            authselect enable-feature with-fingerprint
+            authselect apply-changes
+            rm -f "$baseline"
+            _pam_capture_fedora_baseline
+            grep -q 'with-fingerprint' "$baseline"
+          )
+          echo "real authselect baseline capture OK"
+
+          # Phase B: configure -> rollback -> disable round-trip. The
+          # baseline file must be captured by configure itself (fresh dir).
+          authselect current > "$tmpdir/expected-current.txt"
+          if ! grep -q 'with-fingerprint' "$tmpdir/expected-current.txt"; then
+            echo "::error::setup: with-fingerprint not enabled before configure"
+            exit 1
+          fi
+          # SC2031: Phase B deliberately overwrites the subshell-local
+          # Phase A exports above with its own dirs (see Phase A note);
+          # the subshell copies are discarded by design.
+          # shellcheck disable=SC2031
+          export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/manifest"
+          # shellcheck disable=SC2031
+          export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/backups"
+          mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+
+          # Preserve the stock distro sudo stack; only ensure the
+          # `auth include system-auth` anchor lib/pam.sh configures is
+          # present (prepended when absent). The snapshot taken here is
+          # the expected-restore bytes for the round-trip cmp below.
+          # Never touch-shadow a stock stack: when /etc/pam.d/sudo is
+          # absent, copy /usr/lib/pam.d/sudo first (an empty
+          # /etc/pam.d/sudo would shadow the stock stack, account
+          # lines included); touch only as fallback if neither exists.
+          if [ ! -e /etc/pam.d/sudo ] && [ -e /usr/lib/pam.d/sudo ]; then
+            cp /usr/lib/pam.d/sudo /etc/pam.d/sudo
+          fi
+          if [ ! -e /etc/pam.d/sudo ]; then
+            touch /etc/pam.d/sudo
+          fi
+          # Fedora ships a real /etc/pam.d/system-auth, so this is a
+          # no-op there; kept for symmetry/robustness (stock-copy, then
+          # minimal creation) in case the file is absent. The
+          # system-auth file is not part of the restore cmp below
+          # (throwaway container only).
+          if [ ! -e /etc/pam.d/system-auth ] && [ -e /usr/lib/pam.d/system-auth ]; then
+            cp /usr/lib/pam.d/system-auth /etc/pam.d/system-auth
+          fi
+          if [ ! -e /etc/pam.d/system-auth ]; then
+            printf '%s\n' 'auth include common-auth' > /etc/pam.d/system-auth
+          fi
+          if ! grep -Eq '^auth[[:space:]]+include[[:space:]]+system-auth' /etc/pam.d/sudo; then
+            printf '%s\n' 'auth include system-auth' > "$tmpdir/sudo.new"
+            cat /etc/pam.d/sudo >> "$tmpdir/sudo.new"
+            cat "$tmpdir/sudo.new" > /etc/pam.d/sudo
+          fi
+          cp -a /etc/pam.d/sudo "$tmpdir/sudo.orig"
+          # Post-fixture fail-fast sudo gate: the pre-fixture
+          # `sudo -n true` above only proves the stock stack; the
+          # fixture just rewrote /etc/pam.d/sudo, so re-prove sudo
+          # before sourcing lib/pam.sh (whose first library sudo
+          # call would otherwise fail opaquely). Capture rc instead
+          # of running bare under set -e so diagnostics still run.
+          sudo_rc=0
+          sudo -n true || sudo_rc=$?
+          if [ "$sudo_rc" -ne 0 ]; then
+            echo "::error::sudo gate failed after PAM fixture (rc=$sudo_rc); diagnostics:"
+            id || true
+            ls -l /etc/pam.d/sudo /usr/lib/pam.d/sudo /etc/pam.d/system-auth 2>&1 || true
+            cat /etc/pam.d/sudo || true
+            getent shadow root | awk -F: '{print "shadow-len=" length($2), "first=" substr($2,1,1), "lastchg=" $3, "max=" $4, "expire=" $8}' || true
+            passwd -S root || true
+            sudo -l || true
+            exit 1
+          fi
+          echo "sudo gate after PAM fixture OK"
+          source ./lib/pam.sh
+
+          # SC2119: configure_pam_fingerprint forwards "$@" to its body
+          # (lib/pam.sh); calling with no args is intentional (no flags).
+          # shellcheck disable=SC2119
+          configure_pam_fingerprint
+          authselect current > "$tmpdir/after-configure-current.txt"
+          if grep -q 'with-fingerprint' "$tmpdir/after-configure-current.txt"; then
+            echo "::error::configure did not disable with-fingerprint:"
+            cat "$tmpdir/after-configure-current.txt"
+            exit 1
+          fi
+          if ! grep -Fx -- "$_PAM_FP_SUDO_LINE" /etc/pam.d/sudo > /dev/null; then
+            echo "::error::canonical fingerprint line missing from /etc/pam.d/sudo after configure"
+            exit 1
+          fi
+          if [ ! -f "$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline" ]; then
+            echo "::error::Fedora baseline was not captured by configure"
+            exit 1
+          fi
+
+          rollback_component "fingerprint"
+          disable_pam_fingerprint
+
+          authselect current > "$tmpdir/final-current.txt"
+          if ! diff -u "$tmpdir/expected-current.txt" "$tmpdir/final-current.txt"; then
+            echo "::error::authselect current after disable differs from the pre-configure baseline (see diff above)"
+            exit 1
+          fi
+          if [ -e "$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline" ] || [ -L "$CROS_ENABLEMENT_MANIFEST_DIR/pam-fedora-baseline" ]; then
+            echo "::error::Fedora baseline was not consumed by disable_pam_fingerprint"
+            exit 1
+          fi
+          if ! cmp -s "$tmpdir/sudo.orig" /etc/pam.d/sudo; then
+            echo "::error::/etc/pam.d/sudo was not restored to the pre-configure bytes"
+            exit 1
+          fi
+          echo "real authselect configure/restore round-trip OK"
+
+      # R73-08: real-tool openSUSE pam-config round-trip. Package names were
+      # verified from Leap 16.0 listings (`pam-config` standalone package;
+      # `fprintd-pam` is the product's own declared SUSE dep in
+      # lib/distro.sh), but the gated step hard-fails if pam-config is
+      # absent after init, so the first CI run validates the init line
+      # end-to-end. `pam-config -a --fprintd --fprintd-debug` also
+      # empirically confirms the flag form lib/pam.sh replays. The sudo
+      # handling preserves the stock stack (stock Leap sudo includes
+      # common-auth, not the system-auth anchor the SUSE branch
+      # configures) and only prepends that anchor when absent, mirroring
+      # tests/rollback-test.sh; the container is throwaway.
+      # Rollback-complete gate is
+      # satisfied exactly as in the Fedora step (sudo record created by
+      # configure, consumed by rollback_component, then disable replays
+      # and finalize consumes the pam-config baseline).
+      - name: Verify SUSE pam-config configure/restore round-trip (real tool)
+        if: matrix.distro.family == 'suse'
+        run: |
+          set -euo pipefail
+          if ! command -v pam-config > /dev/null 2>&1; then
+            echo "::error::pam-config not found after init (check the zypper init_cmd package names for Leap 16.0)"
+            exit 1
+          fi
+          if ! command -v python3 > /dev/null 2>&1; then
+            zypper --non-interactive install -y --no-recommends python3
+          fi
+          zypper --non-interactive install -y --no-recommends fprintd-pam || \
+            echo "::warning::fprintd-pam install failed; continuing (the pam-config module definition is built in)"
+          pam-config -a --fprintd --fprintd-debug
+          pre_state="$(pam-config -q --fprintd)"
+          if [ "$pre_state" != "auth: debug" ]; then
+            echo "::error::expected 'auth: debug' from pam-config -q --fprintd after -a --fprintd --fprintd-debug, got: $pre_state"
+            exit 1
+          fi
+          tmpdir="$(mktemp -d)"
+          export CROS_ENABLEMENT_MANIFEST_DIR="$tmpdir/manifest"
+          export CROS_ENABLEMENT_BACKUP_DIR="$tmpdir/backups"
+          mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+
+          # Same throwaway-root-container unlock as the Fedora step: the
+          # root account is locked and has no NOPASSWD entry, while the
+          # library calls `sudo` unconditionally (no seam), so set a
+          # throwaway root password + grant NOPASSWD and fail fast if
+          # sudo still refuses. Keeping a real throwaway password hash
+          # (chpasswd, else openssl-fallback usermod) is harmless and
+          # helpful for the PAM account phase in general (pam_unix
+          # account can reject locked/empty passwords, and NOPASSWD
+          # does not skip the account phase), but it was NOT the cause
+          # of the observed Leap failure: this initial `sudo -n true`
+          # gate passed silently here, and sudo only broke later,
+          # after the fixture below rewrote /etc/pam.d/sudo (see the
+          # fixture comment). Throwaway container only — never on a
+          # host.
+          if ! printf 'root:ci-root-password\n' | chpasswd; then
+            usermod -p "$(openssl passwd -6 -salt ci2026 'ci-root-password')" root
+          fi
+          printf '%s\n' 'root ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ci-root-nopasswd
+          chmod 0440 /etc/sudoers.d/ci-root-nopasswd
+          visudo -cf /etc/sudoers.d/ci-root-nopasswd
+          sudo -n true
+
+          # Preserve the stock Leap sudo stack (which includes
+          # common-auth); only ensure the `auth include system-auth`
+          # anchor the SUSE branch of lib/pam.sh configures is present
+          # (prepended when absent). Snapshot = expected-restore bytes.
+          # Leap normally has no /etc/pam.d/sudo: `touch` there would
+          # shadow the stock /usr/lib/pam.d/sudo with an empty file,
+          # leaving no valid account stack (observed failure: the
+          # pre-fixture sudo gate passed, then the first library sudo
+          # call failed pam_acct_mgmt). Copy the stock file first;
+          # touch only as fallback if neither exists. Likewise Leap
+          # has no system-auth service (pam-config generates
+          # common-*-pc), so create a minimal /etc/pam.d/system-auth
+          # (`auth include common-auth`) when absent — lib/pam.sh
+          # hard-requires the literal anchor in /etc/pam.d/sudo and
+          # must not be changed for this. system-auth is not part of
+          # the restore cmp below (throwaway container only); the
+          # snapshot is taken after all fixture edits.
+          if [ ! -e /etc/pam.d/sudo ] && [ -e /usr/lib/pam.d/sudo ]; then
+            cp /usr/lib/pam.d/sudo /etc/pam.d/sudo
+          fi
+          if [ ! -e /etc/pam.d/sudo ]; then
+            touch /etc/pam.d/sudo
+          fi
+          if [ ! -e /etc/pam.d/system-auth ] && [ -e /usr/lib/pam.d/system-auth ]; then
+            cp /usr/lib/pam.d/system-auth /etc/pam.d/system-auth
+          fi
+          if [ ! -e /etc/pam.d/system-auth ]; then
+            printf '%s\n' 'auth include common-auth' > /etc/pam.d/system-auth
+          fi
+          if ! grep -Eq '^auth[[:space:]]+include[[:space:]]+system-auth' /etc/pam.d/sudo; then
+            printf '%s\n' 'auth include system-auth' > "$tmpdir/sudo.new"
+            cat /etc/pam.d/sudo >> "$tmpdir/sudo.new"
+            cat "$tmpdir/sudo.new" > /etc/pam.d/sudo
+          fi
+          cp -a /etc/pam.d/sudo "$tmpdir/sudo.orig"
+          # Post-fixture fail-fast sudo gate: the pre-fixture
+          # `sudo -n true` above only proves the stock stack; the
+          # fixture just rewrote /etc/pam.d/sudo, so re-prove sudo
+          # before sourcing lib/pam.sh (whose first library sudo
+          # call would otherwise fail opaquely). Capture rc instead
+          # of running bare under set -e so diagnostics still run.
+          sudo_rc=0
+          sudo -n true || sudo_rc=$?
+          if [ "$sudo_rc" -ne 0 ]; then
+            echo "::error::sudo gate failed after PAM fixture (rc=$sudo_rc); diagnostics:"
+            id || true
+            ls -l /etc/pam.d/sudo /usr/lib/pam.d/sudo /etc/pam.d/system-auth 2>&1 || true
+            cat /etc/pam.d/sudo || true
+            getent shadow root | awk -F: '{print "shadow-len=" length($2), "first=" substr($2,1,1), "lastchg=" $3, "max=" $4, "expire=" $8}' || true
+            passwd -S root || true
+            sudo -l || true
+            exit 1
+          fi
+          echo "sudo gate after PAM fixture OK"
+          source ./lib/pam.sh
+
+          # SC2119: configure_pam_fingerprint forwards "$@" to its body
+          # (lib/pam.sh); calling with no args is intentional (no flags).
+          # shellcheck disable=SC2119
+          configure_pam_fingerprint
+          post_state="$(pam-config -q --fprintd)"
+          if [ -n "$post_state" ]; then
+            echo "::error::pam-config -q --fprintd must be empty after configure, got: $post_state"
+            exit 1
+          fi
+          if ! grep -Fx -- "$_PAM_FP_SUDO_LINE" /etc/pam.d/sudo > /dev/null; then
+            echo "::error::canonical fingerprint line missing from /etc/pam.d/sudo after configure"
+            exit 1
+          fi
+          if [ ! -f "$CROS_ENABLEMENT_MANIFEST_DIR/pam-suse-baseline" ]; then
+            echo "::error::SUSE baseline was not captured by configure"
+            exit 1
+          fi
+
+          rollback_component "fingerprint"
+          disable_pam_fingerprint
+
+          final_state="$(pam-config -q --fprintd)"
+          if [ "$final_state" != "auth: debug" ]; then
+            echo "::error::expected exactly 'auth: debug' after disable, got: $final_state"
+            exit 1
+          fi
+          if [ -e "$CROS_ENABLEMENT_MANIFEST_DIR/pam-suse-baseline" ] || [ -L "$CROS_ENABLEMENT_MANIFEST_DIR/pam-suse-baseline" ]; then
+            echo "::error::SUSE baseline was not consumed by disable_pam_fingerprint"
+            exit 1
+          fi
+          if ! cmp -s "$tmpdir/sudo.orig" /etc/pam.d/sudo; then
+            echo "::error::/etc/pam.d/sudo was not restored to the pre-configure bytes"
+            exit 1
+          fi
+          echo "real pam-config configure/restore round-trip OK"

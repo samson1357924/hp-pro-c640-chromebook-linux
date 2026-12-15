@@ -138,6 +138,20 @@ _PAM_SAVED_DIR="${CROS_ENABLEMENT_PAM_SAVED_DIR:-/var/lib/pam}"
 _PAM_SEL_SIDECAR="${CROS_ENABLEMENT_PAM_SELECTION_FILE:-${MANIFEST_FILE%/*}/pam-selection}"
 _PAM_SAVED_SNAPSHOT_DIR="${_PAM_SEL_SIDECAR}.saved"
 _PAM_COMMON_SNAPSHOT_DIR="${_PAM_SEL_SIDECAR}.common"
+# Fedora/SUSE first-wins baselines (#55): the authselect/pam-config state
+# captured BEFORE this project first mutates it at configure time. The
+# Fedora sidecar (format v2) records the authselect PROFILE plus the FULL
+# enabled-feature list (`profile=<token>`, `features=<tokens...>`), exactly
+# as real `authselect current` parses; restore diff-replays that list and
+# verifies by re-reading (see _pam_restore_fedora_baseline). The file's
+# EXISTENCE is the ownership proof that justifies touching the distro tool
+# again at uninstall; with no baseline file the tool is never called on
+# uninstall (nothing of ours to restore). Root-owned 0600 next to the
+# manifest, like the Debian selection sidecar.
+_PAM_FEDORA_BASELINE="${CROS_ENABLEMENT_PAM_FEDORA_BASELINE:-${MANIFEST_FILE%/*}/pam-fedora-baseline}"
+_PAM_SUSE_BASELINE="${CROS_ENABLEMENT_PAM_SUSE_BASELINE:-${MANIFEST_FILE%/*}/pam-suse-baseline}"
+_PAM_FEDORA_BASELINE_MAGIC='# cros-enablement: Fedora authselect baseline snapshot (first-wins; do not edit)'
+_PAM_SUSE_BASELINE_MAGIC='# cros-enablement: SUSE pam-config baseline snapshot (first-wins; do not edit)'
 _PAM_SEL_MAGIC='# cros-enablement: PAM profile selection snapshot (first-wins; do not edit)'
 _PAM_COMMON_MAGIC='# cros-enablement: PAM common/sudo state snapshot (first-wins; do not edit)'
 # Set ONLY after our own .common publish succeeds. Rollback must use THIS flag,
@@ -2221,6 +2235,10 @@ _pam_verify_sidecar_content() {
             return 1
         }
     else
+        if [ -L "$_PAM_SEL_SIDECAR" ]; then
+            log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is a symlink; refusing to treat it as a valid snapshot."
+            return 1
+        fi
         [ -f "$_PAM_SEL_SIDECAR" ] || {
             log_error "PAM selection sidecar $_PAM_SEL_SIDECAR is missing."
             return 1
@@ -2842,7 +2860,10 @@ _pam_snapshot_selection() {
 
     # Hard-link publish. On a genuine race the existing sidecar must still be
     # proven COMPLETE before we are allowed to report success (first-wins).
-    if sudo ln "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
+    # WITH -T: a symlink-to-dir/real-dir dest fails EEXIST (→ winner
+    # validation below) instead of plain ln depositing $tmp inside it and
+    # reporting a bogus win with no sidecar published.
+    if sudo ln -T -- "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
         won=1
     fi
     _pam_remove_temp_file "$tmp"
@@ -3166,7 +3187,12 @@ _pam_rebuild_sidecar() {
         _pam_remove_temp_file "$tmp"
         return 1
     fi
-    if ! sudo ln "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
+    # WITH -T for the same reason as the snapshot publish: the dest is
+    # expected absent (the consume path rm -f'd it), so EEXIST semantics are
+    # unchanged for a genuine winner, while a symlink-to-dir/real-dir plant
+    # fails closed here instead of depositing $tmp inside it (the read-back
+    # below would also catch it, but leaving a stray hardlink behind).
+    if ! sudo ln -T -- "$tmp" "$_PAM_SEL_SIDECAR" 2> /dev/null; then
         log_error "Could not publish the rebuilt PAM selection sidecar."
         _pam_remove_temp_file "$tmp"
         return 1
@@ -4087,6 +4113,237 @@ _pam_txn_debconf_mode() {
     esac
 }
 
+# R73-07: per-invocation distro-tool domain of the transaction. Fedora records
+# `distro.mode=fedora` plus `distro.state` (the pre-invocation authselect
+# profile+features, baseline file format); SUSE records `distro.mode=suse`
+# plus `distro.state` (pre-invocation pam-config feature+options, v2 format).
+# Debian/Arch/unknown record only their mode marker (Debian's managed state
+# is already debconf+savedir); a missing tool records `absent-tool`. A txn
+# with NO distro.mode predates this domain (legacy): callers treat it as
+# "no distro state" (skip), never as a failure.
+_pam_txn_distro_mode() { # -> stdout mode; rc 2 = absent (legacy), rc 1 = invalid
+    local tmp="" crc=0 mode=""
+    tmp="$(_pam_tmp_file)" || return 1
+    _pam_txn_copy_record distro.mode "$tmp" || crc=$?
+    if [ "$crc" -eq 2 ]; then
+        rm -f -- "$tmp"
+        return 2
+    fi
+    if [ "$crc" -ne 0 ]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    mode="$(cat -- "$tmp")"
+    rm -f -- "$tmp"
+    case "$mode" in
+        fedora | suse | debian | none | absent-tool)
+            printf '%s\n' "$mode"
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Canonical distro state from a txn record ($1=distro.state|distro.observed,
+# $2=mode) -> stdout: fedora "profile<TAB>features", suse
+# "feature<TAB>opts". rc 2 = record absent, rc 1 = unreadable/malformed.
+_pam_txn_distro_state_canonical() {
+    local rec="${1:-}" mode="${2:-}" tmp="" crc=0 profile="" features="" state=""
+    tmp="$(_pam_tmp_file)" || return 1
+    _pam_txn_copy_record "$rec" "$tmp" || crc=$?
+    if [ "$crc" -eq 2 ]; then
+        rm -f -- "$tmp"
+        return 2
+    fi
+    if [ "$crc" -ne 0 ]; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    case "$mode" in
+        fedora)
+            profile="$(_pam_fedora_baseline_profile "$tmp")" || {
+                rm -f -- "$tmp"
+                return 1
+            }
+            features="$(_pam_fedora_baseline_features "$tmp")" || {
+                rm -f -- "$tmp"
+                return 1
+            }
+            rm -f -- "$tmp"
+            printf '%s\t%s\n' "$profile" "$features"
+            ;;
+        suse)
+            state="$(_pam_suse_baseline_state "$tmp")" || {
+                rm -f -- "$tmp"
+                return 1
+            }
+            rm -f -- "$tmp"
+            printf '%s\t%s\n' \
+                "$(_pam_suse_state_feature "$state")" \
+                "$(_pam_suse_state_options "$state")"
+            ;;
+        *)
+            rm -f -- "$tmp"
+            return 1
+            ;;
+    esac
+}
+
+# Live canonical distro state for a txn mode ($1=fedora|suse); rc 1 unreadable.
+_pam_distro_live_canonical() {
+    local state=""
+    case "${1:-}" in
+        fedora) _pam_read_authselect_current ;;
+        suse)
+            state="$(_pam_read_suse_fprintd_state)" || return 1
+            printf '%s\t%s\n' \
+                "$(_pam_suse_state_feature "$state")" \
+                "$(_pam_suse_state_options "$state")"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Canonical-state equality: Fedora feature lists compare as SETS (the tool
+# may reorder; ordering carries no meaning), SUSE compares exactly
+# (feature + option order both matter).
+_pam_distro_states_equal() { # $1=mode $2=a $3=b
+    case "${1:-}" in
+        fedora)
+            [ "${2%%$'\t'*}" = "${3%%$'\t'*}" ] \
+                && _pam_feature_sets_equal "${2#*$'\t'}" "${3#*$'\t'}"
+            ;;
+        suse) [ "${2:-}" = "${3:-}" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# The state THIS invocation's configure mutation is expected to produce
+# from pre ($1=mode, $2=pre canonical): fedora = pre minus with-fingerprint,
+# suse = disabled.
+_pam_distro_expected_target() {
+    local mode="${1:-}" pre="${2:-}" profile="" features="" tok="" out=""
+    local -a _toks=()
+    case "$mode" in
+        fedora)
+            profile="${pre%%$'\t'*}"
+            features="${pre#*$'\t'}"
+            read -r -a _toks <<< "$features"
+            for tok in "${_toks[@]}"; do
+                [ "$tok" = "with-fingerprint" ] && continue
+                if [ -n "$out" ]; then out="$out $tok"; else out="$tok"; fi
+            done
+            printf '%s\t%s\n' "$profile" "$out"
+            ;;
+        suse) printf '%s\t\n' "disabled" ;;
+        *) return 1 ;;
+    esac
+}
+
+# After a successful distro mutation, sample the live state ourselves, prove
+# it equals the expected target, and record it as `distro.observed` (the
+# ownership witness classification may later authorize a restore from, the
+# same trust model as the Debian converged.version sample). Modes without
+# distro state are a no-op. rc 1 on any mismatch/unreadable record.
+_pam_txn_observe_distro_after_mutation() {
+    local mode="" crc=0 live="" pre="" expected="" tmp=""
+    mode="$(_pam_txn_distro_mode)" || crc=$?
+    case "$crc" in
+        0) ;;
+        2) return 0 ;; # legacy txn: no distro domain to observe
+        *) return 1 ;;
+    esac
+    case "$mode" in
+        fedora | suse) ;;
+        *) return 0 ;;
+    esac
+    pre="$(_pam_txn_distro_state_canonical distro.state "$mode")" || return 1
+    live="$(_pam_distro_live_canonical "$mode")" || return 1
+    expected="$(_pam_distro_expected_target "$mode" "$pre")" || return 1
+    if ! _pam_distro_states_equal "$mode" "$live" "$expected"; then
+        log_error "Post-mutation distro state ($mode) does not match the expected target (live=${live}, expected=${expected})."
+        return 1
+    fi
+    tmp="$(_pam_tmp_file)" || return 1
+    case "$mode" in
+        fedora)
+            printf '%s\nprofile=%s\nfeatures=%s' "$_PAM_FEDORA_BASELINE_MAGIC" \
+                "${live%%$'\t'*}" "${live#*$'\t'}" > "$tmp" || {
+                rm -f -- "$tmp"
+                return 1
+            }
+            ;;
+        suse)
+            printf '%s\nfprintd=%s\noptions=%s' "$_PAM_SUSE_BASELINE_MAGIC" \
+                "$(_pam_suse_state_feature "$live")" \
+                "$(_pam_suse_state_options "$live")" > "$tmp" || {
+                rm -f -- "$tmp"
+                return 1
+            }
+            ;;
+    esac
+    if ! _pam_txn_install "$tmp" "distro.observed" 600; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
+    return 0
+}
+
+# Replay the txn's pre-invocation distro state. Used ONLY by the operation
+# rollback handler: no _pam_rollback_complete gate (manifest records may
+# legitimately survive a failed install) and no baseline consumption.
+_pam_txn_restore_distro_pre() {
+    local mode="" crc=0 pre="" rc=0
+    mode="$(_pam_txn_distro_mode)" || crc=$?
+    case "$crc" in
+        2) return 0 ;;
+        0) ;;
+        *) return 1 ;;
+    esac
+    case "$mode" in
+        fedora)
+            pre="$(_pam_txn_distro_state_canonical distro.state fedora)" || return 1
+            _pam_replay_fedora_state "${pre%%$'\t'*}" "${pre#*$'\t'}" \
+                "keeping the transaction for manual recovery" || rc=$?
+            ;;
+        suse)
+            pre="$(_pam_txn_distro_state_canonical distro.state suse)" || return 1
+            _pam_replay_suse_state \
+                "$(_pam_suse_state_feature "$pre")" \
+                "$(_pam_suse_state_options "$pre")" || rc=$?
+            ;;
+        *) return 0 ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        log_error "PAM operation rollback: distro replay to the pre-invocation $mode state failed (rc=$rc)."
+        return 1
+    fi
+    return 0
+}
+
+# Final handler verification: live distro state must equal the txn pre-state.
+_pam_txn_distro_matches_pre() {
+    local mode="" crc=0 pre="" live=""
+    mode="$(_pam_txn_distro_mode)" || crc=$?
+    case "$crc" in
+        2) return 0 ;;
+        0) ;;
+        *) return 1 ;;
+    esac
+    case "$mode" in
+        fedora | suse) ;;
+        *) return 0 ;;
+    esac
+    pre="$(_pam_txn_distro_state_canonical distro.state "$mode")" || return 1
+    live="$(_pam_distro_live_canonical "$mode")" || return 1
+    if ! _pam_distro_states_equal "$mode" "$live" "$pre"; then
+        log_error "Final distro verification failed: live $mode state differs from the transaction pre-state."
+        return 1
+    fi
+    return 0
+}
+
 # Copy an OPTIONAL txn record into a caller-owned buffer through the sudo read
 # path. rc 0 = copied, 2 = genuinely absent, 1 = READ FAILURE (caller must fail
 # closed: an empty buffer must never look like "no owned value").
@@ -4933,6 +5190,7 @@ _pam_txn_begin() {
     local probe present type mode owner link sha devino planned_sha="-"
     local planned_tmp="" rec_tmp="" saved_sha_tmp="" saved_meta_tmp="" devino_tmp="" sha_tmp=""
     local f_mode="" f_owner="" txn_base="" rc=0 _author_record=""
+    local distro_mode="" distro_state="" distro_opts=""
     local -a sed_expr=()
 
     [ -z "$_PAM_TXN_DIR" ] || {
@@ -5031,6 +5289,83 @@ _pam_txn_begin() {
         fi
     else
         log_info "No debconf state in this operation transaction (non-Debian family '${DISTRO_FAMILY:-unset}'); sudo/savedir rollback is unaffected."
+    fi
+    rm -f -- "$tmp"
+
+    # R73-07: snapshot THIS invocation's distro-tool state BEFORE any mutation
+    # (configure calls _pam_txn_begin before baseline capture and before the
+    # authselect/pam-config mutation). A failed/unreplayable read fails the
+    # begin with zero distro mutation. Debian/Arch need no distro record
+    # beyond the mode marker (their managed state is already captured above).
+    case "${DISTRO_FAMILY:-}" in
+        fedora)
+            if command -v authselect > /dev/null 2>&1; then
+                distro_mode=fedora
+                distro_state="$(_pam_read_authselect_current)" || {
+                    log_error "Could not snapshot the authselect state for the operation transaction."
+                    _pam_txn_release
+                    return 1
+                }
+                printf '%s\nprofile=%s\nfeatures=%s' "$_PAM_FEDORA_BASELINE_MAGIC" \
+                    "${distro_state%%$'\t'*}" "${distro_state#*$'\t'}" > "$tmp" || {
+                    rm -f -- "$tmp"
+                    _pam_txn_release
+                    return 1
+                }
+                if ! _pam_txn_install "$tmp" "distro.state" 600; then
+                    log_error "Could not store the authselect state in the operation transaction."
+                    rm -f -- "$tmp"
+                    _pam_txn_release
+                    return 1
+                fi
+            else
+                distro_mode=absent-tool
+            fi
+            ;;
+        suse)
+            if command -v pam-config > /dev/null 2>&1; then
+                distro_mode=suse
+                distro_state="$(_pam_read_suse_fprintd_state)" || {
+                    log_error "Could not snapshot the pam-config fprintd state for the operation transaction."
+                    _pam_txn_release
+                    return 1
+                }
+                distro_opts="$(_pam_suse_state_options "$distro_state")"
+                if ! _pam_suse_options_valid "$distro_opts" \
+                    || ! _pam_suse_options_replayable "$distro_opts"; then
+                    log_error "Could not snapshot the pam-config fprintd state for the operation transaction (options are not replayable)."
+                    _pam_txn_release
+                    return 1
+                fi
+                printf '%s\nfprintd=%s\noptions=%s' "$_PAM_SUSE_BASELINE_MAGIC" \
+                    "$(_pam_suse_state_feature "$distro_state")" "$distro_opts" > "$tmp" || {
+                    rm -f -- "$tmp"
+                    _pam_txn_release
+                    return 1
+                }
+                if ! _pam_txn_install "$tmp" "distro.state" 600; then
+                    log_error "Could not store the pam-config fprintd state in the operation transaction."
+                    rm -f -- "$tmp"
+                    _pam_txn_release
+                    return 1
+                fi
+            else
+                distro_mode=absent-tool
+            fi
+            ;;
+        debian) distro_mode=debian ;;
+        *) distro_mode=none ;;
+    esac
+    printf '%s\n' "$distro_mode" > "$tmp" || {
+        rm -f -- "$tmp"
+        _pam_txn_release
+        return 1
+    }
+    if ! _pam_txn_install "$tmp" "distro.mode" 600; then
+        log_error "Could not record the distro mode in the operation transaction."
+        rm -f -- "$tmp"
+        _pam_txn_release
+        return 1
     fi
     rm -f -- "$tmp"
 
@@ -5377,6 +5712,55 @@ _pam_txn_validate() {
         fi
         rm -f -- "$sel_tmp"
     fi
+    # R73-07: distro records, when the txn carries the domain at all, must
+    # parse under the same strict readers as the first-wins baselines. A
+    # legacy txn (no distro.mode) is tolerated as "no distro state", but a
+    # present-but-invalid record (or a state record under a stateless mode)
+    # fails closed.
+    local distro_mode="" distro_crc=0 distro_state=""
+    distro_mode="$(_pam_txn_distro_mode)" || distro_crc=$?
+    case "$distro_crc" in
+        0)
+            case "$distro_mode" in
+                fedora | suse)
+                    if ! _pam_txn_distro_state_canonical distro.state "$distro_mode" > /dev/null; then
+                        log_error "PAM operation transaction has an unreadable/corrupt distro.state record."
+                        rc=1
+                    fi
+                    _pam_txn_distro_state_canonical distro.observed "$distro_mode" > /dev/null 2>&1
+                    distro_crc=$?
+                    if [ "$distro_crc" -eq 1 ]; then
+                        log_error "PAM operation transaction has an unreadable/corrupt distro.observed record."
+                        rc=1
+                    fi
+                    if [ "$distro_mode" = "suse" ]; then
+                        distro_state="$(_pam_txn_distro_state_canonical distro.state suse 2> /dev/null)" || distro_state=""
+                        if [ -n "$distro_state" ] \
+                            && ! _pam_suse_options_replayable "$(_pam_suse_state_options "$distro_state")"; then
+                            log_error "PAM operation transaction distro.state options are not replayable."
+                            rc=1
+                        fi
+                    fi
+                    ;;
+                *)
+                    if _pam_fs_probe f "$dir/distro.state" || _pam_fs_probe f "$dir/distro.observed"; then
+                        log_error "PAM operation transaction carries distro state records under stateless mode '$distro_mode'."
+                        rc=1
+                    fi
+                    ;;
+            esac
+            ;;
+        2)
+            if _pam_fs_probe f "$dir/distro.state" || _pam_fs_probe f "$dir/distro.observed"; then
+                log_error "PAM operation transaction carries distro state records without a distro.mode marker."
+                rc=1
+            fi
+            ;;
+        *)
+            log_error "PAM operation transaction has an invalid distro mode marker; failing closed."
+            rc=1
+            ;;
+    esac
     [ "$rc" -eq 0 ] || {
         rm -f -- "$dev_tmp" "$plan_tmp" "$saved_tmp" "$sel_tmp"
         return 1
@@ -5887,6 +6271,43 @@ _pam_txn_classify() { # $1=1 allows transaction-tool-owned removals (post-tool o
         log_error "PAM operation rollback conflict: live saved profiles match neither the pre-op nor the post-convergence transaction bytes/entry set."
         rc=1
     fi
+
+    # Distro domain (R73-07): the live authselect/pam-config state must be
+    # the pre-op state (skip), this invocation's expected/observed mutation
+    # (restore), or it is external drift (conflict). Legacy txns and
+    # stateless modes have no distro state to classify.
+    _PAM_TXN_CLASS[distro]=skip
+    local _distro_mode="" _distro_crc=0 _distro_pre="" _distro_live=""
+    local _distro_expected="" _distro_observed=""
+    _distro_mode="$(_pam_txn_distro_mode)" || _distro_crc=$?
+    case "$_distro_crc" in
+        0) ;;
+        2) _distro_mode="" ;;
+        *)
+            _PAM_TXN_CLASS[distro]=conflict
+            log_error "PAM operation rollback conflict: the transaction distro.mode marker is invalid."
+            rc=1
+            ;;
+    esac
+    case "$_distro_mode" in
+        fedora | suse)
+            _distro_pre="$(_pam_txn_distro_state_canonical distro.state "$_distro_mode" 2> /dev/null)" || _distro_pre="UNREADABLE"
+            _distro_live="$(_pam_distro_live_canonical "$_distro_mode" 2> /dev/null)" || _distro_live="UNREADABLE"
+            _distro_expected="$(_pam_distro_expected_target "$_distro_mode" "$_distro_pre" 2> /dev/null)" || _distro_expected="UNREADABLE"
+            _distro_observed="$(_pam_txn_distro_state_canonical distro.observed "$_distro_mode" 2> /dev/null)" || _distro_observed=""
+            if _pam_distro_states_equal "$_distro_mode" "$_distro_live" "$_distro_pre"; then
+                _PAM_TXN_CLASS[distro]=skip
+            elif _pam_distro_states_equal "$_distro_mode" "$_distro_live" "$_distro_expected" \
+                || { [ -n "$_distro_observed" ] \
+                    && _pam_distro_states_equal "$_distro_mode" "$_distro_live" "$_distro_observed"; }; then
+                _PAM_TXN_CLASS[distro]=restore
+            else
+                _PAM_TXN_CLASS[distro]=conflict
+                log_error "PAM operation rollback conflict: live $DISTRO_FAMILY state matches neither the pre-op transaction state nor this invocation's expected/observed mutation."
+                rc=1
+            fi
+            ;;
+    esac
     rm -f -- "$rec_tmp" "$cur_tmp" "$sel_tmp"
     return "$rc"
 }
@@ -6153,7 +6574,7 @@ _pam_rollback_operation_txn() {
         log_error "CRITICAL: PAM operation rollback conflict requiring manual recovery; live state and both snapshots were preserved (txn at $_PAM_TXN_DIR)."
         return 1
     fi
-    for base in "${_PAM_COMMON_BASES[@]}" sudo selection saved; do
+    for base in "${_PAM_COMMON_BASES[@]}" sudo selection saved distro; do
         log_info "PAM operation rollback class: $base=${_PAM_TXN_CLASS[$base]:-restore}"
     done
     # Redirect the proven snapshot helpers to the txn copies for the rest of
@@ -6237,6 +6658,14 @@ _pam_rollback_operation_txn() {
         fi
     fi
 
+    # 3b. Distro-tool state (R73-07): replay THIS invocation's pre-op
+    # authselect/pam-config state when classification authorized it. No
+    # _pam_rollback_complete gate and no baseline consumption: the
+    # first-wins uninstall snapshot stays untouched either way.
+    if [ "$rc" -eq 0 ] && [ "${_PAM_TXN_CLASS[distro]:-skip}" = "restore" ]; then
+        _pam_txn_restore_distro_pre || rc=1
+    fi
+
     # 4. Re-apply common-*/sudo bytes AFTER the tool. The helper is idempotent;
     # skipped targets are already byte-identical to the pre-op snapshot, so a
     # single pass re-establishes all six managed targets without discarding
@@ -6296,6 +6725,11 @@ _pam_rollback_operation_txn() {
                 current_seen="$(_pam_read_selection_seen 2> /dev/null)" || current_seen="UNREADABLE"
                 [ "$current_seen" = "$seen" ] || rc=1
             fi
+        fi
+        # R73-07: the live distro-tool state must be back at the txn pre-state
+        # before the transaction may be released.
+        if [ "$rc" -eq 0 ]; then
+            _pam_txn_distro_matches_pre || rc=1
         fi
     fi
 
@@ -6358,7 +6792,8 @@ _pam_recover_failed_pam_transaction() {
     return 0
 }
 
-_pam_restore_debian_selection() {
+_pam_restore_debian_selection() { # $1=consume (default 1; 0 = retain snapshot for deferred consume)
+    local consume="${1:-1}"
     local snapshot="" seen="" restore_seen=0 current="" current_seen="" current_rc=0
     local tool_failed=0 is_legacy=0 empty_rc=0 has_common=0 common_rc=0
     # Defensive second gate: even if a caller forgot the disable-side check,
@@ -6539,10 +6974,187 @@ _pam_restore_debian_selection() {
         _pam_keep_retry_data
         return 1
     fi
+    # Deferred consume (R73-05b): live state is restored and verified, but the
+    # snapshot stays until the caller finishes the surrounding uninstall
+    # (e.g. package removal) and finalizes via _pam_finalize_debian_selection.
+    if [ "$consume" != "1" ]; then
+        if [ "$tool_failed" -eq 1 ]; then
+            log_info "A PAM tool failed during restore, but every managed state was verified identical; snapshot retained for deferred consume."
+        else
+            log_info "Original PAM profile selection restored; snapshot retained for deferred consume."
+        fi
+        return 0
+    fi
     if [ "$tool_failed" -eq 1 ]; then
         log_info "A PAM tool failed during restore, but every managed state was verified identical; consuming the snapshot."
     fi
     if ! _pam_consume_snapshot "$snapshot" "$seen" "$restore_seen" "$_PAM_VERIFY_SAVED" "$is_legacy"; then
+        return 1
+    fi
+    log_success "Original PAM profile selection restored; snapshot consumed."
+    return 0
+}
+
+# Deferred-consume state (R73-05b): filled by the verify-only helpers below
+# so the finalize step can consume without re-deriving restore-phase values.
+# _PAM_FINALIZE_PENDING=1 only when a matched snapshot exists and verified.
+_PAM_FINALIZE_PENDING=0
+_PAM_FINALIZE_SNAPSHOT=""
+_PAM_FINALIZE_SEEN=""
+_PAM_FINALIZE_RESTORE_SEEN=0
+_PAM_FINALIZE_SAVED_STATE=""
+_PAM_FINALIZE_LEGACY=0
+_PAM_FINALIZE_PROFILE=""
+_PAM_FINALIZE_FEATURES=""
+_PAM_FINALIZE_FEATURE=""
+_PAM_FINALIZE_OPTS=""
+
+# Verify-only counterpart of _pam_restore_debian_selection's checks: NO distro
+# tool call and NO mutation — re-read the retained sidecar/snapshot (incl. the
+# legacy saved-state inference) and prove the live selection, seen flag,
+# saved dir and common-*/sudo state still equal it exactly. rc 0 = verified
+# (or no snapshot pending at all); rc 1 = any mismatch/inconclusive state,
+# snapshot retained. On verified-pending, the _PAM_FINALIZE_* globals above
+# hold the exact _pam_consume_snapshot arguments.
+_pam_verify_debian_selection_restored() {
+    local snapshot="" seen="" restore_seen=0 current="" current_seen="" current_rc=0
+    local is_legacy=0 empty_rc=0 common_rc=0
+    _PAM_FINALIZE_PENDING=0
+    _PAM_FINALIZE_SNAPSHOT=""
+    _PAM_FINALIZE_SEEN=""
+    _PAM_FINALIZE_RESTORE_SEEN=0
+    _PAM_FINALIZE_SAVED_STATE=""
+    _PAM_FINALIZE_LEGACY=0
+    if ! _pam_rollback_complete; then
+        log_error "Rollback is incomplete; refusing to verify the restored PAM selection."
+        _pam_keep_retry_data
+        return 1
+    fi
+    if [ ! -f "$_PAM_SEL_SIDECAR" ]; then
+        if [ -e "$_PAM_SAVED_SNAPSHOT_DIR" ] || _pam_fs_probe e "$_PAM_COMMON_SNAPSHOT_DIR"; then
+            log_error "Orphaned PAM snapshot half ($_PAM_SAVED_SNAPSHOT_DIR / $_PAM_COMMON_SNAPSHOT_DIR) has no selection sidecar; verification is impossible and requires manual recovery."
+            return 1
+        fi
+        log_info "No PAM selection snapshot at $_PAM_SEL_SIDECAR; nothing to verify."
+        return 0
+    fi
+    if ! _pam_verify_sidecar_content; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    if _pam_fs_probe e "$_PAM_COMMON_SNAPSHOT_DIR"; then
+        if ! _pam_common_snapshot_readable; then
+            log_error "PAM common/sudo state snapshot is missing/corrupt; refusing to verify the restored PAM selection."
+            _pam_keep_retry_data
+            return 1
+        fi
+    elif [ "$_PAM_VERIFY_LEGACY" -eq 1 ]; then
+        log_warn "Legacy PAM snapshot has no $_PAM_COMMON_SNAPSHOT_DIR; uninstall falls back to manifest bytes only (no final mode/owner/type guarantee)."
+    else
+        log_error "PAM sidecar carries metadata but $_PAM_COMMON_SNAPSHOT_DIR is missing; refusing a truncated three-half verification."
+        _pam_keep_retry_data
+        return 1
+    fi
+    case "$_PAM_VERIFY_SAVED" in
+        complete)
+            if [ ! -d "$_PAM_SAVED_SNAPSHOT_DIR" ]; then
+                log_error "Sidecar requires $_PAM_SAVED_SNAPSHOT_DIR but it is missing; failing closed."
+                _pam_keep_retry_data
+                return 1
+            fi
+            ;;
+        absent)
+            if [ -e "$_PAM_SAVED_SNAPSHOT_DIR" ]; then
+                log_error "Sidecar says saved-snapshot=absent but $_PAM_SAVED_SNAPSHOT_DIR exists; failing closed."
+                _pam_keep_retry_data
+                return 1
+            fi
+            ;;
+        *)
+            if [ "$_PAM_VERIFY_LEGACY" -ne 1 ]; then
+                log_error "PAM sidecar has no usable saved-snapshot state '$_PAM_VERIFY_SAVED'; failing closed."
+                _pam_keep_retry_data
+                return 1
+            fi
+            is_legacy=1
+            if [ -d "$_PAM_SAVED_SNAPSHOT_DIR" ]; then
+                empty_rc=0
+                _pam_saved_snapshot_is_empty || empty_rc=$?
+                case "$empty_rc" in
+                    0)
+                        _PAM_VERIFY_SAVED="absent"
+                        log_info "Legacy PAM sidecar has an empty $_PAM_SAVED_SNAPSHOT_DIR; inferring saved-snapshot=absent (best-effort)."
+                        ;;
+                    1)
+                        _PAM_VERIFY_SAVED="complete"
+                        log_info "Legacy PAM sidecar has no saved metadata; inferring saved-snapshot=complete from $_PAM_SAVED_SNAPSHOT_DIR (best-effort)."
+                        ;;
+                    *)
+                        log_error "Could not inspect legacy $_PAM_SAVED_SNAPSHOT_DIR; failing closed."
+                        _pam_keep_retry_data
+                        return 1
+                        ;;
+                esac
+            else
+                _PAM_VERIFY_SAVED="absent"
+                log_info "Legacy PAM sidecar has no saved metadata and no $_PAM_SAVED_SNAPSHOT_DIR; inferring saved-snapshot=absent (best-effort)."
+            fi
+            ;;
+    esac
+    if ! snapshot="$(_pam_selection_from_sidecar)"; then
+        log_error "Could not read the selection sidecar $_PAM_SEL_SIDECAR."
+        _pam_keep_retry_data
+        return 1
+    fi
+    if seen="$(_pam_selection_seen_from_sidecar)"; then
+        restore_seen=1
+    fi
+    current="$(_pam_read_selection)" || current_rc=$?
+    if [ "$current_rc" -ne 0 ]; then
+        log_error "Could not read the debconf selection after restore."
+        _pam_keep_retry_data
+        return 1
+    fi
+    if [ "$restore_seen" -eq 1 ]; then
+        current_seen="$(_pam_read_selection_seen)" || current_seen="UNREADABLE"
+    fi
+    log_info "Verifying final PAM state before consuming the snapshot..."
+    if ! _pam_rollback_complete; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    _pam_verify_common_targets_against_snapshot || common_rc=$?
+    if [ "$common_rc" -ne 0 ] && [ "$common_rc" -ne 2 ]; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    if [ "$_PAM_VERIFY_SAVED" = "complete" ] && ! _pam_saved_snapshot_matches_live; then
+        _pam_keep_retry_data
+        return 1
+    fi
+    if ! _pam_selection_equal "$snapshot" "$current" \
+        || { [ "$restore_seen" -eq 1 ] && [ "$current_seen" != "$seen" ]; }; then
+        log_error "PAM selection restore verification failed: expected '$snapshot' (seen=$seen), got '$current' (seen=$current_seen)."
+        _pam_keep_retry_data
+        return 1
+    fi
+    _PAM_FINALIZE_PENDING=1
+    _PAM_FINALIZE_SNAPSHOT="$snapshot"
+    _PAM_FINALIZE_SEEN="$seen"
+    _PAM_FINALIZE_RESTORE_SEEN="$restore_seen"
+    _PAM_FINALIZE_SAVED_STATE="$_PAM_VERIFY_SAVED"
+    _PAM_FINALIZE_LEGACY="$is_legacy"
+    return 0
+}
+
+# Deferred-consume finalization for Debian: re-verify the live state against
+# the retained snapshot, then consume it. No snapshot pending -> rc 0 no-op.
+_pam_finalize_debian_selection() {
+    _PAM_FINALIZE_PENDING=0
+    _pam_verify_debian_selection_restored || return 1
+    [ "$_PAM_FINALIZE_PENDING" = "1" ] || return 0
+    if ! _pam_consume_snapshot "$_PAM_FINALIZE_SNAPSHOT" "$_PAM_FINALIZE_SEEN" \
+        "$_PAM_FINALIZE_RESTORE_SEEN" "$_PAM_FINALIZE_SAVED_STATE" "$_PAM_FINALIZE_LEGACY"; then
         return 1
     fi
     log_success "Original PAM profile selection restored; snapshot consumed."
@@ -7254,6 +7866,892 @@ _pam_verify_installed_no_fprintd() {
     return 0
 }
 
+# --- Fedora/SUSE first-wins baselines (#55) ---------------------------------
+# At configure time the CURRENT distro-tool feature state is captured
+# before this project mutates it, into a root-owned 0600 first-wins file
+# next to the manifest (published with a hardlink, so a concurrent
+# installer can never overwrite the original state — the same pattern as
+# the Debian selection sidecar). A capture failure fails closed BEFORE
+# any mutation, mirroring the Debian snapshot gate. At uninstall the
+# baseline is restored ONLY when the file exists (proof we changed the
+# tool state) AND _pam_rollback_complete passes, and is consumed only
+# after a successful restore; with no baseline the distro tool is not
+# called at all.
+
+_pam_read_baseline_file() { # $1=file -> stdout; caller runs as root, so a
+    # plain read works; fall back to sudo cat for an unprivileged caller.
+    # Regular-file gate FIRST (the same `[ -f ] && [ ! -L ]` idiom used
+    # elsewhere in this repository): a plain cat would follow a symlink to
+    # attacker-chosen bytes and would block forever opening a FIFO. A
+    # symlink/FIFO/non-regular baseline is a parse failure for every caller
+    # (capture-existing check, restore), so they all fail closed/retain.
+    if [ ! -f "$1" ] || [ -L "$1" ]; then
+        return 1
+    fi
+    if [ -r "$1" ]; then
+        cat -- "$1"
+    else
+        sudo cat -- "$1"
+    fi
+}
+
+# Best-effort durability for a published (or validated race-winner)
+# baseline, mirroring the manifest writers' dir fsync (lib/backup.sh):
+# fsync the file and its parent directory in ONE python3 invocation.
+# A failure only warns and never fails the publish: baseline existence in
+# the page cache plus the atomic hardlink publish is the mutation-safety
+# invariant, so fsync must not gate it. Always returns 0.
+_pam_fsync_baseline_file() { # $1=file $2=parent-dir
+    if ! sudo python3 -c '# cros-pam-baseline-fsync
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY|os.O_NONBLOCK)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+dfd = os.open(sys.argv[2], os.O_RDONLY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)' "$1" "$2" 2> /dev/null; then
+        log_warn "Could not fsync PAM baseline $1 and its directory; continuing (the published baseline is already visible and the hardlink publish was atomic)."
+    fi
+    return 0
+}
+
+_pam_publish_baseline_file() { # $1=dest $2=content (multiline, no trailing NL) $3=validator-fn
+    local dest="$1" content="$2" validator="${3:-}" tmp="" dir=""
+    dir="$(dirname "$dest")"
+    sudo mkdir -p "$dir" || return 1
+    # Unpredictable same-directory temp via mktemp (O_EXCL, mode 0600,
+    # root-owned under sudo): the old "${dest}.tmp.$$" name let a planted
+    # symlink redirect the following `sudo tee` into a victim file.
+    tmp="$(sudo mktemp "${dest}.tmp.XXXXXX")" || {
+        log_error "Could not create PAM baseline temp file for $dest"
+        return 1
+    }
+    printf '%s\n' "$content" | sudo tee "$tmp" > /dev/null || {
+        log_error "Could not write PAM baseline temp file $tmp"
+        sudo rm -f -- "$tmp"
+        return 1
+    }
+    sudo chmod 0600 "$tmp" || {
+        log_error "Could not set mode 0600 on PAM baseline temp file $tmp"
+        sudo rm -f -- "$tmp"
+        return 1
+    }
+    # WITH -T: a dest that is a symlink to a directory (or a real directory)
+    # fails EEXIST here and falls into the validator branch below, instead
+    # of plain ln rc0-without-publishing (depositing $tmp INSIDE that dir
+    # and reporting a bogus win while $dest stays unpublished).
+    if sudo ln -T -- "$tmp" "$dest" 2> /dev/null; then
+        sudo rm -f -- "$tmp"
+        _pam_fsync_baseline_file "$dest" "$dir"
+        return 0
+    fi
+    sudo rm -f -- "$tmp"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        # Race lost (EEXIST): first-wins holds ONLY for a baseline the SAME
+        # parser/validator the caller uses accepts. An empty/garbage/symlink
+        # winner from a non-cooperative writer must fail closed here, before
+        # the caller mutates anything (mirrors the Debian sidecar publisher,
+        # which validates the race winner before reporting success).
+        if [ -n "$validator" ] && "$validator" "$dest" > /dev/null 2>&1; then
+            log_info "Another installer published $dest first; keeping the first-wins PAM baseline."
+            _pam_fsync_baseline_file "$dest" "$dir"
+            return 0
+        fi
+        log_error "Another installer published $dest first, but it is not a valid PAM baseline; refusing to continue."
+        return 1
+    fi
+    log_error "Could not publish PAM baseline $dest"
+    return 1
+}
+
+_pam_baseline_field() { # $1=file $2=magic $3=key -> stdout value; rc 1 malformed
+    local file="$1" magic="$2" key="$3" content="" first="" line="" value="" found=0
+    content="$(_pam_read_baseline_file "$file")" || return 1
+    [ -n "$content" ] || return 1
+    # First line must be the exact magic marker.
+    first="${content%%$'\n'*}"
+    [ "$first" = "$magic" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "$key="*)
+                # Duplicate key: malformed sidecar, fail closed (the
+                # writers only ever emit each key once).
+                [ "$found" -eq 0 ] || return 1
+                value="${line#"$key="}"
+                found=1
+                ;;
+        esac
+    done <<< "$content"
+    [ "$found" -eq 1 ] || return 1
+    printf '%s\n' "$value"
+    return 0
+}
+
+_pam_fedora_baseline_profile() { # $1=file -> stdout profile token
+    local value=""
+    value="$(_pam_baseline_field "$1" "$_PAM_FEDORA_BASELINE_MAGIC" "profile")" || return 1
+    _pam_valid_baseline_token "$value" || return 1
+    printf '%s\n' "$value"
+}
+
+# Baseline profile/feature tokens are anchored plain tokens only: letters,
+# digits and _ @ + . / - (custom authselect profiles look like
+# "custom/name", the stock one "@system-default"). Empty, leading-dash
+# (option injection into `authselect select`), ".." components and any
+# other metacharacter are malformed and fail closed.
+_pam_valid_baseline_token() {
+    # "none" is rejected in ANY case: a hypothetical rc0/no-profile output
+    # form must fail closed at capture, never publish a bogus baseline
+    # profile. [Nn][Oo][Nn][Ee] covers every casing without a subshell.
+    case "${1:-}" in
+        "" | [Nn][Oo][Nn][Ee] | -* | *".."* | *[!A-Za-z0-9_@+./-]*) return 1 ;;
+    esac
+    # A token made ONLY of dots/slashes (".", "/", "./", "//", ...) names
+    # no profile/feature either; require at least one other character.
+    case "${1:-}" in
+        *[!./]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_pam_token_list_contains() { # $1=space-separated list $2=token
+    local -a _items=()
+    local _item=""
+    read -r -a _items <<< "${1:-}"
+    for _item in "${_items[@]}"; do
+        [ "$_item" = "$2" ] && return 0
+    done
+    return 1
+}
+
+_pam_feature_sets_equal() { # $1 $2 = space-separated feature lists (set equality)
+    local -a _a=() _b=()
+    local _t=""
+    read -r -a _a <<< "${1:-}"
+    read -r -a _b <<< "${2:-}"
+    for _t in "${_a[@]}"; do
+        _pam_token_list_contains "${2:-}" "$_t" || return 1
+    done
+    for _t in "${_b[@]}"; do
+        _pam_token_list_contains "${1:-}" "$_t" || return 1
+    done
+    return 0
+}
+
+# Parse the REAL `authselect current` output contract (upstream authselect):
+#   Profile ID: <profile>
+#   Enabled features:
+#     - <feature>
+#     - <feature>
+# Prints "<profile>\t<space-separated features>" on stdout. rc 1 when the
+# tool fails — notably when NO profile is selected, where `authselect
+# current` exits non-zero — or when the output does not match that
+# contract. Callers treat rc 1 as "cannot capture/restore safely".
+_pam_read_authselect_current() {
+    local out="" rc=0 profile="" features="" in_features=0 seen_profile=0 line="" trimmed="" rest="" fname=""
+    out="$(LC_ALL=C authselect current 2> /dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        case "$trimmed" in
+            "Profile ID:"*)
+                # Exactly one Profile ID line: a duplicate means the tool
+                # output does not match the real contract, so fail closed
+                # instead of silently taking the last one.
+                [ "$seen_profile" -eq 0 ] || return 1
+                seen_profile=1
+                rest="${trimmed#*:}"
+                rest="${rest#"${rest%%[![:space:]]*}"}"
+                read -r profile _ <<< "$rest"
+                ;;
+            "Enabled features:"*) in_features=1 ;;
+            "- "*)
+                [ "$in_features" -eq 1 ] || continue
+                rest="${trimmed#- }"
+                rest="${rest#"${rest%%[![:space:]]*}"}"
+                read -r fname _ <<< "$rest"
+                [ -n "$fname" ] || return 1
+                _pam_valid_baseline_token "$fname" || return 1
+                # authselect emits features as a SET: a duplicate `-` line
+                # cannot occur in legitimate output, so reject it as
+                # malformed instead of silently deduplicating.
+                if _pam_token_list_contains "$features" "$fname"; then
+                    return 1
+                fi
+                if [ -z "$features" ]; then
+                    features="$fname"
+                else
+                    features="$features $fname"
+                fi
+                ;;
+            *)
+                # Any other non-empty line ends the features section, so a
+                # later stray `-` line is never collected as a feature.
+                [ -z "$trimmed" ] || in_features=0
+                ;;
+        esac
+    done <<< "$out"
+    _pam_valid_baseline_token "$profile" || return 1
+    printf '%s\t%s\n' "$profile" "$features"
+    return 0
+}
+
+_pam_fedora_baseline_features() { # $1=file -> stdout space-separated feature list (may be empty)
+    local value="" token="" dup_token=""
+    local -a _tokens=() _seen=()
+    value="$(_pam_baseline_field "$1" "$_PAM_FEDORA_BASELINE_MAGIC" "features")" || return 1
+    read -r -a _tokens <<< "$value"
+    for token in "${_tokens[@]}"; do
+        _pam_valid_baseline_token "$token" || return 1
+        for dup_token in "${_seen[@]}"; do
+            [ "$dup_token" != "$token" ] || return 1
+        done
+        _seen+=("$token")
+    done
+    printf '%s\n' "$value"
+    return 0
+}
+
+_pam_suse_baseline_feature() { # $1=file -> stdout enabled|disabled
+    local value=""
+    value="$(_pam_baseline_field "$1" "$_PAM_SUSE_BASELINE_MAGIC" "fprintd")" || return 1
+    case "$value" in
+        enabled | disabled) printf '%s\n' "$value" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Whole-baseline validators passed to _pam_publish_baseline_file: the race
+# winner is accepted (first-wins) only when the caller's OWN parsers accept
+# it. The parsers go through _pam_read_baseline_file, so a symlink/FIFO/
+# non-regular winner fails here too.
+_pam_fedora_baseline_valid() { # $1=file
+    _pam_fedora_baseline_profile "$1" > /dev/null 2>&1 \
+        && _pam_fedora_baseline_features "$1" > /dev/null 2>&1
+}
+
+# R73-08: SUSE fprintd module-option tokens (printed after `auth:` by
+# `pam-config -q --fprintd`): bare words or key=value, key starting with a
+# letter, value a plain token, no duplicates. Anything else is
+# inconclusive/malformed and fails closed.
+_pam_suse_option_token_valid() {
+    local tok="${1:-}" key="" val=""
+    [ -n "$tok" ] || return 1
+    case "$tok" in
+        *=*)
+            key="${tok%%=*}"
+            val="${tok#*=}"
+            ;;
+        *) key="$tok" ;;
+    esac
+    case "$key" in
+        "" | [!A-Za-z]* | *[!A-Za-z0-9_]*) return 1 ;;
+    esac
+    if [ "$tok" != "$key" ]; then
+        case "$val" in
+            "" | -* | *[!A-Za-z0-9_@%+:.,/-]*) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+_pam_suse_options_valid() { # $1=space-separated opts (may be empty)
+    local tok="" dup=""
+    local -a _toks=() _seen=()
+    read -r -a _toks <<< "${1:-}"
+    for tok in "${_toks[@]}"; do
+        _pam_suse_option_token_valid "$tok" || return 1
+        for dup in "${_seen[@]}"; do
+            [ "$dup" != "$tok" ] || return 1
+        done
+        _seen+=("$tok")
+    done
+    return 0
+}
+
+# Canonicalize a token list: single-space joined, printed order preserved.
+_pam_suse_options_canonical() {
+    local tok="" out=""
+    local -a _toks=()
+    read -r -a _toks <<< "${1:-}"
+    for tok in "${_toks[@]}"; do
+        if [ -n "$out" ]; then out="$out $tok"; else out="$tok"; fi
+    done
+    printf '%s\n' "$out"
+}
+
+# The ONLY fprintd option pam-config can replay today (its supported-module
+# list exposes --fprintd and --fprintd-debug): anything else is unstorable
+# and must fail closed BEFORE any pam-config mutation (capture) or before
+# touching pam-config at all (restore).
+_pam_suse_option_flag() { # $1=token -> stdout CLI flag; rc 1 unstorable
+    case "${1:-}" in
+        debug) printf '%s\n' "--fprintd-debug" ;;
+        *) return 1 ;;
+    esac
+}
+
+_pam_suse_options_replayable() { # $1=space-separated opts (may be empty)
+    local tok=""
+    local -a _toks=()
+    read -r -a _toks <<< "${1:-}"
+    for tok in "${_toks[@]}"; do
+        _pam_suse_option_flag "$tok" > /dev/null || return 1
+    done
+    return 0
+}
+
+# Canonical SUSE state strings are "feature<TAB>opts" (opts may be empty).
+# Bare "enabled"/"disabled" (no TAB) parse as empty opts.
+_pam_suse_state_feature() { # $1=state -> stdout feature
+    printf '%s\n' "${1%%$'\t'*}"
+}
+
+_pam_suse_state_options() { # $1=state -> stdout opts (may be empty)
+    case "${1:-}" in
+        *$'\t'*) printf '%s\n' "${1#*$'\t'}" ;;
+        *) printf '\n' ;;
+    esac
+}
+
+_pam_suse_state_canonical() { # $1=state -> stdout "feature<TAB>opts"
+    local feature="" opts=""
+    feature="$(_pam_suse_state_feature "${1:-}")"
+    opts="$(_pam_suse_state_options "${1:-}")"
+    printf '%s\t%s\n' "$feature" "$opts"
+}
+
+_pam_suse_baseline_options() { # $1=file -> stdout opts; rc 1 malformed
+    # Baseline v2 always carries an `options=` line (empty iff disabled).
+    # A v1 file (no options line, written before R73-08) reads as empty
+    # opts for compat and is NEVER upgraded in place (first-wins).
+    local file="$1" content="" line="" value="" found=0
+    content="$(_pam_read_baseline_file "$file")" || return 1
+    [ -n "$content" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            options=*)
+                [ "$found" -eq 0 ] || return 1
+                value="${line#options=}"
+                found=1
+                ;;
+        esac
+    done <<< "$content"
+    [ "$found" -eq 1 ] || {
+        printf '\n'
+        return 0
+    }
+    _pam_suse_options_valid "$value" || return 1
+    printf '%s\n' "$(_pam_suse_options_canonical "$value")"
+}
+
+_pam_suse_baseline_state() { # $1=file -> stdout "feature<TAB>opts"; rc 1 malformed
+    local feature="" opts=""
+    feature="$(_pam_suse_baseline_feature "$1")" || return 1
+    opts="$(_pam_suse_baseline_options "$1")" || return 1
+    if [ "$feature" = "disabled" ] && [ -n "$opts" ]; then
+        return 1
+    fi
+    printf '%s\t%s\n' "$feature" "$opts"
+}
+
+_pam_suse_baseline_valid() { # $1=file
+    local state="" opts=""
+    state="$(_pam_suse_baseline_state "$1")" || return 1
+    opts="$(_pam_suse_state_options "$state")"
+    _pam_suse_options_replayable "$opts"
+}
+
+# Read the live pam-config fprintd state -> stdout canonical
+# "disabled<TAB>" / "enabled<TAB><opts>"; rc 1 on any inconclusive output.
+# Real upstream contract (pam-module.c def_print_module_type): with the
+# tool present the query rc is 0 either way; ENABLED prints exactly one
+# config line — `auth:` optionally followed by space-separated module
+# args, e.g. `auth: debug` — and DISABLED prints NOTHING. Accept ONLY
+# those two forms (plus the token grammar above); anything else (extra
+# lines, garbage, `auth` without the colon) is inconclusive, fail closed.
+_pam_read_suse_fprintd_state() {
+    local out="" rc=0 raw_opts="" opts=""
+    out="$(pam-config -q --fprintd 2> /dev/null)" || rc=$?
+    [ "$rc" -eq 0 ] || return 1
+    if [ -z "$out" ]; then
+        printf '%s\t\n' "disabled"
+        return 0
+    fi
+    case "$out" in
+        *$'\n'*) return 1 ;;
+    esac
+    if ! printf '%s\n' "$out" | LC_ALL=C grep -Eq '^auth:([[:space:]]+[^[:space:]].*)?$'; then
+        return 1
+    fi
+    raw_opts="${out#auth:}"
+    opts="$(_pam_suse_options_canonical "$raw_opts")"
+    _pam_suse_options_valid "$opts" || return 1
+    printf '%s\t%s\n' "enabled" "$opts"
+}
+
+# Capture the CURRENT authselect state (profile + FULL enabled-feature
+# list) before this project mutates anything. Sidecar format v2:
+#   <magic>
+#   profile=<token>
+#   features=<space-separated feature tokens, possibly empty>
+# When no profile is selected `authselect current` fails and configure
+# fails closed here, before any mutation (documented behaviour: without a
+# parseable current state there is no baseline to restore to).
+_pam_capture_fedora_baseline() {
+    local dest="$_PAM_FEDORA_BASELINE" parsed="" profile="" features="" content=""
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if _pam_fedora_baseline_profile "$dest" > /dev/null 2>&1 \
+            && _pam_fedora_baseline_features "$dest" > /dev/null 2>&1; then
+            log_info "Keeping the existing Fedora authselect baseline at $dest (first-wins)."
+            _pam_fsync_baseline_file "$dest" "$(dirname "$dest")"
+            return 0
+        fi
+        log_error "Existing Fedora authselect baseline $dest is malformed (not a valid PAM baseline); refusing to change authselect state."
+        return 1
+    fi
+    if ! command -v authselect > /dev/null 2>&1; then
+        log_error "authselect not found; cannot capture the Fedora PAM baseline, refusing to change authselect state."
+        return 1
+    fi
+    if ! parsed="$(_pam_read_authselect_current)"; then
+        log_error "Failed to capture the Fedora authselect baseline ('authselect current' failed or has no parseable profile — e.g. no profile selected); refusing to change authselect state."
+        return 1
+    fi
+    profile="${parsed%%$'\t'*}"
+    features="${parsed#*$'\t'}"
+    content="$(printf '%s\nprofile=%s\nfeatures=%s' "$_PAM_FEDORA_BASELINE_MAGIC" "$profile" "$features")"
+    _pam_publish_baseline_file "$dest" "$content" _pam_fedora_baseline_valid || return 1
+    log_info "Captured Fedora authselect baseline (profile=$profile features=${features:-none}) to $dest."
+    return 0
+}
+
+_pam_capture_suse_baseline() {
+    # Format v2 (R73-08): <magic> + fprintd=<enabled|disabled> +
+    # options=<space-separated module options, empty iff disabled>.
+    local dest="$_PAM_SUSE_BASELINE" feature="" opts="" state="" content=""
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if _pam_suse_baseline_valid "$dest"; then
+            log_info "Keeping the existing SUSE pam-config baseline at $dest (first-wins)."
+            _pam_fsync_baseline_file "$dest" "$(dirname "$dest")"
+            return 0
+        fi
+        log_error "Existing SUSE pam-config baseline $dest is malformed (not a valid PAM baseline); refusing to change pam-config state."
+        return 1
+    fi
+    if ! command -v pam-config > /dev/null 2>&1; then
+        log_error "pam-config not found; cannot capture the SUSE PAM baseline, refusing to change pam-config state."
+        return 1
+    fi
+    # Strict reader (see _pam_read_suse_fprintd_state): ONLY empty output
+    # (disabled) or exactly one `auth:` line (enabled) is a verdict;
+    # anything else — including a valid-looking line plus garbage — fails
+    # closed here, before any mutation. Options pam-config cannot replay
+    # (anything but `debug` today) are likewise unstorable: fail closed
+    # BEFORE publishing a baseline or removing anything.
+    if ! state="$(_pam_read_suse_fprintd_state)"; then
+        log_error "Could not determine the pam-config fprintd state from 'pam-config -q --fprintd' output (expected empty output or a single 'auth:' line); refusing to change pam-config state."
+        return 1
+    fi
+    feature="$(_pam_suse_state_feature "$state")"
+    opts="$(_pam_suse_state_options "$state")"
+    if ! _pam_suse_options_replayable "$opts"; then
+        log_error "SUSE pam-config fprintd options '${opts}' cannot be replayed via supported pam-config options; refusing to change pam-config state."
+        return 1
+    fi
+    content="$(printf '%s\nfprintd=%s\noptions=%s' "$_PAM_SUSE_BASELINE_MAGIC" "$feature" "$opts")"
+    _pam_publish_baseline_file "$dest" "$content" _pam_suse_baseline_valid || return 1
+    log_info "Captured SUSE pam-config baseline (fprintd=$feature options=${opts:-none}) to $dest."
+    return 0
+}
+
+# Diff-replay: read the CURRENT profile+features, select the target
+# profile ONLY when it differs (a bare select would clobber the feature
+# set), then enable every target feature that is missing and disable every
+# currently-enabled feature that is not in the target. The result is
+# verified by re-reading `authselect current` and comparing profile +
+# feature SETS. rc 0=applied+verified, 1=apply/read/select failure,
+# 2=verify-read failure, 3=verify mismatch. $3 is the caller's retention
+# phrase for logs. Consuming any snapshot stays with the caller (baseline
+# wrapper consumes its sidecar; the txn rollback consumes nothing).
+_pam_replay_fedora_state() { # $1=profile $2=features $3=retain-phrase
+    local profile="${1:-}" features="${2:-}" retain="${3:-keeping state for retry}"
+    local parsed="" cur_profile="" cur_features="" feature=""
+    local -a _want=() _have=()
+    _pam_valid_baseline_token "$profile" || return 1
+    if ! command -v authselect > /dev/null 2>&1; then
+        log_error "authselect is unavailable; cannot replay the authselect state, $retain."
+        return 1
+    fi
+    if ! parsed="$(_pam_read_authselect_current)"; then
+        log_error "Cannot read the current authselect state ('authselect current' failed/unparseable); $retain."
+        return 1
+    fi
+    cur_profile="${parsed%%$'\t'*}"
+    cur_features="${parsed#*$'\t'}"
+    if [ "$cur_profile" != "$profile" ]; then
+        if ! sudo authselect select "$profile" 2> /dev/null; then
+            log_error "Failed to restore authselect profile '$profile'; $retain."
+            return 1
+        fi
+        # select resets the feature set to the profile's defaults: re-read
+        # before computing the diff, never replay against the stale list.
+        if ! parsed="$(_pam_read_authselect_current)"; then
+            log_error "Cannot re-read the authselect state after selecting '$profile'; $retain."
+            return 1
+        fi
+        cur_profile="${parsed%%$'\t'*}"
+        cur_features="${parsed#*$'\t'}"
+        # The select rc0 is not proof: the re-read must show the target
+        # profile before ANY enable/disable-feature toggle replays against
+        # a profile we did not intend to restore.
+        if [ "$cur_profile" != "$profile" ]; then
+            log_error "Authselect select did not switch to the baseline profile '$profile' (live profile=$cur_profile); $retain."
+            return 1
+        fi
+    fi
+    read -r -a _want <<< "$features"
+    read -r -a _have <<< "$cur_features"
+    for feature in "${_want[@]}"; do
+        if ! _pam_token_list_contains "$cur_features" "$feature"; then
+            if ! sudo authselect enable-feature "$feature" 2> /dev/null; then
+                log_error "Failed to re-enable authselect feature '$feature'; $retain."
+                return 1
+            fi
+        fi
+    done
+    for feature in "${_have[@]}"; do
+        if ! _pam_token_list_contains "$features" "$feature"; then
+            if ! sudo authselect disable-feature "$feature" 2> /dev/null; then
+                log_error "Failed to disable authselect feature '$feature' (not in the target set); $retain."
+                return 1
+            fi
+        fi
+    done
+    if ! sudo authselect apply-changes 2> /dev/null; then
+        log_error "authselect apply-changes failed while restoring the state; $retain."
+        return 1
+    fi
+    # Verification re-read: live profile + feature set must equal the
+    # target before any caller may consume its snapshot.
+    if ! parsed="$(_pam_read_authselect_current)"; then
+        log_error "Cannot verify the restored authselect state ('authselect current' failed after apply-changes); $retain."
+        return 2
+    fi
+    cur_profile="${parsed%%$'\t'*}"
+    cur_features="${parsed#*$'\t'}"
+    if [ "$cur_profile" != "$profile" ] || ! _pam_feature_sets_equal "$features" "$cur_features"; then
+        log_error "Authselect restore verification failed (live profile=$cur_profile features=${cur_features:-none}, target profile=$profile features=${features:-none}); $retain."
+        return 3
+    fi
+    return 0
+}
+
+_pam_restore_fedora_baseline() { # $1=consume (default 1; 0 = retain snapshot for deferred consume)
+    local consume="${1:-1}"
+    local dest="$_PAM_FEDORA_BASELINE" probe_rc=0 profile="" features="" rc=0
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        log_info "No Fedora authselect baseline snapshot at $dest; leaving authselect configuration untouched (this project recorded no authselect change)."
+        return 0
+    fi
+    _pam_rollback_complete || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        log_error "Rollback is incomplete (rc=$probe_rc); refusing to restore the Fedora authselect baseline and keeping it for retry."
+        return "$probe_rc"
+    fi
+    profile="$(_pam_fedora_baseline_profile "$dest")" || {
+        log_error "Fedora authselect baseline $dest is malformed; refusing to touch authselect and keeping it for manual recovery."
+        return 1
+    }
+    features="$(_pam_fedora_baseline_features "$dest")" || {
+        log_error "Fedora authselect baseline $dest is malformed; refusing to touch authselect and keeping it for manual recovery."
+        return 1
+    }
+    if ! command -v authselect > /dev/null 2>&1; then
+        log_error "authselect is unavailable; cannot restore the Fedora baseline, keeping $dest for retry."
+        return 1
+    fi
+    _pam_replay_fedora_state "$profile" "$features" "keeping $dest for retry" || rc=$?
+    [ "$rc" -eq 0 ] || return 1
+    # Deferred consume (R73-05b): state is replayed and verified by the replay
+    # helper, but the baseline stays until the caller finalizes.
+    if [ "$consume" != "1" ]; then
+        log_info "Restored Fedora authselect baseline (profile=$profile features=${features:-none}); snapshot $dest retained for deferred consume."
+        return 0
+    fi
+    _pam_consume_fedora_baseline "$dest" || return 1
+    log_info "Restored Fedora authselect baseline (profile=$profile features=${features:-none})."
+    return 0
+}
+
+_pam_consume_fedora_baseline() { # $1=baseline path
+    local dest="$1" rc=0
+    sudo rm -f -- "$dest" || rc=$?
+    if [ "$rc" -ne 0 ] || [ -e "$dest" ] || [ -L "$dest" ]; then
+        log_error "Could not consume the Fedora authselect baseline $dest; keeping it for retry."
+        return 1
+    fi
+    return 0
+}
+
+# Verify-only counterpart of the Fedora baseline restore: NO mutating tool
+# call — re-read `authselect current` and prove profile + feature SETS still
+# equal the retained baseline. rc 0 = verified (or no baseline pending);
+# otherwise rc 1 (2 = rollback probe untrustworthy), baseline retained. On
+# verified-pending, _PAM_FINALIZE_PROFILE/_FEATURES hold the baseline values.
+_pam_verify_fedora_baseline_restored() {
+    local dest="$_PAM_FEDORA_BASELINE" probe_rc=0 profile="" features="" parsed="" cur_profile="" cur_features=""
+    _PAM_FINALIZE_PENDING=0
+    _PAM_FINALIZE_PROFILE=""
+    _PAM_FINALIZE_FEATURES=""
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        log_info "No Fedora authselect baseline snapshot at $dest; nothing to verify."
+        return 0
+    fi
+    _pam_rollback_complete || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        log_error "Rollback is incomplete (rc=$probe_rc); refusing to verify the Fedora authselect baseline and keeping it for retry."
+        return "$probe_rc"
+    fi
+    profile="$(_pam_fedora_baseline_profile "$dest")" || {
+        log_error "Fedora authselect baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    }
+    features="$(_pam_fedora_baseline_features "$dest")" || {
+        log_error "Fedora authselect baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    }
+    if ! command -v authselect > /dev/null 2>&1; then
+        log_error "authselect is unavailable; cannot verify the restored Fedora baseline, keeping $dest for retry."
+        return 1
+    fi
+    if ! parsed="$(_pam_read_authselect_current)"; then
+        log_error "Cannot verify the restored Fedora authselect state ('authselect current' failed/unparseable); keeping $dest for retry."
+        return 1
+    fi
+    cur_profile="${parsed%%$'\t'*}"
+    cur_features="${parsed#*$'\t'}"
+    if [ "$cur_profile" != "$profile" ] || ! _pam_feature_sets_equal "$features" "$cur_features"; then
+        log_error "Authselect restore verification failed (live profile=$cur_profile features=${cur_features:-none}, target profile=$profile features=${features:-none}); keeping $dest for retry."
+        return 1
+    fi
+    _PAM_FINALIZE_PENDING=1
+    _PAM_FINALIZE_PROFILE="$profile"
+    _PAM_FINALIZE_FEATURES="$features"
+    return 0
+}
+
+# Deferred-consume finalization for Fedora: re-verify, then consume. No
+# baseline pending -> rc 0 no-op.
+_pam_finalize_fedora_baseline() {
+    local dest="$_PAM_FEDORA_BASELINE" rc=0
+    _PAM_FINALIZE_PENDING=0
+    _pam_verify_fedora_baseline_restored || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    [ "$_PAM_FINALIZE_PENDING" = "1" ] || return 0
+    _pam_consume_fedora_baseline "$dest" || return 1
+    log_info "Restored Fedora authselect baseline (profile=$_PAM_FINALIZE_PROFILE features=${_PAM_FINALIZE_FEATURES:-none})."
+    return 0
+}
+
+# Replay one canonical SUSE state (feature + exact opts) through pam-config
+# and verify by re-querying. rc 0 = applied+verified, 1 = apply failed (or
+# bad/unreplayable input, before any tool call), 2 = verify inconclusive,
+# 3 = verify mismatch. On rc 3 _PAM_SUSE_REPLAY_LIVE holds the canonical
+# live state for the caller's log. Shared by the uninstall baseline restore
+# and the per-invocation txn rollback (R73-07); neither consumes anything
+# here — consumption/retention stays with the caller.
+_PAM_SUSE_REPLAY_LIVE=""
+_pam_replay_suse_state() { # $1=feature $2=opts
+    local feature="${1:-}" opts="${2:-}" tok="" flag="" current="" rc=0
+    local -a _flags=() _toks=()
+    _PAM_SUSE_REPLAY_LIVE=""
+    case "$feature" in
+        enabled | disabled) ;;
+        *) return 1 ;;
+    esac
+    read -r -a _toks <<< "$opts"
+    for tok in "${_toks[@]}"; do
+        flag="$(_pam_suse_option_flag "$tok")" || return 1
+        _flags+=("$flag")
+    done
+    if ! command -v pam-config > /dev/null 2>&1; then
+        log_error "pam-config is unavailable; cannot replay the SUSE pam-config state."
+        return 1
+    fi
+    if [ "$feature" = "enabled" ]; then
+        if ! sudo pam-config -a --fprintd "${_flags[@]}" 2> /dev/null; then
+            return 1
+        fi
+    else
+        if ! sudo pam-config -d --fprintd 2> /dev/null; then
+            return 1
+        fi
+    fi
+    # Verify-before-consume (mirrors the Fedora restore): the -a/-d rc0 is
+    # not proof the tool applied the change. Re-query through the SAME
+    # strict parser capture uses and compare feature AND options exactly;
+    # a mismatch or an inconclusive query retains the caller's snapshot.
+    if ! current="$(_pam_read_suse_fprintd_state)"; then
+        return 2
+    fi
+    current="$(_pam_suse_state_canonical "$current")"
+    _PAM_SUSE_REPLAY_LIVE="$current"
+    if [ "$(_pam_suse_state_feature "$current")" != "$feature" ] \
+        || [ "$(_pam_suse_state_options "$current")" != "$opts" ]; then
+        return 3
+    fi
+    return 0
+}
+
+_pam_restore_suse_baseline() { # $1=consume (default 1; 0 = retain snapshot for deferred consume)
+    local consume="${1:-1}"
+    local dest="$_PAM_SUSE_BASELINE" probe_rc=0 feature="" opts="" state="" rc=0
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        log_info "No SUSE pam-config baseline snapshot at $dest; leaving pam-config configuration untouched (this project recorded no pam-config change)."
+        return 0
+    fi
+    _pam_rollback_complete || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        log_error "Rollback is incomplete (rc=$probe_rc); refusing to restore the SUSE pam-config baseline and keeping it for retry."
+        return "$probe_rc"
+    fi
+    state="$(_pam_suse_baseline_state "$dest")" || {
+        log_error "SUSE pam-config baseline $dest is malformed; refusing to touch pam-config and keeping it for manual recovery."
+        return 1
+    }
+    feature="$(_pam_suse_state_feature "$state")"
+    opts="$(_pam_suse_state_options "$state")"
+    if ! _pam_suse_options_replayable "$opts"; then
+        log_error "SUSE pam-config baseline $dest is malformed; refusing to touch pam-config and keeping it for manual recovery."
+        return 1
+    fi
+    # Final-fix (Fix 4): a v1 baseline (no options= line, written before
+    # options recording existed) replays as bare enabled/disabled with
+    # empty options — warn so the loss is visible: a pre-upgrade debug
+    # option cannot be recovered from such a file. Restore path only
+    # (the shared baseline parser and txn replay stay silent).
+    local _baseline_content=""
+    _baseline_content="$(_pam_read_baseline_file "$dest" 2> /dev/null || true)"
+    case "$_baseline_content" in
+        *$'\noptions='* | options=*) ;;
+        *)
+            log_warn "Legacy SUSE pam-config v1 baseline at $dest has no options= line; replaying without recorded options (a pre-upgrade debug option cannot be recovered)."
+            ;;
+    esac
+    if ! command -v pam-config > /dev/null 2>&1; then
+        log_error "pam-config is unavailable; cannot restore the SUSE baseline, keeping $dest for retry."
+        return 1
+    fi
+    _pam_replay_suse_state "$feature" "$opts" || rc=$?
+    case "$rc" in
+        0) ;;
+        1)
+            if [ "$feature" = "enabled" ]; then
+                log_error "Failed to re-enable pam-config fprintd from the baseline; keeping $dest for retry."
+            else
+                log_error "Failed to re-disable pam-config fprintd from the baseline; keeping $dest for retry."
+            fi
+            return 1
+            ;;
+        2)
+            log_error "Cannot verify the restored SUSE pam-config state ('pam-config -q --fprintd' failed/unparseable after restore); keeping $dest for retry."
+            return 1
+            ;;
+        *)
+            log_error "SUSE pam-config restore verification failed (live fprintd=$(_pam_suse_state_feature "${_PAM_SUSE_REPLAY_LIVE:-unknown}") options=$(_pam_suse_state_options "${_PAM_SUSE_REPLAY_LIVE:-}"), baseline fprintd=$feature options=${opts:-none}); keeping $dest for retry."
+            return 1
+            ;;
+    esac
+    # Deferred consume (R73-05b): state is replayed and verified above, but
+    # the baseline stays until the caller finalizes.
+    if [ "$consume" != "1" ]; then
+        log_info "Restored SUSE pam-config baseline (fprintd=$feature options=${opts:-none}); snapshot $dest retained for deferred consume."
+        return 0
+    fi
+    _pam_consume_suse_baseline "$dest" || return 1
+    log_info "Restored SUSE pam-config baseline (fprintd=$feature options=${opts:-none})."
+    return 0
+}
+
+_pam_consume_suse_baseline() { # $1=baseline path
+    local dest="$1" rc=0
+    sudo rm -f -- "$dest" || rc=$?
+    if [ "$rc" -ne 0 ] || [ -e "$dest" ] || [ -L "$dest" ]; then
+        log_error "Could not consume the SUSE pam-config baseline $dest; keeping it for retry."
+        return 1
+    fi
+    return 0
+}
+
+# Verify-only counterpart of the SUSE baseline restore: NO mutating tool
+# call — re-query `pam-config -q --fprintd` and prove feature AND options
+# still equal the retained baseline exactly. rc 0 = verified (or no baseline
+# pending); otherwise rc 1 (2 = rollback probe untrustworthy), baseline
+# retained. On verified-pending, _PAM_FINALIZE_FEATURE/_OPTS hold the values.
+_pam_verify_suse_baseline_restored() {
+    local dest="$_PAM_SUSE_BASELINE" probe_rc=0 feature="" opts="" state="" current=""
+    _PAM_FINALIZE_PENDING=0
+    _PAM_FINALIZE_FEATURE=""
+    _PAM_FINALIZE_OPTS=""
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        log_info "No SUSE pam-config baseline snapshot at $dest; nothing to verify."
+        return 0
+    fi
+    _pam_rollback_complete || probe_rc=$?
+    if [ "$probe_rc" -ne 0 ]; then
+        log_error "Rollback is incomplete (rc=$probe_rc); refusing to verify the SUSE pam-config baseline and keeping it for retry."
+        return "$probe_rc"
+    fi
+    state="$(_pam_suse_baseline_state "$dest")" || {
+        log_error "SUSE pam-config baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    }
+    feature="$(_pam_suse_state_feature "$state")"
+    opts="$(_pam_suse_state_options "$state")"
+    if ! _pam_suse_options_replayable "$opts"; then
+        log_error "SUSE pam-config baseline $dest is malformed; refusing to verify the restored state and keeping it for manual recovery."
+        return 1
+    fi
+    if ! command -v pam-config > /dev/null 2>&1; then
+        log_error "pam-config is unavailable; cannot verify the restored SUSE baseline, keeping $dest for retry."
+        return 1
+    fi
+    if ! current="$(_pam_read_suse_fprintd_state)"; then
+        log_error "Cannot verify the restored SUSE pam-config state ('pam-config -q --fprintd' failed/unparseable); keeping $dest for retry."
+        return 1
+    fi
+    current="$(_pam_suse_state_canonical "$current")"
+    if [ "$(_pam_suse_state_feature "$current")" != "$feature" ] \
+        || [ "$(_pam_suse_state_options "$current")" != "$opts" ]; then
+        log_error "SUSE pam-config restore verification failed (live fprintd=$(_pam_suse_state_feature "$current") options=$(_pam_suse_state_options "$current"), baseline fprintd=$feature options=${opts:-none}); keeping $dest for retry."
+        return 1
+    fi
+    _PAM_FINALIZE_PENDING=1
+    _PAM_FINALIZE_FEATURE="$feature"
+    _PAM_FINALIZE_OPTS="$opts"
+    return 0
+}
+
+# Deferred-consume finalization for SUSE: re-verify, then consume. No
+# baseline pending -> rc 0 no-op.
+_pam_finalize_suse_baseline() {
+    local dest="$_PAM_SUSE_BASELINE" rc=0
+    _PAM_FINALIZE_PENDING=0
+    _pam_verify_suse_baseline_restored || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    [ "$_PAM_FINALIZE_PENDING" = "1" ] || return 0
+    _pam_consume_suse_baseline "$dest" || return 1
+    log_info "Restored SUSE pam-config baseline (fprintd=$_PAM_FINALIZE_FEATURE options=${_PAM_FINALIZE_OPTS:-none})."
+    return 0
+}
+
 _configure_pam_fingerprint_body() {
     log_info "Configuring PAM for fingerprint authentication on $DISTRO_FAMILY ($DISTRO_ID)..."
 
@@ -7382,23 +8880,77 @@ _configure_pam_fingerprint_body() {
             # fprintd#214). Keep pam_fprintd OUT of system-auth and enable it
             # ONLY for sudo. /etc/pam.d/sudo is not managed by authselect, so
             # this survives `authselect apply-changes`.
+            # R73-07 ordering: strict preflight read -> per-invocation txn
+            # snapshot (incl. distro state) -> first-wins baseline capture
+            # (#55) -> distro mutation -> observe/verify -> sudo. Every
+            # failure after the txn routes through the ONE operation handler,
+            # which now also restores this invocation's pre-op authselect
+            # state (the first-wins baseline is never consumed by it).
+            if command -v authselect > /dev/null 2>&1; then
+                if ! _pam_read_authselect_current > /dev/null 2>&1; then
+                    log_error "Cannot read the current authselect state ('authselect current' failed/unparseable); refusing to change authselect state."
+                    return 1
+                fi
+            fi
             _pam_txn_begin || return 1
             if command -v authselect > /dev/null 2>&1; then
+                if ! _pam_capture_fedora_baseline; then
+                    _pam_rollback_operation_txn "Fedora baseline capture failure"
+                    return 1
+                fi
                 log_info "Reverting any with-fingerprint profile to avoid the GDM unlock claim race..."
-                sudo authselect disable-feature with-fingerprint 2> /dev/null || true
-                sudo authselect apply-changes 2> /dev/null || true
+                if ! sudo authselect disable-feature with-fingerprint 2> /dev/null; then
+                    log_error "authselect disable-feature with-fingerprint failed; refusing to continue (baseline kept for retry)."
+                    _pam_rollback_operation_txn "authselect disable-feature failure"
+                    return 1
+                fi
+                if ! sudo authselect apply-changes 2> /dev/null; then
+                    log_error "authselect apply-changes failed; refusing to continue (baseline kept for retry)."
+                    _pam_rollback_operation_txn "authselect apply-changes failure"
+                    return 1
+                fi
+                if ! _pam_txn_observe_distro_after_mutation; then
+                    _pam_rollback_operation_txn "authselect post-mutation verification failure"
+                    return 1
+                fi
             fi
             _pam_configure_sudo_checked '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return 1
             _pam_txn_release
             ;;
         suse)
-            _pam_txn_begin || return 1
             # Do NOT use `pam-config -a --fprintd` — it injects pam_fprintd into
             # common-auth/system-auth which gdm-password includes, causing the
             # GDM unlock claim race (GNOME/gdm#1071). Enable ONLY for sudo.
+            # R73-07 ordering as Fedora: strict preflight (incl. options
+            # replayability, R73-08) -> txn snapshot -> first-wins baseline
+            # (#55) -> `pam-config -d` -> observe/verify -> sudo; every
+            # post-txn failure routes through the operation handler.
             if command -v pam-config > /dev/null 2>&1; then
+                local _suse_preflight_state=""
+                if _suse_preflight_state="$(_pam_read_suse_fprintd_state)" \
+                    && _pam_suse_options_replayable "$(_pam_suse_state_options "$_suse_preflight_state")"; then
+                    :
+                else
+                    log_error "Could not determine the pam-config fprintd state from 'pam-config -q --fprintd' output (expected empty output or a single 'auth:' line with replayable options); refusing to change pam-config state."
+                    return 1
+                fi
+            fi
+            _pam_txn_begin || return 1
+            if command -v pam-config > /dev/null 2>&1; then
+                if ! _pam_capture_suse_baseline; then
+                    _pam_rollback_operation_txn "SUSE baseline capture failure"
+                    return 1
+                fi
                 log_info "Removing fprintd from common-auth/system-auth to avoid GDM claim race..."
-                sudo pam-config -d --fprintd 2> /dev/null || true
+                if ! sudo pam-config -d --fprintd 2> /dev/null; then
+                    log_error "pam-config -d --fprintd failed; refusing to continue (baseline kept for retry)."
+                    _pam_rollback_operation_txn "pam-config -d failure"
+                    return 1
+                fi
+                if ! _pam_txn_observe_distro_after_mutation; then
+                    _pam_rollback_operation_txn "pam-config post-mutation verification failure"
+                    return 1
+                fi
             fi
             _pam_configure_sudo_checked '^auth[[:space:]]\+include[[:space:]]\+system-auth' 'auth include system-auth' || return 1
             _pam_txn_release
@@ -7481,13 +9033,102 @@ _pam_rollback_complete() {
     return 0
 }
 
-disable_pam_fingerprint() {
-    local rc=0
+# --- Pending-snapshot kind vs distro family (R73-10) -------------------------
+# A pending PAM restore snapshot is only actionable by the family that owns
+# its kind: debian sidecar halves -> debian, Fedora baseline -> fedora, SUSE
+# baseline -> suse. arch/nixos/unknown have NO actionable kind. Dispatching
+# only the current family (the old behaviour) reported rc 0 while a
+# wrong-family snapshot stranded forever, so both disable phases preflight
+# the mismatch set and fail closed BEFORE any rollback probe or tool call.
+# Judge pending state from this library's own seam variables only (pam.sh
+# must source standalone; never call the fingerprint installer's probe).
+_pam_pending_paths_for_kind() { # $1=debian|fedora|suse -> stdout, one path per line
+    local kind="$1" path=""
+    local -a _paths=()
+    case "$kind" in
+        debian) _paths=("$_PAM_SEL_SIDECAR" "$_PAM_SAVED_SNAPSHOT_DIR" "$_PAM_COMMON_SNAPSHOT_DIR") ;;
+        fedora) _paths=("$_PAM_FEDORA_BASELINE") ;;
+        suse) _paths=("$_PAM_SUSE_BASELINE") ;;
+        *) return 0 ;;
+    esac
+    for path in "${_paths[@]}"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            printf '%s\n' "$path"
+        fi
+    done
+}
+
+# Prints every pending snapshot path whose kind the CURRENT family cannot
+# restore or consume, one per line. rc 0 = at least one mismatch, 1 = none.
+_pam_pending_mismatch_paths() {
+    local actionable="" kind="" path="" found=0
+    case "${DISTRO_FAMILY:-}" in
+        debian) actionable="debian" ;;
+        fedora) actionable="fedora" ;;
+        suse) actionable="suse" ;;
+    esac
+    for kind in debian fedora suse; do
+        [ "$kind" = "$actionable" ] && continue
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            printf '%s\n' "$path"
+            found=1
+        done < <(_pam_pending_paths_for_kind "$kind")
+    done
+    [ "$found" -eq 1 ]
+}
+
+# Fail-closed gate shared by the restore and finalize phases: any
+# non-actionable pending snapshot (including a wrong-family one alongside a
+# matched one) blocks EVERYTHING — rc 1, all snapshots retained, zero distro
+# tool calls. rc 0 = no mismatch, proceed.
+_pam_pending_mismatch_preflight() {
+    local mismatch="" matched="" actionable="" path="" pending=""
+    mismatch="$(_pam_pending_mismatch_paths)" || true
+    [ -n "$mismatch" ] || return 0
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        pending="${pending:+$pending, }$path"
+    done <<< "$mismatch"
+    case "${DISTRO_FAMILY:-}" in
+        debian) actionable="debian" ;;
+        fedora) actionable="fedora" ;;
+        suse) actionable="suse" ;;
+    esac
+    if [ -n "$actionable" ]; then
+        while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            matched="${matched:+$matched, }$path"
+        done < <(_pam_pending_paths_for_kind "$actionable")
+    fi
+    case "${DISTRO_FAMILY:-}" in
+        debian | fedora | suse | arch | nixos)
+            log_error "A PAM restore snapshot is pending for a different distro family than '${DISTRO_FAMILY:-}' ($pending) and cannot be restored automatically — manual recovery required: restore the PAM state from the snapshot(s) manually (see docs/UNINSTALL.md), then remove the snapshot(s), or re-run the uninstall under the matching distro family; the snapshot(s) are retained and no PAM state was changed.${matched:+ Matched-kind snapshot(s) also retained: $matched.}"
+            ;;
+        *)
+            log_error "Unknown distro family '${DISTRO_FAMILY:-}'; a PAM restore snapshot is pending ($pending) and cannot be restored automatically — manual recovery required: restore the PAM state from the snapshot(s) manually (see docs/UNINSTALL.md), then remove the snapshot(s), or re-run the uninstall under the matching distro family; the snapshot(s) are retained for retry and no PAM state was changed."
+            ;;
+    esac
+    return 1
+}
+
+# Restore phase (R73-05b): replay the matched snapshot into live PAM state
+# and verify it there, but do NOT consume the snapshot. The caller finalizes
+# (verify + consume) only after the surrounding uninstall steps that could
+# re-mutate PAM (package operations) have finished successfully. Neither
+# phase calls _pam_sudo_post_rollback_check: the compat wrapper below does,
+# exactly once, as before.
+disable_pam_fingerprint_restore() {
+    local rc=0 probe_rc=0
     log_info "Disabling PAM fingerprint authentication on $DISTRO_FAMILY ($DISTRO_ID)..."
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "PAM rollback skipped in dry-run mode."
         return 0
+    fi
+
+    if ! _pam_pending_mismatch_preflight; then
+        return 1
     fi
 
     case "$DISTRO_FAMILY" in
@@ -7497,10 +9138,9 @@ disable_pam_fingerprint() {
             # are outside the manifest, so they are restored from the first-wins
             # sidecar snapshot and converged with --package ONLY after rollback
             # is confirmed complete (a surviving sudo record means "retry").
-            local probe_rc=0
             _pam_rollback_complete || probe_rc=$?
             case "$probe_rc" in
-                0) _pam_restore_debian_selection || rc=$? ;;
+                0) _pam_restore_debian_selection 0 || rc=$? ;;
                 # FINDING #3: propagate the probe rc (including rc 2 for a
                 # corrupt manifest) instead of warning and returning success.
                 *) rc="$probe_rc" ;; # warning logged by _pam_rollback_complete
@@ -7508,24 +9148,17 @@ disable_pam_fingerprint() {
             ;;
         fedora)
             log_info "sudo PAM is restored by manifest rollback; $_PAM_SUDO_PATH is not edited."
-            # Known limitation: authselect's profile state is outside the
-            # manifest. Keep the existing tool calls, but tell the user.
-            if command -v authselect > /dev/null 2>&1; then
-                log_info "Disabling fingerprint via authselect..."
-                sudo authselect disable-feature with-fingerprint 2> /dev/null || true
-                sudo authselect apply-changes 2> /dev/null || true
-                log_warn "authselect profile state is not tracked by the manifest; restore any pre-existing with-fingerprint profile manually."
-            fi
+            # Restore the first-wins authselect baseline captured at
+            # configure time (#55) — only when that baseline exists (proof
+            # we changed it) and rollback is complete; otherwise authselect
+            # is not called at all. Tool failures fold into rc.
+            _pam_restore_fedora_baseline 0 || rc=$?
             ;;
         suse)
             log_info "sudo PAM is restored by manifest rollback; $_PAM_SUDO_PATH is not edited."
-            # Known limitation: pam-config's profile state is outside the
-            # manifest. Keep the existing tool calls, but tell the user.
-            if command -v pam-config > /dev/null 2>&1; then
-                log_info "Ensuring fprintd not in common-auth via pam-config..."
-                sudo pam-config -d --fprintd 2> /dev/null || true
-                log_warn "pam-config profile state is not tracked by the manifest; restore any pre-existing fprintd profile manually."
-            fi
+            # Restore the first-wins pam-config baseline (#55), gated like
+            # Fedora above; with no baseline pam-config is never called.
+            _pam_restore_suse_baseline 0 || rc=$?
             ;;
         arch)
             log_info "sudo PAM is restored by manifest rollback; $_PAM_SUDO_PATH is not edited."
@@ -7538,7 +9171,49 @@ disable_pam_fingerprint() {
             log_info "Please revert any manual PAM fprintd entries from /etc/pam.d/system-auth if needed."
             ;;
     esac
+    return "$rc"
+}
 
+# Finalize phase (R73-05b): re-verify the live state against the retained
+# matched snapshot (no tool mutation) and consume it only on exact match.
+# No matched snapshot pending -> rc 0 no-op. Mismatched-kind snapshots were
+# already refused by the preflight above.
+disable_pam_fingerprint_finalize() {
+    local rc=0
+    log_info "Finalizing PAM fingerprint removal on $DISTRO_FAMILY ($DISTRO_ID)..."
+
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "PAM rollback finalization skipped in dry-run mode."
+        return 0
+    fi
+
+    if ! _pam_pending_mismatch_preflight; then
+        return 1
+    fi
+
+    case "$DISTRO_FAMILY" in
+        debian) _pam_finalize_debian_selection || rc=$? ;;
+        fedora) _pam_finalize_fedora_baseline || rc=$? ;;
+        suse) _pam_finalize_suse_baseline || rc=$? ;;
+        arch | nixos | *) ;;
+    esac
+    return "$rc"
+}
+
+# Compat wrapper: restore (deferred consume) then finalize, i.e. exactly the
+# pre-split behavior for standalone callers. The fingerprint uninstaller
+# drives the two phases separately so consumption can wait until package
+# operations have finished.
+disable_pam_fingerprint() {
+    local rc=0
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "PAM rollback skipped in dry-run mode."
+        return 0
+    fi
+    disable_pam_fingerprint_restore || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        disable_pam_fingerprint_finalize || rc=$?
+    fi
     # One check for every distro: silent when the record was consumed, explicit
     # warning when rollback failed or the manifest cannot be trusted. It stays
     # read-only and is ALWAYS called, but its own rc never masks the real rc.

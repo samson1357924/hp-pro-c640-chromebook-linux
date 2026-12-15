@@ -141,31 +141,106 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-04 — R27-T regressions + R29 precision added; local pre-push)
+#### Current status and unit-test totals (as of 2026-12-15 — rollback suite re-measured at HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on top of `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code), the Round-5 base); the other three suites were measured at `123cd23` and are unaffected by the meson fix; local pre-push; docs commit follows)
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | local pre-push on this HEAD (1189 + 51 new: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases); stub |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | local pre-push on this HEAD; stub |
-| `tests/rollback-test.sh` | **3268 passed, 3 failed (0750 home)** / **3271 passed, 0 failed (traversable copy)** | root; the 3 failures are the documented 3× PAM-164 uid-65534 traversal probes on a `0750` home (identical in normal and degraded envs); PAM-19 isolation green in both |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine (1240 = 1189 + 51 post-CI cases: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases) |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine |
+| `tests/rollback-test.sh` | **8660 passed, 3 failed (8663 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `422aa21` + this docs fix pending on this machine, CI-like env-cleared (private mount namespace hiding the host `/etc/systemd/user` user unit, `SUDO_USER` cleared; worktree still under the `0750` home) — a plain host run aborts earlier in `test_kbd_backlight_sync_install` (see provenance below); the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (`PAM-164: same uid compares state via the sudo-backed helper`, `... selection ...`, `... byte copies ...`, each expected `0`, got `3`) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
+| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root (`sudo -n`); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
 that HEAD). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)** are post-CI local additions on
-this machine and will be covered by CI on the next push. The local **3268/3** rollback
-runs (normal + `STUB_FAIL_ROLLBACK_PY=1`-poisoned degraded envs, identical 3× PAM-164)
-are on a `0750` home; **3271/0** holds in a byte-identical traversable copy. Real-S3
+this machine and will be covered by CI on the next push. The local rollback run at
+HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus
+the final-review meson NUL fix `422aa21`, on the
+Round-5 base `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code); 2026-12-15, this
+machine, CI-like env-cleared as in the
+table above) is
+**8660 passed / 3 failed
+(8663 total)** on a
+`0750` home; the traversable-copy variant has not been re-measured at this SHA
+(pending CI) — the **3271/0** above is the historical `c840c01` CI run. Real-S3
 evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
 
-**Provenance:** the three numbers above are **local pre-push runs, not CI results** and **not
-real-S3 evidence**. The rollback **3271/0** was run in a byte-identical traversable copy; in a
-non-traversable home (`0750`) the same suite instead reports **SEVEN** local-environment
-failures — **3× PAM-164 uid-65534 probes + 4× PAM-167 restore-seam fault injection** — and
-**3271/0 is obtained only from a traversable copy**; the real PAM helper + libpam oracle CI job
+**Provenance:** the four numbers above are **local pre-push runs, not CI results** and **not
+real-S3 evidence**. At HEAD `422aa21` + this docs fix pending (Stages 1-6
+`0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on the Round-5 base `ac2235d` + `b2e9e87` (docs) +
+`c93b0ec` (code)) on this non-traversable
+`0750` home the rollback suite reports **8660/3 (8663 total)** in the CI-like
+env-cleared run described in the table — only the
+3× PAM-164 same-uid sudo-backed helper probes
+(state/selection/byte copies) fail, because uid 65534 cannot traverse the `0750` home to
+source `lib/pam.sh`; the traversable-copy variant is not re-measured at this SHA (pending
+CI). The plain host run (`sudo -n`, logged-in session with `/run/user/1000`
+present, real `/etc/systemd/user/c640-kbd-backlight-sync.service` present)
+instead aborts in `test_kbd_backlight_sync_install`
+(`kbd sync install records user service (expected: '1', got: '0')`): the real
+user unit skips the `--global cat` probe, `SUDO_USER` resolves uid 1000 and
+`/run/user/1000` exists, so the is-active probe runs as
+`sudo -u <user> XDG_RUNTIME_DIR=... LC_ALL=C systemctl --user is-active ...`,
+which that test's sudo stub (`shift 2; exec "$@"`) cannot execute (rc 127 on
+the `VAR=val` argv) — no service record is minted, and the following
+`services[0]` read aborts the suite under `set -e` before any summary (the
+`test_keyd_service_manifest_failure_*` pair is not reached in that run).
+Those are the documented host-interference failures (Stage-4-proven on clean
+HEAD); in the env-cleared run both tests run and pass. Historically, in the
+`c840c01`-era runs recorded here, **3271/0** was obtained only
+from a byte-identical traversable copy, and a non-traversable `0750` run at that time
+instead reported **SEVEN** local-environment failures — **3× PAM-164 uid-65534 probes +
+4× PAM-167 restore-seam fault injection**; the real PAM helper + libpam oracle CI job
 passed at the review baseline, and a real libpam self-test passed at the ownership stage. No CI
-numbers exist yet for this round's final pushed SHA: **only the final pushed SHA's own CI,
-re-run on the pushed HEAD, is acceptance evidence**; CI must re-run on the pushed HEAD. The
-dated 2026-11-27 snapshot below is **historical at that point** and is intentionally not
+numbers exist yet for current HEAD `422aa21` + this docs fix pending (the Fedora/SUSE real-tool
+round-trips, EC smoke, plan capture/parser steps, actionlint and rollback jobs
+included — all pending the final push; the previous SHA's full rollback CI
+passed, but that is not evidence for this SHA): **only the final
+pushed SHA's own CI, re-run on the pushed HEAD, is acceptance evidence**; CI must re-run
+on the pushed HEAD. Round-2 supersedes two previously disclosed residuals: the
+keyboard brightness strand-on-reboot is fixed by the durable cleanup marker plus the
+saved-value sidecar, and the EC ExecStop unit-byte-compare-only check is superseded by
+the effective-unit verification (the seed `scope_key` grouping is unchanged, so
+duplicate/alias seed records still fail closed). Round-3 further supersedes the
+keyboard quiescence/uid and EC scope/generic-entrypoint/lifecycle residuals
+disclosed at that review: the keyboard uninstall now verifies quiescence at
+gate-1 and gate-2, binds retry evidence to the capturing uid, defers the
+backlight service restore until after the verified cleanup, and refuses
+install while cleanup is pending; EC service records now carry explicit scope
+(with lone legacy user-scope migration flagged unverified and both-scope
+refusal), the generic `backup-restore` entry point routes EC through the
+staged uninstall, and EC install/enable plus retry-entry live-quiescence are
+gated as documented in UNINSTALL.md (all fixed at the static/unit level and
+covered by the local suites above; distro CI still pending). Round-4 further
+supersedes residuals from that review: the CI dnf-singular grep and SUSE sudo
+PAM fixture are fixed, `systemctl cat` query errors are classified apart from
+confirmed-absent units, the migrated EC scope record stays flagged
+`scope_migrated_unverified` and refuses until the operator confirms its
+`was_*` system-scope values, EC gains a durable post-restore stage, user-scope
+service records capture their owner uid/user at creation, the keyboard
+deferred restore is bound to that original user and consumes evidence last
+after a verified reload, and the dispatcher routes keyboard through its
+staged uninstall with the generic `all` pass excluding `ec,keyboard` (all
+fixed at the static/unit level and covered by the local suites above; distro
+CI still pending). Round-5 further supersedes residuals from that review:
+service-state capture at mint now requires proven `is-enabled`/`is-active`
+outputs — a query that cannot prove the state (e.g. in a systemd-less
+container) refuses to mint a baseline instead of recording a guessed state,
+so EC enable cannot proceed either; keyboard install refuses before any
+deployment when the existing backlight service record belongs to another
+user (ownership is never inferred from intact file records); and the
+`kbd-backlight-cleanup-done` marker records cleanup completion before the
+original service is restarted, so a retry never replays brightness/state
+cleanup against the restored service (all fixed at the static/unit level
+and covered by the local suites above; distro CI still pending). The one
+Round-3 item that remains
+**CI-probe pending** is the dnf auto-confirm disable on executing removes:
+Fedora CI must prove `--setopt=assumeyes=False`/`defaultyes=False`/
+`assumeno=False` holds on the pushed SHA, with manual-only removal as the
+documented fallback if it does not. Other disclosed residuals (e.g. a
+writer already inside `WRITE_LOCK`, the few-syscall PAM sampling window) remain open
+as noted in their sections below. The dated 2026-11-27 snapshot below is **historical
+at that point** and is intentionally not
 updated; earlier totals — 1027/450/2897 (twentieth re-review), 1084/520/3138
 (twenty-third re-review at 2026-11-30, `7592c1a`), 976/398/2508 (nineteenth re-review) —
 are **historical at that point**, not current.
@@ -817,6 +892,10 @@ Commits: `a03e4a0`, `461e18e`, `ff78712`.
   `package:libfprint-crfpmoc` are skipped, logging
   `skipping manifest entry with non-absolute target` (Meson plan destinations must be
   absolute too), so the installer never writes a record its own validator would reject.
+  Superseded (#55): `manifest_add_entry` now refuses non-absolute targets loudly
+  with rc 1 (`refusing manifest entry with non-absolute target: …`) and writes
+  nothing; package ownership moved to real `packages[]` entries via
+  `manifest_add_package`. The skip-and-log behaviour above is the historical record.
 
 #### Eighth re-review fixes (2026-11-23, unit-tested)
 
@@ -930,7 +1009,9 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   restores them only after rollback is confirmed complete.
   A read-only post-rollback check warns on a stale manifest record
   or a corrupt manifest but never mutates a file; Fedora `authselect` and openSUSE
-  `pam-config` profile state is a documented limitation (warning only). PAM-1..8 verify
+  `pam-config` states are captured first-wins at configure and restored on
+  uninstall only when the baseline exists and rollback is complete (#55,
+  superseding the earlier warning-only limitation). PAM-1..8 verify
   byte-identical sudo PAM after install + uninstall when the original already had the line.
 * **The lock's parent directory is a root-controlled trust boundary.** Only a root-owned
   parent is accepted (no EUID/UID branch), every ancestor is checked (non-root-owned or
@@ -951,7 +1032,7 @@ Commits: `751c609`, `6774033`, `69712a4`, `dab9436`.
   rollback with byte-identical PAM files (+5 assertions, bringing the total to
   **1392** at that point; the rollback suite was **2508** cases at that point
   (historical at that point; current totals are in the current block above; the
-  current rollback suite is **3271** cases)).
+  current rollback suite is **8663** cases)).
 
 #### Twelfth re-review fixes (2026-11-24, unit-tested)
 
@@ -989,8 +1070,9 @@ Commits: `6b56b0e`, `883d9c7`, `783a035`.
   race. Because a later `pam-auth-update --package` derives the profile list from the current
   `common-*` content, the installer also takes a first-wins snapshot of the selection and
   `/var/lib/pam` files, converges them itself with `--package`, and restores them on uninstall
-  after rollback completes. Fedora `authselect` / openSUSE `pam-config` profile-state
-  warnings remain.
+  after rollback completes. Fedora `authselect` / openSUSE `pam-config` states are
+  likewise captured first-wins and restored on uninstall (#55, superseding the
+  earlier warning-only text).
 
 #### Thirteenth re-review fixes (2026-11-24, unit-tested)
 

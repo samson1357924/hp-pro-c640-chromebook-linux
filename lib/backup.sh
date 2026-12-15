@@ -842,22 +842,24 @@ if not os.path.exists(mp):
 try:
     with open(mp) as f:
         data = json.load(f)
+    matches = [g for g in data.get("groups", [])
+               if isinstance(g, dict) and g.get("group") == group and g.get("user") == user]
+    if not matches:
+        sys.exit(1)
+    for g in matches:
+        w = g.get("was_member")
+        if not isinstance(w, bool):
+            sys.exit(2)          # defence in depth; the validator gate rejects this too
+        if "added_by_project" in g and not isinstance(g["added_by_project"], bool):
+            sys.exit(2)          # defence in depth; wrong type is never permission evidence
+    for g in matches:
+        if g["was_member"] is False or g.get("added_by_project") is True:
+            sys.exit(0)          # explicit false OR a per-install added flag proves we added it
+    sys.exit(3)                  # all true, no added flag: pre-existing, safe to drop stale metadata
 except Exception:
+    # Any non-SystemExit failure (bad shape, stub crash): rc 2, never the
+    # rc 1 "no record" verdict the caller would treat as a safe no-op.
     sys.exit(2)
-matches = [g for g in data.get("groups", [])
-           if isinstance(g, dict) and g.get("group") == group and g.get("user") == user]
-if not matches:
-    sys.exit(1)
-for g in matches:
-    w = g.get("was_member")
-    if not isinstance(w, bool):
-        sys.exit(2)          # defence in depth; the validator gate rejects this too
-    if "added_by_project" in g and not isinstance(g["added_by_project"], bool):
-        sys.exit(2)          # defence in depth; wrong type is never permission evidence
-for g in matches:
-    if g["was_member"] is False or g.get("added_by_project") is True:
-        sys.exit(0)          # explicit false OR a per-install added flag proves we added it
-sys.exit(3)                  # all true, no added flag: pre-existing, safe to drop stale metadata
 '
 
 # Single validation source for all manifest readers/writers. Reads the path
@@ -877,7 +879,7 @@ sys.exit(3)                  # all true, no added flag: pre-existing, safe to dr
 # field with the wrong type is still invalid and fails closed. Canonical output
 # never injects it into existing records (first-wins byte semantics).
 _MANIFEST_VALIDATE_PY='
-import json, sys, os
+import json, sys, os, stat
 
 mp = sys.argv[1]
 
@@ -892,9 +894,21 @@ def check(obj, key, kind, where, required=False):
         return
     value = obj[key]
     if kind == "str":
-        ok = isinstance(value, str)
+        # Reject embedded NULs: every str-kind field is argv/log-bound
+        # (service names, components, users, timestamps, ...) and
+        # subprocess rejects NUL-bearing argv with ValueError. No
+        # legitimate manifest str contains a NUL byte. The meson_txn
+        # list-of-strings fields below are checked manually with the
+        # same NUL rejection.
+        ok = isinstance(value, str) and "\x00" not in value
     elif kind == "bool":
         ok = isinstance(value, bool)
+    elif kind == "uid":
+        # bool is a subclass of int: isinstance(True, int) is True, so
+        # the bool trap needs the explicit isinstance(..., bool) exclusion
+        # (a literal `not bool(value)` would reject every nonzero uid).
+        ok = (isinstance(value, int) and not isinstance(value, bool)
+              and value >= 0)
     elif kind == "abspath":
         # isinstance first: os.path.isabs(12) raises TypeError (traceback
         # instead of a MANIFEST_INVALID diagnostic). Reject embedded NULs
@@ -908,12 +922,32 @@ def check(obj, key, kind, where, required=False):
         invalid("%s.%s must be %s (got %s)" %
                 (where, key,
                  {"str": "a string", "bool": "a boolean",
+                  "uid": "a non-negative integer uid",
                   "abspath": "an absolute path string"}[kind],
                  repr(value)[:80]))
 
+def no_dupes(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key %r" % k)
+        obj[k] = v
+    return obj
+
+# R73-09: open without following symlinks and without blocking. O_NOFOLLOW
+# makes a dangling (or any) symlink fail ELOOP here instead of being silently
+# followed; O_NONBLOCK + fstat makes a FIFO/device fail the S_ISREG check
+# immediately instead of blocking forever on open/read (callers may hold the
+# manifest lock). The fstat on the opened fd is authoritative against TOCTOU.
 try:
-    with open(mp, "r") as f:
-        data = json.load(f)
+    fd = os.open(mp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        invalid("manifest is not a regular file")
+    with os.fdopen(fd, "r") as f:
+        data = json.load(f, object_pairs_hook=no_dupes)
+except SystemExit:
+    raise
 except Exception as e:
     invalid("cannot parse manifest: %s" % e)
 
@@ -922,10 +956,10 @@ if not isinstance(data, dict):
     invalid("top-level JSON value is not an object")
 if not isinstance(data.get("records"), list):
     invalid("records is missing or not a list")
-for key in ("services", "groups"):
+for key in ("services", "groups", "packages", "actions"):
     if key in data and not isinstance(data[key], list):
         invalid("%s is not a list" % key)
-for key in ("records", "services", "groups"):
+for key in ("records", "services", "groups", "packages", "actions"):
     for i, item in enumerate(data.get(key, [])):
         if not isinstance(item, dict):
             invalid("%s[%d] is not an object" % (key, i))
@@ -937,7 +971,17 @@ if "version" in data:
 # Downgrade note (A7): schema-wise, older readers preserve the unknown
 # "backup" field (unknown keys are ignored), but an old rollback ignores
 # the binding and picks the oldest glob match instead. Do not downgrade
-# between install and uninstall of a bound lifecycle.
+# between install and uninstall of a bound lifecycle. The same applies to
+# "added_by_project" (R73-02 seed provenance): a present non-bool is invalid
+# here, but an old reader ignores it and would treat the record as legacy.
+# The same applies to "scope_migrated_unverified" (R73-03A1): a present
+# non-bool is invalid here, but an old reader ignores it and would treat
+# the migrated was_* values as verified original state. The same applies
+# to the service owner binding "owner_uid"/"owner_user" (R73-04): a
+# present wrong-typed value is invalid here, but an old reader ignores
+# both keys and would treat the record as legacy/unbound (deriving the
+# user from the CURRENT invoker instead of the captured owner). Do not
+# downgrade between install and uninstall of a bound lifecycle.
 for i, rec in enumerate(data["records"]):
     where = "records[%d]" % i
     check(rec, "target",       "abspath", where, required=True)
@@ -945,6 +989,7 @@ for i, rec in enumerate(data["records"]):
     check(rec, "was_existing", "bool",    where, required=True)
     check(rec, "installed_at", "str",     where)   # optional: no safety impact
     check(rec, "backup",       "abspath", where)   # optional: bound backup (#58)
+    check(rec, "added_by_project", "bool", where)  # optional: install-time provenance (R73-02)
 
 # meson_txn (optional): written atomically with the meson commit batch;
 # its id is the journal replay guard (post-batch crash recovery compares
@@ -960,7 +1005,8 @@ if "meson_txn" in data:
         if _tk not in mtxn:
             invalid("meson_txn.%s is missing required field %s" % (_tk, _tk))
         if (not isinstance(mtxn[_tk], list)
-                or not all(isinstance(_x, str) for _x in mtxn[_tk])):
+                or not all(isinstance(_x, str) and "\x00" not in _x
+                           for _x in mtxn[_tk])):
             invalid("meson_txn.%s must be a list of strings (got %s)" %
                     (_tk, repr(mtxn[_tk])[:80]))
 
@@ -971,6 +1017,23 @@ for i, svc in enumerate(data.get("services", [])):
     check(svc, "was_enabled", "bool", where, required=True)
     check(svc, "was_active",  "bool", where, required=True)
     check(svc, "scope",       "str",  where)       # optional: user scope added later
+    check(svc, "scope_migrated_unverified", "bool", where)  # optional: legacy scope migration (R73-03A1)
+    # owner_uid/owner_user (optional, R73-04): the user captured at
+    # service-state time for a user-scope record. Absent = legacy unbound
+    # record (valid here; the owner probe answers rc 1). Present with the
+    # wrong type = whole manifest invalid (fail closed). Each field is
+    # checked independently, so a half-bound record (exactly one field)
+    # loads fine here and is rejected as corrupt by the owner probe.
+    check(svc, "owner_uid",   "uid",  where)       # optional: captured owner uid (non-negative int)
+    check(svc, "owner_user",  "str",  where)       # optional: captured owner username
+    # Targeted empty rejection for owner_user ONLY: the "str" kind accepts
+    # "" (other legacy string fields tolerate empty at load and fail
+    # closed per-field at their action sites), but an empty owner name is
+    # a useless binding half — no writer emits it, and undefining it here
+    # keeps the legacy tolerance of every other field untouched.
+    if "owner_user" in svc and not svc["owner_user"]:
+        invalid("%s.owner_user must be a non-empty string (got %s)" %
+                (where, repr(svc["owner_user"])[:80]))
     # Scope enum: writers emit only "system"/"user" (_manifest_add_service_body
     # assigns exactly those two), so any other present value (including "")
     # is an invalid manifest. Other empty-string fields are tolerated at
@@ -988,11 +1051,45 @@ for i, grp in enumerate(data.get("groups", [])):
     check(grp, "was_member",        "bool", where, required=True)
     check(grp, "added_by_project",  "bool", where)   # optional; wrong type -> invalid
 
+# packages[] (#55): real package-manager ownership, replacing the discarded
+# "package:<name>" pseudo-records. name+component are both required: a
+# package entry without a component could never prove WHICH component
+# installed it, so it must never authorize a package removal.
+for i, pkg in enumerate(data.get("packages", [])):
+    where = "packages[%d]" % i
+    check(pkg, "name",      "str", where, required=True)
+    check(pkg, "component", "str", where, required=True)
+    check(pkg, "installed_at", "str", where)   # optional: no safety impact
+    check(pkg, "evra",     "str", where)   # optional: R73-01 recorded identity (legacy entries omit)
+    check(pkg, "arch",     "str", where)   # optional: R73-01 recorded identity
+    if not pkg.get("name"):
+        invalid("%s.name must be a non-empty string" % where)
+    if not pkg.get("component"):
+        invalid("%s.component must be a non-empty string" % where)
+
+# actions[] (R73-03): explicit install-time action evidence, e.g. the
+# ec battery-full reset authorization recorded only after the battery
+# daemon was successfully enabled, and the ec uninstall daemon-reload
+# retry marker. component+name are both required: an entry without a
+# component could never prove WHICH component authorized the action, so
+# it must never authorize a hardware reset or a retry step.
+for i, act in enumerate(data.get("actions", [])):
+    where = "actions[%d]" % i
+    check(act, "name",      "str", where, required=True)
+    check(act, "component", "str", where, required=True)
+    check(act, "installed_at", "str", where)   # optional: no safety impact
+    if not act.get("name"):
+        invalid("%s.name must be a non-empty string" % where)
+    if not act.get("component"):
+        invalid("%s.component must be a non-empty string" % where)
+
 # Canonical output (unchanged): defaults are only added at the top level;
 # record-level fields are never injected/reordered, preserving first-wins.
 data.setdefault("version", "2.0")
 data.setdefault("services", [])
 data.setdefault("groups", [])
+data.setdefault("packages", [])
+data.setdefault("actions", [])
 print(json.dumps(data, sort_keys=True, separators=(",", ":")))
 '
 
@@ -1003,7 +1100,7 @@ manifest_load() {
     # -e/-L together: a dangling symlink is NOT "missing" and must never be
     # replaced with a fresh empty manifest.
     if [ ! -e "$MANIFEST_FILE" ] && [ ! -L "$MANIFEST_FILE" ]; then
-        MANIFEST_JSON='{"records":[],"services":[],"version":"2.0","groups":[]}'
+        MANIFEST_JSON='{"records":[],"services":[],"version":"2.0","groups":[],"packages":[],"actions":[]}'
         MANIFEST_CREATED=1
         return 0
     fi
@@ -1021,8 +1118,14 @@ manifest_load() {
 }
 
 manifest_has_target() {
-    # $1=target; 0=tracked (reinstall), 1=not tracked (safe to back up),
-    # 2=manifest corrupt/unreadable (fail closed; never conflated with 1).
+    # $1=target [$2=component]; 0=tracked (reinstall), 1=not tracked (safe
+    # to back up), 2=manifest corrupt/unreadable (fail closed; never
+    # conflated with 1). With $2 given (R73-04) the record must ALSO carry
+    # that component: a same-path record owned by another component must
+    # never authorize executing/replacing this component's artifact. The
+    # 1-arg form keeps the legacy any-component presence semantics its
+    # PAM callers rely on. Python argc is 4 (probe-class, below every
+    # writer-stub threshold).
     if ! manifest_load; then
         return 2
     fi
@@ -1033,18 +1136,134 @@ manifest_has_target() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel: python 0=found, 10=absent, 20=corrupt. Python's default
+    # exception exit (1) must never read as "absent", so absent is 10 and the
+    # shell maps every other non-zero rc (incl. 1 and 127) to corrupt (2).
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_TARGET
 import json, sys
-data = json.load(sys.stdin)
-target = sys.argv[1]
-if any(isinstance(r, dict) and r.get("target") == target for r in data.get("records", [])):
-    sys.exit(0)
-sys.exit(1)
-' "$1" 2> /dev/null || rc=$?
-    if [ "$rc" -gt 1 ]; then
+try:
+    data = json.load(sys.stdin)
+    target, comp = sys.argv[1], sys.argv[2]
+    if any(isinstance(r, dict) and r.get("target") == target
+           and (not comp or r.get("component") == comp)
+           for r in data.get("records", [])):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "${2:-}" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_record_provenance() {
+    # $1=target; prints exactly one token and returns:
+    #   untracked   rc 1 (no record for the target)
+    #   created     rc 0 (was_existing=false + added_by_project=true:
+    #               install-time evidence the project created the target)
+    #   existing    rc 0 (was_existing=true: target pre-existed at install)
+    #   legacy      rc 0 (record exists but carries no install-time
+    #               provenance: was_existing=false without the flag —
+    #               deletion evidence is absent, treat conservatively)
+    #   duplicate   rc 3 (more than one record in the target's
+    #               scope_key group — see below)
+    #   corrupt     rc 2 (manifest_load failed, was_existing/added flag not
+    #               a bool, or python3 unavailable/crashed)
+    # Final-fix (Fix 3): records are grouped by scope_key(target)
+    # equality (normpath lex with parent realpath resolved — the same
+    # grouping manifest_target_state and rollback use), NOT exact
+    # spelling: a single legacy record under an alias spelling (e.g.
+    # through a parent symlink) reads legacy for the canonical seed
+    # path instead of untracked, and canonical+alias records read
+    # duplicate. Token semantics on a single-record group are
+    # unchanged. (The fingerprint legacy-strip path removes by exact
+    # target, so an alias legacy record strips zero rows and the
+    # re-probe here keeps returning legacy — seed_rc1, rollback
+    # skipped, seed kept: fail-closed as intended.)
+    # Validator-backed via manifest_load exactly like manifest_has_target;
+    # the python uses the R73-09 sentinel pattern (0=token, 10=untracked,
+    # 20=corrupt) so an interpreter exception can never read as a token.
+    # Read-only and lock-free; safe in DRY_RUN.
+    local target="$1" state="" rc=0
+    if ! manifest_load; then
+        printf '%s\n' "corrupt"
         return 2
     fi
-    return "$rc"
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        printf '%s\n' "untracked"
+        return 1
+    fi
+    state="$(printf '%s' "$MANIFEST_JSON" | python3 -c "$_BACKUP_RESOLVER_PY"'
+# R73_PROBE_PROVENANCE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    target = sys.argv[1]
+    query_key = scope_key(target)
+    if query_key is None:
+        matches = [r for r in data.get("records", [])
+                   if isinstance(r, dict) and r.get("target") == target]
+    else:
+        matches = [r for r in data.get("records", [])
+                   if isinstance(r, dict) and scope_key(r.get("target")) == query_key]
+    if not matches:
+        print("untracked")
+        sys.exit(10)
+    if len(matches) > 1:
+        print("duplicate")
+        sys.exit(0)
+    rec = matches[0]
+    was_existing = rec.get("was_existing")
+    if not isinstance(was_existing, bool):
+        sys.exit(20)
+    if "added_by_project" in rec and not isinstance(rec.get("added_by_project"), bool):
+        sys.exit(20)
+    if was_existing:
+        print("existing")
+    elif rec.get("added_by_project") is True:
+        print("created")
+    else:
+        print("legacy")
+    sys.exit(0)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$target" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            case "$state" in
+                created | existing | legacy)
+                    printf '%s\n' "$state"
+                    return 0
+                    ;;
+                duplicate)
+                    printf '%s\n' "duplicate"
+                    return 3
+                    ;;
+                *)
+                    printf '%s\n' "corrupt"
+                    return 2
+                    ;;
+            esac
+            ;;
+        10)
+            if [ "$state" = "untracked" ]; then
+                printf '%s\n' "untracked"
+                return 1
+            fi
+            printf '%s\n' "corrupt"
+            return 2
+            ;;
+        *)
+            printf '%s\n' "corrupt"
+            return 2
+            ;;
+    esac
 }
 
 manifest_target_state() {
@@ -1269,7 +1488,8 @@ manifest_resolve_backup_path() {
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     local rc=0 out=""
-    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'import fnmatch, json, os, stat, sys
+    out="$(printf '%s' "$MANIFEST_JSON" | CROS_ENABLEMENT_ALLOWED_PREFIXES="$allowed_prefixes" python3 -c "$_BACKUP_RESOLVER_PY"'# R73_PROBE_RESOLVE_BACKUP (internal rc: 0=resolved, 10=no backup, 20=error)
+import fnmatch, json, os, stat, sys
 backup_base = sys.argv[2]
 target = sys.argv[1]
 component = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -1321,7 +1541,7 @@ if os.path.lexists(journal_path):
                     and not (isinstance(journal.get("txn"), str) and journal.get("txn")))):
             raise ValueError("journal shape invalid")
     except Exception:
-        sys.exit(2)
+        sys.exit(20)
     if journal["state"] in ("attempted", "classified"):
         _mtxn = data.get("meson_txn")
         _manifest_txn_id = _mtxn.get("id") if isinstance(_mtxn, dict) else None
@@ -1331,7 +1551,7 @@ if os.path.lexists(journal_path):
                 for jentry in journal["entries"]:
                     if (isinstance(jentry, dict)
                             and scope_key(jentry.get("target")) == query_key):
-                        sys.exit(1)
+                        sys.exit(10)
 
 def group_key(t):
     k = scope_key(t)
@@ -1346,36 +1566,36 @@ for rec in data.get("records", []):
     groups.setdefault(group_key(rec["target"]), []).append(rec)
 all_matches = groups.get(group_key(target), [])
 if len(all_matches) > 1:
-    sys.exit(1)
+    sys.exit(10)
 scoped = [r for r in all_matches
           if component in ("", "all") or r.get("component") == component]
 if not scoped:
-    sys.exit(1)
+    sys.exit(10)
 was_existing = scoped[0].get("was_existing")
 if not isinstance(was_existing, bool):
-    sys.exit(2)
+    sys.exit(20)
 # Rollback predicate on the scoped record target, before the was_false
 # shortcut (was_false exits 1 either way): rollback retains
 # non-canonical, protected and out-of-scope records untouched, so the
 # resolver must not hand out a backup path for them.
 scoped_target = scoped[0].get("target")
 if not isinstance(scoped_target, str):
-    sys.exit(1)
+    sys.exit(10)
 scoped_lex = os.path.normpath(scoped_target)
 scoped_cand = scope_key(scoped_target)
 if (scoped_target != scoped_lex or scoped_target.startswith("//")
         or scoped_lex in PROTECTED14 or scoped_cand in PROTECTED14
         or scoped_cand is None or not in_scope_cand(scoped_cand)):
-    sys.exit(1)
+    sys.exit(10)
 if was_existing is False:
-    sys.exit(1)
+    sys.exit(10)
 outcome, path, _count = resolve_record_backup(scoped[0])
 if outcome == "ok":
     print(path)
     sys.exit(0)
 if outcome == "error":
-    sys.exit(2)
-sys.exit(1)
+    sys.exit(20)
+sys.exit(10)
 ' "$target" "$BACKUP_BASE_DIR" "$component" 2> /dev/null)" || rc=$?
     case "$rc" in
         0)
@@ -1386,11 +1606,15 @@ sys.exit(1)
             fi
             return 2
             ;;
-        1 | 2)
-            return "$rc"
+        10)
+            return 1
+            ;;
+        20)
+            return 2
             ;;
         *)
-            # python3 missing/crashed or an unexpected rc: fail closed.
+            # R73-09: python3 missing/crashed (incl. traceback rc 1) or any
+            # unexpected rc is corrupt/error (2), never "no backup" (1).
             return 2
             ;;
     esac
@@ -1414,17 +1638,25 @@ manifest_has_group() {
         return 1
     fi
     local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=found, 10=absent, else corrupt.
     printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_GROUP
 import json, sys
-group, user, comp = sys.argv[1:4]
-data = json.load(sys.stdin)
-if any(g.get("group") == group and g.get("user") == user and g.get("component") == comp
-        for g in data.get("groups", [])):
-    sys.exit(0)
-sys.exit(1)
+try:
+    group, user, comp = sys.argv[1:4]
+    data = json.load(sys.stdin)
+    if any(g.get("group") == group and g.get("user") == user and g.get("component") == comp
+            for g in data.get("groups", [])):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
 ' "$1" "$2" "$3" 2> /dev/null || rc=$?
-    [ "$rc" -le 1 ] || rc=2
-    return "$rc"
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 _path_inside_backup_base() {
@@ -1454,6 +1686,57 @@ sys.exit(0 if inside else 1)
 ' "$1" "$BACKUP_BASE_DIR" 2> /dev/null
 }
 
+# manifest_component_state <component> — shared uninstall ownership probe
+# (#55). Prints nothing; the verdict is the return code:
+#   0 = tracked: a valid manifest holds at least one entry for <component>
+#       in records, services, groups, packages or actions (the last so a
+#       manifest drained down to a retry marker alone still reads tracked)
+#   1 = absent: a valid manifest (or NO manifest file at all) holds no entry
+#       for <component> — the component was not installed by this project
+#   2 = corrupt: the manifest exists but failed manifest_load() validation
+# Reuses the validator-backed manifest_load() exactly like
+# manifest_has_target()/manifest_has_group(), so a corrupt manifest can
+# never be mistaken for "absent" and a bare unvalidated json.load() never
+# decides ownership. Callers are expected to hold the manifest operation
+# lock (run_manifest_operation) when they also mutate; this probe itself
+# is read-only and lock-free. Capture with:
+#   rc=0; manifest_component_state "$comp" || rc=$?
+manifest_component_state() {
+    local component="${1:-}"
+    if [ -z "$component" ]; then
+        log_error "manifest_component_state: empty component name"
+        return 2
+    fi
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        # No manifest file yet: nothing was installed by this project.
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=tracked, 10=absent, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_COMPONENT_STATE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    comp = sys.argv[1]
+    for key in ("records", "services", "groups", "packages", "actions"):
+        for entry in data.get(key, []) or []:
+            if isinstance(entry, dict) and entry.get("component") == comp:
+                sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$component" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
 _remove_created_backup_orphan() {
     # $1 = backup path created by THIS call, $2 = target (for the log).
     # Only ever removes paths contained in our own backup base (realpath
@@ -1478,7 +1761,11 @@ _remove_created_backup_orphan() {
 _backup_file_manifest_aware_body() {
     # Gate -> backup -> record as ONE transaction. Called with the manifest
     # lock already held (or in DRY_RUN, where every helper is a no-op logger).
-    local target="$1" component="$2"
+    # $3 = optional added_by_project flag threaded to manifest_add_entry
+    # (default "" omits it; the fingerprint seed Phase-1 intent omits it
+    # deliberately since Stage 4 — Phase-2 completion upgrades the flag
+    # via manifest_mark_record_added instead).
+    local target="$1" component="$2" added_flag="${3:-}"
     # Reuse gate (R70-02): a tracked target is only "keep the original"
     # when its existing record is still restorable (was_existing=false, or
     # a usable bound/legacy backup exists). A tracked-but-unrestorable
@@ -1536,8 +1823,8 @@ _backup_file_manifest_aware_body() {
     # DRY_RUN derives existed from lexists for log fidelity only (its
     # manifest_add_entry is a no-op logger) and never raises bind_error.
     # Fail closed before recording (#58 review): a non-absolute target must
-    # never be treated as success just because manifest_add_entry skips
-    # such records with rc 0, and an existing target whose backup produced
+    # never reach manifest_add_entry (which now refuses it with rc 1), and
+    # an existing target whose backup produced
     # no absolute path must never be recorded unbound (rollback would have
     # no backup to restore). DRY_RUN is exempt: it creates no file and
     # every helper is a no-op logger there. (A NUL in either path cannot
@@ -1566,7 +1853,7 @@ _backup_file_manifest_aware_body() {
         log_error "Refusing to record $target in the manifest: $bind_error; its backup is NOT claimed in the manifest; refusing to continue"
         return 1
     fi
-    if ! manifest_add_entry "$target" "$component" "$existed" "$created_backup"; then
+    if ! manifest_add_entry "$target" "$component" "$existed" "$created_backup" "$added_flag"; then
         # Orphan hygiene: this call created that backup file, so remove it
         # rather than leave an unclaimed file a later lifecycle could
         # mistake for the original. The first-wins gate above returns
@@ -1579,7 +1866,7 @@ _backup_file_manifest_aware_body() {
 }
 
 backup_file_manifest_aware() {
-    # $1=target $2=component
+    # $1=target $2=component [$3=added_by_project flag, default "" = omit]
     # On re-install of an already-tracked target, keep the ORIGINAL backup
     # (first backup) instead of overwriting it with our custom version, so
     # rollback can always restore the pre-customization file.
@@ -1587,16 +1874,16 @@ backup_file_manifest_aware() {
     # The first-wins GATE and the record WRITE must be one transaction: holding
     # the lock across both means a concurrent installer cannot slip a record in
     # between "is this tracked?" and "append my record" (review #9 finding #1).
-    local target="$1" component="$2"
+    local target="$1" component="$2" added_flag="${3:-}"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         # No lock in dry-run: no lock file / sudo side effects. The body's
         # helpers each log their own dry-run message and return 0.
-        _backup_file_manifest_aware_body "$target" "$component" || return $?
+        _backup_file_manifest_aware_body "$target" "$component" "$added_flag" || return $?
         return 0
     fi
     manifest_lock || return 1
     local rc=0
-    _backup_file_manifest_aware_body "$target" "$component" || rc=$?
+    _backup_file_manifest_aware_body "$target" "$component" "$added_flag" || rc=$?
     manifest_unlock
     return "$rc"
 }
@@ -3414,8 +3701,10 @@ if mtxn is None:
     sys.exit(1)
 if (not isinstance(mtxn, dict)
         or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+        or "\x00" in mtxn.get("id")
         or any(not isinstance(mtxn.get(k), list)
-               or not all(isinstance(x, str) for x in mtxn.get(k, []))
+               or not all(isinstance(x, str) and "\x00" not in x
+                          for x in mtxn.get(k, []))
                for k in ("committed", "dropped", "gc_backups"))):
     print("meson journal txn-check: manifest meson_txn shape invalid", file=sys.stderr)
     sys.exit(2)
@@ -3866,8 +4155,10 @@ manifest_txn_id = None
 if mtxn is not None:
     if (not isinstance(mtxn, dict)
             or not isinstance(mtxn.get("id"), str) or not mtxn.get("id")
+            or "\x00" in mtxn.get("id")
             or any(not isinstance(mtxn.get(k), list)
-                   or not all(isinstance(x, str) for x in mtxn.get(k, []))
+                   or not all(isinstance(x, str) and "\x00" not in x
+                              for x in mtxn.get(k, []))
                    for k in ("committed", "dropped", "gc_backups"))):
         fail_stage("manifest meson_txn shape invalid")
     manifest_txn_id = mtxn["id"]
@@ -4044,6 +4335,82 @@ _get_real_user_backup() {
     fi
 }
 
+_MANIFEST_SERVICE_PROBE_VALUE=""
+
+_manifest_probe_service_is_enabled() {
+    # $1=scope $2=unit $3=verb $4+=systemctl argv. Strict capture
+    # mirroring the EC/keyboard probes: LC_ALL=C, output captured from
+    # 2>&1, trimmed, and classified on the EXACT single token. Only
+    # (0,enabled) => 1 and (1,disabled|masked|masked-runtime) => 0 are
+    # recognized; EVERYTHING else (enabled-runtime, static,
+    # alias, indirect, generated, linked*, transient, not-found rc 4,
+    # empty, error text, any other rc) is a query failure: log_error
+    # and return 1 so the caller refuses to mint an authoritative
+    # baseline. The recognized 1/0 travels in
+    # _MANIFEST_SERVICE_PROBE_VALUE.
+    # Runtime-only enablement (enabled-runtime) is deliberately NOT
+    # recognized: no restore path can reproduce it faithfully, because
+    # a persistent `enable` on uninstall would outlive the
+    # reboot-scoped runtime baseline it purports to restore. Recovery:
+    # make the enablement persistent (`systemctl enable <unit>`) or
+    # fully disable the unit, then retry. Masked units stay accepted
+    # as 0: restoring them runs `disable`, which is a no-op that
+    # ignores the mask, preserving both the mask and any wants
+    # symlinks; there is no unmask restore path to fabricate.
+    local scope="$1" unit="$2" verb="$3"
+    shift 3
+    local out="" rc=0
+    _MANIFEST_SERVICE_PROBE_VALUE=""
+    out="$(LC_ALL=C "$@" 2>&1)" || rc=$?
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    case "$rc:$out" in
+        0:enabled)
+            _MANIFEST_SERVICE_PROBE_VALUE=1
+            return 0
+            ;;
+        1:disabled | 1:masked | 1:masked-runtime)
+            _MANIFEST_SERVICE_PROBE_VALUE=0
+            return 0
+            ;;
+        *)
+            log_error "Failed to query $scope-scope unit $unit via systemctl $verb (rc=$rc); refusing to record its service state"
+            return 1
+            ;;
+    esac
+}
+
+_manifest_probe_service_is_active() {
+    # $1=scope $2=unit $3=verb $4+=systemctl argv. Strict sibling of
+    # the is-enabled probe above: only (0,active) => 1 and
+    # (3,inactive) => 0 are recognized. EVERYTHING else (failed,
+    # activating/deactivating/reloading, rc 4, could-not-be-found
+    # text, empty, errors) refuses rc 1: cat just proved the unit
+    # exists, so an absent/unknown answer here is a race or query
+    # failure, never proof of "inactive".
+    local scope="$1" unit="$2" verb="$3"
+    shift 3
+    local out="" rc=0
+    _MANIFEST_SERVICE_PROBE_VALUE=""
+    out="$(LC_ALL=C "$@" 2>&1)" || rc=$?
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    case "$rc:$out" in
+        0:active)
+            _MANIFEST_SERVICE_PROBE_VALUE=1
+            return 0
+            ;;
+        3:inactive)
+            _MANIFEST_SERVICE_PROBE_VALUE=0
+            return 0
+            ;;
+        *)
+            log_error "Failed to query $scope-scope unit $unit via systemctl $verb (rc=$rc); refusing to record its service state"
+            return 1
+            ;;
+    esac
+}
+
 _manifest_add_service_body() {
     # Ratified inside the manifest lock: manifest_load() re-reads the latest
     # bytes so the first-wins check in python operates on a fresh snapshot.
@@ -4052,57 +4419,176 @@ _manifest_add_service_body() {
         return 1
     fi
     local is_user=0
-    local scope="system"
-    # Detect user service by path or --global cat success
-    if [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ]; then
+    local scope="${3:-}"
+    # Dedup-first (R73-03): an already-valid record for this exact
+    # name+component+scope triple wins WITHOUT re-probing cat or
+    # is-enabled/is-active, so a reinstall can never re-capture (or
+    # fail on) state the installer itself created — and a valid
+    # first record (including a scope_migrated_unverified carrier,
+    # which the EC gate handles) is preserved verbatim. rc 2 (probe
+    # failure on a loadable manifest) refuses rather than falling
+    # through to a re-probe; rc 1 (no record) proceeds to capture.
+    # The python writer's dedup remains as a backstop.
+    local dedup_rc=0
+    manifest_has_service "$1" "$2" "$scope" || dedup_rc=$?
+    case "$dedup_rc" in
+        0) return 0 ;;
+        1) ;;
+        *)
+            log_error "Manifest service probe for $scope-scope unit $1 failed (rc=$dedup_rc); refusing to record its service state"
+            return 1
+            ;;
+    esac
+    # R73-03A: the caller states the intended scope explicitly ($3,
+    # validated by the wrapper) — never infer it. A same-name unit in
+    # the OTHER scope must not capture this record. Existence is still
+    # probed in the intended scope only: user -> user unit path or
+    # --global cat; system -> plain cat.
+    # R73-03A2: a failed probe is NOT the same as a confirmed-absent
+    # unit. Only an exact single-line absent message ("No files found
+    # for <unit>." / "Unit <unit> could not be found.") is rc 0 with
+    # no record (load-bearing for absent units); any other probe
+    # failure — another rc/text, embedded newlines, or rc 0 with empty
+    # output — is rc 1 with no record, so a transient query error can
+    # never masquerade as "no original service to restore". Real
+    # systemctl reports the ".service"-normalized name for bare unit
+    # arguments (mirroring systemctl_stderr_unit_absent below), so
+    # both the verbatim and normalized forms count as the exact text.
+    local cat_out="" cat_rc=0 probe_needed=0
+    local unit_norm="$1"
+    case "$1" in
+        *.*) ;;
+        *) unit_norm="$1.service" ;;
+    esac
+    if [ "$scope" = "user" ]; then
         is_user=1
-        scope="user"
-    elif systemctl --global cat "$1" > /dev/null 2>&1; then
-        is_user=1
-        scope="user"
-    elif systemctl cat "$1" > /dev/null 2>&1; then
-        is_user=0
-        scope="system"
+        if ! { [ -f "/etc/systemd/user/$1" ] || [ -f "/usr/lib/systemd/user/$1" ]; }; then
+            probe_needed=1
+        fi
     else
-        return 0
+        probe_needed=1
     fi
-    local enabled active
+    if [ "$probe_needed" = "1" ]; then
+        if [ "$is_user" = "1" ]; then
+            cat_out="$(LC_ALL=C systemctl --global cat "$1" 2>&1)" || cat_rc=$?
+        else
+            cat_out="$(LC_ALL=C systemctl cat "$1" 2>&1)" || cat_rc=$?
+        fi
+        # Trim trailing whitespace/newlines only; an embedded newline
+        # survives and so can never equal an absent message below.
+        while [ -n "$cat_out" ]; do
+            case "$cat_out" in
+                *' ' | *$'\t' | *$'\r' | *$'\n') cat_out="${cat_out%?}" ;;
+                *) break ;;
+            esac
+        done
+        if [ "$cat_rc" -eq 0 ] && [ -n "$cat_out" ]; then
+            :
+        elif [ "$cat_rc" -ne 0 ] && { [ "$cat_out" = "No files found for $1." ] \
+            || [ "$cat_out" = "Unit $1 could not be found." ] \
+            || [ "$cat_out" = "No files found for $unit_norm." ] \
+            || [ "$cat_out" = "Unit $unit_norm could not be found." ]; }; then
+            return 0
+        else
+            log_error "Failed to query $scope-scope unit $1 via systemctl cat (rc=$cat_rc); refusing to record its service state"
+            return 1
+        fi
+    fi
+    local enabled active owner_uid="" owner_user=""
     if [ "$is_user" = "1" ]; then
-        systemctl --global is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
+        _manifest_probe_service_is_enabled user "$1" is-enabled systemctl --global is-enabled "$1" || return 1
+        enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
         local real_user
         real_user="$(_get_real_user_backup)"
-        if [ -n "$real_user" ] && [ "$real_user" != "root" ] && id -u "$real_user" > /dev/null 2>&1; then
-            local uid
-            uid="$(id -u "$real_user" 2> /dev/null || echo "")"
-            if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
-                sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$1" > /dev/null 2>&1 && active=1 || active=0
+        if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
+            local uid="" uid_rc=0
+            uid="$(id -u "$real_user" 2> /dev/null)" || uid_rc=$?
+            # R73-03: a resolved user whose uid cannot be queried is
+            # a QUERY FAILURE, not "inactive/unbound": refuse rc 1
+            # before any record is written. (The unresolved-user
+            # case below is the only no-binding path that proceeds.)
+            case "$uid_rc:$uid" in
+                0:*[!0-9]* | 0:)
+                    log_error "Failed to query uid for user-scope unit $1 owner $real_user via id -u (rc=$uid_rc); refusing to record its service state"
+                    return 1
+                    ;;
+                [1-9]*)
+                    log_error "Failed to query uid for user-scope unit $1 owner $real_user via id -u (rc=$uid_rc); refusing to record its service state"
+                    return 1
+                    ;;
+            esac
+            # R73-04 owner binding: _get_real_user_backup yields only the
+            # NAME, so resolve the uid with the same `id -u` probe the
+            # is-active capture below uses. Bind owner_uid/owner_user
+            # ONLY when both halves are usable (non-empty user + all-
+            # digit uid); the refusal above guarantees that here.
+            # System-scope records never reach this branch and never
+            # carry owner fields.
+            owner_uid="$uid"
+            owner_user="$real_user"
+            if [ -d "/run/user/$uid" ]; then
+                _manifest_probe_service_is_active user "$1" is-active sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" LC_ALL=C systemctl --user is-active "$1" || return 1
+                active="$_MANIFEST_SERVICE_PROBE_VALUE"
             else
+                # No-bus path (kept, deliberate): the owner resolves
+                # and its uid is proven, but /run/user/<uid> is
+                # absent, so that user's manager is not running and
+                # the unit cannot be active in it — was_active=0
+                # needs no probe. Same accepted argument as the
+                # keyboard probe's manager-not-running case. The
+                # owner binding above still applies.
                 active=0
             fi
         else
+            # Unresolved real_user (empty/root-only env): keep
+            # active=0 unbound. No owner can be identified, hence
+            # no target user manager exists to probe; the record
+            # is written without owner fields (legacy unbound
+            # shape pinned by the owner-capture test).
             active=0
         fi
     else
-        systemctl is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
-        systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
+        _manifest_probe_service_is_enabled system "$1" is-enabled systemctl is-enabled "$1" || return 1
+        enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
+        _manifest_probe_service_is_active system "$1" is-active systemctl is-active "$1" || return 1
+        active="$_MANIFEST_SERVICE_PROBE_VALUE"
     fi
     sudo mkdir -p "$MANIFEST_DIR"
     local write_rc=0
     # argv is UNCHANGED (argc=8): the helper is part of the -c script, not an
-    # extra argument, so the existing python stubs keep matching.
-    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+    # extra argument, so the existing python stubs keep matching. The
+    # R73-04 owner pair likewise travels via `sudo env
+    # CROS_ENABLEMENT_SERVICE_OWNER_UID=… CROS_ENABLEMENT_SERVICE_OWNER_USER=…`
+    # (past sudo so it survives env_reset; the skip-services precedent),
+    # NOT via a new argv entry. Both vars are always passed (empty when
+    # unbound / system scope) so a stray inherited value can never bind.
+    printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_SERVICE_OWNER_UID="$owner_uid" CROS_ENABLEMENT_SERVICE_OWNER_USER="$owner_user" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
 mp, name, comp, enabled, active, scope = sys.argv[1:7]
 data = json.load(sys.stdin)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
-    data["services"].append({
+if not any(s.get("name") == name and s.get("component") == comp
+        and s.get("scope", "system") == scope for s in data["services"]):
+    record = {
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1",
         "scope": scope
-    })
+    }
+    # R73-04 owner binding: emit owner_uid/owner_user ONLY for a
+    # user-scope record whose env pair is complete and well-formed
+    # (non-empty user + all-digit uid). Anything else (system scope,
+    # unresolved user, malformed pair) omits BOTH fields — a writer
+    # never emits a half-bound record. First-wins dedup above is
+    # unchanged, so a reinstall by another user never rebinds.
+    _owner_uid = os.environ.get("CROS_ENABLEMENT_SERVICE_OWNER_UID", "")
+    _owner_user = os.environ.get("CROS_ENABLEMENT_SERVICE_OWNER_USER", "")
+    if (scope == "user" and _owner_user and _owner_uid
+            and _owner_uid.isascii() and _owner_uid.isdigit()):
+        record["owner_uid"] = int(_owner_uid)
+        record["owner_user"] = _owner_user
+    data["services"].append(record)
 atomic_write_json(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$scope" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
@@ -4110,14 +4596,27 @@ atomic_write_json(mp, data)
 }
 
 manifest_add_service() {
-    # $1=unit $2=component — record the enable/active state of a systemd
-    # unit at install time so rollback can restore it on uninstall.
-    # First record wins: a reinstall must not overwrite the state captured
-    # at the original install, or rollback would undo installer-created state.
-    # Supports both system services and user services (--global scope).
+    # $1=unit $2=component $3=scope — record the enable/active state of a
+    # systemd unit at install time so rollback can restore it on
+    # uninstall. Scope is REQUIRED and explicit (R73-03A): the caller
+    # states the intended scope ("system"/"user") and the writer never
+    # infers it from same-name units in the other scope. First record
+    # wins PER name+component+scope triple: a reinstall must not
+    # overwrite the state captured at the original install, or rollback
+    # would undo installer-created state, while the same name in the
+    # other scope is a distinct record.
+    # Scope is validated BEFORE the DRY_RUN return so a dry run cannot
+    # bless a call the real writer would refuse.
     # DRY_RUN returns BEFORE the lock so no lock file/sudo call is made.
+    case "${3:-}" in
+        system | user) ;;
+        *)
+            log_error "manifest_add_service requires an explicit scope of 'system' or 'user' for $1 (got '${3:-}')"
+            return 1
+            ;;
+    esac
     [ "${DRY_RUN:-0}" = "1" ] && {
-        log_dryrun "Would record service state: $1"
+        log_dryrun "Would record service state: $1 scope=$3"
         return 0
     }
     manifest_lock || return 1
@@ -4665,6 +5164,7 @@ _manifest_add_entry_body() {
     local component="$2"
     local was_existing="$3"    # 1 = yes, 0 = created new
     local backup_path="${4:-}" # optional: exact backup created by this call (#58)
+    local added_flag="${5:-}"  # optional: "1" = record added_by_project=true (R73-02)
 
     # Re-read (and validate) INSIDE the lock, immediately before the write: a
     # corrupt manifest must never be replaced with an empty skeleton, and a
@@ -4680,7 +5180,7 @@ _manifest_add_entry_body() {
 
     # Create empty json if not exists
     if [ ! -f "$MANIFEST_FILE" ]; then
-        echo '{"version":"2.0","records":[],"services":[],"groups":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
     fi
 
     # Append entry using python with atomic file write
@@ -4690,13 +5190,20 @@ _manifest_add_entry_body() {
     fi
     local write_rc=0
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
-manifest_path, target, comp, existing, ts, backup = sys.argv[1:7]
+manifest_path, target, comp, existing, ts, backup, added = sys.argv[1:8]
 data = json.load(sys.stdin)
 
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
+data.setdefault("packages", [])
+# Flagged calls are first-wins (R73-02): an existing record for this target
+# is the original install-time evidence and must NEVER be overwritten by a
+# later flagged write (the unflagged path keeps its legacy replace
+# semantics for its existing callers).
+if added == "1" and any(isinstance(r, dict) and r.get("target") == target for r in data["records"]):
+    sys.exit(0)
 data["records"] = [r for r in data["records"] if r.get("target") != target]
 record = {
     "target": target,
@@ -4709,10 +5216,12 @@ record = {
 # base must never poison our own manifest on the next load.
 if backup and os.path.isabs(backup) and "\x00" not in backup:
     record["backup"] = backup
+if added == "1":
+    record["added_by_project"] = True
 data["records"].append(record)
 
 atomic_write_json(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "$backup_path" || write_rc=$?
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "$backup_path" "$added_flag" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
 }
@@ -4722,32 +5231,1068 @@ manifest_add_entry() {
     local component="$2"
     local was_existing="$3"    # 1 = yes, 0 = created new
     local backup_path="${4:-}" # optional: exact backup created by this call (#58)
+    local added_flag="${5:-}"  # optional: "1" = added_by_project=true + first-wins (R73-02)
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
+        if [ "$added_flag" = "1" ]; then
+            log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing added_by_project)"
+        else
+            log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
+        fi
         return 0
     fi
 
-    # Pseudo-targets are not filesystem paths: fingerprint records
-    # "package:libfprint-crfpmoc" after installing a prebuilt package, and the
-    # validator requires every record target to be absolute. Writing such a
-    # record would make OUR OWN manifest invalid on the next load and fail
-    # closed for every component. No caller consumes these pseudo-records, so
-    # skip them (successfully) instead of poisoning the manifest.
+    # Non-absolute targets are not filesystem paths and the validator
+    # requires every record target to be absolute. The fingerprint
+    # "package:libfprint-crfpmoc" pseudo-records that used to be silently
+    # discarded here are gone (#55): package ownership now lives in the
+    # real packages[] section (manifest_add_package()). No production
+    # caller passes a non-absolute target any more, so fail loud instead
+    # of claiming a record was written when it was not.
     if [ -z "${target:-}" ] || [[ "$target" != /* ]]; then
-        log_warn "skipping manifest entry with non-absolute target: ${target:-<empty>}"
-        return 0
+        log_error "refusing manifest entry with non-absolute target: ${target:-<empty>} (use manifest_add_package for package ownership)"
+        return 1
     fi
 
     manifest_lock || return 1
     local rc=0
-    _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" || rc=$?
+    _manifest_add_entry_body "$target" "$component" "$was_existing" "$backup_path" "$added_flag" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+# --- packages[]: real package-manager ownership (#55) -----------------------
+# manifest_add_package <name> <component> [evra [arch]] records that
+# THIS project installed the named package for <component> (one entry
+# per name+component, mirroring manifest_add_service; R73-01: a re-add
+# carrying a verified evra refreshes evra/arch/installed_at on that
+# single entry, a legacy no-identity re-add is first-wins). Only such
+# an entry may authorise a
+# package removal on uninstall; a package that merely exists on the system
+# (pre-existing, or installed before this tracking existed) is never
+# removed. manifest_has_package mirrors manifest_has_target's tristate
+# (0=owned, 1=not owned, 2=corrupt); manifest_has_service is the same
+# tristate over services[] (matched on name+component).
+# manifest_remove_package consumes the entry and MUST only be called after
+# the removal succeeded and the package-manager query confirms absence
+# (#55); on failure the entry is retained for a later retry.
+_manifest_add_package_body() {
+    # $1=name $2=component $3=evra $4=arch (R73-01; empty $3 = legacy
+    # record without identity) — called with the manifest lock held.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to record package $1"
+        return 1
+    fi
+    sudo mkdir -p "$MANIFEST_DIR"
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+    fi
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local write_rc=0
+    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+mp, name, comp, ts, evra, arch = sys.argv[1:7]
+data = json.load(sys.stdin)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+data.setdefault("packages", [])
+matched = False
+for p in data["packages"]:
+    if p.get("name") == name and p.get("component") == comp:
+        matched = True
+        # R73-01: a re-add with a verified identity refreshes evra/arch
+        # (+ installed_at) on the single existing entry; a legacy
+        # no-identity re-add leaves the entry untouched (first-wins).
+        if evra:
+            p["evra"] = evra
+            p["arch"] = arch
+            p["installed_at"] = ts
+        break
+if not matched:
+    entry = {"name": name, "component": comp, "installed_at": ts}
+    if evra:
+        entry["evra"] = evra
+        entry["arch"] = arch
+    data["packages"].append(entry)
+atomic_write_json(mp, data)
+' "$MANIFEST_FILE" "$1" "$2" "$timestamp" "${3:-}" "${4:-}" || write_rc=$?
+    [ "$write_rc" -le 1 ] || write_rc=1
+    return "$write_rc"
+}
+
+manifest_add_package() {
+    # $1=name $2=component [$3=evra [$4=arch]] (R73-01: optional recorded
+    # identity; legacy 2-arg callers write the pre-identity shape).
+    local name="${1:-}" component="${2:-}" evra="${3:-}" arch="${4:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_add_package requires a non-empty package name and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record package ownership in manifest: [$component] $name"
+        return 0
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_add_package_body "$name" "$component" "$evra" "$arch" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+manifest_has_package() {
+    # $1=name $2=component; 0=owned, 1=not owned, 2=manifest corrupt.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=owned, 10=absent, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_PACKAGE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp = sys.argv[1:3]
+    if any(isinstance(p, dict) and p.get("name") == name and p.get("component") == comp
+           for p in data.get("packages", []) or []):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "$2" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# manifest_package_identity <name> <component> (R73-01): prints the
+# recorded "evra<TAB>arch" identity for the packages[] entry (either
+# field empty for legacy entries written before identity recording).
+# Tristate like manifest_has_package: 0=owned (identity printed, possibly
+# empty fields), 1=not owned, 2=manifest corrupt/unreadable. Callers
+# fail closed on 2; a crash of the python probe reads as corrupt (2)
+# via the R73-09 sentinel, never as absent.
+manifest_package_identity() {
+    # $1=name $2=component
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=owned, 10=absent, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_PACKAGE_IDENTITY
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp = sys.argv[1:3]
+    for p in data.get("packages", []) or []:
+        if isinstance(p, dict) and p.get("name") == name and p.get("component") == comp:
+            print("%s\t%s" % (p.get("evra") or "", p.get("arch") or ""))
+            sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "$2" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_has_service() {
+    # $1=name $2=component [$3=scope]; 0=owned, 1=not owned, 2=manifest
+    # corrupt. With $3 given (R73-04) the record's EFFECTIVE scope must
+    # equal it: a missing scope field reads as "system", exactly as the
+    # rollback restore and _keyd_managed_by_us treat it. The match also
+    # requires bool was_enabled/was_active (the validator already enforces
+    # this at load; the predicate is belt-and-braces mirroring
+    # _keyd_managed_by_us). The 2-arg form keeps legacy any-scope
+    # semantics. Python argc is 5 (probe-class).
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=owned, 10=absent, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_SERVICE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+           and isinstance(s.get("was_enabled"), bool)
+           and isinstance(s.get("was_active"), bool)
+           and (not scope or s.get("scope", "system") == scope)
+           for s in data.get("services", []) or []):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_service_state() {
+    # $1=name $2=component [$3=scope]; prints the recorded
+    # "was_enabled was_active" pair as two space-separated 0/1 tokens
+    # (e.g. "1 0"). Tristate like manifest_package_identity: 0=exactly
+    # one matching service record (state printed), 1=no matching
+    # name+component+scope record, 2=corrupt (missing/unreadable
+    # manifest, duplicate matches, or a non-bool was_* field — the
+    # validator already rejects the last at load; the predicate is
+    # belt-and-braces mirroring manifest_has_service). Probe-class:
+    # read-only, no lock, DRY_RUN-safe. With $3 given the record's
+    # EFFECTIVE scope must equal it (a missing scope field reads as
+    # "system", exactly as manifest_has_service/rollback treat it);
+    # the 2-arg form keeps legacy any-scope semantics. Callers fail
+    # closed on 2; a crash of the python probe reads as corrupt (2)
+    # via the R73-09 sentinel, never as absent.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=one match, 10=absent, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_STATE
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and (not scope or s.get("scope", "system") == scope):
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1:
+        s = matches[0]
+        print("%d %d" % (1 if s["was_enabled"] else 0,
+                         1 if s["was_active"] else 0))
+        sys.exit(0)
+    if not matches:
+        sys.exit(10)
+    sys.exit(20)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_service_state_unverified() {
+    # $1=name $2=component [$3=scope]; tristate probe for the
+    # scope_migrated_unverified marker (R73-03A1): 0=exactly one
+    # matching record carries the marker true, 1=no matching
+    # record or the marker is absent/false on the single
+    # match, 2=corrupt (missing/unreadable manifest, duplicate
+    # matches, or a non-bool was_*/marker field — the validator
+    # already rejects the last at load; the predicate is
+    # belt-and-braces mirroring manifest_service_state). Same
+    # sentinel discipline and effective-scope rule as
+    # manifest_service_state (a missing scope field reads as
+    # "system"; the empty $3 keeps any-scope semantics). This is a
+    # SEPARATE probe on purpose: manifest_service_state's output is
+    # parsed by keyboard callers as exactly two tokens and must
+    # never grow a third. Probe-class: read-only, no lock,
+    # DRY_RUN-safe. Callers fail closed on 2.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=one marked match,
+    # 10=absent/unmarked, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_STATE_UNVERIFIED
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and (not scope or s.get("scope", "system") == scope):
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            if "scope_migrated_unverified" in s \
+                    and not isinstance(s.get("scope_migrated_unverified"), bool):
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1 and matches[0].get("scope_migrated_unverified") is True:
+        sys.exit(0)
+    if not matches:
+        sys.exit(10)
+    if len(matches) > 1:
+        sys.exit(20)
+    sys.exit(10)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_service_owner() {
+    # $1=name $2=component [$3=scope]; prints the recorded owner binding
+    # as "<uid> <user>" (e.g. "1000 testuser"). Tristate like
+    # manifest_service_state: 0=exactly one matching record carries BOTH
+    # owner_uid and owner_user (binding printed), 1=no matching record
+    # OR the single match is legacy-unbound (both owner fields absent),
+    # 2=corrupt (missing/unreadable manifest, duplicate matches, a
+    # wrong-typed/empty owner field — the validator already rejects the
+    # last at load; the predicates are belt-and-braces). PARTIAL owner
+    # evidence (exactly one of owner_uid/owner_user present) is ALSO
+    # rc 2, deliberately: the validator tolerates each field
+    # independently, but a half-bound record can only come from a
+    # tampered or buggy writer, and reading it as rc 1 (unbound) would
+    # invite a caller to rebind by assuming the current invoker — the
+    # exact R73-04 failure this binding exists to prevent. Failing
+    # closed (2) forces refusal instead. Same sentinel discipline and
+    # effective-scope rule as manifest_service_state (a missing scope
+    # field reads as "system"; the empty $3 keeps any-scope semantics).
+    # Probe-class: read-only, no lock, DRY_RUN-safe. Callers fail
+    # closed on 2; a crash of the python probe reads as corrupt (2)
+    # via the R73-09 sentinel, never as absent.
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0 out=""
+    # R73-09 sentinel (see manifest_has_target): 0=bound, 10=absent/unbound, else corrupt.
+    out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_SERVICE_OWNER
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, scope = sys.argv[1:4]
+    matches = []
+    for s in data.get("services", []) or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("name") == name and s.get("component") == comp \
+                and (not scope or s.get("scope", "system") == scope):
+            if not isinstance(s.get("was_enabled"), bool) \
+                    or not isinstance(s.get("was_active"), bool):
+                sys.exit(20)
+            if "owner_uid" in s and (not isinstance(s["owner_uid"], int)
+                    or isinstance(s["owner_uid"], bool)
+                    or s["owner_uid"] < 0):
+                sys.exit(20)
+            if "owner_user" in s and (not isinstance(s["owner_user"], str)
+                    or not s["owner_user"]):
+                sys.exit(20)
+            matches.append(s)
+    if len(matches) == 1:
+        s = matches[0]
+        _has_uid = "owner_uid" in s
+        _has_user = "owner_user" in s
+        if _has_uid and _has_user:
+            print("%d %s" % (s["owner_uid"], s["owner_user"]))
+            sys.exit(0)
+        if _has_uid or _has_user:
+            sys.exit(20)
+        sys.exit(10)
+    if not matches:
+        sys.exit(10)
+    sys.exit(20)
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(20)
+' "$1" "$2" "${3:-}" 2> /dev/null)" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# systemctl_stderr_unit_absent <unit> <stderr-text> [verb] — shell-side
+# mirror of the rollback python's _systemctl_unit_absent (R73-11): rc 0
+# iff <text> is EXACTLY ONE non-empty line fully matching one of the
+# real systemctl unit-absent forms (fullmatch semantics, no substring
+# grep): enable/disable "Failed to <verb> unit: Unit <cand> does not
+# exist[.]" (rc 1; also the "Unit file /<path>/<cand>" variant) and
+# start "Failed to <cand>: Unit <cand> not found[.]" (rc 5 on systemd
+# 259); stop accepts BOTH that not-found form (older releases,
+# tolerated) and "Failed to stop <cand>: Unit <cand> not loaded[.]"
+# (rc 5 on 259) — start with the not-loaded wording NEVER matches.
+# The captured unit must be exactly <unit> or its ".service"
+# normalization (bare names only), and — when [verb] is given — the
+# message verb equals it. Callers must run systemctl with
+# LC_ALL=C (e.g. `sudo env LC_ALL=C systemctl …`; a prefix on sudo does
+# not survive env_reset) so the English forms are stable. Implemented
+# with literal string equality/prefix/suffix surgery, so no regex
+# escaping of the unit name is involved and locale cannot affect the
+# match beyond the caller's forced C locale.
+systemctl_stderr_unit_absent() {
+    local unit="${1:-}" text="${2:-}" verb="${3:-}"
+    [ -n "$unit" ] && [ -n "$text" ] || return 1
+    case "$text" in
+        *$'\n'*) return 1 ;;
+    esac
+    text="${text%$'\r'}"
+    [ -n "$text" ] || return 1
+    local -a cands=("$unit")
+    case "$unit" in
+        *.*) ;;
+        *) cands+=("${unit}.service") ;;
+    esac
+    local cand v literal prefix rest suffix before
+    for cand in "${cands[@]}"; do
+        case "$cand" in
+            '' | */* | *' '*) continue ;;
+        esac
+        # enable/disable forms (fullmatch, optional trailing period):
+        #   Failed to <verb> unit: Unit <cand> does not exist[.]
+        #   Failed to <verb> unit: Unit file /<path>/<cand> does not exist[.]
+        for v in enable disable; do
+            if [ -n "$verb" ] && [ "$verb" != "$v" ]; then
+                continue
+            fi
+            literal="Failed to ${v} unit: Unit ${cand} does not exist"
+            if [ "$text" = "$literal" ] || [ "$text" = "${literal}." ]; then
+                return 0
+            fi
+            prefix="Failed to ${v} unit: Unit file /"
+            case "$text" in
+                "$prefix"*)
+                    rest="${text#"$prefix"}"
+                    for suffix in "${cand} does not exist." "${cand} does not exist"; do
+                        case "$rest" in
+                            *"$suffix")
+                                before="${rest%"$suffix"}"
+                                case "$before" in
+                                    '') return 0 ;;
+                                    *' '* | *'//'* | /) ;;
+                                    */) return 0 ;;
+                                esac
+                                ;;
+                        esac
+                    done
+                    ;;
+            esac
+        done
+        # start/stop not-found form: Failed to <verb> <cand>: Unit
+        # <cand> not found[.] (systemd 259: start rc 5; stop tolerated
+        # for cross-version compatibility).
+        for v in start stop; do
+            if [ -n "$verb" ] && [ "$verb" != "$v" ]; then
+                continue
+            fi
+            literal="Failed to ${v} ${cand}: Unit ${cand} not found"
+            if [ "$text" = "$literal" ] || [ "$text" = "${literal}." ]; then
+                return 0
+            fi
+        done
+        # stop not-loaded form (systemd 259 stop rc 5): Failed to stop
+        # <cand>: Unit <cand> not loaded[.] — verb-exact stop only, so
+        # a start command can never match this wording.
+        if [ -z "$verb" ] || [ "$verb" = "stop" ]; then
+            literal="Failed to stop ${cand}: Unit ${cand} not loaded"
+            if [ "$text" = "$literal" ] || [ "$text" = "${literal}." ]; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+# --- actions[]: explicit action evidence / retry markers (R73-03) -------
+# manifest_add_action <component> <name> records that THIS project
+# performed (or, at uninstall time, still owes) the named action for
+# <component> (first-wins per component+name, mirroring
+# manifest_add_package). Only such an entry may authorize the matching
+# destructive/retry step: the ec "battery-full" hardware reset is
+# authorized solely by the entry recorded after the battery daemon was
+# successfully enabled, and the ec "uninstall-daemon-reload" entry is
+# the retry marker that survives record consumption until the reload
+# succeeds. manifest_has_action is the same tristate (0=present,
+# 1=absent, 2=corrupt) as manifest_has_package.
+# manifest_remove_action consumes the entry and MUST only be called
+# after the action it guards has been verified successful (reset rc 0,
+# daemon-reload rc 0); on failure the entry is retained for retry.
+# rollback_component preserves actions[] untouched (it rewrites only
+# records/services), so a retained entry survives a partial rollback.
+_manifest_add_action_body() {
+    # $1=component $2=name — called with the manifest lock held.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to record action $2 for $1"
+        return 1
+    fi
+    sudo mkdir -p "$MANIFEST_DIR"
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        echo '{"version":"2.0","records":[],"services":[],"groups":[],"packages":[],"actions":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+    fi
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local write_rc=0
+    # argv is UNCHANGED in shape from manifest_add_package's original
+    # 4-arg form (argc=6: mp comp name ts): writer-class for the test
+    # stubs (argc>=6), never probe-class.
+    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+mp, comp, name, ts = sys.argv[1:5]
+data = json.load(sys.stdin)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+data.setdefault("packages", [])
+data.setdefault("actions", [])
+if not any(isinstance(a, dict) and a.get("component") == comp and a.get("name") == name
+           for a in data["actions"]):
+    data["actions"].append({"component": comp, "name": name, "installed_at": ts})
+atomic_write_json(mp, data)
+' "$MANIFEST_FILE" "$1" "$2" "$timestamp" || write_rc=$?
+    [ "$write_rc" -le 1 ] || write_rc=1
+    return "$write_rc"
+}
+
+manifest_add_action() {
+    # $1=component $2=name
+    local component="${1:-}" name="${2:-}"
+    if [ -z "$component" ] || [ -z "$name" ]; then
+        log_error "manifest_add_action requires a non-empty component and action name"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record action in manifest: [$component] $name"
+        return 0
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_add_action_body "$component" "$name" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+manifest_has_action() {
+    # $1=component $2=name; 0=present, 1=absent, 2=manifest corrupt.
+    # Python argc is 4 (probe-class; see manifest_has_target).
+    if ! manifest_load; then
+        return 2
+    fi
+    if [ "$MANIFEST_CREATED" = "1" ]; then
+        return 1
+    fi
+    local rc=0
+    # R73-09 sentinel (see manifest_has_target): 0=present, 10=absent, else corrupt.
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_HAS_ACTION
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    comp, name = sys.argv[1:3]
+    if any(isinstance(a, dict) and a.get("component") == comp and a.get("name") == name
+           for a in data.get("actions", []) or []):
+        sys.exit(0)
+    sys.exit(10)
+except Exception:
+    sys.exit(20)
+' "$1" "$2" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+_manifest_remove_action_body() {
+    # $1=component $2=name — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the package
+    # consumer. The python re-reads the file under the lock (no rewrite
+    # at all when nothing matches).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume action record $2"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_REMOVE_ACTION
+import json, sys, os
+mp, comp, name = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("actions", [])
+before = len(d["actions"])
+d["actions"] = [a for a in d["actions"]
+                if not (isinstance(a, dict) and a.get("component") == comp and a.get("name") == name)]
+if len(d["actions"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_remove_action() {
+    # $1=component $2=name — consume the action entry. Call ONLY after
+    # the guarded action succeeded and was verified (reset/reload rc 0).
+    local component="${1:-}" name="${2:-}"
+    if [ -z "$component" ] || [ -z "$name" ]; then
+        log_error "manifest_remove_action requires a non-empty component and action name"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume action record: [$component] $name"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_action_body "$component" "$name" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_manifest_remove_package_body() {
+    # $1=name $2=component — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the group
+    # consumers. The python re-reads the file under the lock (no rewrite
+    # at all when nothing matches).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume package record $1"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+mp, name, comp = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("packages", [])
+before = len(d["packages"])
+d["packages"] = [p for p in d["packages"]
+                 if not (p.get("name") == name and p.get("component") == comp)]
+if len(d["packages"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_remove_package() {
+    # $1=name $2=component — consume the ownership entry. Call ONLY after
+    # a successful removal whose absence a package-manager query verified
+    # (or after verifying the package is already absent). Single
+    # exception: the fingerprint prebuilt installer's
+    # continuity-revoke-before-candidate — revoking a stale
+    # libfprint-crfpmoc ownership record BEFORE the candidate
+    # transaction when ownership continuity cannot be proven, so a
+    # later candidate install can never make the stale identity
+    # removable again (the candidate transaction is refused if this
+    # revoke cannot be persisted).
+    local name="${1:-}" component="${2:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_remove_package requires a non-empty package name and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume package ownership record: [$component] $name"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_package_body "$name" "$component" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_manifest_remove_service_body() {
+    # $1=name $2=component $3=scope — held under the reentrant manifest
+    # lock, with manifest_load() as the fail-closed gate exactly like
+    # the package consumer. The python re-reads the file under the lock
+    # (no rewrite at all when nothing matches). Removes ALL records
+    # matching name+component+effective-scope, mirroring
+    # manifest_remove_package's duplicate semantics (a record's missing
+    # scope field reads as "system"; empty $3 matches any scope, the
+    # legacy 2-arg form of manifest_has_service).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume service record $1"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_REMOVE_SERVICE
+import json, sys, os
+mp, name, comp, scope = sys.argv[1:5]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("services", [])
+before = len(d["services"])
+d["services"] = [s for s in d["services"]
+                if not (isinstance(s, dict) and s.get("name") == name
+                        and s.get("component") == comp
+                        and (not scope or s.get("scope", "system") == scope))]
+if len(d["services"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2" "${3:-}"
+}
+
+manifest_remove_service() {
+    # $1=name $2=component [$3=scope] — consume the service record(s).
+    # Call ONLY after the recorded service state was restored (or
+    # deliberately deferred past the restore, Stage 6B); on failure the
+    # record is retained for a later retry. Idempotent rc 0 when no
+    # record matches.
+    local name="${1:-}" component="${2:-}" scope="${3:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_remove_service requires a non-empty service name and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume service record: [$component] $name${scope:+ scope=$scope}"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_service_body "$name" "$component" "$scope" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_manifest_migrate_service_scope_body() {
+    # $1=name $2=component $3=from-scope $4=to-scope — held under the
+    # reentrant manifest lock, with manifest_load() as the fail-closed
+    # gate exactly like the service consumer. The python re-reads the
+    # file under the lock and rewrites NOTHING unless the migration is
+    # unambiguous: zero from-scope matches is an idempotent no-op (rc
+    # 0); exactly one match and zero to-scope records rewrites that
+    # record's scope and sets scope_migrated_unverified=true
+    # (was_enabled/was_active verbatim — they were captured from the
+    # WRONG manager, so they are flagged untrusted, never trusted as
+    # the to-scope original state; R73-03A1); anything else
+    # (duplicate from-scope records, or a to-scope record already
+    # present) is rc 1 with no write.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to migrate service record $1 scope"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_MIGRATE_SERVICE_SCOPE
+import json, sys, os
+mp, name, comp, from_scope, to_scope = sys.argv[1:6]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("services", [])
+matches = [s for s in d["services"]
+           if isinstance(s, dict) and s.get("name") == name
+           and s.get("component") == comp
+           and s.get("scope", "system") == from_scope]
+targets = [s for s in d["services"]
+           if isinstance(s, dict) and s.get("name") == name
+           and s.get("component") == comp
+           and s.get("scope", "system") == to_scope]
+if not matches:
+    sys.exit(0)
+if len(matches) == 1 and not targets:
+    matches[0]["scope"] = to_scope
+    matches[0]["scope_migrated_unverified"] = True
+    atomic_write_json(mp, d)
+    sys.exit(0)
+sys.exit(1)
+' "$MANIFEST_FILE" "$1" "$2" "$3" "$4"
+}
+
+manifest_migrate_service_scope() {
+    # $1=name $2=component $3=from-scope $4=to-scope — rewrite the
+    # single from-scope service record to the to-scope (R73-03A legacy
+    # scope repair), flagging it scope_migrated_unverified=true: the
+    # preserved was_* values came from the wrong manager and must not
+    # be trusted as the to-scope original state (R73-03A1). Idempotent
+    # rc 0 when no record matches or the
+    # manifest is absent; rc 1 (no write) when the migration would be
+    # ambiguous. Callers must treat rc 1 as a refusal, never as a
+    # partial success. DRY_RUN evaluates the same predicate read-only
+    # and previews exactly that verdict (rc 0 migrate/no-op preview,
+    # rc 1 refusal preview), never mutating.
+    local name="${1:-}" component="${2:-}" from_scope="${3:-}" to_scope="${4:-}"
+    if [ -z "$name" ] || [ -z "$component" ]; then
+        log_error "manifest_migrate_service_scope requires a non-empty service name and component"
+        return 1
+    fi
+    case "$from_scope" in
+        system | user) ;;
+        *)
+            log_error "manifest_migrate_service_scope requires a from-scope of 'system' or 'user' (got '${from_scope}')"
+            return 1
+            ;;
+    esac
+    case "$to_scope" in
+        system | user) ;;
+        *)
+            log_error "manifest_migrate_service_scope requires a to-scope of 'system' or 'user' (got '${to_scope}')"
+            return 1
+            ;;
+    esac
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Evaluate the migration read-only (probe-class: manifest_load
+        # + a python count of the effective-scope from/to records,
+        # the same matching predicate as the writer body) so the dry
+        # preview cannot bless a call the real writer would refuse:
+        # exactly one from-scope record and zero to-scope records
+        # previews the migration (rc 0); zero from-scope matches is
+        # an rc 0 no-op preview; duplicate from-scope records or an
+        # existing to-scope record is a refusal preview (log_error,
+        # rc 1), exactly like the real writer. No lock, no write.
+        if ! manifest_load; then
+            log_error "Would REFUSE to migrate service record scope: [$component] $name scope=$from_scope->$to_scope (manifest at $MANIFEST_FILE is corrupt/invalid)"
+            return 1
+        fi
+        if [ "$MANIFEST_CREATED" = "1" ]; then
+            log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope (no matching record; no-op)"
+            return 0
+        fi
+        local dry_rc=0
+        # R73-09 sentinel (see manifest_has_target): 0=would-migrate,
+        # 10=no-match, 11=would-refuse, 20=corrupt (any other rc,
+        # incl. a missing python3, also maps to the refusal below).
+        printf '%s' "$MANIFEST_JSON" | python3 -c '
+# R73_PROBE_MIGRATE_SERVICE_SCOPE_DRY
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    name, comp, from_scope, to_scope = sys.argv[1:5]
+    services = data.get("services", []) or []
+    matches = sum(1 for s in services
+                  if isinstance(s, dict) and s.get("name") == name
+                  and s.get("component") == comp
+                  and s.get("scope", "system") == from_scope)
+    targets = sum(1 for s in services
+                  if isinstance(s, dict) and s.get("name") == name
+                  and s.get("component") == comp
+                  and s.get("scope", "system") == to_scope)
+    if not matches:
+        sys.exit(10)
+    if matches == 1 and not targets:
+        sys.exit(0)
+    sys.exit(11)
+except Exception:
+    sys.exit(20)
+' "$name" "$component" "$from_scope" "$to_scope" 2> /dev/null || dry_rc=$?
+        case "$dry_rc" in
+            0)
+                log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope; original enabled/active state unverified — operator confirmation required before restore"
+                return 0
+                ;;
+            10)
+                log_dryrun "Would migrate service record scope: [$component] $name scope=$from_scope->$to_scope (no matching record; no-op)"
+                return 0
+                ;;
+            11)
+                log_error "Would REFUSE to migrate service record scope: [$component] $name scope=$from_scope->$to_scope (ambiguous migration: duplicate from-scope records or a to-scope record already exists)"
+                return 1
+                ;;
+            *)
+                log_error "Would REFUSE to migrate service record scope: [$component] $name scope=$from_scope->$to_scope (could not evaluate the migration against the manifest)"
+                return 1
+                ;;
+        esac
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_migrate_service_scope_body "$name" "$component" "$from_scope" "$to_scope" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_manifest_remove_record_body() {
+    # $1=target $2=component — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the package
+    # consumer. The python re-reads the file under the lock (no rewrite at
+    # all when nothing matches). Consumes ONLY exact target+component
+    # records; callers must have established provenance before stripping.
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to consume record $1"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_REMOVE_RECORD
+import json, sys, os
+mp, target, comp = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(0)
+d = json.load(open(mp))
+d.setdefault("records", [])
+before = len(d["records"])
+d["records"] = [r for r in d["records"]
+                if not (isinstance(r, dict) and r.get("target") == target and r.get("component") == comp)]
+if len(d["records"]) == before:
+    sys.exit(0)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_remove_record() {
+    # $1=target $2=component — consume exact records[] entries for the
+    # target. Used by the fingerprint seed gate (R73-02) to strip a legacy
+    # no-evidence seed record BEFORE rollback so rollback cannot delete a
+    # seed it has no install-time evidence for. Callers must check
+    # manifest_record_provenance first and handle rc1 as "record retained".
+    local target="${1:-}" component="${2:-}"
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "manifest_remove_record requires a non-empty target and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would consume record in manifest: [$component] $target"
+        return 0
+    fi
+    [ -f "$MANIFEST_FILE" ] || return 0
+    manifest_lock || return 1
+    local rc=0
+    _manifest_remove_record_body "$target" "$component" || rc=$?
+    manifest_unlock
+    return "$rc"
+}
+
+_manifest_mark_record_added_body() {
+    # $1=target $2=component — held under the reentrant manifest lock, with
+    # manifest_load() as the fail-closed gate exactly like the record
+    # consumer above. The python re-reads the file under the lock and sets
+    # added_by_project=true ONLY on the single exact target+component
+    # record that carries the Stage-4 intent shape (was_existing is False
+    # and the flag is not already True). already-True is an idempotent rc0
+    # and was_existing=true is an rc0 no-op (pre-existing targets never
+    # gain creation evidence); missing/duplicate/non-bool/corrupt matches
+    # refuse rc1 with NO write at all. backup/installed_at are never
+    # touched (the only mutation is the flag key itself).
+    if ! manifest_load; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to mark record $1 as added_by_project"
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'# MANIFEST_COMPLETE_SEED
+import json, sys, os
+mp, target, comp = sys.argv[1:4]
+try:
+    if not os.path.isfile(mp):
+        sys.exit(1)
+    d = json.load(open(mp))
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        sys.exit(1)
+    matches = [r for r in records
+               if isinstance(r, dict) and r.get("target") == target and r.get("component") == comp]
+    if len(matches) != 1:
+        sys.exit(1)
+    rec = matches[0]
+    was_existing = rec.get("was_existing")
+    if not isinstance(was_existing, bool):
+        sys.exit(1)
+    if "added_by_project" in rec and not isinstance(rec.get("added_by_project"), bool):
+        sys.exit(1)
+    if was_existing is True:
+        sys.exit(0)
+    if rec.get("added_by_project") is True:
+        sys.exit(0)
+    rec["added_by_project"] = True
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+atomic_write_json(mp, d)
+' "$MANIFEST_FILE" "$1" "$2"
+}
+
+manifest_mark_record_added() {
+    # $1=target $2=component — Stage-4 seed completion upgrade (R73-02
+    # two-phase): Phase 1 (install time, before first driver use) records
+    # only an intent {was_existing:false} with NO added_by_project flag;
+    # this writer promotes that exact intent to created evidence
+    # (added_by_project=true) after the deployment actually completed.
+    # Migration note: was_existing=false+added_by_project=true records
+    # minted by the pre-Stage-4 PR code are grandfathered as created
+    # (indistinguishable from a genuinely completed install; that minting
+    # only exists on unmerged PR #73, so the population is PR testers).
+    # Downgrade-safe: pre-flag readers treat an intent record as legacy
+    # and keep the seed. Validator + provenance need ZERO changes: the
+    # flag is already validated and already the created discriminator.
+    local target="${1:-}" component="${2:-}"
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "manifest_mark_record_added requires a non-empty target and component"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would mark record in manifest as added_by_project: [$component] $target"
+        return 0
+    fi
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        log_error "Manifest at $MANIFEST_FILE is missing; refusing to mark record $target as added_by_project (no record to upgrade)"
+        return 1
+    fi
+    manifest_lock || return 1
+    local rc=0
+    _manifest_mark_record_added_body "$target" "$component" || rc=$?
     manifest_unlock
     return "$rc"
 }
 
 rollback_component() {
+    # $1=component $2=optional comma-separated service names to SKIP in
+    # this rollback (their records are retained untouched and no
+    # systemctl verb runs for them; Stage 6B EC staged uninstall uses
+    # this to defer the battery service restore behind its hardware
+    # reset). $3=optional comma-separated components to SKIP entirely
+    # (their service AND file records are retained verbatim, no
+    # systemctl verb, no delete/restore, no problems[] entry for the
+    # skip itself; the public dispatcher uses "ec,keyboard" for its
+    # generic pass after the staged subprocesses). Both csvs travel
+    # to the python body via env vars past `sudo env` so the python
+    # argv stays argc=6 (see _rollback_component_body). Defaults (no
+    # $2 / no $3) = empty skip sets = every record handled as before;
+    # every existing direct caller (power/audio/fingerprint pass no
+    # $2, keyboard/EC pass a $2 but no $3) is unchanged by the $3
+    # default.
     local target_comp="${1:-all}"
+    local skip_services="${2:-}"
+    local skip_components="${3:-}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
     # Pre-lock stage (R70-08): only the A4 regular-file check, the
@@ -4781,6 +6326,62 @@ rollback_component() {
     if ! manifest_load; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to roll back $target_comp"
         return 1
+    fi
+
+    # Keyboard pending-evidence guard (R73-04): a staged keyboard
+    # uninstall that is mid-lifecycle owns durable evidence beside
+    # the manifest — the kbd-backlight-cleanup and/or
+    # kbd-backlight-cleanup-done and/or
+    # kbd-backlight-service-restore actions[] markers plus their
+    # sidecars (kbd-backlight-cleanup-pending /
+    # kbd-backlight-restore-pending, the exact filenames the
+    # keyboard helpers _kbd_backlight_cleanup_file /
+    # _kbd_backlight_restore_file derive from ${MANIFEST_FILE%/*}).
+    # A raw rollback_component("keyboard"/"all") here would consume
+    # the backlight file/service records before the cleanup gate or
+    # restore the original service before files, stranding the
+    # staged lifecycle. Refuse rc 1 while ANY pending evidence
+    # exists: a cleanup/restore action present (manifest_has_action
+    # rc 0) or corrupt (rc > 1), or either sidecar present beside
+    # the manifest (including a dangling symlink). The guard sits
+    # BEFORE the DRY_RUN return, so even a preview refuses. Two
+    # exemptions, both guaranteeing the staged evidence cannot be
+    # raw-consumed by this call: (a) the staged internal call, via
+    # its non-empty $2 deferral csv (keyboard/install-keyboard.sh
+    # passes the qualified backlight service names); (b) a $3
+    # skip-components csv containing "keyboard" — the python body
+    # then retains every keyboard record verbatim (no consume, no
+    # verbs), which is exactly the dispatcher's generic "all" pass
+    # after the staged subprocesses. Exemption (b) matters in
+    # DRY_RUN: the staged subprocess preview consumes nothing, so
+    # pending evidence is still present at the generic pass, and
+    # refusing there would false-refuse a preview that already
+    # succeeded. A fresh tracked keyboard WITHOUT pending evidence
+    # is deliberately NOT blocked here (the public dispatcher closes
+    # that path by routing through the staged uninstall; this guard
+    # only stops a raw call from destroying in-flight staged
+    # evidence).
+    local _kbd_skip_components_exempt=0
+    case ",$skip_components," in
+        *",keyboard,"*) _kbd_skip_components_exempt=1 ;;
+    esac
+    if { [ "$target_comp" = "keyboard" ] || [ "$target_comp" = "all" ]; } && [ -z "$skip_services" ] && [ "$_kbd_skip_components_exempt" -eq 0 ]; then
+        local _kbd_cleanup_rc=0 _kbd_restore_rc=0 _kbd_done_rc=0 _kbd_pending_dir="" _kbd_cleanup_sidecar="" _kbd_restore_sidecar=""
+        manifest_has_action "keyboard" "kbd-backlight-cleanup" || _kbd_cleanup_rc=$?
+        manifest_has_action "keyboard" "kbd-backlight-service-restore" || _kbd_restore_rc=$?
+        manifest_has_action "keyboard" "kbd-backlight-cleanup-done" || _kbd_done_rc=$?
+        _kbd_pending_dir="${MANIFEST_FILE%/*}"
+        if [ "$_kbd_pending_dir" = "$MANIFEST_FILE" ]; then
+            _kbd_pending_dir="${MANIFEST_DIR:-.}"
+        fi
+        _kbd_cleanup_sidecar="$_kbd_pending_dir/kbd-backlight-cleanup-pending"
+        _kbd_restore_sidecar="$_kbd_pending_dir/kbd-backlight-restore-pending"
+        if [ "$_kbd_cleanup_rc" -ne 1 ] || [ "$_kbd_restore_rc" -ne 1 ] || [ "$_kbd_done_rc" -ne 1 ] \
+            || [ -e "$_kbd_cleanup_sidecar" ] || [ -L "$_kbd_cleanup_sidecar" ] \
+            || [ -e "$_kbd_restore_sidecar" ] || [ -L "$_kbd_restore_sidecar" ]; then
+            log_error "Refusing generic rollback for $target_comp: a keyboard backlight cleanup/service-restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-cleanup-done and/or kbd-backlight-service-restore marker/sidecar present; records retained) — finish via the keyboard uninstall first: bash keyboard/install-keyboard.sh --uninstall"
+            return 1
+        fi
     fi
 
     # DRY_RUN MUST return before taking the lock: no lock file / sudo side
@@ -4825,7 +6426,7 @@ rollback_component() {
         return 0
     fi
     local rc=0
-    _rollback_component_body "$target_comp" || rc=$?
+    _rollback_component_body "$target_comp" "$skip_services" "$skip_components" || rc=$?
     manifest_unlock # even when python returns non-zero
     [ "$rc" -eq 0 ] && log_success "Rollback for component [$target_comp] finished!"
     return "$rc"
@@ -4833,6 +6434,8 @@ rollback_component() {
 
 _rollback_component_body() {
     local target_comp="$1"
+    local skip_services="${2:-}"
+    local skip_components="${3:-}"
     # Re-read INSIDE the lock: this is the authoritative snapshot the python
     # below consumes, so a concurrent install's record can never be dropped.
     if ! manifest_load; then
@@ -4855,7 +6458,13 @@ _rollback_component_body() {
         # SINGLE atomic write-back happens BEFORE the single sys.exit(1).
         # argv is UNCHANGED (argc=6): the durability helper is part of the -c
         # script, not an extra argument, so the rollback stub keeps matching.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, stat, sys, shutil, glob, fnmatch, subprocess, secrets
+        # The skip-service csv (rollback_component $2) and the
+        # skip-component csv (rollback_component $3) are threaded via
+        # `sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES=…
+        # CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS=…` (the env
+        # assignments must sit past sudo to survive its env_reset), NOT
+        # via a new argv entry.
+        if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS="$skip_components" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -4866,6 +6475,37 @@ allowed_prefixes = tuple(sys.argv[4].split())
 # never authorize a destructive action (delete / disable / stop / gpasswd).
 UNKNOWN = object()
 problems = []   # single source of truth for the final rc
+
+# Deferred services (rollback_component $2, threaded via env so argv
+# stays argc=6): matches are retained untouched — no systemctl call,
+# no problems[] entry (their restore is owned by a later stage,
+# Stage 6B). Grammar (R73-03A): each csv token is "name@scope" (split
+# on the LAST "@"; the suffix is a scope only when it is exactly
+# "system"/"user") or a bare "name". A bare name defers every scope
+# (legacy compat); "name@scope" defers only that effective scope.
+# Empty/unset = empty set = legacy behavior.
+SKIP_SERVICES = set()
+for _skip_tok in os.environ.get(
+        "CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES", "").split(","):
+    if not _skip_tok:
+        continue
+    _skip_parts = _skip_tok.rsplit("@", 1)
+    if len(_skip_parts) == 2 and _skip_parts[1] in ("system", "user"):
+        SKIP_SERVICES.add((_skip_parts[0], _skip_parts[1]))
+    else:
+        SKIP_SERVICES.add((_skip_tok, None))
+
+# Skipped components (rollback_component $3, same env threading):
+# every service/record whose component is listed is retained
+# verbatim — no systemctl verb, no delete/restore, no problems[]
+# entry for the skip itself. actions[]/packages[] are untouched by
+# this rollback either way (existing contract: this body rewrites
+# only records/services). Empty/unset = empty set = legacy behavior.
+SKIP_COMPONENTS = {
+    _skip_comp for _skip_comp in os.environ.get(
+        "CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS", "").split(",")
+    if _skip_comp
+}
 
 def prefix_match(cand, patterns):
     # Boundary-aware mirror of the meson parser prefix_match: literal
@@ -4889,18 +6529,80 @@ def problem(kind, detail):
     problems.append("%s %s" % (kind, detail))
     print("  [WARN] %s %s" % (kind, detail), file=sys.stderr)
 
-def run_cmd(argv, name, action):
+# R73-11: exact systemctl unit-absent recognition. systemctl is always run
+# with LC_ALL=C (subprocess env below, plus LC_ALL=C in the --user sudo env
+# argv, which sudo would otherwise strip), so the English forms are stable.
+# The real forms must match the WHOLE single stderr line: enable/disable
+# "Unit ... does not exist" (rc 1, short and Unit-file path spellings),
+# start/stop "Unit <cand> not found" (rc 5 for start on systemd 259; the
+# stop spelling is tolerated cross-version), and stop-only "Unit <cand>
+# not loaded" (rc 5 for stop on 259 — start with that wording never
+# matches). The captured unit must be exactly the record name (or its
+# .service normalization: real systemctl normalizes bare "keyd" to
+# "keyd.service" in its messages), and the message verb must be the verb
+# actually attempted. Any extra diagnostic line, a similar-but-different
+# unit, or a verb mismatch is NOT absent.
+_SYSTEMCTL_ABSENT_RES = (
+    re.compile(r"Failed to (?P<verb>enable|disable) unit: Unit file /(?:[^/\s]+/)*(?P<cand>[^\s/]+) does not exist\.?"),
+    re.compile(r"Failed to (?P<verb>enable|disable) unit: Unit (?P<cand>[^\s]+) does not exist\.?"),
+    re.compile(r"Failed to (?P<verb>start|stop) (?P<cand>[^\s:]+): Unit (?P=cand) not found\.?"),
+    re.compile(r"Failed to (?P<verb>stop) (?P<cand>[^\s:]+): Unit (?P=cand) not loaded\.?"),
+)
+
+def _systemctl_unit_absent(stderr_text, name, verb):
+    lines = [ln.rstrip("\r") for ln in (stderr_text or "").splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return False
+    cands = {name}
+    if "." not in name:
+        cands.add(name + ".service")
+    for pat in _SYSTEMCTL_ABSENT_RES:
+        m = pat.fullmatch(lines[0])
+        if m and m.group("verb") == verb and m.group("cand") in cands:
+            return True
+    return False
+
+def _cmd_verb(argv, action):
+    for tok in reversed(argv):
+        if tok in ("enable", "disable", "start", "stop"):
+            return tok
+    return action.rsplit(" ", 1)[-1]
+
+def run_cmd(argv, name, action, absent_goal_ok=False):
     """True only when the command exits 0; spawn errors count as failures."""
     try:
         p = subprocess.run(argv, stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE, text=True,
-                           errors="replace", timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
+                           errors="replace", timeout=30,
+                           env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        # ValueError: embedded NUL in argv (defense in depth behind the
+        # manifest validator, which now rejects NUL in every str field).
         problem("SERVICE_RESTORE_FAILED",
                 "name=%s action=%s rc=spawn-error stderr=%s" %
                 (name, action, repr(str(e))[:200]))
         return False
     if p.returncode != 0:
+        # Per-call goal-achieved exemption: the recorded original state is
+        # disabled+inactive (the only case callers set absent_goal_ok for)
+        # and systemctl says the unit is gone, so the target state already
+        # holds for THIS call. Not a problem, no problems[] entry; the
+        # sibling verb is still attempted on its own. Absent wording comes
+        # with rc 1 for enable/disable, but on systemd 259 a stop of an
+        # absent unit exits 5 ("not loaded") — rc 5 is therefore exemptable
+        # ONLY for the stop verb: enable/start rc 5 are never newly
+        # exempted here (and with absent_goal_ok set, the verbs attempted
+        # are only disable+stop anyway).
+        if absent_goal_ok:
+            _verb = _cmd_verb(argv, action)
+            err = p.stderr or ""
+            if (p.returncode == 1 or (p.returncode == 5 and _verb == "stop")) and \
+                    _systemctl_unit_absent(err, name, _verb):
+                print("  [UNIT ABSENT] name=%s action=%s rc=%d stderr=%r; "
+                      "target disabled+inactive state already achieved" %
+                      (name, action, p.returncode, err.strip()[:200]),
+                      file=sys.stderr)
+                return True
         problem("SERVICE_RESTORE_FAILED",
                 "name=%s action=%s rc=%d stderr=%s" %
                 (name, action, p.returncode,
@@ -4933,6 +6635,7 @@ data = json.load(sys.stdin)
 # present when systemctl disable/start is called.
 # Supports both system and user scopes (scope field added for kbd backlight user service).
 data.setdefault("services", [])
+data.setdefault("packages", [])   # preserved untouched (#55): package ownership is consumed only by a verified removal
 services = data["services"]
 remaining_services = []
 consumed_service_ids = set()   # id(), not dict equality: duplicate records must not be co-consumed
@@ -4941,10 +6644,46 @@ for svc in services:
     if target_comp != "all" and svc.get("component") != target_comp:
         remaining_services.append(svc)
         continue
+    # Skipped component (after the component filter, BEFORE any
+    # name/unverified/bool handling): retain the record verbatim,
+    # run no systemctl verb, record no problem. This is what closes
+    # the dispatcher race where a cooperating install plants a NEW
+    # ec/keyboard record between the staged subprocess and this
+    # generic pass — the record this pass re-reads under its lock is
+    # retained, never consumed.
+    if svc.get("component") in SKIP_COMPONENTS:
+        print("Skipping service restore (component skipped by caller): %s" % svc.get("name"))
+        remaining_services.append(svc)
+        continue
     name = svc.get("name")
     if not isinstance(name, str) or name == "":
         problem("SERVICE_NAME_INVALID",
                 "name=%r component=%s; record kept" % (name, svc.get("component")))
+        remaining_services.append(svc)
+        continue
+
+    # Deferred by the caller (after the component filter, before any
+    # was_* handling): retain the record verbatim, run no systemctl
+    # verb for it, and record no problem — the later stage that owns
+    # this service restore consumes it then. Scope-specific tokens
+    # match only the EFFECTIVE scope of this record (a missing scope field
+    # reads as "system"); a bare-name token (scope None) matches any.
+    scope = svc.get("scope", "system")
+    if (name, scope) in SKIP_SERVICES or (name, None) in SKIP_SERVICES:
+        print("Skipping service restore (deferred by caller): %s" % name)
+        remaining_services.append(svc)
+        continue
+
+    # R73-03A1 defense-in-depth: the was_* values of a migrated record
+    # were captured from the wrong manager and are flagged unverified.
+    # Refuse to restore from them here too (before any bool handling),
+    # so a direct rollback_component ec/all bypassing the EC gates
+    # cannot act on untrusted state. The operator must verify/correct
+    # was_enabled/was_active and remove the marker, then retry.
+    if svc.get("scope_migrated_unverified") is True:
+        problem("SERVICE_STATE_UNKNOWN",
+                "UNKNOWN ORIGINAL STATE name=%s scope_migrated_unverified=true; "
+                "skipping ALL state changes, record kept" % name)
         remaining_services.append(svc)
         continue
 
@@ -4960,20 +6699,22 @@ for svc in services:
         remaining_services.append(svc)
         continue
 
+    absent_goal_ok = (was_enabled is False and was_active is False)
     scope = svc.get("scope", "system")
     print("Restoring service state: %s (scope=%s)" % (name, scope))
     ok = True
     if scope == "user":
         verb = "enable" if was_enabled else "disable"
         ok = run_cmd(["systemctl", "--global", verb, name],
-                     name, "--global " + verb)
+                     name, "--global " + verb, absent_goal_ok)
         if ok:
             user, uid, xdg = user_manager()
             if xdg:
                 verb2 = "start" if was_active else "stop"
                 ok = run_cmd(["sudo", "-u", user, "env", "XDG_RUNTIME_DIR=" + xdg,
+                              "LC_ALL=C",
                               "systemctl", "--user", verb2, name],
-                             name, "--user " + verb2)
+                             name, "--user " + verb2, absent_goal_ok)
             elif was_active:
                 # was_active=true but no per-user bus: the original active
                 # state cannot be reached, so this record is NOT restorable.
@@ -4986,10 +6727,10 @@ for svc in services:
             # disable above prevents auto-start, so the goal is achieved.
     else:
         verb = "enable" if was_enabled else "disable"
-        ok = run_cmd(["systemctl", verb, name], name, verb)
+        ok = run_cmd(["systemctl", verb, name], name, verb, absent_goal_ok)
         if ok:
             verb = "start" if was_active else "stop"
-            ok = run_cmd(["systemctl", verb, name], name, verb)
+            ok = run_cmd(["systemctl", verb, name], name, verb, absent_goal_ok)
 
     if ok:
         consumed_service_ids.add(id(svc))
@@ -5131,6 +6872,10 @@ def restore_original(target, backup):
 # scoped records are retained, never processed (a first-wins guess could
 # delete/restore the wrong lifecycle state). Groups containing ONLY
 # other-component records produce no problem and stay untouched.
+# Duplicate-group counting is deliberately UNCHANGED by
+# SKIP_COMPONENTS: a skipped-component record still counts, so a group
+# mixing a skipped record with a processed one is retain-both
+# (conservative: ambiguous ownership is never resolved by guessing).
 dup_groups = {}
 for dup_rec in records:
     dup_target = dup_rec.get("target", "")
@@ -5155,6 +6900,17 @@ for rec in records:
         remaining_records.append(rec)
         continue
 
+    # Skipped component (after the component filter, before the
+    # duplicate/was_existing/scope handling): retain the record
+    # verbatim, no delete/restore, no problems[] entry for the skip
+    # itself. (A duplicate group it belongs to was already counted
+    # above unchanged, so a co-target processed record is still
+    # retained via the duplicate path — retain-both.)
+    if comp in SKIP_COMPONENTS:
+        print("Skipping file rollback (component skipped by caller): %s" % target)
+        remaining_records.append(rec)
+        continue
+
     if scope_cand(target) in duplicate_cands:
         remaining_records.append(rec)
         continue
@@ -5164,6 +6920,29 @@ for rec in records:
         problem("RECORD_STATE_UNKNOWN",
                 "UNKNOWN ORIGINAL STATE target=%s field=was_existing; "
                 "no delete and no restore, record kept" % target)
+        remaining_records.append(rec)
+        continue
+
+    # R73-02 Stage 4 direct-rollback hardening: a fingerprint seed record
+    # in intent/legacy shape (was_existing is False but added_by_project
+    # is not True) is NOT deletion evidence — the deployment may never
+    # have completed, so a seed now on disk may belong to an external driver.
+    # Retain the record and keep the seed (no problem() entry: keeping
+    # it is the successful, intended outcome here); the fingerprint
+    # uninstall gate strips such records before rollback, so this guard
+    # only fires on direct rollback_component calls. Identification:
+    # lib/backup.sh is generic and has no _FP_SEED_PATH constant (that
+    # lives in the fingerprint installer), so the most specific check
+    # available here is component==fingerprint AND the canonical seed
+    # suffix "/crfpmoc.key" — exact-suffix, fingerprint-scoped, so the
+    # was_existing=false deletes of other components are untouched, and a
+    # created record (flag True) still deletes below.
+    if (comp == "fingerprint" and was_existing is False
+            and rec.get("added_by_project") is not True
+            and isinstance(target, str) and target.endswith("/crfpmoc.key")):
+        print("  [KEPT SEED] %s: no completed-install ownership evidence "
+              "(intent/legacy record); seed kept, record retained" % target,
+              file=sys.stderr)
         remaining_records.append(rec)
         continue
 

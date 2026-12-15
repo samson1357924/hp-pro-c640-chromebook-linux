@@ -374,9 +374,14 @@
     缺席（legacy v1），未知 key 忽略。`groups[*].added_by_project` 是**選用**的逐次安裝
     布林（缺席＝legacy `false`，代表「沒有額外證據」）；出現但型別錯誤同樣是
     `MANIFEST_INVALID` 並 fail closed，絕不會被當成權限證據。重裝前請修復或明確移除它；
-    切勿把無效的 manifest 當成空 manifest。
-  * `skipping manifest entry with non-absolute target` 代表安裝器略過了無法作為 record
-    `target` 的 pseudo-target（例如指紋的 `package:libfprint-crfpmoc`），這不是錯誤。
+    切勿把無效的 manifest 當成空 manifest。若原因為 `duplicate key ...`，代表同一
+    JSON 物件中同一 key 出現兩次：請手動移除重複的項目並保留預期的一項（失敗的執行
+    未修改 manifest 位元組），然後重跑。
+  * `refusing manifest entry with non-absolute target: <target> (use
+    manifest_add_package for package ownership)` 代表呼叫端試著記錄非絕對路徑的
+    pseudo-target（例如舊指紋的 `package:libfprint-crfpmoc`）；`manifest_add_entry`
+    回傳 rc 1 且不寫入任何內容。這是響亮的呼叫端錯誤，不是略過：package ownership
+    應改由 `manifest_add_package` 記錄到 `packages[]`。
     `rollback of <component> failed; service/file state may be partial (retained records
     remain for retry)` 代表還原腳本執行到一半失敗（服務先於檔案還原）且 rollback 回傳
     rc 1——保留的紀錄可供下次重試。rollback、uninstall 與移除群組組成員都會在任何
@@ -397,7 +402,14 @@
     `os.replace()`）。
   * `SERVICE_RESTORE_FAILED` / `ROLLBACK_INCOMPLETE` 代表至少一個 `systemctl`
     enable/disable/start/stop 回傳非 0（或 timeout／spawn 失敗），或有像找不到備份的紀錄
-    被保留；這些紀錄會保留供重試，rollback 回傳 rc 1。修好根本問題後重跑 uninstall
+    被保留；這些紀錄會保留供重試，rollback 回傳 rc 1。唯一的逐次例外是
+    `[UNIT ABSENT]`：對 disabled+inactive 紀錄（`was_enabled=false`、
+    `was_active=false`），若某次呼叫因 unit 已不存在而回傳 rc 1（systemctl 訊息中的
+    `/<unit> does not exist`、`Unit <unit> does not exist`（目前的短形式）或
+    `Unit <unit> not found`——裸名稱紀錄如 `keyd` 會在該處被正規化為
+    `keyd.service`），該次呼叫已達成目標狀態，因此會記錄
+    `[UNIT ABSENT]`、不會為該次呼叫發出 `SERVICE_RESTORE_FAILED`，也不會僅因該次
+    呼叫保留紀錄或回傳 rc 1（另一動詞仍會各自嘗試）。修好根本問題後重跑 uninstall
     即可——成功的還原會記錄 `[RESTORED SERVICE]`。只要有紀錄被保留，各最上層 uninstaller
     就會印出 `Uninstall incomplete; retained state will be retried (see FAIL/WARN lines
     above).` 並以非 0 結束，而不會印 `finished!`。
@@ -501,9 +513,14 @@
     `pam-auth-update --package` 會從當前的 `common-*` 內容推導 profile 清單，若不處理便會
     永久丟失 fprintd，安裝時會把 selection 與 `/var/lib/pam/*` 快照到 first-wins sidecar，
     並自行執行一次 `pam-auth-update --package` 收斂到穩定的「無 fprintd」狀態（日後套件
-    觸發的執行即為 no-op）。uninstall 只有在 rollback 完成後才從該快照還原。Fedora 的
-    `authselect` 與 openSUSE 的 `pam-config` profile 狀態不在 manifest 內，請依警告手動
-    還原原本的 profile。
+    觸發的執行即為 no-op）。uninstall 只有在 rollback 完成後才從該快照還原。Fedora 與
+    openSUSE 在 manifest 旁以相同方式擷取成 first-wins baseline（`pam-fedora-baseline`：
+    authselect profile 與完整啟用 feature 清單，依真實 `authselect current` 格式；
+    `pam-suse-baseline`：`pam-config -q --fprintd` 是否回報 fprintd 已啟用——`auth:` 行
+    （可帶 `debug` 等選項）代表 enabled、空白輸出代表 disabled），且只在 baseline 存在
+    且 rollback 完成時於 uninstall 還原（authselect 以 diff-replay feature 清單並重新
+    讀取驗證）；沒有 baseline 時絕不呼叫該 distro 工具。若 `authselect current` 無法解析
+    （例如未選定任何 profile），configure 會在變更 authselect 狀態前 fail closed。
   * `Snapshotted the PAM profile selection to <path>` / `Keeping the existing PAM selection
     snapshot at <path> (first-wins).` 是安裝時的 sidecar 日誌。sidecar
     （`<manifest-dir>/pam-selection`）存放原始 debconf `libpam-runtime/profiles` multiselect；
