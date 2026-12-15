@@ -300,7 +300,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   is-active`），因為保留下來的 stage marker 只證明 daemon 在寫入當下已被 quiesce，
   不證明它現在仍是：在 files-done 階段若 daemon 已重新 active，會以停用 service 的
   指引拒絕（markers／紀錄保留——受信任的 binary／unit 已 rollback，本次執行既無法
-  重新 disable 也無法重新 reset）；在 files 階段之前，daemon 若重新 active，僅在
+  重新 disable 也無法重新 reset）。若 active 的 service 是已還原的原始
+  service——`uninstall-service-restored` marker 存在，或其即時 enabled／active
+  狀態在檔案 rollback 後經驗證與原始目標相符——retry 便會消耗該 service
+  紀錄，且不會停止已還原的原始 service。在 files 階段之前，daemon 若重新 active，僅在
   完整的 trust preflight 通過**之後**才會重新 disable 並重新 reset，若檢查失敗，
   保留下來的 reset 證據會完整保留（請手動停止 service，之後重試會經已驗證的 reset
   bypass 排空）。probe 結果不明時同樣拒絕，所有證據保留。只要後續階段仍會執行已安裝 binary 或其 unit 的

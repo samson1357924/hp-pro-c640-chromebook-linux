@@ -411,7 +411,11 @@ above).` instead:
   files-done stage an active daemon refuses with stop-the-service
   guidance (markers/records retained — the trusted binary/unit are
   already rolled back, so this run can neither re-disable nor
-  re-reset); before the files stage, a reactivated daemon is
+  re-reset). If the active service is the already-restored original —
+  the `uninstall-service-restored` marker is present, or its live
+  enabled/active state verifies against the original goal after file
+  rollback — the retry consumes the service record without stopping
+  the restored original. Before the files stage, a reactivated daemon is
   re-disabled and re-reset **only after** the full trust preflight
   passes, and if that check fails the retained reset evidence is kept
   intact (stop the service manually, then the retry drains via the
