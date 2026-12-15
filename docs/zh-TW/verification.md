@@ -128,28 +128,32 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-15 — rollback／fingerprint／ec-control 於 HEAD `7f2c80d` 在 CI 量測（run `49591800765`／`49591800794`，已完成且全綠）；鍵盤 daemon／hook suite 於 `123cd23` 在本機實測，並於 stack HEAD `7f2c80d` 由最終 tests review 重新驗證（`123cd23` 之後的 final-fix commits 僅新增 rollback suite 與 ec harness 的斷言））
+#### 現況與測試總數（截至 2026-12-16 — rollback／fingerprint／ec-control 於 HEAD `acdc616` 在 CI 量測；鍵盤 daemon／hook suite 於 `123cd23` 在本機實測，並已於 HEAD `acdc616` 即時重新驗證）
 
-> **量測時點註記：**程式碼 head 此後已推進至 `7f2c80d` 之後（attempt-journal
-> R74-02/08、嚴格 `charge_behaviour` R74-09、EC auth-gate／trust hardening）。
-> 下方總數為於 `7f2c80d` 量測的結果；新 head 的重新量測待 CI 完成後，數字將連同 run ids
-> 一併更新。請勿將其讀作於目前 HEAD 量測的結果。
+> **量測時點註記：**下方 rollback／fingerprint／ec-control 的總數為於 HEAD
+> `acdc616` 在 2026-12-16 量測的結果，已取代 `7f2c80d` 的量測
+> （9066/1698/305），後者現屬歷史紀錄。daemon／hook 數字未變更，並已於
+> 2026-12-16 於 HEAD `acdc616` 即時重新驗證。
 
 | 測試套件 | 結果 | 範圍 |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` 在本機實測（1240 = 1189 + 51 個 post-CI 案例：48 R27-T + 3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；於 stack HEAD `7f2c80d` 重新驗證（最終 tests review） |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` 在本機實測；於 stack HEAD `7f2c80d` 重新驗證（最終 tests review） |
-| `tests/rollback-test.sh` | **9066 通過、0 失敗** | root；於 HEAD `7f2c80d` 在 CI 量測（Backup/Rollback Sandbox Tests job，run `49591800765`，41m4s，clean container）：`rollback tests: 9066 passed, 0 failed`。註記：先前的 base-era host 量測（`0750` 家目錄）顯示 3× PAM-164 環境失敗（uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`）；`0750` 家目錄下的 host 執行仍可能出現這些 env-only 失敗——不宣稱目前的 host 計數；CI container 執行為 0 失敗 |
-| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root（`sudo -n`）；HEAD `7f2c80d` 的 CI（run `49591800794`）：`fingerprint-install-test: 1698 passed, 0 failed`；sandboxed（特權工具 stub、host 路徑重導） |
-| `tests/ec-control-test.sh` | **305 通過、0 失敗** | stub 執行（`bash tests/ec-control-test.sh`）；**HEAD `7f2c80d` 為 305/0**；CI 與本機一致（`ec-control-test: PASS=305 FAIL=0`，EC smoke job run `49591800765`） |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` 在本機實測（1240 = 1189 + 51 個 post-CI 案例：48 R27-T + 3 R29 trailing／NUL-only guard-kept pointer-only sampler／NUL／max／pipeline-fault 案例）；於 HEAD `acdc616` 即時重新驗證（2026-12-16） |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 通過、0 失敗** | stub 執行（`bash`，依 CI）；2026-12-15 於 HEAD `123cd23` 在本機實測；於 HEAD `acdc616` 即時重新驗證（2026-12-16） |
+| `tests/rollback-test.sh` | **9760 通過、0 失敗** | root；於 HEAD `acdc616` 在 CI 量測（Backup/Rollback Sandbox Tests job，run `49658884777`，36m40s，clean container）：`rollback tests: 9760 passed, 0 failed`。註記：先前的 base-era host 量測（`0750` 家目錄）顯示 3× PAM-164 環境失敗（uid 65534 無法 traversal `0750` 家目錄以 source `lib/pam.sh`）；`0750` 家目錄下的 host 執行仍可能出現這些 env-only 失敗——不宣稱目前的 host 計數；CI container 執行為 0 失敗 |
+| `tests/fingerprint-install-test.sh` | **1698 通過、0 失敗** | root（`sudo -n`）；HEAD `acdc616` 的 CI（run `49658884889`）：`fingerprint-install-test: 1698 passed, 0 failed`；sandboxed（特權工具 stub、host 路徑重導） |
+| `tests/ec-control-test.sh` | **473 通過、0 失敗** | stub 執行（`bash tests/ec-control-test.sh`）；**HEAD `acdc616` 為 473/0**；CI 與本機一致（`ec-control-test: PASS=473 FAIL=0`，EC smoke job run `49658884777`） |
 
-**HEAD `7f2c80d` 的 CI 量測（2026-12-15）：**CI run
-`49591800765`／`49591800794` 已完成且全綠。Backup/Rollback Sandbox
-Tests job（run `49591800765`，41m4s，clean container）回報
-`rollback tests: 9066 passed, 0 failed`；fingerprint job（run
-`49591800794`）回報 `fingerprint-install-test: 1698 passed, 0 failed`；
-`tests/ec-control-test.sh` 回報 **305 通過、0 失敗**，CI 與本機一致
-（`ec-control-test: PASS=305 FAIL=0`，EC smoke job run `49591800765`）。
+**HEAD `acdc616` 的 CI 量測（2026-12-16）：**CI run
+`49658884777`／`49658884889` 已完成且全綠。Backup/Rollback Sandbox
+Tests job（run `49658884777`，36m40s，clean container）回報
+`rollback tests: 9760 passed, 0 failed`；fingerprint job（run
+`49658884889`）回報 `fingerprint-install-test: 1698 passed, 0 failed`；
+`tests/ec-control-test.sh` 回報 **473 通過、0 失敗**，CI 與本機一致
+（`ec-control-test: PASS=473 FAIL=0`，EC smoke job run `49658884777`）。
+HEAD `acdc616` 的其他 workflows 亦已全數成功：lint-and-validate run
+`49658885009`、distro-matrix run `49658884810`（4 個 distros）、pages run
+`49658884941`（於此 PR 僅 build、deploy 依設計跳過）、fingerprint-ci run
+`49658884846`、audio-ci run `49658884871`、reuse-lint run `49658884928`。
 PAM-164 註記據此重新界定：先前的 base-era host 量測（`0750` 家目錄）
 顯示 3× PAM-164 環境失敗（uid 65534 無法 traversal `0750` 家目錄以
 source `lib/pam.sh`），而 CI container 執行為 0 失敗；`0750` 家目錄下的
@@ -158,15 +162,16 @@ host 執行仍可能出現這些 env-only 失敗，不宣稱目前的 host 計�
 **出處：**CI 在 `c840c01` 為 **7/7 SUCCESS**（daemon **1189/0**、hook **579/0**、
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
 HEAD 上重跑；屬當時的歷史紀錄）。**＋51 daemon 案例（共 1240：48 R27-T＋3 R29 精度）**
-是 CI 之後在本機新增的；daemon／hook 總數已於 stack HEAD `7f2c80d` 由最終 tests review
-重新驗證。就目前 stack 而言，HEAD `7f2c80d` 的 CI（run
-`49591800765`／`49591800794`，已完成且全綠）量測 rollback 為 **9066/0**
-（clean container，41m4s）、fingerprint 為 **1698/0**、ec-control 為
-**PASS=305 FAIL=0**；上方 **3271/0** 是歷史上 `c840c01` 的 CI 結果。下方真實 S3 是本台
+是 CI 之後在本機新增的；daemon／hook 總數已於 2026-12-16 於 HEAD `acdc616`
+即時重新驗證。就目前 stack 而言，HEAD `acdc616` 的 CI（run
+`49658884777`／`49658884889`，已完成且全綠）量測 rollback 為 **9760/0**
+（clean container，36m40s）、fingerprint 為 **1698/0**、ec-control 為
+**PASS=473 FAIL=0**。`7f2c80d` 的量測（9066/1698/305）已屬取代後的歷史紀錄，
+上方 **3271/0** 是歷史上 `c840c01` 的 CI 結果。下方真實 S3 是本台
 HP Pro c640 的實機執行，與所有 stub 測試不同，不可混為一談。
 
 **出處：**上述五個數字依表格逐 suite 界定（daemon／hook 於 `123cd23` 本機實測，並於
-stack HEAD `7f2c80d` 重新驗證；rollback／fingerprint／ec-control 於 `7f2c80d` 的 CI），
+HEAD `acdc616` 重新驗證；rollback／fingerprint／ec-control 於 `acdc616` 的 CI），
 且**不是真實 S3 證據**。rollback 的 CI container 執行為 0 失敗。先前的 base-era host
 量測（不可 traversal 的 `0750` 家目錄）只有 3× PAM-164 同 uid sudo-backed helper 探測
 （state／selection／byte copies）失敗，因為 uid 65534 無法 traversal `0750` 家目錄以
@@ -186,10 +191,10 @@ env-cleared 執行中兩者皆執行且通過。歷史上，在此處記錄的
 `c840c01` 時代執行中，**3271/0 只在 byte-identical、可 traversal 的副本上取得**，且當時
 不可 traversal 的 `0750` 執行改為回報**七次**本機環境失敗——**3× PAM-164 uid-65534 探測 +
 4× PAM-167 restore-seam fault injection**；真實 PAM helper + libpam oracle 的 CI job 在 review 基準通過，ownership stage 也有真實
-libpam self-test 通過。CI 其後已於 pushed HEAD `7f2c80d` 執行（run
-`49591800765`／`49591800794`，已完成且全綠；rollback job 於 clean container 耗時 41m4s）：
+libpam self-test 通過。CI 其後已於 pushed HEAD `acdc616` 執行（run
+`49658884777`／`49658884889`，已完成且全綠；rollback job 於 clean container 耗時 36m40s）：
 **只有最終 push 出去的 SHA 自己的 CI、在該 HEAD 上重跑，是驗收依據**，故上方 CI 計數取代
-本 stack 先前的本機 rollback 總數。本次僅計數的 docs pass 不更動程式碼。第二輪
+本 stack 先前的本機 rollback 總數，並取代屬歷史紀錄的 `7f2c80d` 量測（9066/1698/305）。本次僅計數的 docs pass 不更動程式碼。第二輪
 已取代兩項先前揭露的殘留：鍵盤亮度於重開機後 strand 的問題已由 durable cleanup marker
 ＋存檔值 sidecar 修復，EC 的 ExecStop 僅 unit byte-compare 檢查已由 effective-unit
 驗證取代（種子 `scope_key` 分組未變，duplicate／alias 種子紀錄仍 fail closed）。第三輪
@@ -199,7 +204,7 @@ service 還原遞延至已驗證清理之後，且清理未完成時拒絕安裝
 明確 scope（單一 legacy user-scope 遷移須標記未驗證、雙 scope 拒絕），通用
 `backup-restore` 入口會把 EC 路由經分階段 uninstall，EC 安裝／啟用與重試入口的
 即時 quiescence 亦已 gate（見 UNINSTALL.md；皆屬 static／unit 層級修復，並由上方
-本機 suite 覆蓋，並由 `7f2c80d` 的 CI 覆蓋）。第四輪進一步取代該次揭露的殘留：CI 的
+本機 suite 覆蓋，並由 `acdc616` 的 CI 覆蓋）。第四輪進一步取代該次揭露的殘留：CI 的
 dnf-singular grep 與 SUSE sudo PAM fixture 已修正，`systemctl cat` 查詢錯誤
 已與確認不存在的 unit 分類，遷移後的 EC scope 紀錄保持
 `scope_migrated_unverified` 標記並拒絕執行，直到操作者確認其 `was_*`
@@ -207,13 +212,13 @@ system-scope 值，EC 新增 durable post-restore 階段，user-scope service �
 於建立時擷取 owner uid／user，鍵盤遞延還原綁定原始使用者並在已驗證 reload
 之後最後消耗證據，dispatcher 將鍵盤路由經分階段 uninstall 且 generic `all`
 pass 排除 `ec,keyboard`（皆屬 static／unit 層級修復，並由上方本機 suite 覆蓋，
-並由 `7f2c80d` 的 CI 覆蓋）。第五輪進一步取代該次揭露的殘留：mint 時的 service 狀態擷取
+並由 `acdc616` 的 CI 覆蓋）。第五輪進一步取代該次揭露的殘留：mint 時的 service 狀態擷取
 現在要求已證明的 `is-enabled`／`is-active` 輸出——無法證明狀態的查詢（例如無
 systemd 的 container）會拒絕 mint baseline，不記錄猜測的狀態，EC enable 也
 無法繼續；既有背光 service 紀錄屬於其他使用者時，鍵盤安裝會在任何部署前被拒
 （歸屬絕不由完整的檔案紀錄推論）；`kbd-backlight-cleanup-done` marker 會在原始
 service 重啟前記錄清理完成，讓重試不會對已還原的 service 重放亮度／state
-清理（皆屬 static／unit 層級修復，並由上方本機 suite 覆蓋，並由 `7f2c80d` 的 CI
+清理（皆屬 static／unit 層級修復，並由上方本機 suite 覆蓋，並由 `acdc616` 的 CI
 覆蓋）。第三輪僅剩的一個 **CI-probe 項目**是 executing removes 的 dnf auto-confirm
 停用：Fedora CI 必須在 pushed SHA 上證明
 `--setopt=assumeyes=False`／`defaultyes=False`／`assumeno=False` 成立，若不成立則改為
