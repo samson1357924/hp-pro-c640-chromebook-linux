@@ -3,7 +3,12 @@
 This project has a complete **lossless, idempotent & reversible** mechanism.
 All files installed via `setup.sh` or the individual sub-modules are protected
 by `/var/lib/cros-enablement/install-manifest.json` and
-`/var/backups/cros-enablement/`.
+`/var/backups/cros-enablement/`. One qualification: for the keyboard
+backlight user service, "lossless" covers the **global** enablement the
+installer changed (`--global enable`/`--global disable`); a pre-existing
+per-user **local** enablement is never captured and is left untouched by
+uninstall (see the keyboard backlight bullet under Rollback safety
+guarantees).
 
 ---
 
@@ -22,8 +27,10 @@ This command automatically:
    `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (+ `systemd-hwdb update`),
    `/etc/udev/rules.d/61-chromeos-kbd-backlight.rules` (+ `udevadm trigger`),
    `/usr/local/bin/c640-kbd-backlight-sync`,
-   `/etc/systemd/user/c640-kbd-backlight-sync.service` (`--global disable` + per-user,
-   only with its own scoped manifest service record),
+   `/etc/systemd/user/c640-kbd-backlight-sync.service` (`--user stop` +
+   `--global disable`; per-user local enablement untouched — only the
+   global enablement the installer changed is disabled, and only with
+   its own scoped manifest service record),
    `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`, and — only
    when daemon/service-file/user-service ownership records prove the
    backlight sync is project-owned — restores brightness to the
@@ -38,9 +45,13 @@ This command automatically:
    restores the pre-project state).
 7. Restores the enabled/active state of systemd services the installer
    modified (`thermald`, `tlp`, `c640-battery-limit.service`,
-   `c640-kbd-backlight-sync.service` with `scope: user` via `--global` + per-user
-   `daemon-reload`, …) and removes **plugdev group memberships that the installer
-   added**. Ownership is decided from every component's original-state record,
+   `c640-kbd-backlight-sync.service` with `scope: user` via `--global`
+   enablement restore + per-user `daemon-reload`/`--user` start/stop —
+   the restored enablement is the **global** one the installer changed;
+   a pre-existing per-user local enablement is neither captured nor
+   restored because uninstall never touches it, …) and removes
+   **plugdev group memberships that the installer added**. Ownership is
+   decided from every component's original-state record,
    so memberships that existed before installation, or still required by other
    udev rules, are kept, and the uninstall order of the modules does not matter.
 8. Handles the fingerprint encryption seed `/var/lib/fprint/crfpmoc.key` by
@@ -475,7 +486,8 @@ above).` instead:
   keyboard uninstall instead.
 * **Keyboard backlight cleanup is scope-exact, ownership-gated and
   quiescence-gated.** The
-  user/global and system `c640-kbd-backlight-sync.service` disables each
+  user/global (`--global disable` after a `--user stop`) and system
+  (`disable --now`) `c640-kbd-backlight-sync.service` quiesces each
   require their own scoped manifest service record; a foreign same-name
   unit in any scope is left untouched. The uninstall is staged: a
   pending cleanup is first bound to its capturing user's uid — a retry
@@ -503,10 +515,20 @@ above).` instead:
   root-created record annotates `0`/`"root"`) and rerun as that user,
   or remove the stale `kbd-backlight-service-restore` marker and
   `kbd-backlight-restore-pending` sidecar (only if no deferred restore
-  is genuinely owed) and rerun. It then quiesces each recorded scope (`disable --now`,
-  verified inactive — gate-1 failure aborts before any new marker is
-  persisted, before any record is consumed or rolled back, retaining
-  any pre-existing marker), then persists a durable
+  is genuinely owed) and rerun. It then quiesces each recorded scope
+  (user scope: `--user stop` where the bus exists plus `--global
+  disable`, verified inactive; system scope: `disable --now`, verified
+  inactive — gate-1 failure aborts before any new marker is persisted,
+  before any record is consumed or rolled back, retaining any
+  pre-existing marker). The user-scope quiesce deliberately uses
+  `--user stop`, never a per-user disable: the installer only ever
+  changed **global** enablement (`--global enable`), so a pre-existing
+  per-user local enablement was never captured and uninstall leaves it
+  untouched. Forward-only recovery note: installs already uninstalled
+  by pre-fix builds DID lose that per-user local enablement (the old
+  gate-1 disabled per-user); restore it manually with
+  `systemctl --user enable c640-kbd-backlight-sync.service`. It then
+  persists a durable
   `kbd-backlight-cleanup` marker plus the daemon-saved brightness bound
   to that uid (`saved=<token> uid=<uid>` beside the
   manifest, first-wins), so a partial rollback that consumes the backlight
@@ -552,7 +574,11 @@ above).` instead:
   draining the evidence — it never replays brightness/state cleanup
   against state the restored original service now owns. The backlight service records are deferred through the
   rollback (scope-qualified) and their original enabled/active state is
-  restored — only after the file rollback and group removal succeeded,
+  restored (for the user scope, the restored enablement is the
+  **global** enablement captured at install — `--global
+  enable`/`--global disable` — while the active state is restored
+  per-user with `--user start`/`--user stop`; per-user local
+  enablement is untouched) — only after the file rollback and group removal succeeded,
   the required reload succeeded, and the cleanup (if owed) verified —
   and only then is each deferred service record consumed. **All pending
   evidence is consumed last**, after that restore: cleanup action →
@@ -677,8 +703,8 @@ above).` instead:
   > `/run/c640-kbd-backlight/state`
   > and `/run/user/$UID/c640-kbd-backlight.state`; these cleanups are
   > retained for retry via the uid-bound cleanup marker/sidecar persisted
-  > after the gate-1 quiesce disable and before rollback — a retry under
-  > a different user is refused before any disable, gate-2 re-verifies
+  > after the gate-1 quiesce and before rollback — a retry under
+  > a different user is refused before any quiesce, gate-2 re-verifies
   > quiescence before cleanup, and installing while the cleanup is
   > pending is refused (see the keyboard bullet above).
   > It also drops installer-added

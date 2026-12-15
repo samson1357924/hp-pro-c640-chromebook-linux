@@ -4,7 +4,11 @@
 
 本專案具備完整的**無損撤銷（Idempotent & Reversible）**機制。所有透過
 `setup.sh` 或各子模組安裝的檔案均受到 `/var/lib/cros-enablement/install-manifest.json`
-與 `/var/backups/cros-enablement/` 的保護。
+與 `/var/backups/cros-enablement/` 的保護。惟有一項限定：鍵盤背光
+user service 的「無損」涵蓋安裝器變更的**全域（global）**啟用狀態
+（`--global enable`／`--global disable`）；先前已存在的 per-user
+**本機**啟用從未被擷取，解除安裝不會更動它（見下方 Rollback
+安全保證的鍵盤背光項目）。
 
 ---
 
@@ -23,8 +27,9 @@
    `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`（+ `systemd-hwdb update`）、
    `/etc/udev/rules.d/61-chromeos-kbd-backlight.rules`（+ `udevadm trigger`）、
    `/usr/local/bin/c640-kbd-backlight-sync`、
-   `/etc/systemd/user/c640-kbd-backlight-sync.service`（`--global disable` + per-user，
-   僅在有其自身 scope 的 manifest service 紀錄時才停用）、
+   `/etc/systemd/user/c640-kbd-backlight-sync.service`（`--user stop` +
+   `--global disable`；per-user 本機啟用不會被更動——僅停用安裝器變更的
+   全域啟用，且僅在有其自身 scope 的 manifest service 紀錄時才進行）、
    `/usr/lib/systemd/system-sleep/c640-kbd-backlight-sleep.sh`，且僅當
    daemon／service 檔案／user-service 的歸屬紀錄證明背光同步為本專案所有時，
    才在有效時以讀回驗證的方式還原至 daemon 所存亮度（無效時維持不變並提示手動設定），並清除 `/run/c640-kbd-backlight/state`。
@@ -35,7 +40,10 @@
    因此 rollback 永遠還原到專案介入前的狀態）。
 7. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
    `c640-battery-limit.service`、`c640-kbd-backlight-sync.service` 的 `scope: user`
-   經 `--global` + per-user `daemon-reload` 等），並移除**安裝器新增的 plugdev 群組成員**。
+   經 `--global` 啟用還原 + per-user `daemon-reload`／`--user`
+   start/stop——還原的是安裝器變更的**全域**啟用；先前已存在的
+   per-user 本機啟用未被擷取也未被還原，因為解除安裝根本不會更動它，
+   等），並移除**安裝器新增的 plugdev 群組成員**。
    歸屬由所有元件的原始狀態紀錄共同判定，故安裝前已存在或其他 udev 規則引用的
    成員資格會被保留，且各模組的解除安裝順序不影響結果。
 8. 依安裝時的歸屬紀錄處理指紋加密種子 `/var/lib/fprint/crfpmoc.key`
@@ -340,9 +348,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   明確指定 `--rollback ec` 或 `--rollback keyboard` 時，成功後直接結束，不執行 generic
   rollback。直接呼叫 `rollback_component keyboard`／`all` 時，若遞延還原證據仍 pending
   亦會拒絕——請改走鍵盤 uninstall 完成。
-* **鍵盤背光清理 scope 精確、需歸屬證據且受 quiescence 把關。** user／global 與 system 的
-  `c640-kbd-backlight-sync.service` disable 各自需要其自身 scope 的 manifest service
-  紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：pending 的清理會先
+* **鍵盤背光清理 scope 精確、需歸屬證據且受 quiescence 把關。** user／global
+  （`--user stop` 後再 `--global disable`）與 system（`disable --now`）的
+  `c640-kbd-backlight-sync.service` quiesce 各自需要其自身 scope 的
+  manifest service 紀錄；任何 scope 的外部同名 unit 都不會被碰觸。卸載分階段進行：pending 的清理會先
   綁定到擷取它的使用者 uid——由不同使用者重試、或 sidecar 為 invalid／legacy 時，
   會在**任何 disable 之前**拒絕且零副作用（證據保留）；只有「有 marker 但無 sidecar」
   的情況會以警告方式綁定到目前使用者。延遲的原始 service 還原在整個卸載過程中攜帶
@@ -360,9 +369,18 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `"owner_uid":<int>,"owner_user":"<name>"`（root 建立的紀錄標註
   `0`／`"root"`）並以該使用者重跑，或（僅在確實不欠還原時）移除過期的
   `kbd-backlight-service-restore` marker 與
-  `kbd-backlight-restore-pending` sidecar 後重跑。接著先對有紀錄的 scope 執行 quiesce
-  （`disable --now` 並驗證 inactive——gate-1 未通過時，不會持久化新的 marker、不會消耗
-  或 rollback 任何紀錄，既有的 marker 亦保留），再持久化
+  `kbd-backlight-restore-pending` sidecar 後重跑。接著先對有紀錄的
+  scope 執行 quiesce（user scope：有 bus 時 `--user stop` 再加
+  `--global disable`，並驗證 inactive；system scope：`disable --now`
+  並驗證 inactive——gate-1 未通過時，不會持久化新的 marker、不會消耗
+  或 rollback 任何紀錄，既有的 marker 亦保留）。user scope 的 quiesce
+  刻意使用 `--user stop`，絕不用 per-user disable：安裝器只變更過
+  **全域**啟用（`--global enable`），先前已存在的 per-user 本機啟用
+  從未被擷取，解除安裝亦不會更動它。向前相容性復原註記：已被修復前
+  版本解除安裝的安裝確實遺失了該 per-user 本機啟用（舊版 gate-1 會
+  per-user disable）；請手動以
+  `systemctl --user enable c640-kbd-backlight-sync.service` 還原。
+  接著再持久化
   `kbd-backlight-cleanup` marker 與綁定該 uid 的 daemon 所存亮度
   （manifest 旁的 `saved=<token> uid=<uid>`，first-wins），因此背光檔案紀錄已被部分
   rollback 消耗、但無關紀錄失敗時，清理不會被 strand：重試仍會憑 marker 執行。檔案
@@ -388,7 +406,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   一切保留、原始 service 從未啟動，重試仍可安全重放清理）；看到此 marker 的重試會完全跳過
   quiesce 與亮度/state 清理，只驗證／完成尚未完成的原始 service 還原並排空保留證據——絕不會
   對已由還原後的原始 service 擁有的狀態重放亮度/state 清理。背光 service 紀錄會以 scope-qualified
-  方式遞延於 rollback 之外，原始 service 的 enabled/active 狀態隨後還原——僅在檔案 rollback
+  方式遞延於 rollback 之外，原始 service 的 enabled/active 狀態隨後還原
+  （user scope 還原的啟用狀態是安裝時擷取的**全域**啟用——`--global
+  enable`／`--global disable`——active 狀態則以 per-user 的 `--user
+  start`／`--user stop` 還原；per-user 本機啟用不會被更動）——僅在檔案 rollback
   與 group 移除成功、必要 reload 成功、且清理（如有）已驗證之後——之後才消耗延遲的 service
   紀錄。**所有 pending 證據最後才消耗**，順序為 cleanup action → cleanup sidecar →
   cleanup-done action → restore sidecar → restore action，每步驗證消失，第一次失敗即停並
@@ -482,9 +503,9 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   > 且僅在有 daemon＋service 檔案＋user-service 歸屬證據時，才在有效時以讀回驗證的
   > 方式還原至 daemon 所存亮度（無效時維持亮度不變並提示手動設定）、清除
   > `/run/c640-kbd-backlight/state` 與
-  > `/run/user/$UID/c640-kbd-backlight.state`；gate-1 quiesce disable 之後、rollback
+  > `/run/user/$UID/c640-kbd-backlight.state`；gate-1 quiesce 之後、rollback
   > 之前持久化的 uid-bound 清理 marker／sidecar 會讓這些清理在 rollback 失敗時仍可
-  > 重試——不同使用者重試時會在任何 disable 前被拒絕，gate-2 會在清理前再次驗證
+  > 重試——不同使用者重試時會在任何 quiesce 前被拒絕，gate-2 會在清理前再次驗證
   > quiescence，清理 pending 時安裝亦會被拒（見上方鍵盤項目）。
   > 並移除安裝器新增的 `plugdev`
   > 成員（歸屬由所有元件共同判定、保留原本已存在的成員；`gpasswd -d`

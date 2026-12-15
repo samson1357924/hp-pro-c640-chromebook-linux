@@ -1729,9 +1729,13 @@ _kbd_scope_user_bus() {
 _kbd_scope_active_state() {
     # $1 = user|system. Read-only is-active probe (user: the same
     # sudo -u env form as the disable; system: plain systemctl).
-    # rc 0+"active" => active; rc 3+"inactive" => inactive; the
-    # exact could-not-be-found line => inactive (unit absent);
-    # anything else (rc 3 activating/deactivating/failed/reloading,
+    # rc 0+"active" => active; rc 3+"inactive" => inactive (loaded
+    # but not running); rc 4+"inactive" => inactive too (systemd 259
+    # absent-unit form — verified on host: is-active of a missing
+    # unit prints "inactive" rc 4, not rc 3 and not a could-not-be-
+    # found line); the exact could-not-be-found line => inactive
+    # (unit absent, older releases); anything else (rc 3/rc 4 with
+    # other tokens such as activating/deactivating/failed/garbage,
     # rc 0 non-"active", any other rc) => unknown, which callers
     # fail closed on: only "active" triggers the single stop in
     # _kbd_verify_scope_quiesced, and "failed" fails closed
@@ -1759,7 +1763,7 @@ _kbd_scope_active_state() {
     out="${out%"${out##*[![:space:]]}"}"
     if [ "$probe_rc" -eq 0 ] && [ "$out" = "active" ]; then
         _KBD_SCOPE_STATE="active"
-    elif [ "$probe_rc" -eq 3 ] && [ "$out" = "inactive" ]; then
+    elif { [ "$probe_rc" -eq 3 ] || [ "$probe_rc" -eq 4 ]; } && [ "$out" = "inactive" ]; then
         _KBD_SCOPE_STATE="inactive"
     elif [ "$out" = "Unit c640-kbd-backlight-sync.service could not be found." ]; then
         _KBD_SCOPE_STATE="inactive"
@@ -1842,26 +1846,34 @@ _kbd_verify_scope_quiesced() {
 }
 
 _kbd_quiesce_scope() {
-    # $1 = user|system: disable --now for this scope (user: --user
-    # where the bus exists, then the required --global disable;
+    # $1 = user|system: quiesce this scope (user: --user stop where
+    # the bus exists — never a per-user disable, which would destroy
+    # a pre-existing per-user local enablement this installer never
+    # captured or changed — then the required --global disable,
+    # the only user-scope enablement the installer ever changed;
     # system: plain disable --now so a running system daemon is
     # actually stopped, not merely disenabled), then verify
     # inactivity. Stderr is captured with LC_ALL=C forced through
     # `sudo env` (a prefix on sudo does not survive env_reset) so
     # the verb-matched unit-absent exemption is locale-stable; an
-    # absent unit only ever exempts the off-target disable verb.
+    # absent unit only ever exempts the off-target verb for that
+    # step. The stop exemption accepts rc 1 (older not-found form)
+    # or rc 5 (systemd 259 not-loaded form, stop only — verified on
+    # host); a disable exemption stays rc 1. A stop/disable failure
+    # returns 1 here, before the --global disable below and before
+    # any marker persist.
     # rc 1 = quiesce not proven; the caller aborts before any
     # marker persist or record rollback.
     local scope="$1" rc=0 err=""
     case "$scope" in
         user)
             if _kbd_scope_user_bus; then
-                err="$(sudo -u "$_KBD_SCOPE_USER" XDG_RUNTIME_DIR="/run/user/$_KBD_SCOPE_UID" LC_ALL=C systemctl --user disable --now c640-kbd-backlight-sync.service 2>&1 > /dev/null)" || rc=$?
+                err="$(sudo -u "$_KBD_SCOPE_USER" XDG_RUNTIME_DIR="/run/user/$_KBD_SCOPE_UID" LC_ALL=C systemctl --user stop c640-kbd-backlight-sync.service 2>&1 > /dev/null)" || rc=$?
                 if [ "$rc" -ne 0 ]; then
-                    if [ "$rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-kbd-backlight-sync.service" "$err" "disable"; then
-                        log_info "c640-kbd-backlight-sync.service (--user disable): unit does not exist; nothing for this scope to disable."
+                    if { [ "$rc" -eq 1 ] || [ "$rc" -eq 5 ]; } && systemctl_stderr_unit_absent "c640-kbd-backlight-sync.service" "$err" "stop"; then
+                        log_info "c640-kbd-backlight-sync.service (--user stop): unit does not exist; nothing for this scope to stop."
                     else
-                        log_error "Failed to quiesce c640-kbd-backlight-sync.service (--user disable --now, rc=$rc); refusing to persist the cleanup marker or roll back records while the daemon may rewrite brightness/state."
+                        log_error "Failed to quiesce c640-kbd-backlight-sync.service (--user stop, rc=$rc); refusing to persist the cleanup marker or roll back records while the daemon may rewrite brightness/state."
                         return 1
                     fi
                 fi
@@ -1916,8 +1928,12 @@ _kbd_restore_backlight_orig() {
     # the file rollback left. The unit-absent exemption applies
     # per verb only when that verb's target is the off state and
     # the verb-matched stderr matches exactly (LC_ALL=C forced
-    # through `sudo env`). An absent unit with an enabled/active
-    # original goal can never be a success. No SERVICE_DST
+    # through `sudo env`): rc 1 (enable/disable and older stop
+    # forms) or, for stop only, rc 5 (systemd 259 not-loaded form).
+    # A start failure is NEVER exempted: an absent unit cannot
+    # achieve a was_active=1 start goal, so the record is retained.
+    # An absent unit with an enabled/active original goal can never
+    # be a success. No SERVICE_DST
     # pre-check: the systemctl verbs themselves are the probe.
     # rc 1 = goal not restored; the caller retains the record.
     local scope="$1" was_enabled="${2:-0}" was_active="${3:-0}" verify_first="${4:-0}"
@@ -1956,7 +1972,7 @@ _kbd_restore_backlight_orig() {
                 err=""
                 err="$(sudo -u "$_KBD_SCOPE_USER" XDG_RUNTIME_DIR="/run/user/$_KBD_SCOPE_UID" LC_ALL=C systemctl --user "$verb2" c640-kbd-backlight-sync.service 2>&1 > /dev/null)" || rc=$?
                 if [ "$rc" -ne 0 ]; then
-                    if [ "$verb2" = "stop" ] && [ "$rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-kbd-backlight-sync.service" "$err" "$verb2"; then
+                    if [ "$verb2" = "stop" ] && { [ "$rc" -eq 1 ] || [ "$rc" -eq 5 ]; } && systemctl_stderr_unit_absent "c640-kbd-backlight-sync.service" "$err" "$verb2"; then
                         absent_goal=1
                         log_info "c640-kbd-backlight-sync.service original-state restore (--user $verb2): unit does not exist; stopped goal already achieved."
                     else
@@ -1976,7 +1992,7 @@ _kbd_restore_backlight_orig() {
                 err=""
                 err="$(sudo env LC_ALL=C systemctl "$verb" c640-kbd-backlight-sync.service 2>&1 > /dev/null)" || rc=$?
                 if [ "$rc" -ne 0 ]; then
-                    if { [ "$verb" = "disable" ] || [ "$verb" = "stop" ]; } && [ "$rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-kbd-backlight-sync.service" "$err" "$verb"; then
+                    if { [ "$verb" = "disable" ] || [ "$verb" = "stop" ]; } && { [ "$rc" -eq 1 ] || { [ "$verb" = "stop" ] && [ "$rc" -eq 5 ]; }; } && systemctl_stderr_unit_absent "c640-kbd-backlight-sync.service" "$err" "$verb"; then
                         absent_goal=1
                         log_info "c640-kbd-backlight-sync.service original-state restore ($verb): unit does not exist; original $verb state already achieved."
                     else
@@ -2406,16 +2422,18 @@ _uninstall_keyboard_body() {
 
     # QUIESCE gate-1 (Stage 7, replacing the warn-only disables):
     # before rollback, per scope WITH that scope's project service
-    # record, disable --now and VERIFY the daemon is inactive. The
-    # user-scope record gates both the --user disable (stops the
-    # running daemon for the real user, only where the bus exists;
-    # an absent bus is vacuously inactive but the --global disable
-    # rc is still required) and the --global disable; a
-    # system-scope record gates the plain system disable --now
-    # (a running system daemon is actually stopped, not merely
-    # disenabled). A foreign same-name unit in any scope has no
-    # record and is left untouched. Any disable failure or an
-    # unverified still-active scope ABORTS rc 1 before the marker
+    # record, quiesce and VERIFY the daemon is inactive. The
+    # user-scope record gates both the --user stop (stops the
+    # running daemon for the real user, only where the bus exists,
+    # leaving per-user local enablement untouched — the installer
+    # only ever changed global enablement) and the --global
+    # disable (an absent bus is vacuously inactive but the
+    # --global disable rc is still required); a system-scope
+    # record gates the plain system disable --now (a running
+    # system daemon is actually stopped, not merely disenabled).
+    # A foreign same-name unit in any scope has no record and is
+    # left untouched. Any stop/disable failure or an unverified
+    # still-active scope ABORTS rc 1 before the marker
     # persist below and before rollback: a pre-existing marker is
     # retained, nothing is consumed, and the retry re-runs the
     # idempotent quiesce.
@@ -2475,8 +2493,8 @@ _uninstall_keyboard_body() {
             log_dryrun "Would leave c640-kbd-backlight-sync.service untouched in user/global and system scopes for quiesce (cleanup-done at entry; rollback, group removal and the required reload per retained records still preview below)"
         elif [ "$backlight_user_rc" -eq 0 ]; then
             quiesced_user=1
-            log_dryrun "Would quiesce user service: c640-kbd-backlight-sync.service (disable --now --user where the bus exists plus --global disable, then verify inactive; project user-scope record present)"
-            log_dryrun "Would disable user service: c640-kbd-backlight-sync.service (global + user scopes, project user-scope record present)"
+            log_dryrun "Would quiesce user service: c640-kbd-backlight-sync.service (--user stop where the bus exists plus --global disable, then verify inactive; project user-scope record present)"
+            log_dryrun "Would disable user service: c640-kbd-backlight-sync.service (--global disable plus --user stop where the bus exists; per-user local enablement untouched, project user-scope record present)"
         else
             log_dryrun "Would leave c640-kbd-backlight-sync.service untouched in user/global scopes (no project user-scope record)"
         fi

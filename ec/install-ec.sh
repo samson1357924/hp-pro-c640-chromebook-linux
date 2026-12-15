@@ -1457,10 +1457,13 @@ _uninstall_ec_tools_body() {
                     restore_verb_err=""
                     # Same construction as the Stage 2 pre-disable:
                     # LC_ALL=C forced through `sudo env` so the exact
-                    # unit-absent wording is locale-stable.
+                    # unit-absent wording is locale-stable. Off-target
+                    # exemption: rc 1, or rc 5 for stop only (systemd
+                    # 259 absent-stop "not loaded" form; enable/start
+                    # rc 5 is never exempted).
                     restore_verb_err="$(sudo env LC_ALL=C systemctl "$restore_verb" c640-battery-limit.service 2>&1 > /dev/null)" || restore_verb_rc=$?
                     if [ "$restore_verb_rc" -ne 0 ]; then
-                        if [ "$restore_verb_target" -eq 0 ] && [ "$restore_verb_rc" -eq 1 ] && systemctl_stderr_unit_absent "c640-battery-limit.service" "$restore_verb_err" "$restore_verb"; then
+                        if [ "$restore_verb_target" -eq 0 ] && { [ "$restore_verb_rc" -eq 1 ] || { [ "$restore_verb" = "stop" ] && [ "$restore_verb_rc" -eq 5 ]; }; } && systemctl_stderr_unit_absent "c640-battery-limit.service" "$restore_verb_err" "$restore_verb"; then
                             log_info "c640-battery-limit.service post-restore $restore_verb: unit file does not exist; original $restore_verb state already achieved."
                         else
                             log_error "Failed to restore the original c640-battery-limit.service state: systemctl $restore_verb failed (rc=$restore_verb_rc). Records retained for retry."

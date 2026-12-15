@@ -5649,10 +5649,16 @@ except Exception:
 # systemctl_stderr_unit_absent <unit> <stderr-text> [verb] — shell-side
 # mirror of the rollback python's _systemctl_unit_absent (R73-11): rc 0
 # iff <text> is EXACTLY ONE non-empty line fully matching one of the
-# three real systemctl unit-absent forms (fullmatch semantics, no
-# substring grep), the captured unit is exactly <unit> or its
-# ".service" normalization (bare names only), and — when [verb] is
-# given — the message verb equals it. Callers must run systemctl with
+# real systemctl unit-absent forms (fullmatch semantics, no substring
+# grep): enable/disable "Failed to <verb> unit: Unit <cand> does not
+# exist[.]" (rc 1; also the "Unit file /<path>/<cand>" variant) and
+# start "Failed to <cand>: Unit <cand> not found[.]" (rc 5 on systemd
+# 259); stop accepts BOTH that not-found form (older releases,
+# tolerated) and "Failed to stop <cand>: Unit <cand> not loaded[.]"
+# (rc 5 on 259) — start with the not-loaded wording NEVER matches.
+# The captured unit must be exactly <unit> or its ".service"
+# normalization (bare names only), and — when [verb] is given — the
+# message verb equals it. Callers must run systemctl with
 # LC_ALL=C (e.g. `sudo env LC_ALL=C systemctl …`; a prefix on sudo does
 # not survive env_reset) so the English forms are stable. Implemented
 # with literal string equality/prefix/suffix surgery, so no regex
@@ -5706,7 +5712,9 @@ systemctl_stderr_unit_absent() {
                     ;;
             esac
         done
-        # start/stop form: Failed to <verb> <cand>: Unit <cand> not found[.]
+        # start/stop not-found form: Failed to <verb> <cand>: Unit
+        # <cand> not found[.] (systemd 259: start rc 5; stop tolerated
+        # for cross-version compatibility).
         for v in start stop; do
             if [ -n "$verb" ] && [ "$verb" != "$v" ]; then
                 continue
@@ -5716,6 +5724,15 @@ systemctl_stderr_unit_absent() {
                 return 0
             fi
         done
+        # stop not-loaded form (systemd 259 stop rc 5): Failed to stop
+        # <cand>: Unit <cand> not loaded[.] — verb-exact stop only, so
+        # a start command can never match this wording.
+        if [ -z "$verb" ] || [ "$verb" = "stop" ]; then
+            literal="Failed to stop ${cand}: Unit ${cand} not loaded"
+            if [ "$text" = "$literal" ] || [ "$text" = "${literal}." ]; then
+                return 0
+            fi
+        fi
     done
     return 1
 }
@@ -6504,15 +6521,21 @@ def problem(kind, detail):
 # R73-11: exact systemctl unit-absent recognition. systemctl is always run
 # with LC_ALL=C (subprocess env below, plus LC_ALL=C in the --user sudo env
 # argv, which sudo would otherwise strip), so the English forms are stable.
-# All three real forms must match the WHOLE single stderr line, the captured
-# unit must be exactly the record name (or its .service normalization: real
-# systemctl normalizes bare "keyd" to "keyd.service" in its messages), and
-# the message verb must be the verb actually attempted. Any extra diagnostic
-# line, a similar-but-different unit, or a verb mismatch is NOT absent.
+# The real forms must match the WHOLE single stderr line: enable/disable
+# "Unit ... does not exist" (rc 1, short and Unit-file path spellings),
+# start/stop "Unit <cand> not found" (rc 5 for start on systemd 259; the
+# stop spelling is tolerated cross-version), and stop-only "Unit <cand>
+# not loaded" (rc 5 for stop on 259 — start with that wording never
+# matches). The captured unit must be exactly the record name (or its
+# .service normalization: real systemctl normalizes bare "keyd" to
+# "keyd.service" in its messages), and the message verb must be the verb
+# actually attempted. Any extra diagnostic line, a similar-but-different
+# unit, or a verb mismatch is NOT absent.
 _SYSTEMCTL_ABSENT_RES = (
     re.compile(r"Failed to (?P<verb>enable|disable) unit: Unit file /(?:[^/\s]+/)*(?P<cand>[^\s/]+) does not exist\.?"),
     re.compile(r"Failed to (?P<verb>enable|disable) unit: Unit (?P<cand>[^\s]+) does not exist\.?"),
     re.compile(r"Failed to (?P<verb>start|stop) (?P<cand>[^\s:]+): Unit (?P=cand) not found\.?"),
+    re.compile(r"Failed to (?P<verb>stop) (?P<cand>[^\s:]+): Unit (?P=cand) not loaded\.?"),
 )
 
 def _systemctl_unit_absent(stderr_text, name, verb):
@@ -6548,15 +6571,23 @@ def run_cmd(argv, name, action, absent_goal_ok=False):
         return False
     if p.returncode != 0:
         # Per-call goal-achieved exemption: the recorded original state is
-        # disabled+inactive and systemctl rc 1 says the unit is gone, so
-        # the target state already holds for THIS call. Not a problem, no
-        # problems[] entry; the sibling verb is still attempted on its own.
-        if absent_goal_ok and p.returncode == 1:
+        # disabled+inactive (the only case callers set absent_goal_ok for)
+        # and systemctl says the unit is gone, so the target state already
+        # holds for THIS call. Not a problem, no problems[] entry; the
+        # sibling verb is still attempted on its own. Absent wording comes
+        # with rc 1 for enable/disable, but on systemd 259 a stop of an
+        # absent unit exits 5 ("not loaded") — rc 5 is therefore exemptable
+        # ONLY for the stop verb: enable/start rc 5 are never newly
+        # exempted here (and with absent_goal_ok set, the verbs attempted
+        # are only disable+stop anyway).
+        if absent_goal_ok:
+            _verb = _cmd_verb(argv, action)
             err = p.stderr or ""
-            if _systemctl_unit_absent(err, name, _cmd_verb(argv, action)):
-                print("  [UNIT ABSENT] name=%s action=%s rc=1 stderr=%r; "
+            if (p.returncode == 1 or (p.returncode == 5 and _verb == "stop")) and \
+                    _systemctl_unit_absent(err, name, _verb):
+                print("  [UNIT ABSENT] name=%s action=%s rc=%d stderr=%r; "
                       "target disabled+inactive state already achieved" %
-                      (name, action, err.strip()[:200]),
+                      (name, action, p.returncode, err.strip()[:200]),
                       file=sys.stderr)
                 return True
         problem("SERVICE_RESTORE_FAILED",

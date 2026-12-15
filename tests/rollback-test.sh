@@ -14931,9 +14931,12 @@ test_rollback_disable_failure_keeps_record() {
 _setup_absent_unit_systemctl_stub() {
     # $1=sandbox $2=absent|generic-stop|absent-normalized|absent-short|
     #   extra-lines-after|extra-lines-before|similar-unit|verb-mismatch|locale.
-    # Sandbox-local systemctl stub with a faithful gone-unit contract:
-    # enable/disable exit 1 with the real "Unit file ... does not exist"
-    # wording, start/stop exit 1 with "Unit <name> not found". In
+    # Sandbox-local systemctl stub with a faithful gone-unit contract
+    # (systemd 259, verified on host): enable/disable exit 1 with the
+    # real "Unit ... does not exist" wording, stop exits 5 with
+    # "Unit <name> not loaded", start exits 5 with "Unit <name> not
+    # found". The near-miss modes below keep their synthetic rc 1
+    # stop texts (they must never be exempted regardless). In
     # generic-stop mode stop instead exits 1 with generic wording (pins
     # the per-call exemption: an exempted disable must not exempt the
     # sibling stop). In absent-normalized mode a bare unit name ("keyd")
@@ -14992,6 +14995,7 @@ case "$_verb" in
         exit 1
         ;;
     stop)
+        _stop_rc=1
         if [ "$_absent_mode" = "generic-stop" ]; then
             printf 'Failed to stop %s: Connection timed out.\n' "$_last" >&2
         elif [ "$_absent_mode" = "extra-lines-after" ]; then
@@ -15007,13 +15011,16 @@ case "$_verb" in
         elif [ "$_absent_mode" = "locale" ] && [ "${LC_ALL:-}" != "C" ]; then
             printf 'Einheit %s nicht gefunden.\n' "$_norm" >&2
         else
-            printf 'Failed to stop %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
+            # systemd 259 faithful absent stop: rc 5, not-loaded form.
+            printf 'Failed to stop %s: Unit %s not loaded.\n' "$_norm" "$_norm" >&2
+            _stop_rc=5
         fi
-        exit 1
+        exit "$_stop_rc"
         ;;
     start)
+        # systemd 259 faithful absent start: rc 5, not-found form.
         printf 'Failed to start %s: Unit %s not found.\n' "$_norm" "$_norm" >&2
-        exit 1
+        exit 5
         ;;
 esac
 exit 0
@@ -15023,10 +15030,11 @@ EOF
 }
 
 test_rollback_absent_unit_disabled_inactive_goal_achieved() {
-    # was_enabled=false/was_active=false and the unit is gone: disable AND
-    # stop both exit 1 with faithful absent wording. Each call is exempt
-    # per-call ([UNIT ABSENT], no SERVICE_RESTORE_FAILED, nothing appended
-    # to problems[]), so rollback finishes rc 0 and consumes the record.
+    # was_enabled=false/was_active=false and the unit is gone: disable
+    # exits 1 and stop exits 5 (systemd 259 not-loaded form) with faithful
+    # absent wording. Each call is exempt per-call ([UNIT ABSENT], no
+    # SERVICE_RESTORE_FAILED, nothing appended to problems[]), so rollback
+    # finishes rc 0 and consumes the record.
     local sandbox="/tmp/rollback-test-absent-goal"
     setup_keyd_caller_sandbox "$sandbox" valid
     local manifest="$sandbox/manifest/install-manifest.json"
@@ -15048,6 +15056,10 @@ test_rollback_absent_unit_disabled_inactive_goal_achieved() {
         "$(cat "$sandbox/rollback.log")" "absent goal: disable marker"
     assert_contains "[UNIT ABSENT] name=absent.service action=stop" \
         "$(cat "$sandbox/rollback.log")" "absent goal: stop marker (per-call, not short-circuited)"
+    assert_contains "[UNIT ABSENT] name=absent.service action=stop rc=5" \
+        "$(cat "$sandbox/rollback.log")" "absent goal: stop exempted at rc 5 (259 not-loaded form)"
+    assert_contains "not loaded" \
+        "$(cat "$sandbox/rollback.log")" "absent goal: stop not-loaded wording in marker"
     assert_not_contains "SERVICE_RESTORE_FAILED name=absent.service" \
         "$(cat "$sandbox/rollback.log")" "absent goal: no SERVICE_RESTORE_FAILED for the unit"
     assert_contains "disable absent.service" "$(cat "$sandbox/systemctl.log")" \
@@ -15200,9 +15212,10 @@ test_rollback_absent_unit_bare_name_goal_achieved() {
     # manifest_add_service stores the name verbatim). Real systemctl
     # normalizes a bare name to "<name>.service" in BOTH absent forms
     # ("Unit file /etc/systemd/system/keyd.service does not exist." /
-    # "Unit keyd.service not found."), so a predicate over the bare
-    # record name alone never fires. The stub's absent-normalized mode
-    # emits exactly those normalized forms for the bare record "keyd".
+    # "Unit keyd.service not loaded." for stop, systemd 259), so a
+    # predicate over the bare record name alone never fires. The stub's
+    # absent-normalized mode emits exactly those normalized forms for
+    # the bare record "keyd".
     local sandbox="/tmp/rollback-test-absent-goal-bare"
     setup_keyd_caller_sandbox "$sandbox" valid
     local manifest="$sandbox/manifest/install-manifest.json"
@@ -15237,7 +15250,8 @@ test_rollback_absent_unit_bare_name_goal_achieved() {
 test_rollback_absent_unit_short_form_goal_achieved() {
     # systemd 259 short form: enable/disable on a missing unit emit
     # "Failed to disable unit: Unit <normalized> does not exist." (NO
-    # unit-file path), start/stop emit "Unit <normalized> not found.".
+    # unit-file path) rc 1, stop emits "Unit <normalized> not loaded."
+    # rc 5, start emits "Unit <normalized> not found." rc 5.
     # A predicate anchored only on the older path form misses verb 1
     # for bare AND suffixed records alike. Two sub-sandboxes pin both:
     # bare "keyd" (normalized to keyd.service by the stub) and suffixed
@@ -19480,6 +19494,9 @@ PY
         rc=0; systemctl_stderr_unit_absent "keyd" "Failed to disable unit: Unit keyd.service does not exist." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-bare.rc"
         rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to stop keyd.service: Unit keyd.service not found." stop || rc=$?; printf "%s\n" "$rc" > "$2/absent-stop.rc"
         rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to stop keyd.service: Unit keyd.service not found." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-stop-verbmismatch.rc"
+        rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to stop keyd.service: Unit keyd.service not loaded." stop || rc=$?; printf "%s\n" "$rc" > "$2/absent-stop-notloaded.rc"
+        rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to start keyd.service: Unit keyd.service not loaded." start || rc=$?; printf "%s\n" "$rc" > "$2/absent-start-notloaded.rc"
+        rc=0; systemctl_stderr_unit_absent "keyd.service" "Failed to stop keyd.service: Unit keyd.service not loaded" stop || rc=$?; printf "%s\n" "$rc" > "$2/absent-stop-notloaded-nodot.rc"
         rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "Échec du désactivation : unité introuvable." disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-locale.rc"
         rc=0; systemctl_stderr_unit_absent "c640-battery-limit.service" "$(printf "Failed to disable unit: Unit c640-battery-limit.service does not exist.\nsecond line")" disable || rc=$?; printf "%s\n" "$rc" > "$2/absent-multiline.rc"
     '
@@ -19489,8 +19506,11 @@ PY
     assert_eq "1" "$(cat "$sandbox/absent-otherunit.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: other unit does not match"
     assert_eq "1" "$(cat "$sandbox/absent-verbmismatch.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: verb mismatch does not match"
     assert_eq "0" "$(cat "$sandbox/absent-bare.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: bare name matches .service normalization"
-    assert_eq "0" "$(cat "$sandbox/absent-stop.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: start/stop not-found form matches"
+    assert_eq "0" "$(cat "$sandbox/absent-stop.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: start/stop not-found form matches (stop not-found still positive)"
     assert_eq "1" "$(cat "$sandbox/absent-stop-verbmismatch.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: stop form does not match a disable verb"
+    assert_eq "0" "$(cat "$sandbox/absent-stop-notloaded.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: stop not-loaded form matches (systemd 259 rc5 wording)"
+    assert_eq "1" "$(cat "$sandbox/absent-start-notloaded.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: start + not-loaded wording never matches"
+    assert_eq "0" "$(cat "$sandbox/absent-stop-notloaded-nodot.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: stop not-loaded without trailing period matches"
     assert_eq "1" "$(cat "$sandbox/absent-locale.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: non-English text does not match"
     assert_eq "1" "$(cat "$sandbox/absent-multiline.rc" 2> /dev/null || echo MISSING)" "#73 6b unit-absent helper: multi-line text does not match"
 }
@@ -28693,7 +28713,13 @@ EOF
     # ($sandbox/kbd-enabled-global / -system; existence = enabled),
     # set by enable and cleared by disable, is-enabled prints the
     # exact enabled/disabled rc0/rc1. Knobs: STUB_KBD_DISABLE_FAIL,
-    # STUB_KBD_STOP_FAIL, STUB_KBD_REACTIVATE_ON_RELOAD (daemon-reload
+    # STUB_KBD_STOP_FAIL, STUB_KBD_STOP_FAIL_AFTER_RELOAD (stop fails
+    # only once a daemon-reload has run in this sandbox: gate-1's
+    # --user stop still succeeds, gate-2's stop attempt trips),
+    # STUB_KBD_UNIT_ABSENT (faithful systemd 259 gone-unit contract:
+    # stop rc5 not-loaded, start rc5 not-found, enable/disable rc1
+    # does-not-exist, is-active inactive rc4, is-enabled rc4),
+    # STUB_KBD_REACTIVATE_ON_RELOAD (daemon-reload
     # re-sets both active flags), STUB_KBD_STUCK_ACTIVE (is-active
     # always active), STUB_KBD_START_FAIL, STUB_KBD_SYSTEM_START_FAIL
     # (scope-split: only the system-scope start/restart fails).
@@ -28725,6 +28751,7 @@ case "$*" in
                 if [ "${STUB_KBD_SYS_RELOAD_FAIL:-0}" = "1" ]; then exit 1; fi
                 ;;
         esac
+        : > "$_CROS_SANDBOX/kbd-reloaded"
         if [ "${STUB_KBD_REACTIVATE_ON_RELOAD:-0}" = "1" ]; then
             : > "$_CROS_SANDBOX/kbd-active-user"
             : > "$_CROS_SANDBOX/kbd-active-system"
@@ -28752,6 +28779,20 @@ case "$*" in
             system) _enabled_flag="$_CROS_SANDBOX/kbd-enabled-system" ;;
             *) _enabled_flag="$_CROS_SANDBOX/kbd-enabled-$_scope" ;;
         esac
+        if [ "${STUB_KBD_UNIT_ABSENT:-0}" = "1" ]; then
+            # Faithful systemd 259 absent-unit contract (verified on
+            # host, LC_ALL=C): stop rc5 not-loaded, start/restart rc5
+            # not-found, enable/disable rc1 does-not-exist (no period),
+            # is-active "inactive" rc4, is-enabled "not-found" rc4.
+            case "$_verb" in
+                stop) printf 'Failed to stop c640-kbd-backlight-sync.service: Unit c640-kbd-backlight-sync.service not loaded.\n' >&2; exit 5 ;;
+                start | restart) printf 'Failed to %s c640-kbd-backlight-sync.service: Unit c640-kbd-backlight-sync.service not found.\n' "$_verb" >&2; exit 5 ;;
+                enable | disable) printf 'Failed to %s unit: Unit c640-kbd-backlight-sync.service does not exist\n' "$_verb" >&2; exit 1 ;;
+                is-active) printf 'inactive\n'; exit 4 ;;
+                is-enabled) printf 'not-found\n'; exit 4 ;;
+            esac
+            exit 0
+        fi
         case "$_verb" in
             is-enabled)
                 # R73-03 residual knob: enabled-runtime rc 0 models a
@@ -28772,7 +28813,12 @@ case "$*" in
                 # failed|garbage print that word rc 3 (never quiescent);
                 # activating-on-reload stays normal until a
                 # daemon-reload plants the flag (gate-1 passes,
-                # gate-2 trips unknown).
+                # gate-2 trips unknown); garbage-rc4 prints garbage
+                # rc 4 (rc 4 is quiescent ONLY with exact "inactive").
+                if [ "${STUB_KBD_IS_ACTIVE_MODE:-}" = "garbage-rc4" ]; then
+                    printf 'garbage\n'
+                    exit 4
+                fi
                 if [ "${STUB_KBD_IS_ACTIVE_MODE:-}" = "activating-on-reload" ] && [ -e "$_CROS_SANDBOX/kbd-activating" ]; then
                     printf 'activating\n'
                     exit 3
@@ -28820,6 +28866,10 @@ case "$*" in
             stop)
                 if [ "${STUB_KBD_STOP_FAIL:-0}" = "1" ]; then
                     printf 'stub: forced stop failure\n' >&2
+                    exit 1
+                fi
+                if [ "${STUB_KBD_STOP_FAIL_AFTER_RELOAD:-0}" = "1" ] && [ -e "$_CROS_SANDBOX/kbd-reloaded" ]; then
+                    printf 'stub: forced post-reload stop failure\n' >&2
                     exit 1
                 fi
                 if [ "${STUB_KBD_STUCK_ACTIVE:-0}" != "1" ] && [ "$_scope" != "global" ]; then rm -f "$_flag"; fi
@@ -28884,6 +28934,9 @@ _run_kbd_backlight_uninstall() {
     # $23=reserved (unused placeholder; keeps the $24/$25 numbering)
     # $24=STUB_KBD_SYSTEM_START_FAIL (R73-04A scope-split start fail)
     # $25=STUB_FAIL_KBD_CLEANUP_DONE_MARKER (R73-04A done-writer fault)
+    # $26=STUB_KBD_STOP_FAIL_AFTER_RELOAD (R73-04 residual: stop fails
+    # only after a daemon-reload, so gate-2 trips while gate-1 passes)
+    # $27=STUB_KBD_UNIT_ABSENT (R73-04 P1: faithful 259 absent unit)
     local sandbox="$1" rc=0
     if run_sandboxed "$sandbox" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
@@ -28900,7 +28953,9 @@ _run_kbd_backlight_uninstall() {
             STUB_KBD_USER_RELOAD_FAIL="${21:-0}" STUB_KBD_IS_ACTIVE_MODE="${22:-}" \
             STUB_KBD_RESTORE_REMOVE_NOOP="${23:-0}" \
             STUB_KBD_SYSTEM_START_FAIL="${25:-0}" \
-            STUB_FAIL_KBD_CLEANUP_DONE_MARKER="${26:-0}"
+            STUB_FAIL_KBD_CLEANUP_DONE_MARKER="${26:-0}" \
+            STUB_KBD_STOP_FAIL_AFTER_RELOAD="${27:-0}" \
+            STUB_KBD_UNIT_ABSENT="${28:-0}"
         source "$2/install-keyboard-sandbox.sh"
         get_real_user() { echo "${STUB_REAL_USER:-testuser}"; }
         # Deterministic group path: the helper otherwise greps the HOST
@@ -28911,7 +28966,7 @@ _run_kbd_backlight_uninstall() {
         rc=0
         _uninstall_keyboard_body || rc=$?
         exit "$rc"
-    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}" "${8:-}" "${9:-testuser}" "${10:-0}" "${11:-0}" "${12:-0}" "${13:-0}" "${14:-}" "${15:-0}" "${16:-0}" "${17:-0}" "${18:-0}" "${19:-0}" "${20:-0}" "${21:-}" "${22:-0}" "${23:-0}" "${24:-0}" "${25:-0}"; then
+    ' "$2" "$3" "${4:-0}" "${5:-}" "${6:-0}" "${7:-0}" "${8:-}" "${9:-testuser}" "${10:-0}" "${11:-0}" "${12:-0}" "${13:-0}" "${14:-}" "${15:-0}" "${16:-0}" "${17:-0}" "${18:-0}" "${19:-0}" "${20:-0}" "${21:-}" "${22:-0}" "${23:-0}" "${24:-0}" "${25:-0}" "${26:-0}" "${27:-0}"; then
         rc=0
     else
         rc=$?
@@ -29014,16 +29069,24 @@ test_uninstall_ownership_keyboard_hwdb_only_backlight_untouched() {
 }
 
 test_uninstall_ownership_keyboard_user_scope_gates_system_disable() {
-    # Item 11: a user-scope record gates --user + --global disable; the
-    # plain system-scope disable must be ABSENT from both logs.
+    # Item 11: a user-scope record gates --user stop + --global
+    # disable; the plain system-scope disable must be ABSENT from
+    # both logs, and no per-user disable may run in any scope (it
+    # would destroy pre-existing per-user local enablement).
     local sandbox="/tmp/rollback-test-own-kbd-user-scope"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" user-only
     _run_kbd_backlight_uninstall "$sandbox" 0 0
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#73 6c KBD user-scope: rc 0"
-    assert_contains "--user disable --now c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "#73 6c KBD user-scope: --user disable attempted (caller log)"
+    assert_contains "--user stop c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: --user stop attempted at gate-1 (caller log)"
+    assert_eq "2" "$(grep -cF -- '--user stop c640-kbd-backlight-sync' "$sandbox/systemctl.log" || true)" \
+        "#73 Stage7-r3 KBD user-scope: exactly gate-1 --user stop + Stage-8 was_active=0 --user stop"
+    assert_not_contains "--user disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: --user disable absent (caller log)"
+    assert_not_contains "--user disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD user-scope: --user disable absent (systemctl log)"
     assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
         "#73 6c KBD user-scope: --global disable attempted"
     assert_not_contains "systemctl disable c640-kbd-backlight-sync.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
@@ -29058,6 +29121,12 @@ test_uninstall_ownership_keyboard_system_scope_gates_user_disable() {
         "#73 6c KBD system-scope: --global disable absent (caller log)"
     assert_not_contains "--user disable c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#73 6c KBD system-scope: --user disable absent (caller log)"
+    assert_not_contains "--user disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: --user disable absent (systemctl log)"
+    assert_not_contains "--user stop c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: --user stop absent (caller log)"
+    assert_not_contains "--user stop c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 6c KBD system-scope: --user stop absent (systemctl log)"
     assert_contains "untouched in user/global scopes" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6c KBD system-scope: user/global skip logged"
     assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
@@ -29256,9 +29325,9 @@ test_uninstall_ownership_keyboard_backlight_dry_run_preview() {
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#73 6c KBD dry: rc 0"
-    assert_contains "Would disable user service: c640-kbd-backlight-sync.service (global + user scopes" \
+    assert_contains "Would disable user service: c640-kbd-backlight-sync.service (--global disable plus --user stop where the bus exists; per-user local enablement untouched" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 6c KBD dry: user would-disable preview"
+        "#73 6c KBD dry: user would-disable preview (stop-based, local enablement untouched)"
     assert_contains "Would leave c640-kbd-backlight-sync.service untouched in system scope" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6c KBD dry: system would-skip preview"
@@ -29267,9 +29336,11 @@ test_uninstall_ownership_keyboard_backlight_dry_run_preview() {
         "#73 6c KBD dry: brightness/state would-skip preview (not fully owned)"
     assert_not_contains "disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
         "#73 6c KBD dry: no systemctl disable executed"
-    assert_contains "Would quiesce user service: c640-kbd-backlight-sync.service" \
+    assert_contains "Would quiesce user service: c640-kbd-backlight-sync.service (--user stop where the bus exists plus --global disable" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 Stage 7-r3 KBD dry: would-quiesce preview"
+        "#73 Stage 7-r3 KBD dry: would-quiesce preview (stop-based)"
+    assert_not_contains "--user disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7-r3 KBD dry: no per-user disable promised in dry-run previews"
     assert_contains "Would restore the original c640-kbd-backlight-sync.service enabled/active state per recorded scope" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 Stage 7-r3 KBD dry: would-restore preview"
@@ -29794,9 +29865,11 @@ test_uninstall_ownership_keyboard_owned_dry_run_no_marker() {
         "#73 Stage 7 KBD dry-owned: no restored claim in dry-run"
     assert_not_contains "disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
         "#73 Stage 7 KBD dry-owned: no systemctl disable executed"
-    assert_contains "Would quiesce user service: c640-kbd-backlight-sync.service" \
+    assert_contains "Would quiesce user service: c640-kbd-backlight-sync.service (--user stop where the bus exists plus --global disable" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 Stage 7-r3 KBD dry-owned: would-quiesce preview"
+        "#73 Stage 7-r3 KBD dry-owned: would-quiesce preview (stop-based)"
+    assert_not_contains "--user disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage 7-r3 KBD dry-owned: no per-user disable promised in dry-run previews"
     assert_contains "Would re-verify c640-kbd-backlight-sync.service inactive (gate-2" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 Stage 7-r3 KBD dry-owned: would-gate2 preview"
@@ -29844,51 +29917,113 @@ _run_kbd_backlight_install() {
 }
 
 test_uninstall_ownership_keyboard_r3_quiesce_disable_failure_aborts() {
-    # (1) Disable failure at gate-1: rc 1, NO marker minted, records
-    # and services intact, zero generic restore verbs; heal -> rc 0.
+    # (1) --global disable failure at gate-1: STUB_KBD_DISABLE_FAIL
+    # fails every disable verb, so the gate-1 --user stop succeeds
+    # first and the required --global disable then fails: rc 1, NO
+    # marker minted, records and services intact, zero generic
+    # restore verbs; heal -> rc 0. Sub-case below: a --user stop
+    # failure itself aborts gate-1 before the --global disable.
     local sandbox="/tmp/rollback-test-own-kbd-r3-disable-fail"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
     _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 1
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run1: rc 1"
+        "#73 Stage7-r3 KBD global-disable-fail run1: rc 1"
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run1: no marker minted"
+        "#73 Stage7-r3 KBD global-disable-fail run1: no marker minted"
     assert_eq "3" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run1: file records intact"
+        "#73 Stage7-r3 KBD global-disable-fail run1: file records intact"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run1: service record intact"
+        "#73 Stage7-r3 KBD global-disable-fail run1: service record intact"
     assert_eq "0" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 Stage7-r3 KBD disable-fail run1: brightness untouched"
+        "#73 Stage7-r3 KBD global-disable-fail run1: brightness untouched"
     assert_eq "37" "$(cat "$sandbox/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run1: saved state intact"
-    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage7-r3 KBD disable-fail run1: no sidecar minted"; fi
+        "#73 Stage7-r3 KBD global-disable-fail run1: saved state intact"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage7-r3 KBD global-disable-fail run1: no sidecar minted"; fi
     assert_not_contains "Rolling Back / Uninstalling [keyboard]" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 Stage7-r3 KBD disable-fail run1: rollback never ran"
+        "#73 Stage7-r3 KBD global-disable-fail run1: rollback never ran"
     assert_not_contains "enable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
-        "#73 Stage7-r3 KBD disable-fail run1: zero generic enable restore verbs"
+        "#73 Stage7-r3 KBD global-disable-fail run1: zero generic enable restore verbs"
     assert_not_contains "start c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
-        "#73 Stage7-r3 KBD disable-fail run1: zero generic start restore verbs"
+        "#73 Stage7-r3 KBD global-disable-fail run1: zero generic start restore verbs"
+    assert_contains "--user stop c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD global-disable-fail run1: gate-1 --user stop ran before the failing --global disable"
+    assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD global-disable-fail run1: failing --global disable attempted"
+    assert_not_contains "--user disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD global-disable-fail run1: --user disable absent (caller log)"
+    assert_not_contains "--user disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD global-disable-fail run1: --user disable absent (systemctl log)"
 
     _run_kbd_backlight_uninstall "$sandbox" 0 0
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run2: rc 0 healed"
+        "#73 Stage7-r3 KBD global-disable-fail run2: rc 0 healed"
     assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
-        "#73 Stage7-r3 KBD disable-fail run2: brightness 37 restored"
+        "#73 Stage7-r3 KBD global-disable-fail run2: brightness 37 restored"
     assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "#73 Stage7-r3 KBD disable-fail run2: service consumed"
+        "#73 Stage7-r3 KBD global-disable-fail run2: service consumed"
+
+    # Sub-case: --user stop failure (STUB_KBD_STOP_FAIL=1, $11) aborts
+    # gate-1 BEFORE the --global disable and before any marker: the
+    # active flag remains (the stop never cleared it on rc 1), records
+    # and services stay intact, and no rollback runs; heal -> rc 0.
+    local sandbox2="/tmp/rollback-test-own-kbd-r3-stop-fail"
+    local mp2="$sandbox2/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox2" owned
+    _run_kbd_backlight_uninstall "$sandbox2" 0 0 0 "" 0 0 "" testuser 0 1
+
+    assert_eq "1" "$(cat "$sandbox2/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run1: rc 1 (--user stop failure aborts gate-1)"
+    assert_eq "0" "$(manifest_count "$mp2" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run1: no marker minted"
+    assert_eq "3" "$(manifest_count "$mp2" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run1: file records intact"
+    assert_eq "1" "$(manifest_count "$mp2" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run1: service record intact"
+    assert_eq "0" "$(cat "$sandbox2/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage7-r3 KBD stop-fail run1: brightness untouched"
+    assert_eq "37" "$(cat "$sandbox2/run/user/1000/c640-kbd-backlight.state" 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run1: saved state intact"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox2")" ]; then ok; else fail "#73 Stage7-r3 KBD stop-fail run1: no sidecar minted"; fi
+    if [ -e "$sandbox2/kbd-active-user" ]; then ok; else fail "#73 Stage7-r3 KBD stop-fail run1: active flag remains (failed stop never cleared it)"; fi
+    assert_contains "Failed to quiesce c640-kbd-backlight-sync.service (--user stop" "$(cat "$sandbox2/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD stop-fail run1: --user stop failure logged"
+    assert_not_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox2/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD stop-fail run1: abort before --global disable"
+    assert_not_contains "--user disable" "$(cat "$sandbox2/caller.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD stop-fail run1: --user disable absent (caller log)"
+    assert_not_contains "--user disable" "$(cat "$sandbox2/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD stop-fail run1: --user disable absent (systemctl log)"
+    assert_not_contains "Rolling Back / Uninstalling [keyboard]" "$(cat "$sandbox2/log.txt" 2> /dev/null || echo "")" \
+        "#73 Stage7-r3 KBD stop-fail run1: rollback never ran"
+
+    _run_kbd_backlight_uninstall "$sandbox2" 0 0
+    assert_eq "0" "$(cat "$sandbox2/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run2: rc 0 healed"
+    assert_eq "37" "$(cat "$sandbox2/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 Stage7-r3 KBD stop-fail run2: brightness 37 restored"
+    assert_eq "0" "$(manifest_count "$mp2" services 2> /dev/null || echo MISSING)" \
+        "#73 Stage7-r3 KBD stop-fail run2: service consumed"
 }
 
 test_uninstall_ownership_keyboard_r3_gate2_reactivation_trips() {
     # (2) Gate-2: the daemon reactivated by daemon-reload and a stop
     # that cannot clear it => brightness/state/consume all skipped,
-    # marker+sidecar+service retained; heal -> rc 0. Sub-case: a
-    # stuck-active daemon already trips gate-1 before any marker.
+    # marker+sidecar+service retained; heal -> rc 0. Since gate-1
+    # now quiesces the user scope with --user stop too, the stop
+    # failure is scoped to after the reload ($26
+    # STUB_KBD_STOP_FAIL_AFTER_RELOAD): gate-1's stop succeeds, only
+    # gate-2's stop attempt trips. Sub-case: a stuck-active daemon
+    # already trips gate-1 before any marker.
     local sandbox="/tmp/rollback-test-own-kbd-r3-gate2"
     local mp="$sandbox/manifest/install-manifest.json"
     _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
-    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 1 1
+    # args: $10 disable0 $11 stop0 $12 reactivate1 $13 stuck0 $14 ln""
+    # $15 actionremove0 $16 sidecarrm0 $17 start0 $18 enable0
+    # $19 sysreload0 $20 userreload0 $21 mode"" $22 restorenoop0
+    # $23 reserved"" $24 systemstart0 $25 cleanupdone0 $26 stopfail-after-reload1
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 0 1 0 "" 0 0 0 0 0 0 "" 0 "" 0 0 1
 
     assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD gate2 run1: rc 1"
@@ -29964,6 +30099,116 @@ test_uninstall_ownership_keyboard_r3_orig_active_restored_after_cleanup() {
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
         "#73 Stage7-r3 KBD orig-active: marker consumed"
     if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ]; then ok; else fail "#73 Stage7-r3 KBD orig-active: sidecar consumed"; fi
+}
+
+test_uninstall_ownership_keyboard_r73_04_residual_local_enablement_preserved() {
+    # R73-04 residual: a pre-existing per-user LOCAL enablement must
+    # survive uninstall. The installer only ever changed GLOBAL
+    # enablement (--global enable at install; --user restart creates
+    # no wants symlink), so capture records was_enabled=false =
+    # global-disabled + was_active=true for the bound user, and
+    # gate-1 must quiesce with --user stop (stops the daemon, leaves
+    # the local wants symlink alone) + --global disable, never a
+    # per-user disable. Stub flag existence is the relogin proxy: a
+    # surviving kbd-enabled-user flag models the per-user wants
+    # symlink still being there at the next login (the stub keeps no
+    # real user-manager state across logins), while the seeded
+    # kbd-enabled-global flag must be cleared by --global disable.
+    local sandbox="/tmp/rollback-test-own-kbd-r7304-residual-local-enable"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned-active
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data.get("services", []):
+    if s.get("scope") == "user":
+        s["was_enabled"] = False
+        s["was_active"] = True
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    : > "$sandbox/kbd-enabled-user"
+    : > "$sandbox/kbd-enabled-global"
+    _run_kbd_backlight_uninstall "$sandbox" 0 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-residual KBD local-enable: rc 0"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 R73-04-residual KBD local-enable: brightness 37 restored"
+    assert_eq "user=0 system=0" "$(cat "$sandbox/kbd-active-at-brightness.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-residual KBD local-enable: daemon inactive at brightness write"
+    assert_contains "--user stop c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: gate-1 --user stop attempted (systemctl log)"
+    assert_contains "--user stop c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: gate-1 --user stop attempted (caller log)"
+    assert_not_contains "--user disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: --user disable absent (caller log)"
+    assert_not_contains "--user disable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: --user disable absent (systemctl log)"
+    assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: --global disable attempted"
+    assert_not_contains "--user enable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: no --user enable (caller log)"
+    assert_not_contains "--user enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: no --user enable (systemctl log)"
+    assert_not_contains "--global enable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: no --global enable (caller log)"
+    assert_not_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-residual KBD local-enable: no --global enable (systemctl log)"
+    if [ -e "$sandbox/kbd-enabled-user" ]; then ok; else fail "#73 R73-04-residual KBD local-enable: per-user local enablement flag STILL EXISTS (relogin proxy)"; fi
+    if [ ! -e "$sandbox/kbd-enabled-global" ]; then ok; else fail "#73 R73-04-residual KBD local-enable: global enabled flag cleared by --global disable"; fi
+    if [ -e "$sandbox/kbd-active-user" ]; then ok; else fail "#73 R73-04-residual KBD local-enable: daemon active again after Stage-8 restore (was_active=true)"; fi
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-residual KBD local-enable: file records drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-residual KBD local-enable: service record drained"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-residual KBD local-enable: markers drained"
+    assert_eq "" "$(_kbd_action_names "$sandbox")" \
+        "#73 R73-04-residual KBD local-enable: action names empty after drain"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 R73-04-residual KBD local-enable: both sidecars drained"; fi
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 R73-04-residual KBD local-enable: per-user state cleaned"; fi
+}
+
+test_uninstall_ownership_keyboard_r73_04_absent_unit_259_forms() {
+    # R73-04 P1 follow-up: gate-1 absent-unit path with the faithful
+    # systemd 259 forms (STUB_KBD_UNIT_ABSENT=1, $27): --user stop
+    # exits 5 with the not-loaded wording and must be exempted by the
+    # verb-matched stop gate (rc 1 or 5), is-active prints inactive
+    # rc 4 and must verify quiescent at gate-1 AND gate-2, and the
+    # required --global disable (rc 1 does-not-exist) must still run
+    # and be exempted. The uninstall then completes rc 0 with all
+    # records/sidecars drained (Stage-8 was 0/0: --global disable +
+    # --user stop exempted the same way).
+    local sandbox="/tmp/rollback-test-own-kbd-r7304-absent259"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" owned
+    rm -f "$sandbox/kbd-active-user"
+    # args: every knob 0 through $26, $27 absent=1
+    _run_kbd_backlight_uninstall "$sandbox" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 "" 0 "" 0 0 0 1
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-P1 KBD absent259: rc 0 (absent-unit gate-1 completes)"
+    assert_eq "37" "$(cat "$sandbox/leds/chromeos::kbd_backlight/brightness")" \
+        "#73 R73-04-P1 KBD absent259: brightness 37 restored"
+    assert_eq "user=0 system=0" "$(cat "$sandbox/kbd-active-at-brightness.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-P1 KBD absent259: daemon inactive at brightness write"
+    assert_contains "(--user stop): unit does not exist; nothing for this scope to stop" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04-P1 KBD absent259: gate-1 stop exemption logged"
+    assert_not_contains "Failed to quiesce" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R73-04-P1 KBD absent259: no quiesce failure"
+    assert_contains "--global disable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R73-04-P1 KBD absent259: required --global disable still ran"
+    assert_eq "2" "$(grep -cF -- '--user stop c640-kbd-backlight-sync' "$sandbox/systemctl.log" || true)" \
+        "#73 R73-04-P1 KBD absent259: exactly gate-1 + Stage-8 --user stop attempts"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-P1 KBD absent259: file records drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-P1 KBD absent259: service record drained"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "#73 R73-04-P1 KBD absent259: markers drained"
+    if [ ! -e "$(_kbd_sidecar_path "$sandbox")" ] && [ ! -e "$(_kbd_restore_sidecar_path "$sandbox")" ]; then ok; else fail "#73 R73-04-P1 KBD absent259: both sidecars drained"; fi
+    if [ ! -e "$sandbox/run/user/1000/c640-kbd-backlight.state" ]; then ok; else fail "#73 R73-04-P1 KBD absent259: per-user state cleaned"; fi
 }
 
 test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses() {
@@ -31333,6 +31578,22 @@ test_uninstall_ownership_keyboard_r3_quiescence_probe_exact() {
         assert_eq "0" "$(cat "$sandbox3/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
             "#73 Stage 6 KBD probe gate1-$_probe_mode run2: rc 0 healed"
     done
+
+    # rc 4 is quiescent ONLY with exact "inactive" (the 259 absent
+    # form): rc 4 + garbage stays unknown and trips gate-1 closed.
+    local sandbox5="/tmp/rollback-test-own-kbd-r3-probe-garbage-rc4"
+    local mp5="$sandbox5/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox5" owned
+    _run_kbd_backlight_uninstall "$sandbox5" 0 0 0 "" 0 0 "" testuser 0 0 0 0 "" 0 0 0 0 0 0 garbage-rc4
+    assert_eq "1" "$(cat "$sandbox5/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-garbage-rc4 run1: rc 1 (rc4 non-inactive is unknown)"
+    assert_eq "0" "$(manifest_count "$mp5" actions 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-garbage-rc4 run1: NO marker minted"
+    assert_eq "3" "$(manifest_count "$mp5" records 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-garbage-rc4 run1: file records intact"
+    _run_kbd_backlight_uninstall "$sandbox5" 0 0
+    assert_eq "0" "$(cat "$sandbox5/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 Stage 6 KBD probe gate1-garbage-rc4 run2: rc 0 healed"
 }
 
 # ---------------------------------------------------------------------------
@@ -32802,6 +33063,8 @@ test_uninstall_ownership_keyboard_marker_write_failure
 test_uninstall_ownership_keyboard_state_deletion_failure
 test_uninstall_ownership_keyboard_owned_dry_run_no_marker
 test_uninstall_ownership_keyboard_r3_quiesce_disable_failure_aborts
+test_uninstall_ownership_keyboard_r73_04_residual_local_enablement_preserved
+test_uninstall_ownership_keyboard_r73_04_absent_unit_259_forms
 test_uninstall_ownership_keyboard_r3_gate2_reactivation_trips
 test_uninstall_ownership_keyboard_r3_orig_active_restored_after_cleanup
 test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses
