@@ -4324,6 +4324,73 @@ _get_real_user_backup() {
     fi
 }
 
+_MANIFEST_SERVICE_PROBE_VALUE=""
+
+_manifest_probe_service_is_enabled() {
+    # $1=scope $2=unit $3=verb $4+=systemctl argv. Strict capture
+    # mirroring the EC/keyboard probes: LC_ALL=C, output captured from
+    # 2>&1, trimmed, and classified on the EXACT single token. Only
+    # (0,enabled|enabled-runtime) => 1 and (1,disabled|masked|
+    # masked-runtime) => 0 are recognized; EVERYTHING else (static,
+    # alias, indirect, generated, linked*, transient, not-found rc 4,
+    # empty, error text, any other rc) is a query failure: log_error
+    # and return 1 so the caller refuses to mint an authoritative
+    # baseline. The recognized 1/0 travels in
+    # _MANIFEST_SERVICE_PROBE_VALUE.
+    local scope="$1" unit="$2" verb="$3"
+    shift 3
+    local out="" rc=0
+    _MANIFEST_SERVICE_PROBE_VALUE=""
+    out="$(LC_ALL=C "$@" 2>&1)" || rc=$?
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    case "$rc:$out" in
+        0:enabled | 0:enabled-runtime)
+            _MANIFEST_SERVICE_PROBE_VALUE=1
+            return 0
+            ;;
+        1:disabled | 1:masked | 1:masked-runtime)
+            _MANIFEST_SERVICE_PROBE_VALUE=0
+            return 0
+            ;;
+        *)
+            log_error "Failed to query $scope-scope unit $unit via systemctl $verb (rc=$rc); refusing to record its service state"
+            return 1
+            ;;
+    esac
+}
+
+_manifest_probe_service_is_active() {
+    # $1=scope $2=unit $3=verb $4+=systemctl argv. Strict sibling of
+    # the is-enabled probe above: only (0,active) => 1 and
+    # (3,inactive) => 0 are recognized. EVERYTHING else (failed,
+    # activating/deactivating/reloading, rc 4, could-not-be-found
+    # text, empty, errors) refuses rc 1: cat just proved the unit
+    # exists, so an absent/unknown answer here is a race or query
+    # failure, never proof of "inactive".
+    local scope="$1" unit="$2" verb="$3"
+    shift 3
+    local out="" rc=0
+    _MANIFEST_SERVICE_PROBE_VALUE=""
+    out="$(LC_ALL=C "$@" 2>&1)" || rc=$?
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    case "$rc:$out" in
+        0:active)
+            _MANIFEST_SERVICE_PROBE_VALUE=1
+            return 0
+            ;;
+        3:inactive)
+            _MANIFEST_SERVICE_PROBE_VALUE=0
+            return 0
+            ;;
+        *)
+            log_error "Failed to query $scope-scope unit $unit via systemctl $verb (rc=$rc); refusing to record its service state"
+            return 1
+            ;;
+    esac
+}
+
 _manifest_add_service_body() {
     # Ratified inside the manifest lock: manifest_load() re-reads the latest
     # bytes so the first-wins check in python operates on a fresh snapshot.
@@ -4333,6 +4400,25 @@ _manifest_add_service_body() {
     fi
     local is_user=0
     local scope="${3:-}"
+    # Dedup-first (R73-03): an already-valid record for this exact
+    # name+component+scope triple wins WITHOUT re-probing cat or
+    # is-enabled/is-active, so a reinstall can never re-capture (or
+    # fail on) state the installer itself created — and a valid
+    # first record (including a scope_migrated_unverified carrier,
+    # which the EC gate handles) is preserved verbatim. rc 2 (probe
+    # failure on a loadable manifest) refuses rather than falling
+    # through to a re-probe; rc 1 (no record) proceeds to capture.
+    # The python writer's dedup remains as a backstop.
+    local dedup_rc=0
+    manifest_has_service "$1" "$2" "$scope" || dedup_rc=$?
+    case "$dedup_rc" in
+        0) return 0 ;;
+        1) ;;
+        *)
+            log_error "Manifest service probe for $scope-scope unit $1 failed (rc=$dedup_rc); refusing to record its service state"
+            return 1
+            ;;
+    esac
     # R73-03A: the caller states the intended scope explicitly ($3,
     # validated by the wrapper) — never infer it. A same-name unit in
     # the OTHER scope must not capture this record. Existence is still
@@ -4390,37 +4476,62 @@ _manifest_add_service_body() {
     fi
     local enabled active owner_uid="" owner_user=""
     if [ "$is_user" = "1" ]; then
-        systemctl --global is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
+        _manifest_probe_service_is_enabled user "$1" is-enabled systemctl --global is-enabled "$1" || return 1
+        enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
         local real_user
         real_user="$(_get_real_user_backup)"
-        if [ -n "$real_user" ] && [ "$real_user" != "root" ] && id -u "$real_user" > /dev/null 2>&1; then
-            local uid
-            uid="$(id -u "$real_user" 2> /dev/null || echo "")"
+        if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
+            local uid="" uid_rc=0
+            uid="$(id -u "$real_user" 2> /dev/null)" || uid_rc=$?
+            # R73-03: a resolved user whose uid cannot be queried is
+            # a QUERY FAILURE, not "inactive/unbound": refuse rc 1
+            # before any record is written. (The unresolved-user
+            # case below is the only no-binding path that proceeds.)
+            case "$uid_rc:$uid" in
+                0:*[!0-9]* | 0:)
+                    log_error "Failed to query uid for user-scope unit $1 owner $real_user via id -u (rc=$uid_rc); refusing to record its service state"
+                    return 1
+                    ;;
+                [1-9]*)
+                    log_error "Failed to query uid for user-scope unit $1 owner $real_user via id -u (rc=$uid_rc); refusing to record its service state"
+                    return 1
+                    ;;
+            esac
             # R73-04 owner binding: _get_real_user_backup yields only the
             # NAME, so resolve the uid with the same `id -u` probe the
             # is-active capture below uses. Bind owner_uid/owner_user
             # ONLY when both halves are usable (non-empty user + all-
-            # digit uid); any failure omits BOTH fields (legacy unbound
-            # record), never a half-bound one. System-scope records
-            # never reach this branch and never carry owner fields.
-            case "$uid" in
-                '' | *[!0-9]*) ;;
-                *)
-                    owner_uid="$uid"
-                    owner_user="$real_user"
-                    ;;
-            esac
-            if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
-                sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active "$1" > /dev/null 2>&1 && active=1 || active=0
+            # digit uid); the refusal above guarantees that here.
+            # System-scope records never reach this branch and never
+            # carry owner fields.
+            owner_uid="$uid"
+            owner_user="$real_user"
+            if [ -d "/run/user/$uid" ]; then
+                _manifest_probe_service_is_active user "$1" is-active sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$uid" LC_ALL=C systemctl --user is-active "$1" || return 1
+                active="$_MANIFEST_SERVICE_PROBE_VALUE"
             else
+                # No-bus path (kept, deliberate): the owner resolves
+                # and its uid is proven, but /run/user/<uid> is
+                # absent, so that user's manager is not running and
+                # the unit cannot be active in it — was_active=0
+                # needs no probe. Same accepted argument as the
+                # keyboard probe's manager-not-running case. The
+                # owner binding above still applies.
                 active=0
             fi
         else
+            # Unresolved real_user (empty/root-only env): keep
+            # active=0 unbound. No owner can be identified, hence
+            # no target user manager exists to probe; the record
+            # is written without owner fields (legacy unbound
+            # shape pinned by the owner-capture test).
             active=0
         fi
     else
-        systemctl is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
-        systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
+        _manifest_probe_service_is_enabled system "$1" is-enabled systemctl is-enabled "$1" || return 1
+        enabled="$_MANIFEST_SERVICE_PROBE_VALUE"
+        _manifest_probe_service_is_active system "$1" is-active systemctl is-active "$1" || return 1
+        active="$_MANIFEST_SERVICE_PROBE_VALUE"
     fi
     sudo mkdir -p "$MANIFEST_DIR"
     local write_rc=0

@@ -8254,7 +8254,7 @@ test_service_reinstall_first_wins() {
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
 
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) exit 1 ;;\n  *cat*) echo "[Unit]"; exit 0 ;;\n  *"is-enabled"*|*"is-active"*) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) exit 1 ;;\n  *cat*) echo "[Unit]"; exit 0 ;;\n  *"is-enabled"*) if [ -e "${STUB_UNIT_STATE_FILE:-}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n  *"is-active"*) if [ -e "${STUB_UNIT_STATE_FILE:-}" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
 
     run_sandboxed "$sandbox" '
@@ -8349,9 +8349,9 @@ test_manifest_add_service_scope_coexistence() {
 #!/usr/bin/env bash
 case "$*" in
     *cat*) echo '[Unit]'; exit 0 ;;
-    *"--global is-enabled"*) exit 0 ;;
-    *is-enabled*) exit 1 ;;
-    *is-active*) exit 1 ;;
+    *"--global is-enabled"*) echo enabled; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -8378,8 +8378,8 @@ EOF
 #!/usr/bin/env bash
 case "$*" in
     *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) exit 0 ;;
-    *is-active*) exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo active; exit 0 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -8444,7 +8444,8 @@ PY
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *is-enabled*|*is-active*) exit 1 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *cat*)
         _unit=""
         for _a in "$@"; do _unit="$_a"; done
@@ -8602,7 +8603,8 @@ test_manifest_add_service_owner_binding_capture() {
 #!/usr/bin/env bash
 case "$*" in
     *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*|*is-active*) exit 1 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -8614,7 +8616,7 @@ case "$*" in
     *) exec /usr/bin/id "$@" ;;
 esac
 EOF
-    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
+    printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nwhile [ $# -gt 0 ]; do case "$1" in *=*) shift ;; *) break ;; esac; done\nexec "$@"\n' > "$sandbox/stub/sudo"
     chmod +x "$sandbox/stub/systemctl" "$sandbox/stub/id" "$sandbox/stub/sudo"
     local manifest="$sandbox/manifest/install-manifest.json"
 
@@ -8673,6 +8675,279 @@ EOF
     unbound_owners="$(python3 -c 'import json,sys; s=[x for x in json.load(open(sys.argv[1]))["services"] if x.get("name") == "demo2.service"][0]; print("owner_uid" in s, "owner_user" in s)' "$manifest")"
     assert_eq "False False" "$unbound_owners" \
         "R73-04 owner capture: unresolved user omits BOTH owner fields"
+
+    # R73-03 tightening: a RESOLVED user whose uid cannot be queried
+    # (id stub falls through to the real id, which fails for a
+    # nonexistent user) is a query failure — refuse rc 1, no record,
+    # never the old silent active=0/unbound fallthrough.
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" SUDO_USER=ghostuser
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo3.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/idfail.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/idfail.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 owner capture: resolved user with failing id -u refuses rc 1"
+    assert_eq "False" \
+        "$(python3 -c 'import json,sys; print(any(s.get("name") == "demo3.service" for s in json.load(open(sys.argv[1]))["services"]))' "$manifest")" \
+        "R73-03 owner capture: id -u failure writes no record"
+    assert_contains "Failed to query uid for user-scope unit demo3.service owner ghostuser via id -u (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 owner capture: id -u refusal names unit/owner/verb/rc"
+}
+
+# ---------------------------------------------------------------------------
+# 11e-bis. R73-03 state query classification in manifest_add_service:
+#     a successful cat proves only that the unit exists. is-enabled
+#     recognizes ONLY (0,enabled|enabled-runtime) => 1 and
+#     (1,disabled|masked|masked-runtime) => 0; is-active recognizes
+#     ONLY (0,active) => 1 and (3,inactive) => 0. Query failures,
+#     garbage/empty output, transitional states (activating) and
+#     failed all refuse rc 1 with NO record (never an authoritative
+#     false). A valid first record is preserved dedup-first without
+#     re-probing. User scope: garbage --global is-enabled refuses;
+#     confirmed disabled mints unbound when no real_user resolves.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_state_query_classify() {
+    local sandbox="/tmp/rollback-test-svc-state-classify"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_STATE_LOG:-/dev/null}"
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*)
+        _mode="$(cat "${STUB_EN_MODE_FILE:-/nonexistent}" 2> /dev/null || echo disabled)"
+        case "$_mode" in
+            query-fail) printf 'Failed to connect to bus: No such file or directory\n' >&2; exit 1 ;;
+            garbage) echo banana; exit 0 ;;
+            empty) exit 0 ;;
+            static) echo static; exit 0 ;;
+            enabled) echo enabled; exit 0 ;;
+            enabled-runtime) echo enabled-runtime; exit 0 ;;
+            masked) echo masked; exit 1 ;;
+            masked-runtime) echo masked-runtime; exit 1 ;;
+            *) echo disabled; exit 1 ;;
+        esac
+        ;;
+    *is-active*)
+        _mode="$(cat "${STUB_ACT_MODE_FILE:-/nonexistent}" 2> /dev/null || echo inactive)"
+        case "$_mode" in
+            query-fail) printf 'Failed to connect to bus: No such file or directory\n' >&2; exit 1 ;;
+            activating) echo activating; exit 3 ;;
+            failed) echo failed; exit 3 ;;
+            garbage) echo banana; exit 0 ;;
+            empty) exit 0 ;;
+            active) echo active; exit 0 ;;
+            *) echo inactive; exit 3 ;;
+        esac
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    : > "$sandbox/systemctl.log"
+
+    local case_name en_mode act_mode exp_rc exp_state state
+    for case_name in en-queryfail act-queryfail en-garbage en-empty en-static act-activating act-failed disabled-inactive enabled-active masked-inactive enabled-runtime-active masked-runtime-inactive; do
+        case "$case_name" in
+            en-queryfail)
+                en_mode=query-fail
+                act_mode=inactive
+                exp_rc=1
+                exp_state=""
+                ;;
+            act-queryfail)
+                en_mode=disabled
+                act_mode=query-fail
+                exp_rc=1
+                exp_state=""
+                ;;
+            en-garbage)
+                en_mode=garbage
+                act_mode=inactive
+                exp_rc=1
+                exp_state=""
+                ;;
+            en-empty)
+                en_mode=empty
+                act_mode=inactive
+                exp_rc=1
+                exp_state=""
+                ;;
+            en-static)
+                en_mode=static
+                act_mode=inactive
+                exp_rc=1
+                exp_state=""
+                ;;
+            act-activating)
+                en_mode=disabled
+                act_mode=activating
+                exp_rc=1
+                exp_state=""
+                ;;
+            act-failed)
+                en_mode=disabled
+                act_mode=failed
+                exp_rc=1
+                exp_state=""
+                ;;
+            disabled-inactive)
+                en_mode=disabled
+                act_mode=inactive
+                exp_rc=0
+                exp_state="False False"
+                ;;
+            enabled-active)
+                en_mode=enabled
+                act_mode=active
+                exp_rc=0
+                exp_state="True True"
+                ;;
+            masked-inactive)
+                en_mode=masked
+                act_mode=inactive
+                exp_rc=0
+                exp_state="False False"
+                ;;
+            enabled-runtime-active)
+                en_mode=enabled-runtime
+                act_mode=active
+                exp_rc=0
+                exp_state="True True"
+                ;;
+            masked-runtime-inactive)
+                en_mode=masked-runtime
+                act_mode=inactive
+                exp_rc=0
+                exp_state="False False"
+                ;;
+        esac
+        python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [], "services": []},
+          open(sys.argv[1], "w"), indent=2)
+PY
+        printf '%s\n' "$en_mode" > "$sandbox/en-mode"
+        printf '%s\n' "$act_mode" > "$sandbox/act-mode"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+                STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+            printf "%s\n" "$rc" > "$2/add.rc"
+        '
+        assert_eq "$exp_rc" "$(cat "$sandbox/add.rc" 2> /dev/null || echo MISSING)" \
+            "R73-03 state classify [$case_name]: rc $exp_rc"
+        if [ "$exp_rc" = "0" ]; then
+            assert_eq "1" "$(manifest_count "$manifest" services)" \
+                "R73-03 state classify [$case_name]: one record written"
+            state="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")"
+            assert_eq "$exp_state" "$state" \
+                "R73-03 state classify [$case_name]: captured was_enabled/was_active"
+        else
+            assert_eq "0" "$(manifest_count "$manifest" services)" \
+                "R73-03 state classify [$case_name]: no record written (manifest untouched)"
+        fi
+        if [ "$case_name" = "en-queryfail" ]; then
+            assert_contains "Failed to query system-scope unit demo.service via systemctl is-enabled (rc=1)" \
+                "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "R73-03 state classify [en-queryfail]: refusal names scope/unit/verb/rc"
+        fi
+        if [ "$case_name" = "act-queryfail" ]; then
+            assert_contains "Failed to query system-scope unit demo.service via systemctl is-active (rc=1)" \
+                "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+                "R73-03 state classify [act-queryfail]: refusal names scope/unit/verb/rc"
+        fi
+    done
+
+    # First-wins preserved WITHOUT re-probing (dedup-first): mint a
+    # confirmed record, flip both probes to query failures, re-add
+    # the same triple — rc 0, record unchanged, and the stub log
+    # proves no cat/is-enabled/is-active call happened in phase 2.
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [], "services": []},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    printf 'enabled\n' > "$sandbox/en-mode"
+    printf 'active\n' > "$sandbox/act-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+            STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/mint.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/mint.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 state classify first-wins: mint rc 0"
+    printf 'query-fail\n' > "$sandbox/en-mode"
+    printf 'query-fail\n' > "$sandbox/act-mode"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+            STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/readd.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/readd.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 state classify first-wins: re-add rc 0 despite query-fail probes"
+    assert_eq "1" "$(manifest_count "$manifest" services)" \
+        "R73-03 state classify first-wins: still exactly one record"
+    state="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")"
+    assert_eq "True True" "$state" \
+        "R73-03 state classify first-wins: original record unchanged"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "R73-03 state classify first-wins: no systemctl probe in phase 2 (dedup-first)"
+
+    # User scope: garbage --global is-enabled refuses with no record;
+    # confirmed disabled mints an UNBOUND record when no real_user
+    # resolves (active=0, no owner fields — owner-capture pattern).
+    python3 - "$manifest" << 'PY'
+import json, sys
+json.dump({"version": "2.0", "records": [], "groups": [], "services": []},
+          open(sys.argv[1], "w"), indent=2)
+PY
+    printf 'garbage\n' > "$sandbox/en-mode"
+    printf 'inactive\n' > "$sandbox/act-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+            STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+        unset SUDO_USER
+        USER=""
+        export USER
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/user-garbage.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/user-garbage.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 state classify user-scope: garbage --global is-enabled rc 1"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "R73-03 state classify user-scope: garbage writes no record"
+    assert_contains "Failed to query user-scope unit demo.service via systemctl is-enabled (rc=0)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 state classify user-scope: refusal names scope/unit/verb/rc"
+    printf 'disabled\n' > "$sandbox/en-mode"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_EN_MODE_FILE="$2/en-mode" \
+            STUB_ACT_MODE_FILE="$2/act-mode" STUB_STATE_LOG="$2/systemctl.log"
+        unset SUDO_USER
+        USER=""
+        export USER
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "demo.service" "demo" "user" || rc=$?
+        printf "%s\n" "$rc" > "$2/user-disabled.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/user-disabled.rc" 2> /dev/null || echo MISSING)" \
+        "R73-03 state classify user-scope: confirmed disabled mints rc 0 unbound"
+    local user_dump
+    user_dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"], s.get("scope"), "owner_uid" in s, "owner_user" in s)' "$manifest")"
+    assert_eq "False False user False False" "$user_dump" \
+        "R73-03 state classify user-scope: disabled/inactive unbound user record"
 }
 
 # ---------------------------------------------------------------------------
@@ -9309,7 +9584,7 @@ test_kbd_backlight_sync_install() {
     mkdir -p "$sandbox/etc/udev/rules.d" "$sandbox/etc/systemd/user" "$sandbox/usr/local/bin" "$sandbox/usr/lib/systemd/system-sleep"
 
     # Stub systemctl to handle --global and --user queries (user service: --global cat succeeds)
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) echo "[Unit]"; exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"--global is-enabled"*|*"--global is-active"*) exit 1 ;;\n  *"is-enabled"*|*"is-active"*) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) echo "[Unit]"; exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"is-enabled"*) echo disabled; exit 1 ;;\n  *"is-active"*) echo inactive; exit 3 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     # The rollback python runs under `sudo python3`; a sudo stub is required
     # so its PATH still resolves to this systemctl stub (real sudo resets PATH).
     printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
@@ -9381,7 +9656,7 @@ test_kbd_backlight_double_install() {
     rm -rf "$sandbox"
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
     mkdir -p "$sandbox/etc/systemd/user"
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) echo "[Unit]"; exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"is-enabled"*|*"is-active"*) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *"--global cat"*) echo "[Unit]"; exit 0 ;;\n  *" cat "*) exit 1 ;;\n  *"is-enabled"*) if [ -e "${STUB_UNIT_STATE_FILE:-}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n  *"is-active"*) if [ -e "${STUB_UNIT_STATE_FILE:-}" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     # Keep PATH inside `sudo python3` so rollback's systemctl calls hit the
     # stub instead of the host's real systemd.
     printf '#!/usr/bin/env bash\n[ "${1:-}" = "-u" ] && shift 2\nexec "$@"\n' > "$sandbox/stub/sudo"
@@ -9473,8 +9748,19 @@ case "$*" in
         ;;
     # uninstall_keyboard() queries with --quiet; match both spellings so the
     # ownership guard is actually exercised (default: keyd active/enabled).
-    *"is-enabled keyd"*|*"is-enabled --quiet keyd"*) [ "${STUB_SVC_ENABLED:-1}" = "1" ] && exit 0 || exit 3 ;;
-    *"is-active keyd"*|*"is-active --quiet keyd"*) [ "${STUB_SVC_ACTIVE:-1}" = "1" ] && exit 0 || exit 3 ;;
+    # Worded forms print the exact token the strict capture/probes
+    # classify (enabled/disabled rc 1, active/inactive rc 3); --quiet
+    # forms stay silent rc-only with their previous rc semantics.
+    *"is-enabled --quiet keyd"*) [ "${STUB_SVC_ENABLED:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *"is-active --quiet keyd"*) [ "${STUB_SVC_ACTIVE:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *"is-enabled keyd"*)
+        if [ "${STUB_SVC_ENABLED:-1}" = "1" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;
+    *"is-active keyd"*)
+        if [ "${STUB_SVC_ACTIVE:-1}" = "1" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;
+    *is-enabled*--quiet*|*--quiet*is-enabled*) exit 1 ;;
+    *is-active*--quiet*|*--quiet*is-active*) exit 3 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *cat*) echo '[Unit]' ;;
 esac
 # Opt-in fault injection for rollback state restoration. Checked AFTER the
@@ -11510,6 +11796,8 @@ case "\$*" in
     *"restart keyd"*)
         printf 'SNAP:%s\n' "\$(find '$sandbox/snapshots' -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" >> "\${STUB_SYSTEMCTL_LOG:?}"
         ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo active; exit 0 ;;
     *cat*) echo '[Unit]' ;;
 esac
 exit 0
@@ -11877,8 +12165,16 @@ case "\$*" in
     *"restart keyd"*)
         printf 'SNAP:%s\n' "\$(find '$sandbox/snapshots' -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" >> "\${STUB_SYSTEMCTL_LOG:?}"
         ;;
-    *"is-enabled keyd"*|*"is-enabled --quiet keyd"*) [ "\${STUB_SVC_ENABLED:-1}" = "1" ] && exit 0 || exit 3 ;;
-    *"is-active keyd"*|*"is-active --quiet keyd"*) [ "\${STUB_SVC_ACTIVE:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *"is-enabled --quiet keyd"*) [ "\${STUB_SVC_ENABLED:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *"is-active --quiet keyd"*) [ "\${STUB_SVC_ACTIVE:-1}" = "1" ] && exit 0 || exit 3 ;;
+    *"is-enabled keyd"*)
+        if [ "\${STUB_SVC_ENABLED:-1}" = "1" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;
+    *"is-active keyd"*)
+        if [ "\${STUB_SVC_ACTIVE:-1}" = "1" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;
+    *is-enabled*--quiet*|*--quiet*is-enabled*) exit 1 ;;
+    *is-active*--quiet*|*--quiet*is-active*) exit 3 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
 esac
 exit 0
 EOF
@@ -12304,6 +12600,8 @@ case "\$*" in
     *"restart keyd"*)
         printf 'SNAP:%s\n' "\$(find '$custom_base' -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l)" >> "\${STUB_SYSTEMCTL_LOG:?}"
         ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo active; exit 0 ;;
     *cat*) echo '[Unit]' ;;
 esac
 exit 0
@@ -15668,7 +15966,7 @@ test_lock_writers_use_unique_temp() {
     local mp="$sandbox/manifest/install-manifest.json"
     local oldtmp="$sandbox/manifest/install-manifest.json.tmp"
     mkdir -p "$oldtmp"
-    printf '#!/usr/bin/env bash\ncase "$*" in\n  *cat*) echo "[Unit]"; exit 0 ;;\nesac\nexit 0\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$*" in\n  *cat*) echo "[Unit]"; exit 0 ;;\n  *is-enabled*) echo disabled; exit 1 ;;\n  *is-active*) echo inactive; exit 3 ;;\nesac\nexit 0\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
     printf 'ORIGINAL AUDIO\n' > "$sandbox/root/audio.conf"
 
@@ -25479,9 +25777,10 @@ _setup_ec_enable_install_sandbox() {
     # $1=sandbox. Caller sandbox + install-side stubs for
     # _enable_battery_service_body: a systemd unit SOURCE under the
     # sandbox SCRIPT_DIR (no sleep-hook source, so that branch skips),
-    # a silent systemctl stub modelling manifest_add_service's probes
-    # (plain cat succeeds => system scope; is-enabled/
-    # is-active fail => was_enabled/was_active false) plus
+    # a worded systemctl stub modelling manifest_add_service's probes
+    # (plain cat succeeds => system scope; is-enabled prints
+    # "disabled" rc 1 / is-active prints "inactive" rc 3 =>
+    # was_enabled/was_active false) plus
     # daemon-reload/enable --now (the sudo stub logs those lines), and
     # a python3 stub that fails ONLY the writer argv selected by
     # STUB_FAIL_ACTION ("add:<name>" / "remove:<name>":
@@ -25498,8 +25797,8 @@ _setup_ec_enable_install_sandbox() {
 case "$*" in
     *"--global cat"*) exit 1 ;;
     *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) exit 1 ;;
-    *is-active*) exit 1 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -25665,8 +25964,8 @@ test_ec_enable_battery_install_scope_coexistence() {
 #!/usr/bin/env bash
 case "$*" in
     *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) exit 1 ;;
-    *is-active*) exit 1 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -25798,8 +26097,8 @@ test_ec_enable_cat_query_error_blocks_enable() {
 #!/usr/bin/env bash
 case "$*" in
     *cat*) printf 'Connection timed out\n' >&2; exit 1 ;;
-    *is-enabled*) exit 1 ;;
-    *is-active*) exit 1 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -25840,8 +26139,8 @@ test_ec_enable_cat_confirmed_absent_refuses_expected_record() {
 #!/usr/bin/env bash
 case "$*" in
     *cat*) printf 'No files found for c640-battery-limit.service.\n' >&2; exit 1 ;;
-    *is-enabled*) exit 1 ;;
-    *is-active*) exit 1 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
 esac
 EOF
@@ -25860,6 +26159,100 @@ EOF
     assert_contains "Refusing to enable c640-battery-limit.service: no system-scope service record for ec after manifest_add_service (rc=1)" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-03A2 EC enable cat-absent: expected-record refusal logged"
+}
+
+test_ec_enable_state_query_error_blocks_enable() {
+    # R73-03 state capture: cat succeeds (unit exists) and is-enabled
+    # confirms disabled, but is-active QUERY FAILS — the enable body
+    # must refuse rc 1 via the writer refusal BEFORE
+    # battery-full-pending, daemon-reload, or enable --now, even
+    # though enable --now would have succeeded. No service record,
+    # no actions. Positive twin: confirmed inactive (rc 3 + worded)
+    # mints false/false and enables exactly once with battery-full.
+    # Transitional "activating" (rc 3) refuses the same way.
+    local sandbox="/tmp/rollback-test-ec-enable-state-error"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count dump
+
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) printf 'Failed to connect to bus: No such file or directory\n' >&2; exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable state-error: rc 1"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03 EC enable state-error: enable --now NEVER called"
+    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03 EC enable state-error: daemon-reload NEVER called"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable state-error: zero actions (no battery-full-pending intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable state-error: no service record written"
+    assert_contains "Failed to query system-scope unit c640-battery-limit.service via systemctl is-active (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 EC enable state-error: query refusal logged"
+    assert_contains "refusing to enable c640-battery-limit.service" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 EC enable state-error: enable refusal logged"
+
+    # Positive twin: is-enabled disabled rc 1 + is-active inactive
+    # rc 3 are CONFIRMED states — record false/false, enable once,
+    # battery-full present (pending consumed).
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "0" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable state-ok twin: confirmed disabled/inactive rc 0"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "R73-03 EC enable state-ok twin: enable --now called exactly once"
+    assert_eq "battery-full" "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable state-ok twin: battery-full present, pending consumed"
+    dump="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"], s.get("scope"))' "$mp")"
+    assert_eq "False False system" "$dump" \
+        "R73-03 EC enable state-ok twin: record false/false system scope"
+
+    # Transitional variant: is-active "activating" rc 3 is NOT a
+    # confirmed inactive — rc 1, zero enable/actions/services.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo activating; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable activating: rc 1"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "R73-03 EC enable activating: enable --now NEVER called"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable activating: zero actions"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R73-03 EC enable activating: no service record written"
+    assert_contains "Failed to query system-scope unit c640-battery-limit.service via systemctl is-active (rc=3)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 EC enable activating: transitional refusal logged"
 }
 
 test_uninstall_ownership_ec_pending_only_reset() {
@@ -31147,6 +31540,7 @@ test_manifest_add_service_requires_explicit_scope
 test_manifest_add_service_scope_coexistence
 test_manifest_add_service_cat_query_error_vs_absent
 test_manifest_add_service_owner_binding_capture
+test_manifest_add_service_state_query_classify
 test_manifest_service_owner_validator
 test_manifest_service_owner_probe
 test_group_remove_keeps_record_on_failure
@@ -31331,6 +31725,7 @@ test_ec_enable_battery_install_intent
 test_ec_enable_battery_install_scope_coexistence
 test_ec_enable_cat_query_error_blocks_enable
 test_ec_enable_cat_confirmed_absent_refuses_expected_record
+test_ec_enable_state_query_error_blocks_enable
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
