@@ -924,12 +924,13 @@ class TestPRFilesPagination(unittest.TestCase):
 
         self.assertEqual(len(result), 65)
         self.assertEqual(result[-1], "file-64.txt")
+        # Link URLs are reconstructed as relative endpoints, never followed verbatim.
         self.assertEqual(
             mock_request.call_args_list,
             [
                 mock.call("pulls/42/files?per_page=100&page=1", return_headers=True),
-                mock.call(f"{base}&page=2", return_headers=True),
-                mock.call(f"{base}&page=3", return_headers=True),
+                mock.call("pulls/42/files?per_page=100&page=2", return_headers=True),
+                mock.call("pulls/42/files?per_page=100&page=3", return_headers=True),
             ],
         )
 
@@ -1009,7 +1010,7 @@ class TestPRFilesPagination(unittest.TestCase):
         self.assertEqual(mock_request.call_count, 2)
         self.assertEqual(
             mock_request.call_args_list[-1],
-            mock.call("https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2", return_headers=True),
+            mock.call("pulls/42/files?per_page=100&page=2", return_headers=True),
         )
 
     def test_get_pr_files_follows_link_after_empty_second_page(self) -> None:
@@ -1076,6 +1077,8 @@ class TestPRFilesPagination(unittest.TestCase):
                 self.assertEqual(mock_request.call_count, 1)
 
     def test_get_pr_files_follows_link_with_explicit_443_port(self) -> None:
+        # An explicit :443 port is accepted and normalized away: the
+        # reconstructed relative endpoint carries no port (and no host).
         url = "https://api.github.com:443/repos/owner/repo/pulls/42/files?per_page=100&page=2"
         page1 = [{"filename": "a.txt"}]
         page2 = [{"filename": "b.txt"}]
@@ -1086,7 +1089,124 @@ class TestPRFilesPagination(unittest.TestCase):
             result = self.client.get_pr_files(42)
 
         self.assertEqual(result, ["a.txt", "b.txt"])
-        self.assertEqual(mock_request.call_args_list[-1], mock.call(url, return_headers=True))
+        self.assertEqual(
+            mock_request.call_args_list[-1],
+            mock.call("pulls/42/files?per_page=100&page=2", return_headers=True),
+        )
+
+    def test_get_pr_files_follows_numeric_route_link_and_reconstructs_relative_endpoint(self) -> None:
+        # Real GitHub next Links use /repositories/{id}/pulls/{n}/files.
+        link = '<https://api.github.com/repositories/12345678/pulls/42/files?per_page=100&page=2>; rel="next"'
+        page1 = [{"filename": "a.txt"}]
+        page2 = [{"filename": "b.txt"}]
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": link}), (page2, {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(result, ["a.txt", "b.txt"])
+        self.assertEqual(mock_request.call_count, 2)
+        self.assertEqual(
+            mock_request.call_args_list[-1],
+            mock.call("pulls/42/files?per_page=100&page=2", return_headers=True),
+        )
+
+    def test_get_pr_files_drops_unknown_link_params(self) -> None:
+        # Unknown params (and any redirect-ish extras) are dropped; a missing
+        # per_page defaults back to 100 in the reconstructed endpoint.
+        link = (
+            '<https://api.github.com/repositories/12345678/pulls/42/files?page=2'
+            '&state=closed&foo=bar&redirect=https://evil.example/phish>; rel="next"'
+        )
+        page1 = [{"filename": "a.txt"}]
+        page2 = [{"filename": "b.txt"}]
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": link}), (page2, {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(result, ["a.txt", "b.txt"])
+        second_endpoint = mock_request.call_args_list[-1].args[0]
+        self.assertEqual(second_endpoint, "pulls/42/files?per_page=100&page=2")
+        for dropped in ("state", "foo", "redirect", "evil"):
+            self.assertNotIn(dropped, second_endpoint)
+
+    def test_get_pr_files_preserves_valid_cursor_link_param(self) -> None:
+        link = (
+            '<https://api.github.com/repositories/12345678/pulls/42/files?per_page=100&page=2'
+            '&cursor=abc123XYZ_-.>; rel="next"'
+        )
+        page1 = [{"filename": "a.txt"}]
+        page2 = [{"filename": "b.txt"}]
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": link}), (page2, {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(result, ["a.txt", "b.txt"])
+        self.assertEqual(
+            mock_request.call_args_list[-1],
+            mock.call("pulls/42/files?per_page=100&page=2&cursor=abc123XYZ_-.", return_headers=True),
+        )
+
+    def test_get_pr_files_rejects_invalid_cursor_link_params(self) -> None:
+        cases = {
+            "empty cursor": "https://api.github.com/repositories/123/pulls/42/files?per_page=100&page=2&cursor=",
+            "space-encoded cursor": "https://api.github.com/repositories/123/pulls/42/files?per_page=100&page=2&cursor=bad%20x",
+        }
+        for label, url in cases.items():
+            with self.subTest(case=label):
+                page1 = [{"filename": "a.txt"}]
+                with mock.patch.object(
+                    self.client, "_request", side_effect=[(page1, {"Link": f'<{url}>; rel="next"'})]
+                ) as mock_request:
+                    with self.assertRaises(RuntimeError):
+                        self.client.get_pr_files(42)
+                self.assertEqual(mock_request.call_count, 1)
+
+    def test_get_pr_files_rejects_invalid_page_and_per_page_link_params(self) -> None:
+        base = "https://api.github.com/repositories/123/pulls/42/files"
+        cases = {
+            "missing page": f"{base}?per_page=100",
+            "page abc": f"{base}?per_page=100&page=abc",
+            "page 0": f"{base}?per_page=100&page=0",
+            "page 999": f"{base}?per_page=100&page=999",
+            "per_page 0": f"{base}?per_page=0&page=2",
+            "per_page 101": f"{base}?per_page=101&page=2",
+            "per_page abc": f"{base}?per_page=abc&page=2",
+        }
+        for label, url in cases.items():
+            with self.subTest(case=label):
+                page1 = [{"filename": "a.txt"}]
+                with mock.patch.object(
+                    self.client, "_request", side_effect=[(page1, {"Link": f'<{url}>; rel="next"'})]
+                ) as mock_request:
+                    with self.assertRaises(RuntimeError):
+                        self.client.get_pr_files(42)
+                self.assertEqual(mock_request.call_count, 1)
+
+    def test_get_pr_files_rejects_duplicate_page_link_param(self) -> None:
+        url = "https://api.github.com/repositories/123/pulls/42/files?per_page=100&page=2&page=3"
+        page1 = [{"filename": "a.txt"}]
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": f'<{url}>; rel="next"'})]
+        ) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+        self.assertEqual(mock_request.call_count, 1)
+
+    def test_get_pr_files_rejects_numeric_route_for_other_pr(self) -> None:
+        url = "https://api.github.com/repositories/123/pulls/99/files?per_page=100&page=2"
+        page1 = [{"filename": "a.txt"}]
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": f'<{url}>; rel="next"'})]
+        ) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+        self.assertEqual(mock_request.call_count, 1)
 
 
 class TestGitHubAPIRequestURLGuard(unittest.TestCase):
@@ -1303,7 +1423,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
 
     def _attempt_pinned_review(
         self, metadata, event_base_sha, event_head_sha,
-        event_base_ref="main", event_head_ref="feat", include_sha_envs=True,
+        event_base_ref="main", event_head_ref="feat", include_sha_envs=True, moving=False,
     ):
         """Run review main() on the pinned-git path with a fake git; capture outcome."""
         from contextlib import ExitStack
@@ -1327,11 +1447,16 @@ class TestPinnedReviewPaths(unittest.TestCase):
             }
         })
         git_calls: list[list[str]] = []
+        rev_parse_counts: dict[str, int] = {}
 
         def fake_git(cmd, **kwargs):
             git_calls.append(list(cmd))
             if cmd[:2] == ["git", "rev-parse"]:
-                return (base_sha + "\n") if "review-base" in cmd[3] else (head_sha + "\n")
+                rev_parse_counts[cmd[3]] = rev_parse_counts.get(cmd[3], 0) + 1
+                is_base = "review-base" in cmd[3]
+                if moving and rev_parse_counts[cmd[3]] > 1:
+                    return (("c" * 40) if is_base else ("d" * 40)) + "\n"
+                return (base_sha + "\n") if is_base else (head_sha + "\n")
             if "--name-only" in cmd:
                 return "docs/x.md\n"
             if cmd[:2] == ["git", "diff"]:
@@ -1358,7 +1483,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
         return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "ctx": ctx, "git_calls": git_calls}
 
-    def _attempt_local_review(self, event_base_sha=None, event_head_sha=None, env_base_sha=None, env_head_sha=None):
+    def _attempt_local_review(self, event_base_sha=None, event_head_sha=None, env_base_sha=None, env_head_sha=None, moving=False):
         """Run review main() --dry-run on the local fallback path; capture outcome."""
         from contextlib import ExitStack
 
@@ -1381,11 +1506,16 @@ class TestPinnedReviewPaths(unittest.TestCase):
             }
         })
         git_calls: list[list[str]] = []
+        rev_parse_counts: dict[str, int] = {}
 
         def fake_git(cmd, **kwargs):
             git_calls.append(list(cmd))
             if cmd[:2] == ["git", "rev-parse"]:
-                return ("a" * 40 + "\n") if "origin/main" in cmd[3] else ("b" * 40 + "\n")
+                rev_parse_counts[cmd[3]] = rev_parse_counts.get(cmd[3], 0) + 1
+                is_base = "origin/main" in cmd[3]
+                if moving and rev_parse_counts[cmd[3]] > 1:
+                    return (("c" * 40) if is_base else ("d" * 40)) + "\n"
+                return ("a" * 40 + "\n") if is_base else ("b" * 40 + "\n")
             if "--name-only" in cmd:
                 return "docs/x.md\n"
             if cmd[:2] == ["git", "diff"]:
@@ -1406,6 +1536,60 @@ class TestPinnedReviewPaths(unittest.TestCase):
             stack.close()
         ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
         return {"rc": rc, "exc": exc, "orch": orch_instance, "ctx": ctx, "git_calls": git_calls}
+
+    def _attempt_pinned_explain(self, moving=False):
+        """Run explain main() on the pinned-git path with a fake git; capture outcome."""
+        from contextlib import ExitStack
+
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 42, "title": "event title", "body": "event body", "pull_request": {"url": "x"}},
+        })
+        git_calls: list[list[str]] = []
+        rev_parse_counts: dict[str, int] = {}
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if cmd[:2] == ["git", "rev-parse"]:
+                rev_parse_counts[cmd[3]] = rev_parse_counts.get(cmd[3], 0) + 1
+                is_base = "review-base" in cmd[3]
+                if moving and rev_parse_counts[cmd[3]] > 1:
+                    return (("c" * 40) if is_base else ("d" * 40)) + "\n"
+                return (base_sha + "\n") if is_base else (head_sha + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        stack = ExitStack()
+        mock_api_cls = stack.enter_context(mock.patch("github_runner.GitHubAPIClient"))
+        stack.enter_context(mock.patch("github_runner.LLMClient"))
+        mock_orch = stack.enter_context(mock.patch("github_runner.AgentOrchestrator"))
+        stack.enter_context(mock.patch("github_runner.subprocess.check_output", side_effect=fake_git))
+        api_instance = mock_api_cls.return_value
+        api_instance.get_pr.return_value = self._meta(
+            base_sha, head_sha, title="meta title", body="meta body"
+        )
+        orch_instance = mock_orch.return_value
+        orch_instance.run_explanation.return_value = "SUMMARY"
+        orch_instance.config = {"commandMarker": "<!-- MARKER -->"}
+        rc, exc = None, None
+        try:
+            rc = github_runner.main(["--mode=explain"])
+        except Exception as err:  # captured for assertion by callers
+            exc = err
+        finally:
+            stack.close()
+        return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "git_calls": git_calls}
 
     def _attempt_pinned_verify_mismatch(self, mismatch_ref):
         """Run pinned review where rev-parse returns c*40 for exactly one ref."""
@@ -1512,6 +1696,8 @@ class TestPinnedReviewPaths(unittest.TestCase):
         rev_parse_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "rev-parse"]]
         diff_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "diff"]]
         self.assertTrue(rev_parse_idx and diff_idx)
+        # Exactly one resolution per pinned ref (no verify-then-re-resolve).
+        self.assertEqual(len(rev_parse_idx), 2)
         self.assertLess(max(rev_parse_idx), min(diff_idx))
         self.assertIn(["git", "rev-parse", "--verify", "refs/c640-bot/review-base^{commit}"], git_calls)
         self.assertIn(["git", "rev-parse", "--verify", "refs/c640-bot/review-head^{commit}"], git_calls)
@@ -1850,8 +2036,69 @@ class TestPinnedReviewPaths(unittest.TestCase):
                 42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
             )
 
-        # Entry + one late re-check, then PATCH each duplicate and never POST.
-        self.assertEqual(mock_get_pr.call_count, 2)
+        # Entry + one re-check before each of the 2 PATCHes, then PATCH each
+        # duplicate and never POST.
+        self.assertEqual(mock_get_pr.call_count, 3)
+        self.assertEqual(
+            mock_request.call_args_list,
+            [
+                mock.call("issues/comments/1", method="PATCH", data={"body": "body"}),
+                mock.call("issues/comments/2", method="PATCH", data={"body": "body"}),
+            ],
+        )
+
+    def test_sticky_duplicate_move_during_first_patch_stops_remaining_patches(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        matching = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        moved = {"head": {"sha": "c" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        comments = [
+            {"id": 1, "body": "<!-- MARKER -->\nfirst", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+            {"id": 2, "body": "<!-- MARKER -->\nsecond", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+        ]
+        parent = mock.Mock()
+        with mock.patch.object(client, "get_pr", side_effect=[matching, matching, moved]) as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=comments
+        ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            parent.attach_mock(mock_get_pr, "get_pr")
+            parent.attach_mock(mock_request, "request")
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        # Entry check, re-check before PATCH #1 (passes), re-check before
+        # PATCH #2 (moved -> stop): only the first duplicate is patched.
+        self.assertEqual(mock_get_pr.call_count, 3)
+        self.assertEqual(
+            mock_request.call_args_list,
+            [mock.call("issues/comments/1", method="PATCH", data={"body": "body"})],
+        )
+        self.assertEqual(
+            parent.method_calls,
+            [
+                mock.call.get_pr(42),
+                mock.call.get_pr(42),
+                mock.call.request("issues/comments/1", method="PATCH", data={"body": "body"}),
+                mock.call.get_pr(42),
+            ],
+        )
+
+    def test_sticky_legacy_no_pair_never_rechecks_pr(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        comments = [
+            {"id": 1, "body": "<!-- MARKER -->\nfirst", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+            {"id": 2, "body": "<!-- MARKER -->\nsecond", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+        ]
+        with mock.patch.object(client, "get_pr") as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=comments
+        ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(42, "body", "<!-- MARKER -->")
+
+        # Legacy no-pair path short-circuits True without any get_pr call.
+        mock_get_pr.assert_not_called()
         self.assertEqual(
             mock_request.call_args_list,
             [
@@ -2145,6 +2392,78 @@ class TestPinnedReviewPaths(unittest.TestCase):
         result["orch"].run_pr_review.assert_not_called()
         result["api"].publish_sticky_comment.assert_not_called()
 
+    # --- Moving pinned refs: single resolve, diff the captured pair (R76-06) ---
+
+    def test_pinned_review_moving_refs_diff_captured_pair_with_single_resolve_per_ref(self) -> None:
+        # Stateful fake: a 2nd rev-parse of either ref would observe a moved
+        # ref (c*40/d*40). The diff/report/publish must use the first pair.
+        metadata = self._meta("a" * 40, "b" * 40, title="meta title", body="meta body")
+        result = self._attempt_pinned_review(metadata, "a" * 40, "b" * 40, moving=True)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        rev_parse_calls = [c for c in result["git_calls"] if c[:2] == ["git", "rev-parse"]]
+        self.assertEqual(
+            rev_parse_calls,
+            [
+                ["git", "rev-parse", "--verify", "refs/c640-bot/review-base^{commit}"],
+                ["git", "rev-parse", "--verify", "refs/c640-bot/review-head^{commit}"],
+            ],
+        )
+        expected_range = f"{'a' * 40}...{'b' * 40}"
+        diff_calls = [c for c in result["git_calls"] if c[:2] == ["git", "diff"]]
+        self.assertEqual(
+            diff_calls,
+            [
+                ["git", "diff", "--no-ext-diff", expected_range],
+                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+            ],
+        )
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
+        result["api"].publish_sticky_comment.assert_called_once()
+        self.assertEqual(
+            result["api"].publish_sticky_comment.call_args.kwargs.get("expected_base_sha"), "a" * 40
+        )
+        self.assertEqual(
+            result["api"].publish_sticky_comment.call_args.kwargs.get("expected_head_sha"), "b" * 40
+        )
+
+    def test_pinned_refs_only_moving_refs_use_resolved_pair_everywhere(self) -> None:
+        # No SHA envs: the once-resolved pair is used for event matching,
+        # provenance, the diff range, and the publish guard.
+        metadata = self._meta("a" * 40, "b" * 40, title="meta title", body="meta body")
+        result = self._attempt_pinned_review(
+            metadata, "a" * 40, "b" * 40, include_sha_envs=False, moving=True
+        )
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        rev_parse_calls = [c for c in result["git_calls"] if c[:2] == ["git", "rev-parse"]]
+        self.assertEqual(
+            rev_parse_calls,
+            [
+                ["git", "rev-parse", "--verify", "refs/c640-bot/review-base^{commit}"],
+                ["git", "rev-parse", "--verify", "refs/c640-bot/review-head^{commit}"],
+            ],
+        )
+        expected_range = f"{'a' * 40}...{'b' * 40}"
+        diff_calls = [c for c in result["git_calls"] if c[:2] == ["git", "diff"]]
+        self.assertEqual(
+            diff_calls,
+            [
+                ["git", "diff", "--no-ext-diff", expected_range],
+                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+            ],
+        )
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
+        result["api"].publish_sticky_comment.assert_called_once()
+        self.assertEqual(
+            result["api"].publish_sticky_comment.call_args.kwargs.get("expected_base_sha"), "a" * 40
+        )
+        self.assertEqual(
+            result["api"].publish_sticky_comment.call_args.kwargs.get("expected_head_sha"), "b" * 40
+        )
+
     # --- Local fallback provenance (R76-06) ---
 
     def test_local_fallback_env_sha_mismatch_aborts(self) -> None:
@@ -2190,6 +2509,32 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(result["rc"], 0)
         self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
         self.assertEqual((result["ctx"].base_ref, result["ctx"].head_ref), ("origin/main", "HEAD"))
+
+    def test_local_fallback_moving_refs_diff_first_resolved_pair(self) -> None:
+        # Stateful fake: a 2nd rev-parse of origin/main/HEAD would observe a
+        # moved ref (c*40/d*40); the dry-run diff must use the first pair.
+        result = self._attempt_local_review(moving=True)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        rev_parse_calls = [c for c in result["git_calls"] if c[:2] == ["git", "rev-parse"]]
+        self.assertEqual(
+            rev_parse_calls,
+            [
+                ["git", "rev-parse", "--verify", "origin/main^{commit}"],
+                ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+            ],
+        )
+        expected_range = f"{'a' * 40}...{'b' * 40}"
+        diff_calls = [c for c in result["git_calls"] if c[:2] == ["git", "diff"]]
+        self.assertEqual(
+            diff_calls,
+            [
+                ["git", "diff", "--no-ext-diff", expected_range],
+                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+            ],
+        )
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
 
     # --- Lone pinned env (R76-06 both-or-neither) ---
 
@@ -2446,6 +2791,38 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(kwargs.get("base_sha"), base_sha)
         self.assertEqual(kwargs.get("head_sha"), head_sha)
 
+    def test_explain_pinned_moving_refs_diff_captured_pair_with_single_resolve_per_ref(self) -> None:
+        # Stateful fake: a 2nd rev-parse of either ref would observe a moved
+        # ref (c*40/d*40); the diff and run_explanation SHAs must use the
+        # first resolved pair.
+        result = self._attempt_pinned_explain(moving=True)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        rev_parse_calls = [c for c in result["git_calls"] if c[:2] == ["git", "rev-parse"]]
+        self.assertEqual(
+            rev_parse_calls,
+            [
+                ["git", "rev-parse", "--verify", "refs/c640-bot/review-base^{commit}"],
+                ["git", "rev-parse", "--verify", "refs/c640-bot/review-head^{commit}"],
+            ],
+        )
+        expected_range = f"{'a' * 40}...{'b' * 40}"
+        diff_calls = [c for c in result["git_calls"] if c[:2] == ["git", "diff"]]
+        self.assertEqual(
+            diff_calls,
+            [
+                ["git", "diff", "--no-ext-diff", expected_range],
+                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+            ],
+        )
+        _args, kwargs = result["orch"].run_explanation.call_args
+        self.assertEqual(kwargs.get("base_sha"), "a" * 40)
+        self.assertEqual(kwargs.get("head_sha"), "b" * 40)
+        result["api"].publish_sticky_comment.assert_called_once_with(
+            42, "SUMMARY", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+        )
+
 
 class TestPinnedRefValidation(unittest.TestCase):
     """R76-06: revspec tightening on ref validation and rev-parse shape."""
@@ -2611,9 +2988,55 @@ class TestPinnedRefValidation(unittest.TestCase):
         expected_range = f"{'a' * 40}...{'b' * 40}"
         rev_parse_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "rev-parse"]]
         diff_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "diff"]]
+        # Standalone wrapper resolves each ref exactly once.
+        self.assertEqual(len(rev_parse_idx), 2)
         self.assertLess(max(rev_parse_idx), min(diff_idx))
         self.assertIn(["git", "diff", "--no-ext-diff", expected_range], git_calls)
         self.assertIn(["git", "diff", "--no-ext-diff", "--name-only", expected_range], git_calls)
+
+    def test_git_diff_between_shas_rejects_empty_or_invalid_shas_without_git_call(self) -> None:
+        import github_runner
+
+        cases = {
+            "empty base": ("", "b" * 40),
+            "empty head": ("a" * 40, ""),
+            "non-hex base": ("not-a-sha", "b" * 40),
+            "short head": ("a" * 40, "b" * 39),
+            "uppercase head": ("a" * 40, "B" * 40),
+        }
+        for label, (base_sha, head_sha) in cases.items():
+            with self.subTest(case=label):
+                with mock.patch("github_runner.subprocess.check_output") as mock_git:
+                    with self.assertRaises(RuntimeError):
+                        github_runner._git_diff_between_shas(base_sha, head_sha)
+                mock_git.assert_not_called()
+
+    def test_git_diff_between_shas_diffs_given_range_without_rev_parse(self) -> None:
+        import github_runner
+
+        git_calls: list[list[str]] = []
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_git):
+            diff_text, files = github_runner._git_diff_between_shas("a" * 40, "b" * 40)
+
+        self.assertEqual(diff_text, _BENIGN_DIFF)
+        self.assertEqual(files, ["docs/x.md"])
+        expected_range = f"{'a' * 40}...{'b' * 40}"
+        self.assertEqual(
+            git_calls,
+            [
+                ["git", "diff", "--no-ext-diff", expected_range],
+                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+            ],
+        )
 
 
 class TestReviewVerdictFailClosed(unittest.TestCase):

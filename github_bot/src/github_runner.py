@@ -153,30 +153,91 @@ class GitHubAPIClient:
     def get_pr_diff(self, pr_number: int) -> str:
         return self._request(f"pulls/{pr_number}", headers={"Accept": "application/vnd.github.v3.diff"}, raw_response=True)
 
-    def _validate_pr_files_next_url(self, url: str, pr_number: int) -> None:
-        """Only follow ``next`` Links that point back at this PR's files endpoint."""
+    def _reconstruct_pr_files_next_url(self, url: str, pr_number: int) -> str:
+        """Validate a ``next`` Link and rebuild it as a relative endpoint.
+
+        Real GitHub pagination Links use the numeric route
+        (``/repositories/{id}/pulls/{n}/files``), never the verbatim
+        ``/repos/{owner}/{repo}/...`` path, so the Link is never followed
+        verbatim: it must point back at this PR's files endpoint on
+        api.github.com (either path form), and only the allowlisted
+        ``page`` / ``per_page`` / ``cursor`` query params survive (unknown
+        params and the fragment are dropped, a duplicated allowlisted param
+        aborts). Returns a deterministic relative endpoint
+        (``pulls/{n}/files?per_page=…&page=…[&cursor=…]``) to request via
+        this client's ``base_url``.
+        """
         try:
             parsed = urllib.parse.urlparse(url)
         except ValueError as exc:
             raise RuntimeError(
                 f"Refusing to follow PR files pagination URL {url!r}: malformed URL ({exc})"
             ) from exc
-        expected_path = f"/repos/{self.repo}/pulls/{pr_number}/files"
-        if not _is_allowed_api_url(parsed) or parsed.path != expected_path:
+        if not _is_allowed_api_url(parsed):
             raise RuntimeError(
                 f"Refusing to follow PR files pagination URL {url!r}: "
-                f"expected https://api.github.com{expected_path}"
+                f"expected an https://api.github.com URL without userinfo on port 443"
             )
+        expected_paths = (
+            rf"/repos/{re.escape(self.repo)}/pulls/{re.escape(str(pr_number))}/files"
+            rf"|/repositories/[0-9]+/pulls/{re.escape(str(pr_number))}/files"
+        )
+        if not re.fullmatch(expected_paths, parsed.path):
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: "
+                f"expected path /repos/{self.repo}/pulls/{pr_number}/files "
+                f"or /repositories/<id>/pulls/{pr_number}/files"
+            )
+        allowed = {"page", "per_page", "cursor"}
+        params: dict[str, str] = {}
+        for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if key not in allowed:
+                continue
+            if key in params:
+                raise RuntimeError(
+                    f"Refusing to follow PR files pagination URL {url!r}: duplicate {key!r} parameter"
+                )
+            params[key] = value
+        page_text = params.get("page")
+        if page_text is None or not re.fullmatch(r"[0-9]+", page_text):
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: invalid page parameter {page_text!r}"
+            )
+        page = int(page_text)
+        if not 1 <= page <= 31:
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: page {page} out of range 1..31"
+            )
+        per_page_text = params.get("per_page", "100")
+        if not re.fullmatch(r"[0-9]+", per_page_text):
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: invalid per_page parameter {per_page_text!r}"
+            )
+        per_page = int(per_page_text)
+        if not 1 <= per_page <= 100:
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: per_page {per_page} out of range 1..100"
+            )
+        cursor = params.get("cursor")
+        if cursor is not None and not re.fullmatch(r"[A-Za-z0-9_\-.=]{1,512}", cursor):
+            raise RuntimeError(
+                f"Refusing to follow PR files pagination URL {url!r}: invalid cursor parameter"
+            )
+        endpoint = f"pulls/{pr_number}/files?per_page={per_page}&page={page}"
+        if cursor:
+            endpoint += f"&cursor={urllib.parse.quote(cursor, safe='')}"
+        return endpoint
 
     def get_pr_files(self, pr_number: int) -> list[str]:
         """Return every changed filename, following pagination to exhaustion.
 
         GitHub's default page is only 30 files, so a single request silently
         truncates larger PRs. Request ``per_page=100`` and, when the server
-        sends a ``Link: rel="next"`` header, follow that URL (validated to
-        point back at this PR's files endpoint on api.github.com) so a
-        non-conforming server honouring only 30/page cannot truncate the
-        list. Without a Link header, fall back to the short-page stop used
+        sends a ``Link: rel="next"`` header, reconstruct a validated relative
+        endpoint from it (never followed verbatim: real Links use the numeric
+        ``/repositories/{id}/…`` route) so a non-conforming server honouring
+        only 30/page cannot truncate the list. Without a Link header, fall
+        back to the short-page stop used
         by ``get_issue_comments``. Fail closed (raise, never return a
         partial list) on a non-list page, a malformed entry (non-dict item
         or missing/non-string/empty ``filename``), a duplicate filename
@@ -212,8 +273,9 @@ class GitHubAPIClient:
             if next_url:
                 # Follow a validated next Link even after an empty batch: an
                 # empty intermediate page must not silently truncate the list.
-                self._validate_pr_files_next_url(next_url, pr_number)
-                endpoint = next_url
+                # The Link is reconstructed as a relative endpoint, never
+                # requested verbatim.
+                endpoint = self._reconstruct_pr_files_next_url(next_url, pr_number)
                 page += 1
                 continue
             if not batch:
@@ -267,12 +329,16 @@ class GitHubAPIClient:
 
         Freshness checks are both-or-neither: when both ``expected_base_sha``
         and ``expected_head_sha`` are given (review/explain publish path),
-        re-fetch PR metadata at entry and again immediately before the
-        PATCH/POST, skipping the publish entirely if either SHA moved (or a
+        re-fetch PR metadata at entry and again immediately before each
+        PATCH (duplicate candidates are re-checked one by one) and before
+        the POST, skipping the publish entirely if either SHA moved (or a
         re-check fails): a stale verdict must never overwrite the sticky
-        comment for a newer head. Exactly one SHA supplied is a caller bug:
-        warn and publish nothing. Neither SHA keeps the legacy unchecked
-        publish (triage / non-PR explain paths).
+        comment for a newer head. Stopping mid-loop leaves earlier
+        duplicates already updated and later ones stale — preferable to
+        completing the loop against a moved head. Exactly one SHA supplied
+        is a caller bug: warn and publish nothing. Neither SHA keeps the
+        legacy unchecked publish (triage / non-PR explain paths), and the
+        re-check short-circuits to True without any API call.
 
         These checks are best-effort freshness checks only: the REST read
         and the PATCH/POST write are separate non-atomic requests (GitHub
@@ -353,9 +419,12 @@ class GitHubAPIClient:
                 candidate_ids.append(cid)
 
         if candidate_ids:
-            if not _pair_still_matches():
-                return
             for cid in candidate_ids:
+                # Re-check immediately before EACH PATCH: a head/base move
+                # mid-loop stops the remaining updates (earlier duplicates
+                # already patched stay updated, later ones stay stale).
+                if not _pair_still_matches():
+                    return
                 print(f"Updating existing bot comment #{cid} with marker {marker}")
                 self._request(f"issues/comments/{cid}", method="PATCH", data={"body": body})
             return
@@ -477,31 +546,50 @@ def _git_rev_parse(ref: str) -> str:
     return subprocess.check_output(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], text=True, errors="replace").strip()
 
 
-def _verify_pinned_ref(ref: str, expected_sha: str, label: str) -> None:
-    """Abort if a pinned ref no longer resolves to the workflow-verified SHA."""
-    if not expected_sha:
-        return
+def _resolve_pinned_sha(ref: str, expected_sha: str, label: str) -> str:
+    """Resolve ``ref`` exactly once; abort if it differs from ``expected_sha``.
+
+    Single choke point for pinned-ref resolution: callers that already
+    resolved a ref for provenance must diff the returned SHA instead of
+    re-resolving the ref (a moving ref must not change what is reviewed
+    after the provenance pair was captured). When ``expected_sha`` is
+    present the resolved SHA must equal it.
+    """
     try:
         actual = _git_rev_parse(ref)
     except Exception as exc:
         raise RuntimeError(f"Unable to resolve pinned {label} ref {ref} with git rev-parse: {exc}") from exc
-    if actual != expected_sha:
+    if expected_sha and actual != expected_sha:
         raise RuntimeError(f"Pinned {label} ref {ref} resolved to {actual}, expected {expected_sha}; aborting review without publish")
+    return actual
 
 
-def _git_diff_between_refs(base_ref: str, head_ref: str) -> tuple[str, list[str]]:
-    """Local git diff between two refs (the pinned same-repo review path).
+def _verify_pinned_ref(ref: str, expected_sha: str, label: str) -> str:
+    """Abort if a pinned ref no longer resolves to the workflow-verified SHA.
 
-    Both refs are validated and resolved to commits first, and the diff is
-    taken between the resolved SHAs (``<base_sha>...<head_sha>``): a ref
-    that moves between resolution and diff therefore cannot silently change
-    what is reviewed, and no ref string ever reaches ``git diff`` unresolved.
+    Returns the resolved SHA (``""`` when no expected SHA was supplied, in
+    which legacy case no resolution happens at all).
     """
-    _validate_pinned_ref(base_ref, "base")
-    _validate_pinned_ref(head_ref, "head")
+    if not expected_sha:
+        return ""
+    return _resolve_pinned_sha(ref, expected_sha, label)
+
+
+def _git_diff_between_shas(base_sha: str, head_sha: str) -> tuple[str, list[str]]:
+    """Local git diff between two already-resolved, validated SHAs.
+
+    Both SHAs must be non-empty 40-hex commit IDs; the diff is taken
+    between exactly those SHAs (``<base_sha>...<head_sha>``), so the pair
+    a caller captured for provenance/reporting/publish is the pair that
+    is actually diffed.
+    """
+    if not base_sha:
+        raise RuntimeError("Invalid pinned base SHA '': empty SHA cannot be diffed; aborting review without publish")
+    if not head_sha:
+        raise RuntimeError("Invalid pinned head SHA '': empty SHA cannot be diffed; aborting review without publish")
+    _validate_pinned_sha(base_sha, "base")
+    _validate_pinned_sha(head_sha, "head")
     try:
-        base_sha = _git_rev_parse(base_ref)
-        head_sha = _git_rev_parse(head_ref)
         diff_range = f"{base_sha}...{head_sha}"
         diff_text = subprocess.check_output(["git", "diff", "--no-ext-diff", diff_range], text=True, errors="replace")
         changed_files = _flatten_file_names(
@@ -511,10 +599,34 @@ def _git_diff_between_refs(base_ref: str, head_ref: str) -> tuple[str, list[str]
         )
     except Exception as exc:
         raise RuntimeError(
-            f"Unable to obtain the PR diff for review (base={base_ref}, head={head_ref}). "
+            f"Unable to obtain the PR diff for review (base={base_sha}, head={head_sha}). "
             f"Refusing to publish a review without real diff content: {exc}"
         ) from exc
     return diff_text, changed_files
+
+
+def _git_diff_between_refs(base_ref: str, head_ref: str) -> tuple[str, list[str]]:
+    """Local git diff between two refs (compat wrapper; prefer the SHAs variant).
+
+    Prefer ``_git_diff_between_shas`` when the caller already resolved the
+    refs (e.g. for provenance): re-resolving refs here could observe a
+    moved ref and silently diff a different pair than was reported. This
+    wrapper is standalone-safe because each ref is resolved exactly once,
+    here, and the diff is taken between those resolved SHAs: a ref that
+    moves between resolution and diff therefore cannot silently change
+    what is reviewed, and no ref string ever reaches ``git diff`` unresolved.
+    """
+    _validate_pinned_ref(base_ref, "base")
+    _validate_pinned_ref(head_ref, "head")
+    try:
+        base_sha = _git_rev_parse(base_ref)
+        head_sha = _git_rev_parse(head_ref)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to obtain the PR diff for review (base={base_ref}, head={head_ref}). "
+            f"Refusing to publish a review without real diff content: {exc}"
+        ) from exc
+    return _git_diff_between_shas(base_sha, head_sha)
 
 
 def _pinned_changed_files_count(metadata: dict[str, Any], pr_number: int, label: str) -> int:
@@ -788,24 +900,24 @@ def main(argv: list[str] | None = None) -> int:
             # title/body for comment-triggered runs, and its metadata is
             # adopted only when its SHA pair equals the pinned pair.
             _assert_event_matches_pinned(event_base_sha, event_head_sha, expected_base_sha, expected_head_sha)
+            # Resolve each pinned ref exactly once and diff that same pair:
+            # the SHAs captured here are the provenance/publish pair below.
             if expected_base_sha:
-                _verify_pinned_ref(pinned_base_ref, expected_base_sha, "base")
-                pinned_base_sha = expected_base_sha
+                pinned_base_sha = _resolve_pinned_sha(pinned_base_ref, expected_base_sha, "base")
             else:
                 try:
-                    pinned_base_sha = _git_rev_parse(pinned_base_ref)
+                    pinned_base_sha = _resolve_pinned_sha(pinned_base_ref, "", "base")
                 except Exception as exc:
                     raise RuntimeError(f"Unable to resolve pinned review base ref SHA for provenance: {exc}") from exc
             if expected_head_sha:
-                _verify_pinned_ref(pinned_head_ref, expected_head_sha, "head")
-                pinned_head_sha = expected_head_sha
+                pinned_head_sha = _resolve_pinned_sha(pinned_head_ref, expected_head_sha, "head")
             else:
                 try:
-                    pinned_head_sha = _git_rev_parse(pinned_head_ref)
+                    pinned_head_sha = _resolve_pinned_sha(pinned_head_ref, "", "head")
                 except Exception as exc:
                     raise RuntimeError(f"Unable to resolve pinned review head ref SHA for provenance: {exc}") from exc
             _assert_event_matches_pinned(event_base_sha, event_head_sha, pinned_base_sha, pinned_head_sha)
-            diff_text, changed_files = _git_diff_between_refs(pinned_base_ref, pinned_head_ref)
+            diff_text, changed_files = _git_diff_between_shas(pinned_base_sha, pinned_head_sha)
             if api_client and pr_number:
                 try:
                     metadata = api_client.get_pr(pr_number)
@@ -863,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"{resolved} for {local_base_ref if label == 'base' else local_head_ref}; "
                         "aborting review without publish"
                     )
-            diff_text, changed_files = _git_diff_between_refs(local_base_ref, local_head_ref)
+            diff_text, changed_files = _git_diff_between_shas(resolved_base_sha, resolved_head_sha)
             pinned_base_sha = resolved_base_sha
             pinned_head_sha = resolved_head_sha
             base_ref = local_base_ref
@@ -953,23 +1065,22 @@ def main(argv: list[str] | None = None) -> int:
                 # Same pinning as review: verified refs win over the live API.
                 # Resolve both pinned SHAs (expected if present, else resolved)
                 # before diff; metadata is adopted only if its pair matches.
+                # Resolve each pinned ref exactly once and diff that same pair.
                 if expected_base_sha:
-                    _verify_pinned_ref(pinned_base_ref, expected_base_sha, "base")
-                    explained_base_sha = expected_base_sha
+                    explained_base_sha = _resolve_pinned_sha(pinned_base_ref, expected_base_sha, "base")
                 else:
                     try:
-                        explained_base_sha = _git_rev_parse(pinned_base_ref)
+                        explained_base_sha = _resolve_pinned_sha(pinned_base_ref, "", "base")
                     except Exception as exc:
                         raise RuntimeError(f"Unable to resolve pinned explain base ref SHA for provenance: {exc}") from exc
                 if expected_head_sha:
-                    _verify_pinned_ref(pinned_head_ref, expected_head_sha, "head")
-                    explained_head_sha = expected_head_sha
+                    explained_head_sha = _resolve_pinned_sha(pinned_head_ref, expected_head_sha, "head")
                 else:
                     try:
-                        explained_head_sha = _git_rev_parse(pinned_head_ref)
+                        explained_head_sha = _resolve_pinned_sha(pinned_head_ref, "", "head")
                     except Exception as exc:
                         raise RuntimeError(f"Unable to resolve pinned explain head ref SHA for provenance: {exc}") from exc
-                diff_or_context, _ = _git_diff_between_refs(pinned_base_ref, pinned_head_ref)
+                diff_or_context, _ = _git_diff_between_shas(explained_base_sha, explained_head_sha)
                 if api_client and issue_number:
                     try:
                         metadata = api_client.get_pr(int(issue_number))
