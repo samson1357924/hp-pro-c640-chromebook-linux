@@ -29944,6 +29944,45 @@ PY
         "#73 R73-04A KBD install-done-only: manifest unchanged after dry refusal"
 }
 
+test_uninstall_ownership_keyboard_r5_service_record_failure_refuses_enable() {
+    # Round-5 reviewer hardening: _run_kbd_backlight_install invokes
+    # _install_keyboard_body via `||`, which suppresses errexit inside
+    # the body, so the bare manifest_add_service call for the backlight
+    # user service must check rc explicitly (as the keyd site does).
+    # Fresh hwdb-only sandbox (no user service record yet, so the
+    # writer really probes): STUB_SYSTEMCTL_FAIL_CMD makes every
+    # systemctl probe for the unit fail rc 1 with no output (a query
+    # failure, not a confirmed-absent unit), so manifest_add_service
+    # refuses rc 1. The install must abort rc 1 with the wrapper
+    # diagnostic, ZERO --global enable / --user restart, and no
+    # service record written. Positive control: knob cleared, the
+    # rerun installs rc 0, enable runs, and the record is written.
+    local sandbox="/tmp/rollback-test-own-kbd-r5-svc-record-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" hwdb-only
+    export STUB_SYSTEMCTL_FAIL_CMD="c640-kbd-backlight-sync.service"
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    unset STUB_SYSTEMCTL_FAIL_CMD
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R5 KBD svc-record-fail: install rc 1 when the service record write is refused"
+    assert_contains "Could not record original backlight service state" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 R5 KBD svc-record-fail: wrapper diagnostic logged"
+    assert_not_contains "--global enable" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R5 KBD svc-record-fail: zero --global enable after refusal"
+    assert_not_contains "restart c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R5 KBD svc-record-fail: zero --user restart after refusal"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R5 KBD svc-record-fail: no service record written"
+
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#73 R5 KBD svc-record-fail: healed install rc 0 (positive control)"
+    assert_contains "--global enable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "#73 R5 KBD svc-record-fail: --global enable ran on heal"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#73 R5 KBD svc-record-fail: service record written on heal"
+}
+
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved() {
     # (6) Winner-delete fix: a competing sidecar planted at the ln
     # seam is NEVER unlinked by the loser. Valid-but-different and
@@ -32512,6 +32551,7 @@ test_uninstall_ownership_keyboard_r3_gate2_reactivation_trips
 test_uninstall_ownership_keyboard_r3_orig_active_restored_after_cleanup
 test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses
 test_uninstall_ownership_keyboard_r3_install_while_pending_refused
+test_uninstall_ownership_keyboard_r5_service_record_failure_refuses_enable
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved
 test_uninstall_ownership_keyboard_r3_consume_failure_seams
 test_uninstall_ownership_keyboard_r3_restore_action_noop_remove_detected

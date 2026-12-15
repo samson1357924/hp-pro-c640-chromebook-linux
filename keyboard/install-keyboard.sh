@@ -3115,8 +3115,16 @@ _install_keyboard_body() {
         log_dryrun "systemctl --user daemon-reload (as $(get_real_user))"
     else
         sudo install -D -m 0644 "$SERVICE_SRC" "$SERVICE_DST"
-        # Record service state before enabling (first-wins)
-        manifest_add_service "c640-kbd-backlight-sync.service" "keyboard" "user"
+        # Record service state before enabling (first-wins). Check rc
+        # explicitly (mirrors the keyd call site): under an
+        # errexit-suppressed invocation (e.g. the test harness's `||`
+        # dispatch) a writer refusal must still abort before the
+        # --global enable/restart below, or the service would run with
+        # no baseline record for uninstall to restore from.
+        if ! manifest_add_service "c640-kbd-backlight-sync.service" "keyboard" "user"; then
+            log_error "Could not record original backlight service state for c640-kbd-backlight-sync.service; refusing to enable/restart it (uninstall would not restore service state) - resolve the manifest/service query failure and retry the install"
+            return 1
+        fi
         sudo systemctl daemon-reload 2> /dev/null || true
         # Reload user manager and enable globally
         local real_user3
