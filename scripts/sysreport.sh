@@ -2,68 +2,192 @@
 # SPDX-License-Identifier: MIT
 # scripts/sysreport.sh - Unified System Diagnostic & Hardware Report Generator for HP Pro c640
 #
-# Fail-closed redaction (#61): any redaction failure (including failure to
-# list collected files with find) aborts before an archive is created,
-# exits non-zero, and never publishes or describes an unredacted bundle as
-# redacted. An EXIT trap removes the staging directory, the file list, and
-# any partial temporary archive on every exit path. The archive is built
-# under umask 077 to a temporary name and chmod 600 before being moved
-# into place, so the published archive is mode 0600.
+# Fail-closed redaction (#61): hostname discovery, validation, and escaping,
+# file listing with find (including an empty result), temporary file
+# creation, per-file redaction with sed, and replacement of each collected
+# file must all succeed. Any such failure aborts before an archive is
+# created, exits non-zero, and never publishes or describes an unredacted
+# bundle as redacted. Redaction is best-effort pattern-based (MAC/IP/email/
+# hostname/home/serial), not guaranteed anonymization; review the bundle
+# before sharing.
 #
-# Missing/empty optional collectors only warn (per-section warning plus a
-# final missing-sections summary); they do not fail an otherwise fully
-# redacted bundle. Only collector misses are warn-only: redaction/listing
-# failures always abort, and tar/publish failures also abort nonzero
-# without publishing an archive.
+# Blocking operations (collectors, redaction sed, tar, publish mv) run in
+# the background and are awaited interruptibly so TERM/INT/HUP terminate the
+# active child promptly; the EXIT trap removes the staging directory, the
+# file list, and any partial temporary archive on every exit path, including
+# termination (which exits with conventional 128+signal status). The archive
+# is built under umask 077 with normalized tar metadata (owner/group 0,
+# numeric owner, empty user/group names), chmod 600, then published
+# atomically with GNU mv -T -n -- (no clobber). The temporary archive's
+# dev:inode identity is recorded and verified before and after each publish
+# attempt; only a matching regular non-symlink destination is accepted. A
+# collision gets a unique _N suffix; a directory at the destination
+# (including a race) aborts without touching it.
+#
+# Optional collector issues warn per section with distinct categories
+# (missing tool, nonzero exit with partial output, nonzero exit with empty
+# output, success with empty output, absent optional source) and are listed
+# in a final summary; they do not fail an otherwise fully redacted bundle.
+# Redaction and tar/publish failures always abort nonzero without publishing
+# an archive.
 #
 # Env seams:
-#   C640_SYSREPORT_OUTPUT_DIR - archive destination (default: repo root)
+#   C640_SYSREPORT_OUTPUT_DIR  - archive destination (default: repo root)
+#   C640_SYSREPORT_BATTERY_DIR - battery sysfs directory (default: BAT0 path)
+#   C640_SYSREPORT_DEV_DIR     - directory containing cros_* nodes (default: /dev)
 set -e
 set -o pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 # shellcheck source=lib/logger.sh
 source "$ROOT_DIR/lib/logger.sh"
 
-REPORT_DIR="$(mktemp -d -t c640-sysreport-XXXXXX)"
+REPORT_DIR=""
 FILE_LIST=""
 TMP_ARCHIVE=""
+TMP_ARCHIVE_ID=""
+ACTIVE_PID=""
+PUBLISH_IN_FLIGHT=0
+PUBLISHED_ARCHIVE=""
+
+file_identity() {
+    # $1=path; print dev:inode only for a regular non-symlink file.
+    local path="$1"
+    local id=""
+    if [ ! -f "$path" ] || [ -L "$path" ]; then
+        return 1
+    fi
+    if ! id="$(stat -c '%d:%i' -- "$path" 2> /dev/null)"; then
+        return 1
+    fi
+    if [ -z "$id" ]; then
+        return 1
+    fi
+    printf '%s\n' "$id"
+}
+
+terminate_active_child() {
+    local pid="${ACTIVE_PID:-}"
+    [ -n "$pid" ] || return 0
+    ACTIVE_PID=""
+    kill -TERM -- "$pid" 2> /dev/null || true
+    sleep 0.05 2> /dev/null || true
+    if kill -0 "$pid" 2> /dev/null; then
+        kill -KILL -- "$pid" 2> /dev/null || true
+    fi
+    wait "$pid" 2> /dev/null || true
+}
+
+reconcile_published_archive() {
+    if [ -n "${PUBLISHED_ARCHIVE:-}" ]; then
+        return 0
+    fi
+    if [ "${PUBLISH_IN_FLIGHT:-0}" -ne 1 ] || [ -z "${TMP_ARCHIVE_ID:-}" ] || [ -z "${FINAL_ARCHIVE:-}" ]; then
+        return 0
+    fi
+    local dst_id=""
+    dst_id="$(file_identity "$FINAL_ARCHIVE" 2> /dev/null || true)"
+    if [ -n "$dst_id" ] && [ "$dst_id" = "$TMP_ARCHIVE_ID" ]; then
+        PUBLISHED_ARCHIVE="$FINAL_ARCHIVE"
+        PUBLISH_IN_FLIGHT=0
+        TMP_ARCHIVE=""
+        TMP_ARCHIVE_ID=""
+    fi
+}
 
 cleanup() {
+    local status=$?
+    trap - EXIT
+    # Ignore further termination signals while cleanup runs so a second
+    # signal cannot kill the shell and leak staging/file-list/temp files.
+    trap '' TERM INT HUP
+    terminate_active_child || true
     if [ -n "${REPORT_DIR:-}" ] && [ -d "$REPORT_DIR" ]; then
         rm -rf -- "$REPORT_DIR" || true
     fi
     if [ -n "${FILE_LIST:-}" ] && [ -f "$FILE_LIST" ]; then
         rm -f -- "$FILE_LIST" || true
     fi
-    # Only the temporary archive name is removed here. After the final
-    # mv, TMP_ARCHIVE is cleared, so the published archive is kept.
-    if [ -n "${TMP_ARCHIVE:-}" ] && [ -f "$TMP_ARCHIVE" ]; then
-        rm -f -- "$TMP_ARCHIVE" || true
+    # Remove the temporary archive only if it is still the exact inode we
+    # created; an attacker-planted replacement at the same path is preserved.
+    # If identity was never recorded (stat failure or signal right after
+    # mktemp), only remove a regular non-symlink temp created before publish.
+    if [ -n "${TMP_ARCHIVE:-}" ]; then
+        if [ -n "${TMP_ARCHIVE_ID:-}" ]; then
+            if [ -f "$TMP_ARCHIVE" ] && [ ! -L "$TMP_ARCHIVE" ]; then
+                local current_id=""
+                current_id="$(stat -c '%d:%i' -- "$TMP_ARCHIVE" 2> /dev/null || true)"
+                if [ "$current_id" = "$TMP_ARCHIVE_ID" ]; then
+                    rm -f -- "$TMP_ARCHIVE" || true
+                fi
+            fi
+        elif [ "${PUBLISH_IN_FLIGHT:-0}" -eq 0 ] \
+            && [ -f "$TMP_ARCHIVE" ] && [ ! -L "$TMP_ARCHIVE" ]; then
+            rm -f -- "$TMP_ARCHIVE" || true
+            TMP_ARCHIVE=""
+        fi
     fi
+    exit "$status"
 }
+
+handle_signal() {
+    local sig="$1"
+    local code="$2"
+    trap '' TERM INT HUP
+    terminate_active_child || true
+    reconcile_published_archive || true
+    if [ -n "${PUBLISHED_ARCHIVE:-}" ]; then
+        log_warn "Diagnostic report interrupted by SIG${sig}; archive already published: ${PUBLISHED_ARCHIVE}; cleaning up remaining temporary files." || true
+    else
+        log_warn "Diagnostic report interrupted by SIG${sig}; cleaning up partial output (no archive published)." || true
+    fi
+    exit "$code"
+}
+
 trap cleanup EXIT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal INT 130' INT
+trap 'handle_signal HUP 129' HUP
 
 OUTPUT_DIR="${C640_SYSREPORT_OUTPUT_DIR:-$ROOT_DIR}"
-ARCHIVE_NAME="c640-diagnostic-$(date '+%Y%m%d_%H%M%S').tar.gz"
-FINAL_ARCHIVE="$OUTPUT_DIR/$ARCHIVE_NAME"
-if ! mkdir -p "$OUTPUT_DIR"; then
-    log_error "Redaction failure: could not create archive destination directory: $OUTPUT_DIR; aborting without creating an archive."
+BATTERY_DIR="${C640_SYSREPORT_BATTERY_DIR:-/sys/class/power_supply/BAT0}"
+DEV_DIR="${C640_SYSREPORT_DEV_DIR:-/dev}"
+
+# Hostname is required for redaction. Fail closed before collection and
+# before creating any archive if discovery, validation, or escaping fails.
+if ! REDACT_HOSTNAME_RAW="$(hostname 2> /dev/null)"; then
+    log_error "Redaction failure: could not determine hostname for redaction; aborting without creating an archive."
+    exit 1
+fi
+if [ -z "${REDACT_HOSTNAME_RAW//[[:space:]]/}" ]; then
+    log_error "Redaction failure: hostname is empty or whitespace-only; cannot apply hostname redaction; aborting without creating an archive."
+    exit 1
+fi
+case "$REDACT_HOSTNAME_RAW" in
+    *[[:cntrl:]]*)
+        log_error "Redaction failure: could not prepare hostname pattern for redaction: hostname contains newline or control characters; aborting without creating an archive."
+        exit 1
+        ;;
+esac
+REDACT_HOSTNAME=""
+# Escape every ERE/sed metacharacter, backslash, and the chosen '#' delimiter.
+if ! REDACT_HOSTNAME="$(printf '%s' "$REDACT_HOSTNAME_RAW" | sed 's/[][\\.^$*+?(){}|#]/\\&/g')"; then
+    log_error "Redaction failure: could not prepare hostname pattern for redaction; aborting without creating an archive."
+    exit 1
+fi
+case "$REDACT_HOSTNAME" in
+    *[[:cntrl:]]*)
+        log_error "Redaction failure: could not prepare hostname pattern for redaction: escaped hostname pattern contains control characters; aborting without creating an archive."
+        exit 1
+        ;;
+esac
+if [ -z "$REDACT_HOSTNAME" ] || [ -z "${REDACT_HOSTNAME//[[:space:]]/}" ]; then
+    log_error "Redaction failure: prepared hostname pattern is empty; aborting without creating an archive."
     exit 1
 fi
 
-# sed rules applied to every collected text file before bundling so personal
-# information (MAC/IP/email/hostname/home dirs/serial numbers) never ships.
-REDACT_HOSTNAME_RAW="$(hostname 2> /dev/null || true)"
-REDACT_HOSTNAME=""
-if [ -n "$REDACT_HOSTNAME_RAW" ]; then
-    if ! REDACT_HOSTNAME="$(printf '%s' "$REDACT_HOSTNAME_RAW" | sed 's/[][\.|$(){}?+*^]/\\&/g')"; then
-        log_error "Redaction failure: could not prepare hostname pattern for redaction; aborting without creating an archive."
-        exit 1
-    fi
-fi
 REDACT_ARGS=(
     -E
     -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<MAC>/g'
@@ -86,112 +210,262 @@ REDACT_ARGS=(
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][[:space:]]*[:=][[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][[:space:]]+[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
 )
-if [ -n "$REDACT_HOSTNAME" ]; then
-    REDACT_ARGS+=(
-        -e "s/([^A-Za-z0-9_])${REDACT_HOSTNAME}([^A-Za-z0-9_])/\\1<HOSTNAME>\\2/Ig"
-        -e "s/^${REDACT_HOSTNAME}([^A-Za-z0-9_])/<HOSTNAME>\\1/Ig"
-        -e "s/([^A-Za-z0-9_])${REDACT_HOSTNAME}\$/<HOSTNAME>\\1/Ig"
-        -e "s/^${REDACT_HOSTNAME}\$/<HOSTNAME>/Ig"
-    )
-fi
+# Unconditional hostname replacement (no boundary consumption) so repeated
+# adjacent occurrences separated by punctuation/whitespace are all redacted.
+REDACT_ARGS+=(
+    -e "s#${REDACT_HOSTNAME}#<HOSTNAME>#gI"
+)
 
-redact() {
-    sed "${REDACT_ARGS[@]}"
+wait_active_child() {
+    local rc=0
+    if wait "$ACTIVE_PID"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    ACTIVE_PID=""
+    return "$rc"
 }
 
-MISSING_SECTIONS=()
-note_missing_section() {
-    MISSING_SECTIONS+=("$1")
-    log_warn "Diagnostic section missing or empty: $1"
+run_blocking() {
+    # Run a command in the background and wait interruptibly so trapped
+    # signals terminate the active child promptly instead of being deferred
+    # until a foreground child exits.
+    "$@" &
+    ACTIVE_PID=$!
+    wait_active_child
 }
 
-check_collected_file() {
-    # $1 = collected file path, $2 = section name shown in warnings
-    if [ ! -s "$1" ]; then
-        note_missing_section "$2"
+run_blocking_stdout() {
+    # Like run_blocking but redirects only the background child's stdout/
+    # stderr, keeping the shell's stderr available for signal warnings.
+    local out="$1"
+    shift
+    "$@" > "$out" 2> /dev/null &
+    ACTIVE_PID=$!
+    wait_active_child
+}
+
+run_redaction() {
+    local input="$1"
+    local output="$2"
+    sed "${REDACT_ARGS[@]}" < "$input" > "$output" 2> /dev/null &
+    ACTIVE_PID=$!
+    wait_active_child
+}
+
+run_redaction_replace() {
+    local src="$1"
+    local dst="$2"
+    mv -f -- "$src" "$dst" 2> /dev/null &
+    ACTIVE_PID=$!
+    wait_active_child
+}
+
+run_publish_mv() {
+    mv -T -n -- "$TMP_ARCHIVE" "$FINAL_ARCHIVE" 2> /dev/null &
+    ACTIVE_PID=$!
+    wait_active_child
+}
+
+WARNED_SECTIONS=()
+note_section_warning() {
+    local category="$1"
+    local section="$2"
+    local message="$3"
+    WARNED_SECTIONS+=("$section [$category]")
+    log_warn "$message"
+}
+
+note_missing_tool() {
+    local section="$1"
+    local tool="$2"
+    note_section_warning "missing-tool" "$section" \
+        "Diagnostic section unavailable (missing tool '${tool}'): ${section}"
+}
+
+note_source_absent() {
+    local section="$1"
+    local source_desc="$2"
+    note_section_warning "source-absent" "$section" \
+        "Diagnostic section unavailable (optional source absent: ${source_desc}): ${section}"
+}
+
+record_collector_result() {
+    local section="$1"
+    local collector="$2"
+    local rc="$3"
+    local out="$REPORT_DIR/$section"
+    if [ "$rc" -ne 0 ]; then
+        if [ -s "$out" ]; then
+            note_section_warning "incomplete-partial-output" "$section" \
+                "Diagnostic section incomplete (collector '${collector}' exited ${rc} with partial output): ${section}"
+        else
+            note_section_warning "failed-empty-output" "$section" \
+                "Diagnostic section failed (collector '${collector}' exited ${rc} with empty output): ${section}"
+        fi
+    elif [ ! -s "$out" ]; then
+        note_section_warning "empty-output" "$section" \
+            "Diagnostic section empty (collector '${collector}' succeeded with empty output): ${section}"
     fi
 }
+
+collect_command() {
+    # $1=section $2=tool name for PATH lookup $3=collector label, rest=command
+    local section="$1"
+    local tool="$2"
+    local collector="$3"
+    shift 3
+    local out="$REPORT_DIR/$section"
+    local rc=0
+    if ! command -v -- "$tool" > /dev/null 2>&1; then
+        note_missing_tool "$section" "$tool"
+        return 0
+    fi
+    if run_blocking_stdout "$out" "$@"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    record_collector_result "$section" "$collector" "$rc" "$out"
+}
+
+collect_cat() {
+    # $1=section $2=source path $3=collector label
+    local section="$1"
+    local src="$2"
+    local collector="$3"
+    local out="$REPORT_DIR/$section"
+    local rc=0
+    if ! command -v -- cat > /dev/null 2>&1; then
+        note_missing_tool "$section" cat
+        return 0
+    fi
+    if run_blocking_stdout "$out" cat -- "$src"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    record_collector_result "$section" "$collector" "$rc" "$out"
+}
+
+make_staging_dir() {
+    local label="$1"
+    local dir="$2"
+    if ! mkdir -p -- "$dir"; then
+        log_error "Failed to create staging directory for ${label}: ${dir}; aborting without creating an archive."
+        exit 1
+    fi
+}
+
+if ! mkdir -p -- "$OUTPUT_DIR"; then
+    log_error "Failed to create archive destination directory: $OUTPUT_DIR; aborting without creating an archive."
+    exit 1
+fi
+
+REPORT_DIR_RAW=""
+if ! REPORT_DIR_RAW="$(mktemp -d -- "${TMPDIR:-/tmp}/c640-sysreport-XXXXXX" 2> /dev/null)"; then
+    REPORT_DIR_RAW=""
+    log_error "Failed to create temporary staging directory; aborting without creating an archive."
+    exit 1
+fi
+REPORT_DIR="$REPORT_DIR_RAW"
+if ! REPORT_DIR="$(cd -- "$REPORT_DIR_RAW" && pwd)"; then
+    REPORT_DIR="$REPORT_DIR_RAW"
+    log_error "Failed to resolve temporary staging directory to an absolute path; aborting without creating an archive."
+    exit 1
+fi
 
 log_section "Generating HP Pro c640 Linux Diagnostic Bundle"
 log_info "Collecting system information into temporary folder: $REPORT_DIR..."
 
 # 1. Hardware & DMI
-mkdir -p "$REPORT_DIR/hardware"
-cat /sys/class/dmi/id/product_name > "$REPORT_DIR/hardware/dmi_product" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/hardware/dmi_product" "hardware/dmi_product"
-cat /sys/class/dmi/id/product_family > "$REPORT_DIR/hardware/dmi_family" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/hardware/dmi_family" "hardware/dmi_family"
-cat /sys/class/dmi/id/bios_version > "$REPORT_DIR/hardware/bios_version" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/hardware/bios_version" "hardware/bios_version"
-lspci -nnk > "$REPORT_DIR/hardware/lspci.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/hardware/lspci.txt" "hardware/lspci.txt"
-lsusb -tv > "$REPORT_DIR/hardware/lsusb.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/hardware/lsusb.txt" "hardware/lsusb.txt"
+make_staging_dir "hardware" "$REPORT_DIR/hardware"
+collect_cat "hardware/dmi_product" "/sys/class/dmi/id/product_name" "cat"
+collect_cat "hardware/dmi_family" "/sys/class/dmi/id/product_family" "cat"
+collect_cat "hardware/bios_version" "/sys/class/dmi/id/bios_version" "cat"
+collect_command "hardware/lspci.txt" "lspci" "lspci" lspci -nnk
+collect_command "hardware/lsusb.txt" "lsusb" "lsusb" lsusb -tv
 
 # 2. Kernel & OS
-mkdir -p "$REPORT_DIR/system"
-uname -a > "$REPORT_DIR/system/uname.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/system/uname.txt" "system/uname.txt"
-cat /proc/cmdline > "$REPORT_DIR/system/cmdline.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/system/cmdline.txt" "system/cmdline.txt"
-cat /etc/os-release > "$REPORT_DIR/system/os-release.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/system/os-release.txt" "system/os-release.txt"
-cat /sys/power/mem_sleep > "$REPORT_DIR/system/mem_sleep.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/system/mem_sleep.txt" "system/mem_sleep.txt"
+make_staging_dir "system" "$REPORT_DIR/system"
+collect_command "system/uname.txt" "uname" "uname" uname -a
+collect_cat "system/cmdline.txt" "/proc/cmdline" "cat"
+collect_cat "system/os-release.txt" "/etc/os-release" "cat"
+collect_cat "system/mem_sleep.txt" "/sys/power/mem_sleep" "cat"
 
 # 3. Audio & PipeWire
-mkdir -p "$REPORT_DIR/audio"
-if command -v aplay > /dev/null 2>&1; then
-    LC_ALL=C aplay -l > "$REPORT_DIR/audio/aplay.txt" 2> /dev/null || true
-fi
-check_collected_file "$REPORT_DIR/audio/aplay.txt" "audio/aplay.txt"
-if command -v wpctl > /dev/null 2>&1; then
-    wpctl status > "$REPORT_DIR/audio/wpctl.txt" 2> /dev/null || true
-fi
-check_collected_file "$REPORT_DIR/audio/wpctl.txt" "audio/wpctl.txt"
+make_staging_dir "audio" "$REPORT_DIR/audio"
+LC_ALL=C collect_command "audio/aplay.txt" "aplay" "aplay" aplay -l
+collect_command "audio/wpctl.txt" "wpctl" "wpctl" wpctl status
 
 # 4. Fingerprint & EC
-mkdir -p "$REPORT_DIR/fingerprint_ec"
-ls -la /dev/cros_* > "$REPORT_DIR/fingerprint_ec/dev_nodes.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/fingerprint_ec/dev_nodes.txt" "fingerprint_ec/dev_nodes.txt"
-if [ -d "/sys/class/power_supply/BAT0" ]; then
-    cat /sys/class/power_supply/BAT0/uevent > "$REPORT_DIR/fingerprint_ec/battery.txt" 2> /dev/null || true
+make_staging_dir "fingerprint_ec" "$REPORT_DIR/fingerprint_ec"
+dev_nodes_found=0
+for dev_node in "$DEV_DIR"/cros_*; do
+    if [ -e "$dev_node" ] || [ -L "$dev_node" ]; then
+        dev_nodes_found=1
+        break
+    fi
+done
+if [ "$dev_nodes_found" -eq 0 ]; then
+    note_source_absent "fingerprint_ec/dev_nodes.txt" "no ${DEV_DIR}/cros_* device nodes"
+else
+    collect_command "fingerprint_ec/dev_nodes.txt" "ls" "ls" ls -la -- "$DEV_DIR"/cros_*
 fi
-check_collected_file "$REPORT_DIR/fingerprint_ec/battery.txt" "fingerprint_ec/battery.txt"
+if [ ! -d "$BATTERY_DIR" ]; then
+    note_source_absent "fingerprint_ec/battery.txt" "battery directory ${BATTERY_DIR} not present"
+elif [ ! -f "${BATTERY_DIR}/uevent" ] || [ ! -r "${BATTERY_DIR}/uevent" ]; then
+    note_source_absent "fingerprint_ec/battery.txt" "battery uevent ${BATTERY_DIR}/uevent not present or unreadable"
+else
+    collect_cat "fingerprint_ec/battery.txt" "${BATTERY_DIR}/uevent" "cat"
+fi
 
 # 5. Dmesg Errors & Warnings
-dmesg -T -l err,warn > "$REPORT_DIR/system/dmesg_warnings.txt" 2> /dev/null || true
-check_collected_file "$REPORT_DIR/system/dmesg_warnings.txt" "system/dmesg_warnings.txt"
+collect_command "system/dmesg_warnings.txt" "dmesg" "dmesg" dmesg -T -l err,warn
 
-if [ "${#MISSING_SECTIONS[@]}" -gt 0 ]; then
-    missing_summary="$(
+if [ "${#WARNED_SECTIONS[@]}" -gt 0 ]; then
+    warning_summary="$(
         IFS=,
-        printf '%s' "${MISSING_SECTIONS[*]}"
+        printf '%s' "${WARNED_SECTIONS[*]}"
     )"
-    log_warn "Missing or empty diagnostic sections (${#MISSING_SECTIONS[@]}): $missing_summary"
+    log_warn "Diagnostic sections warnings summary (${#WARNED_SECTIONS[@]}): $warning_summary"
 fi
 
 # 6. Uniform privacy redaction across every collected file.
 # Fail closed (#61): any failure aborts before tar, with no archive.
 log_info "Redacting personal information (MAC/IP/email/hostname/home/serial)..."
-FILE_LIST="$(mktemp "${TMPDIR:-/tmp}/c640-sysreport-list.XXXXXX")"
-if ! find "$REPORT_DIR" -type f -print0 > "$FILE_LIST"; then
+if ! FILE_LIST="$(mktemp -- "${TMPDIR:-/tmp}/c640-sysreport-list.XXXXXX" 2> /dev/null)"; then
+    FILE_LIST=""
+    log_error "Redaction failure: could not create temporary file list; aborting without creating an archive."
+    exit 1
+fi
+if ! run_blocking_stdout "$FILE_LIST" find -- "$REPORT_DIR" -type f -print0; then
     log_error "Redaction failure: failed to list collected files for redaction (find failed); aborting without creating an archive."
+    exit 1
+fi
+if [ ! -s "$FILE_LIST" ]; then
+    log_error "Redaction failure: no collected files were listed for redaction (find returned an empty list); aborting without creating an archive."
     exit 1
 fi
 
 REDACTION_FAILED=0
 while IFS= read -r -d '' f; do
-    tmp="${f}.redact.$$"
-    if ! redact < "$f" > "$tmp" 2> /dev/null; then
-        log_error "Redaction failure for collected file: ${f#"$REPORT_DIR"/}; aborting without creating an archive."
-        rm -f "$tmp" || true
+    tmp=""
+    if ! tmp="$(mktemp -- "${f}.redact.XXXXXX" 2> /dev/null)"; then
+        log_error "Redaction failure: could not create temporary redacted file for ${f#"$REPORT_DIR"/}; aborting without creating an archive."
         REDACTION_FAILED=1
         break
     fi
-    if ! mv -f "$tmp" "$f"; then
+    if ! run_redaction "$f" "$tmp"; then
+        log_error "Redaction failure for collected file: ${f#"$REPORT_DIR"/}; aborting without creating an archive."
+        rm -f -- "$tmp" || true
+        REDACTION_FAILED=1
+        break
+    fi
+    if ! run_redaction_replace "$tmp" "$f"; then
         log_error "Redaction failure: could not replace collected file ${f#"$REPORT_DIR"/} with its redacted version; aborting without creating an archive."
-        rm -f "$tmp" || true
+        rm -f -- "$tmp" || true
         REDACTION_FAILED=1
         break
     fi
@@ -202,40 +476,108 @@ if [ "$REDACTION_FAILED" -ne 0 ]; then
     exit 1
 fi
 
-# Compress into tar.gz. Build to a temporary name under umask 077, chmod
-# 600, then move into place; the EXIT trap removes only the temp name, so
-# a finished archive survives the trap while a partial one does not.
-log_info "Compressing redacted report into $ARCHIVE_NAME..."
+# Compress into tar.gz. Build to a temporary name under umask 077, normalize
+# tar ownership metadata so the invoking username/group is not stored, chmod
+# 600, then publish atomically with no-clobber; the EXIT trap removes only
+# the temp name when it still holds our original inode, so a finished archive
+# survives the trap while a partial one does not.
+TIMESTAMP="$(date '+%Y%m%d_%H%M%S')"
+collision_index=0
+FINAL_ARCHIVE="$OUTPUT_DIR/c640-diagnostic-${TIMESTAMP}.tar.gz"
+# Pick an unused regular-file suffix for logging (publish still uses atomic
+# no-clobber mv below and handles races). A directory or symlink at the base
+# path is left for publish to reject or treat as a collision.
+while [ -f "$FINAL_ARCHIVE" ] && [ ! -L "$FINAL_ARCHIVE" ]; do
+    collision_index=$((collision_index + 1))
+    FINAL_ARCHIVE="$OUTPUT_DIR/c640-diagnostic-${TIMESTAMP}_${collision_index}.tar.gz"
+done
+log_info "Compressing redacted report into $FINAL_ARCHIVE..."
 # The output directory is trusted to the invoking user's account, but a
 # predictable temporary name in it could still be pre-planted as a symlink
 # (e.g. by a concurrent local process). mktemp creates an unpredictable
 # O_EXCL regular file (mode 0600), so tar can never be steered into
 # truncating a planted symlink target; tar truncating this mktemp-owned
-# file itself is safe. A mktemp failure aborts nonzero via set -e and the
-# EXIT trap, publishing nothing.
-TMP_ARCHIVE="$(mktemp "$OUTPUT_DIR/.c640-diagnostic-XXXXXX")"
-if ! (
+# file itself is safe. A mktemp failure aborts nonzero and the EXIT trap
+# cleans up, publishing nothing.
+if ! TMP_ARCHIVE="$(mktemp -- "$OUTPUT_DIR/.c640-diagnostic-XXXXXX" 2> /dev/null)"; then
+    TMP_ARCHIVE=""
+    log_error "Failed to create temporary archive in $OUTPUT_DIR; aborting without publishing an archive."
+    exit 1
+fi
+if ! TMP_ARCHIVE_ID="$(file_identity "$TMP_ARCHIVE" 2> /dev/null)"; then
+    TMP_ARCHIVE_ID=""
+    log_error "Failed to verify temporary archive is a regular non-symlink file with a recorded identity; aborting without publishing an archive."
+    if [ -f "$TMP_ARCHIVE" ] && [ ! -L "$TMP_ARCHIVE" ]; then
+        if rm -f -- "$TMP_ARCHIVE" 2> /dev/null; then
+            TMP_ARCHIVE=""
+        fi
+    fi
+    exit 1
+fi
+create_diagnostic_tar() {
     umask 077
-    tar -czf "$TMP_ARCHIVE" -C "$REPORT_DIR" .
-); then
+    exec tar --owner=0 --group=0 --numeric-owner -cz --file="$TMP_ARCHIVE" -C "$REPORT_DIR" -- .
+}
+if ! run_blocking create_diagnostic_tar; then
     log_error "Failed to create diagnostic archive; aborting without publishing an archive."
     exit 1
 fi
-if ! chmod 600 "$TMP_ARCHIVE"; then
+if ! chmod 600 -- "$TMP_ARCHIVE"; then
     log_error "Failed to set restrictive permissions (0600) on diagnostic archive; aborting without publishing an archive."
     exit 1
 fi
-if [ -d "$FINAL_ARCHIVE" ]; then
-    log_error "Destination archive path is a directory: $FINAL_ARCHIVE; aborting without publishing an archive."
+current_archive_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"
+if [ -z "$current_archive_id" ] || [ "$current_archive_id" != "$TMP_ARCHIVE_ID" ]; then
+    log_error "Failed to publish diagnostic archive: temporary archive identity changed or disappeared before publish; aborting without publishing an archive."
     exit 1
 fi
-if ! mv -f "$TMP_ARCHIVE" "$FINAL_ARCHIVE"; then
-    log_error "Failed to publish diagnostic archive to $FINAL_ARCHIVE; aborting."
-    exit 1
-fi
-TMP_ARCHIVE=""
 
-log_success "Diagnostic report generated successfully: $ARCHIVE_NAME"
-echo "You can attach this file when opening issues or seeking community assistance."
-echo "NOTE: The bundle is redacted, but double-check it before sharing."
+# Publish with GNU mv -T -n (single-file, no-clobber). GNU mv -n returns 0
+# when it skips an existing destination, so success is verified strictly by
+# destination dev:inode matching the original temporary archive, never by
+# the temporary path disappearing. Existing regular files or symlinks cause
+# a unique _N suffix; directories (including from a race) abort without
+# touching them. An unverified/recreated temporary path is never moved.
+PUBLISH_IN_FLIGHT=1
+while :; do
+    src_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"
+    if [ -z "$src_id" ] || [ "$src_id" != "$TMP_ARCHIVE_ID" ]; then
+        log_error "Failed to publish diagnostic archive: temporary archive was replaced or disappeared before publish; aborting without publishing an archive."
+        exit 1
+    fi
+    run_publish_mv || true
+    dst_id="$(file_identity "$FINAL_ARCHIVE" 2> /dev/null || true)"
+    if [ -n "$dst_id" ] && [ "$dst_id" = "$TMP_ARCHIVE_ID" ]; then
+        PUBLISHED_ARCHIVE="$FINAL_ARCHIVE"
+        PUBLISH_IN_FLIGHT=0
+        TMP_ARCHIVE=""
+        TMP_ARCHIVE_ID=""
+        break
+    fi
+    if [ -d "$FINAL_ARCHIVE" ] && [ ! -L "$FINAL_ARCHIVE" ]; then
+        log_error "Destination archive path is a directory: $FINAL_ARCHIVE; aborting without publishing an archive."
+        exit 1
+    fi
+    if [ -e "$FINAL_ARCHIVE" ] || [ -L "$FINAL_ARCHIVE" ]; then
+        src_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"
+        if [ -z "$src_id" ] || [ "$src_id" != "$TMP_ARCHIVE_ID" ]; then
+            log_error "Failed to publish diagnostic archive to $FINAL_ARCHIVE: temporary archive was replaced or disappeared before retrying; aborting without publishing an archive."
+            exit 1
+        fi
+        collision_index=$((collision_index + 1))
+        FINAL_ARCHIVE="$OUTPUT_DIR/c640-diagnostic-${TIMESTAMP}_${collision_index}.tar.gz"
+        continue
+    fi
+    src_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"
+    if [ -z "$src_id" ] || [ "$src_id" != "$TMP_ARCHIVE_ID" ]; then
+        log_error "Failed to publish diagnostic archive: temporary archive was replaced or disappeared without a verified destination; aborting without publishing an archive."
+        exit 1
+    fi
+    log_error "Failed to publish diagnostic archive to $FINAL_ARCHIVE; aborting without publishing an archive."
+    exit 1
+done
+
+log_success "Diagnostic report generated successfully: $FINAL_ARCHIVE"
+echo "You can attach this file when opening issues or seeking community assistance: $FINAL_ARCHIVE"
+echo "NOTE: Best-effort pattern-based redaction rules were applied, but this is not guaranteed anonymization. Review the bundle before sharing."
 exit 0
