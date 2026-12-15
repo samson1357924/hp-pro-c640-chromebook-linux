@@ -117,7 +117,12 @@ cat > "$TEMPLATE_STUB/cat" << 'EOF'
 #!/usr/bin/env bash
 # Read-back mismatch simulators: the marker decides what a read-back
 # sees, even after a successful write, so verification must fail.
-#   catstub.bracket      charge_behaviour always "[auto] inhibit-charge balanced"
+#   catstub.bracket      charge_behaviour always "[auto] inhibit-charge force-discharge"
+#   catstub.charge-always charge_behaviour always the payload file
+#                        catstub.charge-always.payload (strict-parser tests)
+#   catstub.charge-after-ectool charge_behaviour reads the payload file
+#                        catstub.charge-after-ectool.payload only once the
+#                        ectool stub has been invoked (final-probe boundary)
 #   catstub.mismatch     charge_behaviour always "auto"
 #   catstub.after-ectool charge_behaviour reads "auto" only once the
 #                        ectool stub has been invoked (final-probe trap:
@@ -128,8 +133,14 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
         case "$arg" in
             *max_brightness) ;;
             *charge_behaviour)
+                if [ -f "$STUB_CASE_DIR/catstub.charge-always" ]; then
+                    exec "${REAL_CAT:-/usr/bin/cat}" "$STUB_CASE_DIR/catstub.charge-always.payload"
+                fi
+                if [ -f "$STUB_CASE_DIR/catstub.charge-after-ectool" ] && [ -s "$STUB_CASE_DIR/ectool.log" ]; then
+                    exec "${REAL_CAT:-/usr/bin/cat}" "$STUB_CASE_DIR/catstub.charge-after-ectool.payload"
+                fi
                 if [ -f "$STUB_CASE_DIR/catstub.bracket" ]; then
-                    printf '[auto] inhibit-charge balanced\n'
+                    printf '[auto] inhibit-charge force-discharge\n'
                     exit 0
                 fi
                 if [ -f "$STUB_CASE_DIR/catstub.mismatch" ]; then
@@ -331,12 +342,12 @@ test_final_readback_mismatch() {
 }
 
 # Bracketed real-sysfs format fidelity: "[auto] inhibit-charge
-# balanced" must parse the bracketed active token in both directions.
+# force-discharge" must parse the bracketed active token in both directions.
 test_bracketed_charge_behaviour() {
     # (a) Already in the desired bracketed mode (below limit -> auto):
     # verified with NO write at all, file byte-unchanged.
     new_case bracket-already-auto
-    printf '[auto] inhibit-charge balanced\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf '[auto] inhibit-charge force-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
     cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
     printf '10\n' > "$CASE_DIR/bat0/capacity"
     printf 'none\n' > "$CASE_DIR/ectool.mode"
@@ -353,7 +364,7 @@ test_bracketed_charge_behaviour() {
     # (b) Read-back returns bracketed auto after we wrote inhibit-charge:
     # mismatch -> rc 1, no success (the write landed, verification failed).
     new_case bracket-readback
-    printf '[auto] inhibit-charge balanced\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf '[auto] inhibit-charge force-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
     printf 'none\n' > "$CASE_DIR/ectool.mode"
     : > "$CASE_DIR/catstub.bracket"
 
@@ -434,6 +445,267 @@ test_charge_behaviour_nul() {
     assert_not_contains "null byte" "$LAST_OUT" "charge_behaviour NUL battery-eval: no bash null-byte warning leaks"
 }
 
+# Strict charge_behaviour grammar (R74-09): only the canonical
+# bracketed enumeration (exactly one bracketed token, no duplicates,
+# only auto/inhibit-charge/force-discharge) or a single bare token
+# may verify. Junk-glued, multiline, duplicate, unknown-token and
+# otherwise malformed read-backs must fail at every boundary.
+test_charge_behaviour_strict() {
+    local i=0 payload=""
+    local -a payloads=(
+        'junk [auto] inhibit-charge force-discharge'
+        $'extra-line\n[auto] inhibit-charge force-discharge'
+        $'[auto] inhibit-charge force-discharge\nextra-line'
+        '[inhibit-charge] [auto]'
+        '[auto] [auto]'
+        '[auto] inhibit-charge force-discharge EXTRA'
+        '[[auto] inhibit-charge'
+        'x[auto]y inhibit-charge force-discharge'
+        '[auto]inhibit-charge force-discharge'
+        '[ auto ] inhibit-charge'
+        '[] inhibit-charge'
+        '[auto inhibit-charge'
+        'auto [inhibit-charge] bogus'
+        '[bogus] auto inhibit-charge'
+        'auto [auto] inhibit-charge'
+        $'[auto\ninhibit-charge] force-discharge'
+        '[AUTO] inhibit-charge'
+    )
+    # Final-probe boundary (after-ectool payload): the fake file starts
+    # as bare "auto", so the sysfs phase verifies with no write, ectool
+    # runs, and the read-only final probe then sees only the malformed
+    # payload. The old greedy parser verified several of these as auto.
+    for payload in "${payloads[@]}"; do
+        i=$((i + 1))
+        new_case "strict-neg-after-$i"
+        printf '%s\n' "$payload" > "$CASE_DIR/catstub.charge-after-ectool.payload"
+        : > "$CASE_DIR/catstub.charge-after-ectool"
+        run_control "$CASE_DIR" battery-full
+        assert_eq "1" "$LAST_RC" "strict parser final-probe payload $i: rc 1 failed"
+        assert_contains "RESULT: failed action=battery-full" "$LAST_OUT" "strict parser final-probe payload $i: RESULT line"
+        assert_contains "detail=final-readback-mismatch" "$LAST_OUT" "strict parser final-probe payload $i: final-probe mismatch detail"
+        assert_not_contains "restored to 100% standard mode" "$LAST_OUT" "strict parser final-probe payload $i: no success line"
+        assert_contains "chargecontrol normal" "$(file_content "$CASE_DIR/ectool.log")" "strict parser final-probe payload $i: ectool attempted"
+    done
+
+    # Oversized final-probe payload (5000 leading spaces + canonical):
+    # exceeds the 4096-char trim bound, so it must fail closed as a
+    # final-readback mismatch instead of slowly trimming to a match.
+    new_case strict-neg-oversized-final
+    { head -c 5000 /dev/zero | tr '\0' ' '; printf '[auto] inhibit-charge force-discharge\n'; } > "$CASE_DIR/catstub.charge-after-ectool.payload"
+    : > "$CASE_DIR/catstub.charge-after-ectool"
+    run_control "$CASE_DIR" battery-full
+    assert_eq "1" "$LAST_RC" "strict parser oversized final-probe: rc 1 failed"
+    assert_contains "detail=final-readback-mismatch" "$LAST_OUT" "strict parser oversized final-probe: final-probe mismatch detail"
+
+    # Persistent always-payload boundary, mirrored to want=inhibit-charge
+    # (battery-idle): the malformed payload is seen at the initial parse,
+    # the set-final read-back and the final probe, so the write lands
+    # (file == inhibit-charge) but verification must fail.
+    local -a idle_payloads=(
+        'junk [inhibit-charge] auto force-discharge'
+        '[auto] [inhibit-charge]'
+        $'[inhibit-charge\nauto] force-discharge'
+        'auto [inhibit-charge] bogus'
+        '[auto] [auto]'
+    )
+    i=0
+    for payload in "${idle_payloads[@]}"; do
+        i=$((i + 1))
+        new_case "strict-neg-always-$i"
+        printf '%s\n' "$payload" > "$CASE_DIR/catstub.charge-always.payload"
+        : > "$CASE_DIR/catstub.charge-always"
+        run_control "$CASE_DIR" battery-idle
+        assert_eq "1" "$LAST_RC" "strict parser always-payload idle $i: rc 1 failed"
+        assert_contains "RESULT: failed action=battery-idle" "$LAST_OUT" "strict parser always-payload idle $i: RESULT line"
+        assert_contains "final-readback-mismatch" "$LAST_OUT" "strict parser always-payload idle $i: final-readback-mismatch detail"
+        assert_not_contains "Battery charging paused" "$LAST_OUT" "strict parser always-payload idle $i: no success line"
+        assert_contains "chargecontrol idle" "$(file_content "$CASE_DIR/ectool.log")" "strict parser always-payload idle $i: ectool attempted"
+        assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "strict parser always-payload idle $i: write landed, verification failed"
+    done
+
+    # Initial-boundary subset via the fake file itself: a malformed
+    # initial value must fall through to a write (file changes to the
+    # bare want) and only that clean read-back may verify rc 0.
+    local -a initial_payloads=(
+        'junk [auto] inhibit-charge force-discharge'
+        '[inhibit-charge] [auto]'
+        $'[auto] inhibit-charge force-discharge\nextra-line'
+    )
+    i=0
+    for payload in "${initial_payloads[@]}"; do
+        i=$((i + 1))
+        new_case "strict-neg-initial-$i"
+        printf '%s\n' "$payload" > "$CASE_DIR/bat0/charge_behaviour"
+        printf 'none\n' > "$CASE_DIR/ectool.mode"
+        run_control "$CASE_DIR" battery-full
+        assert_eq "0" "$LAST_RC" "strict parser initial payload $i: rc 0 only after write+clean read-back"
+        assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "strict parser initial payload $i: write happened (file changed to bare auto)"
+        assert_contains "restored to 100% standard mode" "$LAST_OUT" "strict parser initial payload $i: verified success after write"
+    done
+
+    # Canonical valid forms still verify with NO write (byte-unchanged):
+    # mirrored bracketed inhibit-charge via battery-idle.
+    new_case strict-pos-idle
+    printf 'auto [inhibit-charge] force-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" battery-idle
+    assert_eq "0" "$LAST_RC" "strict parser mirror idle canonical: rc 0 verified without writing"
+    assert_contains "Battery charging paused" "$LAST_OUT" "strict parser mirror idle canonical: success line"
+    if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
+        ok
+    else
+        fail "strict parser mirror idle canonical: charge_behaviour byte-unchanged"
+    fi
+
+    # Tab-separated canonical enumeration.
+    new_case strict-pos-tab
+    printf '[auto]\tinhibit-charge\tforce-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" battery-full
+    assert_eq "0" "$LAST_RC" "strict parser tab-separated canonical: rc 0 verified without writing"
+    if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
+        ok
+    else
+        fail "strict parser tab-separated canonical: charge_behaviour byte-unchanged"
+    fi
+
+    # CRLF canonical enumeration.
+    new_case strict-pos-crlf
+    printf '[auto] inhibit-charge force-discharge\r\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" battery-full
+    assert_eq "0" "$LAST_RC" "strict parser CRLF canonical: rc 0 verified without writing"
+    if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
+        ok
+    else
+        fail "strict parser CRLF canonical: charge_behaviour byte-unchanged"
+    fi
+
+    # Bare legacy single tokens (the fake-file write echo form).
+    new_case strict-pos-bare-auto
+    printf 'auto\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" battery-full
+    assert_eq "0" "$LAST_RC" "strict parser bare auto: rc 0 verified without writing"
+    if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
+        ok
+    else
+        fail "strict parser bare auto: charge_behaviour byte-unchanged"
+    fi
+
+    new_case strict-pos-bare-inhibit
+    printf 'inhibit-charge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" battery-idle
+    assert_eq "0" "$LAST_RC" "strict parser bare inhibit-charge: rc 0 verified without writing"
+    assert_contains "Battery charging paused" "$LAST_OUT" "strict parser bare inhibit-charge: success line"
+    if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
+        ok
+    else
+        fail "strict parser bare inhibit-charge: charge_behaviour byte-unchanged"
+    fi
+
+    # Single bracketed token.
+    new_case strict-pos-single-bracket
+    printf '[auto]\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cp "$CASE_DIR/bat0/charge_behaviour" "$CASE_DIR/bat0/charge_behaviour.expected"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" battery-full
+    assert_eq "0" "$LAST_RC" "strict parser single [auto]: rc 0 verified without writing"
+    if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
+        ok
+    else
+        fail "strict parser single [auto]: charge_behaviour byte-unchanged"
+    fi
+}
+
+# Unknown-command RESULT injection (F1): the dispatch must pass the
+# raw command through _result_disp before log_error (echo -e), so a
+# crafted command can neither forge a RESULT line via a real newline
+# nor via a literal backslash-n escape. Unknown commands emit no
+# RESULT line at all.
+test_unknown_command_no_injection() {
+    new_case unknown-newline
+    local evil=$'bogus\nRESULT: failed action=fake detail=injected'
+    run_control "$CASE_DIR" "$evil"
+    assert_eq "1" "$LAST_RC" "unknown command newline arg: rc 1"
+    assert_contains "Unknown command: bogus_RESULT:" "$LAST_OUT" "unknown command newline arg: display flattened (LF -> _)"
+    assert_eq "0" "$(grep -c '^RESULT:' "$CASE_DIR/err.txt" 2> /dev/null || true)" "unknown command newline arg: no forged RESULT line on stderr"
+
+    new_case unknown-backslash
+    local lit='bogus\nRESULT: forged'
+    run_control "$CASE_DIR" "$lit"
+    assert_eq "1" "$LAST_RC" "unknown command backslash arg: rc 1"
+    assert_contains "Unknown command: bogus_nRESULT:" "$LAST_OUT" "unknown command backslash arg: display flattened (backslash -> _)"
+    assert_eq "0" "$(grep -c '^RESULT:' "$CASE_DIR/err.txt" 2> /dev/null || true)" "unknown command backslash arg: no forged RESULT line on stderr"
+
+    new_case unknown-plain
+    run_control "$CASE_DIR" frobnicate
+    assert_eq "1" "$LAST_RC" "unknown command plain: rc 1"
+    assert_contains "Unknown command: frobnicate" "$LAST_OUT" "unknown command plain: command shown unchanged"
+}
+
+# Status display hardening (F2, display-only): valid sysfs values
+# display exactly as before; NUL/multiline/junk/missing numeric
+# fields display "Unknown" (charge_behaviour "N/A") with no invented
+# defaults (no fake 100 max, no fabricated health) and no crash.
+test_status_display_hardening() {
+    new_case status-valid
+    printf 'Charging\n' > "$CASE_DIR/bat0/status"
+    printf '95\n' > "$CASE_DIR/bat0/capacity"
+    printf '4500000\n' > "$CASE_DIR/bat0/energy_full"
+    printf '5000000\n' > "$CASE_DIR/bat0/energy_full_design"
+    printf '[auto] inhibit-charge force-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf '25\n' > "$CASE_DIR/kbd/brightness"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" status
+    assert_eq "0" "$LAST_RC" "status valid: rc 0"
+    assert_contains "Charge Status: Charging (95%)" "$LAST_OUT" "status valid: charge status/capacity line unchanged"
+    assert_contains "Charge Behaviour: [auto] inhibit-charge force-discharge" "$LAST_OUT" "status valid: charge behaviour line unchanged"
+    assert_contains "Battery Health: 90% (4500 mWh / 5000 mWh design)" "$LAST_OUT" "status valid: health line unchanged"
+    assert_contains "Keyboard Backlight: 25 / 100" "$LAST_OUT" "status valid: kbd line unchanged"
+
+    new_case status-invalid-a
+    printf 'Charging\n' > "$CASE_DIR/bat0/status"
+    printf '9\0005\n' > "$CASE_DIR/bat0/capacity"
+    printf '4500000\n123\n' > "$CASE_DIR/bat0/energy_full"
+    printf '5000000\n' > "$CASE_DIR/bat0/energy_full_design"
+    printf '[auto]\ninhibit-charge force-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf '25\n' > "$CASE_DIR/kbd/brightness"
+    rm -f "$CASE_DIR/kbd/max_brightness"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" status
+    assert_eq "0" "$LAST_RC" "status invalid A: rc 0 (display only, no crash)"
+    assert_contains "Charge Status: Charging (Unknown%)" "$LAST_OUT" "status NUL capacity: Unknown%"
+    assert_contains "Charge Behaviour: N/A" "$LAST_OUT" "status multiline charge_behaviour: N/A"
+    assert_not_contains "Battery Health:" "$LAST_OUT" "status multiline energy_full: no fabricated health line"
+    assert_contains "Keyboard Backlight: 25 / Unknown" "$LAST_OUT" "status missing kbd max: Unknown (no invented 100)"
+    assert_not_contains "null byte" "$LAST_OUT" "status invalid A: no bash null-byte warning leaks"
+
+    new_case status-invalid-b
+    printf 'Charg\000ing\n' > "$CASE_DIR/bat0/status"
+    printf '95junk\n' > "$CASE_DIR/bat0/capacity"
+    printf '4500000\n' > "$CASE_DIR/bat0/energy_full"
+    rm -f "$CASE_DIR/bat0/energy_full_design"
+    printf '[auto]\000 inhibit-charge force-discharge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    printf '2\0005\n' > "$CASE_DIR/kbd/brightness"
+    printf 'junk\n' > "$CASE_DIR/kbd/max_brightness"
+    printf 'none\n' > "$CASE_DIR/ectool.mode"
+    run_control "$CASE_DIR" status
+    assert_eq "0" "$LAST_RC" "status invalid B: rc 0 (display only, no crash)"
+    assert_contains "Charge Status: Unknown (Unknown%)" "$LAST_OUT" "status NUL status + junk capacity: Unknown (Unknown%)"
+    assert_contains "Charge Behaviour: N/A" "$LAST_OUT" "status NUL charge_behaviour: N/A"
+    assert_not_contains "Battery Health:" "$LAST_OUT" "status missing energy design: no fabricated health line"
+    assert_contains "Keyboard Backlight: Unknown / Unknown" "$LAST_OUT" "status NUL kbd brightness + junk max: Unknown / Unknown"
+    assert_not_contains "null byte" "$LAST_OUT" "status invalid B: no bash null-byte warning leaks"
+}
+
 # Strict capacity parser (R74-05): only a single trimmed 0-100 integer
 # is a real capacity; anything else is unsupported (2) with NO write
 # on either channel. Valid trimmed forms (" 95 ", tab/CR) still work.
@@ -502,6 +774,16 @@ test_capacity_strict() {
     assert_eq "2" "$LAST_RC" "capacity <15 digits><NUL>9: rc 2 unsupported (boundary NUL rejected)"
     assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "capacity boundary NUL: sysfs untouched"
     assert_eq "" "$(file_content "$CASE_DIR/ectool.log")" "capacity boundary NUL: ectool never invoked"
+
+    # Oversized capacity (5000 leading spaces + 95): exceeds the
+    # 4096-char trim bound in _trimmed_file_value, so it is unreadable
+    # (rc 2, no write) instead of slowly trimming to 95.
+    new_case cap-oversized
+    { head -c 5000 /dev/zero | tr '\0' ' '; printf '95\n'; } > "$CASE_DIR/bat0/capacity"
+    run_control "$CASE_DIR" battery-limit 90
+    assert_eq "2" "$LAST_RC" "capacity oversized: rc 2 unsupported"
+    assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "capacity oversized: sysfs untouched"
+    assert_eq "" "$(file_content "$CASE_DIR/ectool.log")" "capacity oversized: ectool never invoked"
 }
 
 # Strict AC parser (R74-05): trimmed exactly "0" or "1" only, else
@@ -1287,6 +1569,9 @@ test_final_readback_mismatch
 test_bracketed_charge_behaviour
 test_charge_behaviour_multitoken
 test_charge_behaviour_nul
+test_charge_behaviour_strict
+test_unknown_command_no_injection
+test_status_display_hardening
 test_capacity_strict
 test_ac_strict
 test_warn_no_result_injection

@@ -200,26 +200,51 @@ show_status() {
     log_info "=== Battery Status ($BAT0_DIR) ==="
     if [ -d "$BAT0_DIR" ]; then
         local status capacity health energy_full energy_design behaviour
-        status=$(cat "$BAT0_DIR/status" 2> /dev/null || echo "Unknown")
-        capacity=$(cat "$BAT0_DIR/capacity" 2> /dev/null || echo "Unknown")
-        energy_full=$(cat "$BAT0_DIR/energy_full" 2> /dev/null || echo "0")
-        energy_design=$(cat "$BAT0_DIR/energy_full_design" 2> /dev/null || echo "0")
-        behaviour="N/A"
-        if ! _file_has_nul "$BAT0_DIR/charge_behaviour"; then
-            behaviour=$(cat "$BAT0_DIR/charge_behaviour" 2> /dev/null || echo "N/A")
+        local status_rc=0 capacity_rc=0 energy_full_rc=0 energy_design_rc=0 behaviour_rc=0
+        # Display-only hardening: _trimmed_file_value (which checks
+        # _file_has_nul first) rejects NUL/unreadable files instead of
+        # letting $(cat) drop NUL bytes or inventing defaults. Valid
+        # single-token sysfs values display exactly as before.
+        status="$(_trimmed_file_value "$BAT0_DIR/status")" || status_rc=$?
+        if [ "$status_rc" -ne 0 ] || [ -z "$status" ]; then
+            status="Unknown"
+        else
+            case "$status" in
+                *$'\n'* | *$'\r'*) status="Unknown" ;;
+            esac
+        fi
+        capacity="$(_trimmed_file_value "$BAT0_DIR/capacity")" || capacity_rc=$?
+        if [ "$capacity_rc" -ne 0 ] || ! [[ "$capacity" =~ ^[0-9]+$ ]]; then
+            capacity="Unknown"
+        fi
+        energy_full="$(_trimmed_file_value "$BAT0_DIR/energy_full")" || energy_full_rc=$?
+        energy_design="$(_trimmed_file_value "$BAT0_DIR/energy_full_design")" || energy_design_rc=$?
+        behaviour="$(_trimmed_file_value "$BAT0_DIR/charge_behaviour")" || behaviour_rc=$?
+        if [ "$behaviour_rc" -ne 0 ] || [ -z "$behaviour" ]; then
+            behaviour="N/A"
+        else
+            case "$behaviour" in
+                *$'\n'* | *$'\r'*) behaviour="N/A" ;;
+            esac
         fi
 
         echo "  - Charge Status: $status ($capacity%)"
         echo "  - Charge Behaviour: $behaviour"
-        [[ "$energy_design" =~ ^[0-9]{1,15}$ ]] || energy_design=0
-        [[ "$energy_full" =~ ^[0-9]{1,15}$ ]] || energy_full=0
-        # Decimal-normalize before arithmetic (10# defeats the bash octal
-        # trap for leading-zero values like "08"/"050").
-        energy_design=$((10#$energy_design))
-        energy_full=$((10#$energy_full))
-        if [ "$energy_design" -gt 0 ]; then
-            health=$((energy_full * 100 / energy_design))
-            echo "  - Battery Health: $health% ($((energy_full / 1000)) mWh / $((energy_design / 1000)) mWh design)"
+        # Health only when BOTH energies are valid bounded numbers
+        # (today's 1-15 digit guard, kept so the arithmetic below can
+        # never overflow); junk/missing/NUL on either side skips the
+        # line instead of fabricating a 0/health value.
+        if [ "$energy_full_rc" -eq 0 ] && [ "$energy_design_rc" -eq 0 ] \
+            && [[ "$energy_full" =~ ^[0-9]{1,15}$ ]] \
+            && [[ "$energy_design" =~ ^[0-9]{1,15}$ ]]; then
+            # Decimal-normalize before arithmetic (10# defeats the bash
+            # octal trap for leading-zero values like "08"/"050").
+            energy_design=$((10#$energy_design))
+            energy_full=$((10#$energy_full))
+            if [ "$energy_design" -gt 0 ]; then
+                health=$((energy_full * 100 / energy_design))
+                echo "  - Battery Health: $health% ($((energy_full / 1000)) mWh / $((energy_design / 1000)) mWh design)"
+            fi
         fi
     fi
 
@@ -237,48 +262,128 @@ show_status() {
     log_info "=== Keyboard Backlight Status ==="
     if [ -f "$KBD_BACKLIGHT_DIR/brightness" ]; then
         local kbd_curr kbd_max
-        kbd_curr=$(cat "$KBD_BACKLIGHT_DIR/brightness" 2> /dev/null || echo "0")
-        kbd_max=$(cat "$KBD_BACKLIGHT_DIR/max_brightness" 2> /dev/null || echo "100")
+        local kbd_curr_rc=0 kbd_max_rc=0
+        kbd_curr="$(_trimmed_file_value "$KBD_BACKLIGHT_DIR/brightness")" || kbd_curr_rc=$?
+        if [ "$kbd_curr_rc" -ne 0 ] || ! [[ "$kbd_curr" =~ ^[0-9]+$ ]]; then
+            kbd_curr="Unknown"
+        fi
+        kbd_max="$(_trimmed_file_value "$KBD_BACKLIGHT_DIR/max_brightness")" || kbd_max_rc=$?
+        if [ "$kbd_max_rc" -ne 0 ] || ! [[ "$kbd_max" =~ ^[0-9]+$ ]]; then
+            kbd_max="Unknown"
+        fi
         echo "  - Keyboard Backlight: $kbd_curr / $kbd_max"
     fi
 }
 
 # Print the active charge_behaviour token from a raw value; empty
-# when unparseable. The bracketed kernel form ("[auto]
-# inhibit-charge balanced") is extracted with the greedy bracket
-# match, unchanged. The unbracketed fallback is accepted only when
-# the whole trimmed content is a SINGLE token (no internal
-# whitespace): multi-token unbracketed content such as "auto junk"
-# is unparseable here, so it can never verify without a write.
+# (rc 0) when unparseable. Strict grammar (R74-09): after trimming
+# leading/trailing space/tab/CR/LF, the value is either a bracketed
+# kernel enumeration ("[auto] inhibit-charge force-discharge":
+# >=1 tokens separated by blank runs, each bare or [bracketed], with
+# EXACTLY ONE bracketed token and no duplicate token names) or a
+# single bare legacy token ("auto", the fake-file write echo
+# read-back form). Only auto / inhibit-charge / force-discharge are
+# recognised, case-sensitively; anything else (junk around the
+# enumeration, extra lines, glued/duplicate/unknown tokens, spaces
+# inside brackets, unbalanced brackets) is unparseable here, so it
+# can never verify without a clean write + read-back.
 _charge_behaviour_active() {
-    local cur="$1" active="" trimmed=""
-    active=$(printf '%s\n' "$cur" | sed -n 's/.*\[\(.*\)\].*/\1/p')
-    if [ -z "$active" ]; then
-        trimmed="$cur"
-        while [ -n "$trimmed" ]; do
-            case "$trimmed" in
-                ' '*) trimmed="${trimmed#?}" ;;
-                $'\t'*) trimmed="${trimmed#?}" ;;
-                $'\r'*) trimmed="${trimmed#?}" ;;
-                $'\n'*) trimmed="${trimmed#?}" ;;
-                *) break ;;
-            esac
-        done
-        while [ -n "$trimmed" ]; do
-            case "$trimmed" in
-                *' ') trimmed="${trimmed%?}" ;;
-                *$'\t') trimmed="${trimmed%?}" ;;
-                *$'\r') trimmed="${trimmed%?}" ;;
-                *$'\n') trimmed="${trimmed%?}" ;;
-                *) break ;;
-            esac
-        done
-        case "$trimmed" in
-            "" | *' '* | *$'\t'* | *$'\r'* | *$'\n'*) active="" ;;
-            *) active="$trimmed" ;;
-        esac
+    local cur="$1" trimmed="" rest="" tok="" name="" prefix=""
+    local seen=" " active="" bare_active="" bracketed_count=0 token_count=0 consumed=0
+    # Bound the char-by-char trim cost before trimming: >4096 chars is
+    # unparseable here (the kernel enumeration is << 256 chars anyway;
+    # the existing post-trim 256 check below is unchanged).
+    if [ "${#cur}" -gt 4096 ]; then
+        printf '%s' ""
+        return 0
     fi
-    printf '%s' "$active"
+    trimmed="$cur"
+    while [ -n "$trimmed" ]; do
+        case "$trimmed" in
+            ' '*) trimmed="${trimmed#?}" ;;
+            $'\t'*) trimmed="${trimmed#?}" ;;
+            $'\r'*) trimmed="${trimmed#?}" ;;
+            $'\n'*) trimmed="${trimmed#?}" ;;
+            *) break ;;
+        esac
+    done
+    while [ -n "$trimmed" ]; do
+        case "$trimmed" in
+            *' ') trimmed="${trimmed%?}" ;;
+            *$'\t') trimmed="${trimmed%?}" ;;
+            *$'\r') trimmed="${trimmed%?}" ;;
+            *$'\n') trimmed="${trimmed%?}" ;;
+            *) break ;;
+        esac
+    done
+    if [ -z "$trimmed" ] || [ "${#trimmed}" -gt 256 ]; then
+        printf '%s' ""
+        return 0
+    fi
+    case "$trimmed" in
+        *$'\n'* | *$'\r'*)
+            printf '%s' ""
+            return 0
+            ;;
+    esac
+    local tok_re='auto|inhibit-charge|force-discharge'
+    if ! [[ "$trimmed" =~ ^(\[(${tok_re})\]|(${tok_re}))([[:blank:]]+(\[(${tok_re})\]|(${tok_re})))*$ ]]; then
+        printf '%s' ""
+        return 0
+    fi
+    rest="$trimmed"
+    while [ -n "$rest" ]; do
+        name=""
+        consumed=0
+        # Match a token by substring length so '[' and ']' are never
+        # treated as glob pattern metacharacters; the regex gate above
+        # has already bounded the token to a blank or the end.
+        for tok in auto inhibit-charge force-discharge; do
+            prefix="[$tok]"
+            if [ "${rest:0:${#prefix}}" = "$prefix" ]; then
+                name="$tok"
+                consumed=${#prefix}
+                bracketed_count=$((bracketed_count + 1))
+                active="$tok"
+                break
+            fi
+            if [ "${rest:0:${#tok}}" = "$tok" ]; then
+                name="$tok"
+                consumed=${#tok}
+                bare_active="$tok"
+                break
+            fi
+        done
+        if [ -z "$name" ]; then
+            printf '%s' ""
+            return 0
+        fi
+        case "$seen" in
+            *" $name "*)
+                printf '%s' ""
+                return 0
+                ;;
+        esac
+        seen="${seen}${name} "
+        token_count=$((token_count + 1))
+        rest="${rest:$consumed}"
+        # Strip the [[:blank:]]+ separator char-wise.
+        while [ -n "$rest" ]; do
+            case "$rest" in
+                ' '*) rest="${rest#?}" ;;
+                $'\t'*) rest="${rest#?}" ;;
+                *) break ;;
+            esac
+        done
+    done
+    if [ "$bracketed_count" -eq 1 ]; then
+        printf '%s' "$active"
+    elif [ "$bracketed_count" -eq 0 ] && [ "$token_count" -eq 1 ]; then
+        printf '%s' "$bare_active"
+    else
+        printf '%s' ""
+    fi
+    return 0
 }
 
 # Overflow-safe battery-percent validation: a short digit string is
@@ -328,6 +433,11 @@ _trimmed_file_value() {
         return 1
     fi
     raw="$(cat "$file" 2> /dev/null)" || return 1
+    # Bound the char-by-char trim cost before trimming: >4096 chars is
+    # treated as unreadable (fail-closed; real sysfs values are short).
+    if [ "${#raw}" -gt 4096 ]; then
+        return 1
+    fi
     trimmed="$raw"
     while [ -n "$trimmed" ]; do
         case "$trimmed" in
@@ -945,7 +1055,7 @@ case "${1:-status}" in
         show_help
         ;;
     *)
-        log_error "Unknown command: $1"
+        log_error "Unknown command: $(_result_disp "$1")"
         show_help
         exit 1
         ;;
