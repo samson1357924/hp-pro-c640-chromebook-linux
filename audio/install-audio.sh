@@ -128,6 +128,23 @@ uninstall_audio() {
     run_manifest_operation _uninstall_audio_body "$@"
 }
 
+# Classify a show-environment probe: $1=rc $2=captured stderr.
+# Echoes reachable|absent|indeterminate. Only the connection-failure
+# message (LC_ALL=C) establishes absence; any other error (incl. sudo
+# denial, rc127) is indeterminate and must fail honestly.
+_manager_probe_state() {
+    if [ "$1" -eq 0 ]; then
+        printf 'reachable\n'
+        return 0
+    fi
+    case "${2:-}" in
+        *"Failed to connect"*bus* | *DBUS_SESSION_BUS_ADDRESS*XDG_RUNTIME_DIR*not\ defined*)
+            printf 'absent\n'
+            ;;
+        *) printf 'indeterminate\n' ;;
+    esac
+}
+
 _install_audio_body() {
     log_section "Installing ALSA UCM2 Profiles for HP Pro c640 (Dratini)"
 
@@ -160,8 +177,12 @@ _install_audio_body() {
     # Honest result tracking (#67), mirroring _uninstall_audio_body: capture
     # each rc, report success only on rc0, propagate at the end. Matrix:
     #   restarted + routing verified  -> success banner, rc0
-    #   no session (deferred)          -> qualified success banner, rc0
-    #     (alsactl-init-fail deferred is warn-only rc0; see below)
+    #   user manager absent (deferred) -> qualified success banner, rc0
+    #     (probe state absent only; alsactl-init-fail deferred is warn-only
+    #     rc0; see below)
+    #   user-manager probe indeterminate -> FAIL banner, rc1, no restart
+    #     attempted (any probe error other than the connection-failure
+    #     message that establishes absence)
     #   restart / alsactl-init (restarted) / verify fail -> FAIL banner, rc1
     #   alsactl probe failure (could not probe via sudo) -> always rc1
     #   dry-run                        -> dry-run lines only, rc0
@@ -235,37 +256,87 @@ _install_audio_body() {
     real_uid="$(get_real_user_uid)"
 
     # restart_state: restarted | deferred | failed | dry-run
+    # restart_scope: pipewire+wireplumber (primary session-user restart) |
+    #   wireplumber-only (caller fallback restart) | "" otherwise.
+    # The user manager is classified independently of the restart job via
+    # a `systemctl --user show-environment` probe (see _manager_probe_state)
+    # in whichever context a restart would run: reachable -> restart is
+    # attempted in that context; absent (connection-failure message only)
+    # -> deferred, no restart attempted; any other probe error ->
+    # indeterminate, failed/rc1, no restart attempted. rc alone never
+    # classifies. The probe never runs in dry-run (branch checked first).
     local restart_state="deferred"
-    # Set only when the primary user-session branch below is taken, so the
-    # wpctl verification can run in that same session (F1).
+    local restart_scope=""
+    # Set only when the primary user-session branch below is taken and its
+    # manager proves reachable, so the wpctl verification can run in that
+    # same session (F1).
     local session_user="" session_uid=""
     if [ "${DRY_RUN:-0}" = "1" ]; then
         restart_state="dry-run"
-        log_dryrun "Restart PipeWire & WirePlumber for user $real_user (UID: $real_uid)"
-    elif [ -n "$real_user" ] && [ -d "$RUN_USER_DIR/$real_uid" ]; then
-        session_user="$real_user"
-        session_uid="$real_uid"
-        # systemctl stderr stays visible so a failed restart is diagnosable.
-        local restart_rc=0
-        sudo -u "$real_user" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$real_uid" systemctl --user restart pipewire wireplumber || restart_rc=$?
-        if [ "$restart_rc" -eq 0 ]; then
-            restart_state="restarted"
-            log_success "PipeWire & WirePlumber restarted for session user '$real_user'."
-        else
-            restart_state="failed"
-            result_rc=1
-            log_error "Audio UCM profiles installed but PipeWire/WirePlumber NOT restarted for session user '$real_user' (systemctl rc=$restart_rc). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
-        fi
+        log_dryrun "Would restart PipeWire & WirePlumber for user '$real_user' (or WirePlumber in the caller's session if no user runtime dir exists)"
+    elif [ -n "$real_user" ] && [ -n "$real_uid" ] && [ -d "$RUN_USER_DIR/$real_uid" ]; then
+        # Probe stderr only (stdout env dump discarded): 2>&1 before
+        # >/dev/null inside $() captures stderr into probe_err.
+        local probe_rc=0 probe_err=""
+        probe_err="$(sudo -u "$real_user" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$real_uid" LC_ALL=C systemctl --user show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        case "$(_manager_probe_state "$probe_rc" "$probe_err")" in
+            reachable)
+                session_user="$real_user"
+                session_uid="$real_uid"
+                restart_scope="pipewire+wireplumber"
+                # systemctl stderr stays visible so a failed restart is diagnosable.
+                local restart_rc=0
+                sudo -u "$real_user" env XDG_RUNTIME_DIR="$RUN_USER_DIR/$real_uid" systemctl --user restart pipewire wireplumber || restart_rc=$?
+                if [ "$restart_rc" -eq 0 ]; then
+                    restart_state="restarted"
+                    log_success "PipeWire & WirePlumber restarted for session user '$real_user'."
+                else
+                    restart_state="failed"
+                    result_rc=1
+                    log_error "Audio UCM profiles installed but PipeWire/WirePlumber NOT restarted for session user '$real_user' (systemctl rc=$restart_rc). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
+                fi
+                ;;
+            absent)
+                restart_state="deferred"
+                log_warn "User runtime directory exists for '$real_user' but its user manager is unreachable (systemctl rc=$probe_rc: $probe_err); no restart attempted — changes will take effect after next login or reboot."
+                ;;
+            *)
+                restart_state="failed"
+                result_rc=1
+                log_error "Could not probe user manager for session user '$real_user' (systemctl rc=$probe_rc: $probe_err); PipeWire/WirePlumber NOT restarted (restart not attempted). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
+                ;;
+        esac
     else
-        local fallback_rc=0
-        systemctl --user restart wireplumber || fallback_rc=$?
-        if [ "$fallback_rc" -eq 0 ]; then
-            restart_state="restarted"
-            log_success "WirePlumber restarted."
-        else
-            restart_state="deferred"
-            log_info "No active user audio session found; changes will take effect after next login or reboot."
-        fi
+        local caller_user=""
+        caller_user="$(id -un 2> /dev/null || true)"
+        # Caller-context probe (stderr only; see primary branch above).
+        local probe_rc=0 probe_err=""
+        probe_err="$(env LC_ALL=C systemctl --user show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        case "$(_manager_probe_state "$probe_rc" "$probe_err")" in
+            reachable)
+                # systemctl stderr stays visible so a failed restart is diagnosable.
+                local fallback_rc=0
+                systemctl --user restart wireplumber || fallback_rc=$?
+                if [ "$fallback_rc" -eq 0 ]; then
+                    restart_state="restarted"
+                    restart_scope="wireplumber-only"
+                    log_success "WirePlumber restarted in the caller's user session (caller '$caller_user')."
+                else
+                    restart_state="failed"
+                    result_rc=1
+                    log_error "WirePlumber NOT restarted in the caller's user session (caller '$caller_user', systemctl rc=$fallback_rc). Log out/reboot, or re-run: systemctl --user restart wireplumber"
+                fi
+                ;;
+            absent)
+                restart_state="deferred"
+                log_info "No active user audio session found for caller '$caller_user'; changes will take effect after next login or reboot."
+                ;;
+            *)
+                restart_state="failed"
+                result_rc=1
+                log_error "Could not probe user manager for caller '$caller_user' (systemctl rc=$probe_rc: $probe_err); WirePlumber NOT restarted (restart not attempted). Log out/reboot, or re-run: systemctl --user restart wireplumber"
+                ;;
+        esac
     fi
 
     # Deferred alsactl-init policy: a present-but-failing alsactl init is
@@ -335,6 +406,8 @@ _install_audio_body() {
     fi
     if [ "$restart_state" = "deferred" ]; then
         log_success "Audio UCM configuration completed successfully (deferred activation): profiles installed; PipeWire/WirePlumber will activate on next login or reboot."
+    elif [ "$restart_scope" = "wireplumber-only" ]; then
+        log_success "Audio UCM configuration completed successfully! 🔊 Audio profiles installed and WirePlumber restarted (caller session); routing verified."
     else
         log_success "Audio UCM configuration completed successfully! 🔊 Audio profiles installed and restarted; routing verified."
     fi

@@ -69,6 +69,28 @@ assert_rc_nonzero() {
     fi
 }
 
+assert_no_restart_attempted() {
+    # $1=case dir $2=message prefix: the user-manager probe ran and
+    # no restart was attempted in either context.
+    assert_contains "show-environment" "$(cat "$1/systemctl.log")" "$2: user-manager probe attempted"
+    assert_not_contains "restart" "$(cat "$1/systemctl.log")" "$2: no restart attempted"
+}
+
+assert_probe_before_restart() {
+    # $1=case dir $2=message prefix: systemctl.log contains the
+    # show-environment probe and its first line precedes the first
+    # restart line (the probe classifies before any restart job).
+    local probe_line="" restart_line=""
+    probe_line="$(grep -n 'show-environment' "$1/systemctl.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    restart_line="$(grep -n 'restart' "$1/systemctl.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    assert_contains "show-environment" "$(cat "$1/systemctl.log")" "$2: show-environment probe attempted"
+    if [ -n "$probe_line" ] && [ -n "$restart_line" ] && [ "$probe_line" -lt "$restart_line" ]; then
+        ok
+    else
+        fail "$2: probe before restart (probe='$probe_line' restart='$restart_line')"
+    fi
+}
+
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/audio-install-test-XXXXXX")"
 cleanup_sandbox() {
     case "$SANDBOX" in
@@ -101,7 +123,13 @@ done
 
 # ---------------------------------------------------------------------------
 # Stub templates. Per-case env knobs:
-#   STUB_SYSTEMCTL_RC    systemctl exit code (default 0)
+#   STUB_SYSTEMCTL_RC    legacy systemctl restart exit code (default 0;
+#                        STUB_RESTART_RC overrides when set)
+#   STUB_MANAGER_RC      show-environment probe exit code (default 0)
+#   STUB_MANAGER_ERR     show-environment probe stderr on failure
+#                        (default: connection-failure/absent message)
+#   STUB_RESTART_RC      restart exit code (default: STUB_SYSTEMCTL_RC)
+#   STUB_RESTART_ERR     restart stderr (default "")
 #   STUB_ALSACTL_RC      alsactl exit code (default 0)
 #   STUB_APLAY_SOFR      1 -> aplay -l lists sofrt5682 (default 1)
 #   STUB_WPCTL_SPEAKER   1 -> wpctl status lists Speaker (default 1)
@@ -152,14 +180,38 @@ if [ "${1:-}" = "sh" ] && [ "${STUB_SUDO_PROBE:-ok}" != "ok" ]; then
     exit 1
 fi
 export PATH="$STUB_CASE_DIR/securebin:${STUB_FARM_DIR:?}"
+export STUB_VIA_SUDO=1
 exec "$@"
 EOF
 
 cat > "$TEMPLATE_STUB/systemctl" << 'EOF'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "${STUB_CASE_DIR:?}/systemctl.log"
-printf 'stub systemctl: %s\n' "$*" >&2
-exit "${STUB_SYSTEMCTL_RC:-0}"
+if [ "${STUB_VIA_SUDO:-0}" = "1" ] && [ -s "${STUB_CASE_DIR}/expected-xdg" ]; then
+    if [ "${XDG_RUNTIME_DIR:-}" != "$(cat "${STUB_CASE_DIR}/expected-xdg")" ]; then
+        printf 'stub systemctl: XDG_RUNTIME_DIR mismatch\n' >&2
+        exit 99
+    fi
+fi
+for _a in "$@"; do
+    case "$_a" in
+        show-environment)
+            if [ "${STUB_MANAGER_RC:-0}" != "0" ]; then
+                printf '%s\n' "${STUB_MANAGER_ERR:-Failed to connect to user scope bus via local transport: No such file or directory}" >&2
+                exit "${STUB_MANAGER_RC:-0}"
+            fi
+            printf 'PATH=/usr/bin\n'
+            exit 0
+            ;;
+        restart)
+            if [ -n "${STUB_RESTART_ERR:-}" ]; then
+                printf '%s\n' "$STUB_RESTART_ERR" >&2
+            fi
+            exit "${STUB_RESTART_RC:-${STUB_SYSTEMCTL_RC:-0}}"
+            ;;
+    esac
+done
+exit 0
 EOF
 
 cat > "$TEMPLATE_SECUREBIN/alsactl" << 'EOF'
@@ -257,13 +309,25 @@ new_case() {
 
 invoke_audio() {
     # $1=case dir. Knobs come from the caller's environment:
-    # STUB_SYSTEMCTL_RC STUB_ALSACTL_RC STUB_APLAY_SOFR STUB_WPCTL_SPEAKER
+    # STUB_SYSTEMCTL_RC STUB_MANAGER_RC STUB_MANAGER_ERR STUB_RESTART_RC
+    # STUB_RESTART_ERR STUB_ALSACTL_RC STUB_APLAY_SOFR STUB_WPCTL_SPEAKER
     # STUB_SUDO_PROBE
     # CASE_DRY_RUN (1 -> DRY_RUN=1) CASE_SESSION (1 -> run-user/1000 exists)
     # CASE_STUBBIN (stubbin dir; default $1/stubbin)
     local case_dir="$1"
     if [ "${CASE_SESSION:-0}" = "1" ]; then
         mkdir -p "$case_dir/run-user/1000"
+        printf '%s' "$case_dir/run-user/1000" > "$case_dir/expected-xdg"
+    else
+        : > "$case_dir/expected-xdg"
+    fi
+    # Legacy derivation: STUB_SYSTEMCTL_RC drives the restart rc unless
+    # STUB_RESTART_RC is explicitly nonzero. reset_knobs sets
+    # STUB_RESTART_RC=0, so a bare 0 must not shadow a legacy nonzero
+    # STUB_SYSTEMCTL_RC (see test_restart_failure).
+    local stub_restart_rc="${STUB_RESTART_RC:-${STUB_SYSTEMCTL_RC:-0}}"
+    if [ "$stub_restart_rc" = "0" ] && [ "${STUB_SYSTEMCTL_RC:-0}" != "0" ]; then
+        stub_restart_rc="${STUB_SYSTEMCTL_RC:-0}"
     fi
     LAST_RC=0
     PATH="${CASE_STUBBIN:-$case_dir/stubbin}:$FARM" \
@@ -277,6 +341,10 @@ invoke_audio() {
         CROS_ENABLEMENT_RUN_USER_DIR="$case_dir/run-user" \
         DRY_RUN="${CASE_DRY_RUN:-0}" \
         STUB_SYSTEMCTL_RC="${STUB_SYSTEMCTL_RC:-0}" \
+        STUB_MANAGER_RC="${STUB_MANAGER_RC:-0}" \
+        STUB_MANAGER_ERR="${STUB_MANAGER_ERR:-}" \
+        STUB_RESTART_RC="$stub_restart_rc" \
+        STUB_RESTART_ERR="${STUB_RESTART_ERR:-}" \
         STUB_ALSACTL_RC="${STUB_ALSACTL_RC:-0}" \
         STUB_APLAY_SOFR="${STUB_APLAY_SOFR:-1}" \
         STUB_WPCTL_SPEAKER="${STUB_WPCTL_SPEAKER:-1}" \
@@ -289,6 +357,10 @@ invoke_audio() {
 
 reset_knobs() {
     STUB_SYSTEMCTL_RC=0
+    STUB_MANAGER_RC=0
+    STUB_MANAGER_ERR=""
+    STUB_RESTART_RC=0
+    STUB_RESTART_ERR=""
     STUB_ALSACTL_RC=0
     STUB_APLAY_SOFR=1
     STUB_WPCTL_SPEAKER=1
@@ -303,8 +375,10 @@ installed_count() {
     find "$1/ucm-dst" -type f 2> /dev/null | wc -l | tr -d ' '
 }
 
-# (a) Session present, restart rc1 -> rc!=0, no restarted/final success,
-# error names NOT restarted + remediation; files WERE installed.
+# (a) Session present, manager reachable, restart rc1 (legacy
+# STUB_SYSTEMCTL_RC knob) -> rc!=0, no restarted/final success, error
+# names NOT restarted + remediation; files WERE installed. The probe
+# precedes the restart in systemctl.log.
 test_restart_failure() {
     reset_knobs
     new_case restart-fail
@@ -317,23 +391,27 @@ test_restart_failure() {
     assert_not_contains "completed successfully" "$LAST_OUT" "restart-fail: no final success banner"
     assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "restart-fail: FAIL banner printed"
     assert_contains "restart pipewire wireplumber" "$(cat "$CASE_DIR/sudo.log")" "restart-fail: sudo restart was attempted"
+    assert_probe_before_restart "$CASE_DIR" "restart-fail"
     assert_eq "8" "$(installed_count "$CASE_DIR")" "restart-fail: all 8 UCM files installed into sandbox dst"
 }
 
-# (b) No session (no run-user/<uid>, fallback restart also fails) ->
-# deferred wording, qualified banner, rc0.
+# (b) No session (no run-user/<uid>) and caller user manager absent
+# (probe connection failure) -> deferred wording, qualified banner,
+# rc0, and no restart attempted in either context.
 test_no_session_deferred() {
     reset_knobs
     new_case no-session
-    export STUB_SYSTEMCTL_RC=1 CASE_SESSION=0
+    export STUB_MANAGER_RC=1 CASE_SESSION=0
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "no-session: rc 0 (deferred is not a failure)"
-    assert_contains "No active user audio session found; changes will take effect after next login or reboot." "$LAST_OUT" "no-session: deferred message kept verbatim"
+    assert_contains "No active user audio session found for caller '" "$LAST_OUT" "no-session: deferred message names caller context"
+    assert_contains "will take effect after next login or reboot" "$LAST_OUT" "no-session: deferred message says will take effect after next login"
     assert_contains "(deferred activation)" "$LAST_OUT" "no-session: qualified banner"
     assert_contains "will activate on next login or reboot" "$LAST_OUT" "no-session: banner says will activate on next login"
     assert_not_contains "installed and restarted; routing verified" "$LAST_OUT" "no-session: no unqualified restarted banner"
     assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "no-session: no FAIL banner"
     assert_not_contains "restart pipewire wireplumber" "$(cat "$CASE_DIR/sudo.log")" "no-session: primary sudo restart not attempted"
+    assert_no_restart_attempted "$CASE_DIR" "no-session"
 }
 
 # (c) Session present, restart rc0, verification passes -> restarted +
@@ -403,11 +481,12 @@ test_alsactl_missing() {
     assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "alsactl-missing: alsactl stub never invoked"
 }
 
-# (f) Dry-run -> rc0, dry-run lines only, zero stub mutations recorded.
+# (f) Dry-run -> rc0, dry-run lines only, zero stub mutations recorded
+# (manager/restart knobs are failing traps: the probe must never run).
 test_dry_run() {
     reset_knobs
     new_case dry-run
-    export CASE_SESSION=1 CASE_DRY_RUN=1
+    export CASE_SESSION=1 CASE_DRY_RUN=1 STUB_MANAGER_RC=1 STUB_RESTART_RC=1
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "dry-run: rc 0"
     assert_contains "DRY-RUN" "$LAST_OUT" "dry-run: dry-run lines present"
@@ -422,17 +501,19 @@ test_dry_run() {
     assert_eq "0" "$(installed_count "$CASE_DIR")" "dry-run: nothing installed into dst"
 }
 
-# (g) No session dir, but the fallback own-session WirePlumber restart
-# succeeds -> treated as restarted, verification gates, rc0.
+# (g) No session dir, caller manager reachable, fallback own-session
+# WirePlumber restart succeeds -> treated as restarted (wireplumber-only
+# scope), verification gates, rc0. The probe precedes the restart.
 test_fallback_restart_success() {
     reset_knobs
     new_case fallback-ok
-    export CASE_SESSION=0 STUB_SYSTEMCTL_RC=0
+    export CASE_SESSION=0 STUB_MANAGER_RC=0 STUB_RESTART_RC=0
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "fallback-ok: rc 0"
-    assert_contains "WirePlumber restarted." "$LAST_OUT" "fallback-ok: fallback restarted line"
+    assert_contains "WirePlumber restarted in the caller's user session" "$LAST_OUT" "fallback-ok: fallback restarted line names caller session"
     assert_contains "restart wireplumber" "$(cat "$CASE_DIR/systemctl.log")" "fallback-ok: fallback systemctl attempted"
-    assert_contains "installed and restarted; routing verified" "$LAST_OUT" "fallback-ok: final restarted banner"
+    assert_probe_before_restart "$CASE_DIR" "fallback-ok"
+    assert_contains "WirePlumber restarted (caller session)" "$LAST_OUT" "fallback-ok: final banner names caller-session scope"
 }
 
 # (i) Deferred + BOTH verification misses -> rc0, warn-only wording,
@@ -441,13 +522,14 @@ test_fallback_restart_success() {
 test_deferred_verify_failure() {
     reset_knobs
     new_case deferred-verify-fail
-    export CASE_SESSION=0 STUB_SYSTEMCTL_RC=1 STUB_WPCTL_SPEAKER=0 STUB_APLAY_SOFR=0
+    export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_WPCTL_SPEAKER=0 STUB_APLAY_SOFR=0
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "deferred-verify-fail: rc 0 (verify misses not separately fatal when deferred)"
     assert_contains "(not separately fatal: no restarted session to verify against)" "$LAST_OUT" "deferred-verify-fail: warn-only wording present"
     assert_contains "(deferred activation)" "$LAST_OUT" "deferred-verify-fail: deferred banner present"
     assert_not_contains "Verification failed:" "$LAST_OUT" "deferred-verify-fail: no verification error lines"
     assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-verify-fail: no FAIL banner"
+    assert_no_restart_attempted "$CASE_DIR" "deferred-verify-fail"
 }
 
 # (ii) Deferred + alsactl present-but-failing -> rc0 deferred banner:
@@ -457,7 +539,7 @@ test_deferred_verify_failure() {
 test_deferred_alsactl_failure() {
     reset_knobs
     new_case deferred-alsactl-fail
-    export CASE_SESSION=0 STUB_SYSTEMCTL_RC=1 STUB_ALSACTL_RC=1 STUB_WPCTL_SPEAKER=0 STUB_APLAY_SOFR=0
+    export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_ALSACTL_RC=1 STUB_WPCTL_SPEAKER=0 STUB_APLAY_SOFR=0
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "deferred-alsactl-fail: rc 0 (alsactl init failure warn-only when deferred)"
     assert_contains "alsactl init failed (rc=1)" "$LAST_OUT" "deferred-alsactl-fail: alsactl error printed"
@@ -466,6 +548,7 @@ test_deferred_alsactl_failure() {
     assert_not_contains "Verification failed:" "$LAST_OUT" "deferred-alsactl-fail: no verification error lines"
     assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-alsactl-fail: no FAIL banner"
     assert_contains "(deferred activation)" "$LAST_OUT" "deferred-alsactl-fail: deferred success banner present"
+    assert_no_restart_attempted "$CASE_DIR" "deferred-alsactl-fail"
 }
 
 # (iii) Fallback restart rc0 (restarted via fallback) + verify fail ->
@@ -473,10 +556,10 @@ test_deferred_alsactl_failure() {
 test_fallback_verify_failure() {
     reset_knobs
     new_case fallback-verify-fail
-    export CASE_SESSION=0 STUB_SYSTEMCTL_RC=0 STUB_WPCTL_SPEAKER=0
+    export CASE_SESSION=0 STUB_MANAGER_RC=0 STUB_RESTART_RC=0 STUB_WPCTL_SPEAKER=0
     invoke_audio "$CASE_DIR"
     assert_rc_nonzero "$LAST_RC" "fallback-verify-fail: rc nonzero (fallback-restarted verify failure is fatal)"
-    assert_contains "WirePlumber restarted." "$LAST_OUT" "fallback-verify-fail: fallback restarted line"
+    assert_contains "WirePlumber restarted in the caller's user session" "$LAST_OUT" "fallback-verify-fail: fallback restarted line"
     assert_contains "Verification failed: PipeWire Speaker sink" "$LAST_OUT" "fallback-verify-fail: verification error printed"
     assert_contains "verify manually: wpctl status; aplay -l" "$LAST_OUT" "fallback-verify-fail: manual-verify hint printed"
     assert_not_contains "completed successfully" "$LAST_OUT" "fallback-verify-fail: no final success banner"
@@ -521,7 +604,7 @@ test_probe_sh_missing() {
 test_deferred_probe_failure() {
     reset_knobs
     new_case deferred-probe-fail
-    export CASE_SESSION=0 STUB_SYSTEMCTL_RC=1 STUB_SUDO_PROBE=auth-fail
+    export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_SUDO_PROBE=auth-fail
     invoke_audio "$CASE_DIR"
     assert_rc_nonzero "$LAST_RC" "deferred-probe-fail: rc nonzero on probe failure even when deferred"
     assert_contains "Could not probe alsactl via sudo" "$LAST_OUT" "deferred-probe-fail: probe error printed"
@@ -529,6 +612,7 @@ test_deferred_probe_failure() {
     assert_not_contains "(deferred activation)" "$LAST_OUT" "deferred-probe-fail: no deferred success banner"
     assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "deferred-probe-fail: alsactl init never attempted"
     assert_eq "0" "$(find "$CASE_DIR/tmp" -type f 2> /dev/null | wc -l | tr -d ' ')" "deferred-probe-fail: no leftover probe temp files"
+    assert_no_restart_attempted "$CASE_DIR" "deferred-probe-fail"
 }
 
 # (vi) alsactl only on caller PATH (stubbin), absent from sudo's secure
@@ -546,7 +630,78 @@ test_alsactl_caller_only() {
     assert_eq "" "$(cat "$CASE_DIR/alsactl.log")" "alsactl-caller-only: alsactl stub never invoked"
 }
 
+# (vii) Primary session dir exists but its user manager is absent
+# (probe connection failure) -> deferred rc0, unreachable wording,
+# no restart attempted, no unqualified restarted banner.
+test_primary_stale_dir() {
+    reset_knobs
+    new_case primary-stale-dir
+    export CASE_SESSION=1 STUB_MANAGER_RC=1
+    invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "primary-stale-dir: rc 0 (deferred is not a failure)"
+    assert_contains "(deferred activation)" "$LAST_OUT" "primary-stale-dir: deferred banner"
+    assert_contains "unreachable" "$LAST_OUT" "primary-stale-dir: unreachable wording"
+    assert_no_restart_attempted "$CASE_DIR" "primary-stale-dir"
+    assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "primary-stale-dir: no FAIL banner"
+    assert_not_contains "installed and restarted" "$LAST_OUT" "primary-stale-dir: no unqualified restarted banner"
+}
+
+# (viii) Primary probe indeterminate (sudo denial text) -> rc!=0,
+# FAIL banner, probe error surfaced, no restart attempted.
+test_primary_probe_indeterminate() {
+    reset_knobs
+    new_case primary-probe-indeterminate
+    export CASE_SESSION=1 STUB_MANAGER_RC=1 STUB_MANAGER_ERR="sudo: a password is required"
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "primary-probe-indeterminate: rc nonzero on indeterminate probe"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "primary-probe-indeterminate: FAIL banner printed"
+    assert_contains "a password is required" "$LAST_OUT" "primary-probe-indeterminate: probe error surfaced"
+    assert_not_contains "(deferred activation)" "$LAST_OUT" "primary-probe-indeterminate: no deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "primary-probe-indeterminate"
+}
+
+# (ix) Caller manager reachable but WirePlumber restart rc1 -> rc!=0,
+# NOT-restarted error with wireplumber-only remediation.
+test_fallback_restart_failure() {
+    reset_knobs
+    new_case fallback-restart-fail
+    export CASE_SESSION=0 STUB_MANAGER_RC=0 STUB_RESTART_RC=1
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "fallback-restart-fail: rc nonzero on caller restart failure"
+    assert_contains "WirePlumber NOT restarted" "$LAST_OUT" "fallback-restart-fail: NOT restarted error"
+    assert_contains "systemctl --user restart wireplumber" "$LAST_OUT" "fallback-restart-fail: remediation names wireplumber only"
+    assert_not_contains "No active user audio session" "$LAST_OUT" "fallback-restart-fail: not misreported as no session"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-restart-fail: FAIL banner printed"
+}
+
+# (x) Caller WirePlumber unit missing (restart rc5) -> rc!=0, unit
+# error visible, FAIL banner.
+test_fallback_unit_missing() {
+    reset_knobs
+    new_case fallback-unit-missing
+    export CASE_SESSION=0 STUB_MANAGER_RC=0 STUB_RESTART_RC=5 STUB_RESTART_ERR="Failed to restart wireplumber.service: Unit wireplumber.service not found."
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "fallback-unit-missing: rc nonzero on missing unit"
+    assert_contains "Unit wireplumber.service not found" "$LAST_OUT" "fallback-unit-missing: unit error visible"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-unit-missing: FAIL banner printed"
+}
+
+# (xi) Caller probe indeterminate (rc127, binary missing text) ->
+# rc!=0, FAIL banner, no deferred wording, no restart attempted.
+test_fallback_probe_indeterminate() {
+    reset_knobs
+    new_case fallback-probe-indeterminate
+    export CASE_SESSION=0 STUB_MANAGER_RC=127 STUB_MANAGER_ERR="env: systemctl: No such file or directory"
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "fallback-probe-indeterminate: rc nonzero on indeterminate probe"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-probe-indeterminate: FAIL banner printed"
+    assert_not_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-indeterminate: no deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "fallback-probe-indeterminate"
+}
+
 test_restart_failure
+test_primary_stale_dir
+test_primary_probe_indeterminate
 test_no_session_deferred
 test_restart_success
 test_verify_wpctl_failure
@@ -555,6 +710,9 @@ test_alsactl_failure
 test_alsactl_missing
 test_dry_run
 test_fallback_restart_success
+test_fallback_restart_failure
+test_fallback_unit_missing
+test_fallback_probe_indeterminate
 test_deferred_verify_failure
 test_deferred_alsactl_failure
 test_fallback_verify_failure
