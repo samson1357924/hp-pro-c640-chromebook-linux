@@ -1062,6 +1062,8 @@ cat /sys/power/mem_sleep
 
 `check-s0ix.sh` 在 info 模式可評估 S0ix（韌體支援 s2idle 且 PMC 計數器可讀）或
 休眠測試通過時回傳 `0`；`1` 失敗、`2` 部分、`3` 無法使用、`64` 用法／設定錯誤。
+在 `--test-suspend` 模式下，SLP_S0 delta 由休眠前立即取樣與喚醒後立即取樣
+包覆，因此休眠前／後的等待不計入量測（仍有微小的 sudo 交接間隙）。
 兩種模式皆需要 `sudo` 以探測／讀取 PMC 計數器（對預設 PMC 路徑可能自動掛載
 debugfs）；`--test-suspend` 另外需要 `rtcwake`（於 sudo 特權環境中檢查可用性）
 並會透過 `rtcwake` 真的讓機器休眠——完整退出碼、門檻、環境變數與權限模型請見

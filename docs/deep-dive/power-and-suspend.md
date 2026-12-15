@@ -73,10 +73,14 @@ status; it may auto-mount debugfs for the default PMC path, performs all PMC
 probes/reads via sudo, and may write its diagnostic log. PMC substate
 requirements are printed only in `--test-suspend` mode when the measured delta
 is 0. `--test-suspend` (alias `-t`) checks the pre-suspend gates (s2idle
-advertised and a valid BEFORE counter), probes `rtcwake` availability in the
-same privileged `sudo` environment used for execution, then runs
-`sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"` and compares the
-BEFORE/AFTER counters. `--help`/`-h` prints usage and exits `0`.
+advertised and a valid early BEFORE counter as an availability gate only),
+probes `rtcwake` availability in the same privileged `sudo` environment used
+for execution, waits the pre-sleep delay, then re-reads the effective BEFORE
+baseline immediately before suspend and runs
+`sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"`. It samples AFTER
+immediately after resume (before the post-sleep delay), lets the post-sleep
+delay elapse, and compares the effective BEFORE/AFTER counters.
+`--help`/`-h` prints usage and exits `0`.
 
 ### Exit Codes
 
@@ -89,15 +93,25 @@ BEFORE/AFTER counters. `--help`/`-h` prints usage and exits `0`.
 | `64` | Usage/config error: unknown option, extra positional argument, or invalid `C640_S0IX_*_SECONDS` value; no suspend/`rtcwake` runs |
 
 Pass threshold = 70% of the configured suspend window:
-`PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000`. The default 10s window gives
-`7,000,000 µs`. A delta of 0 is a failure (`1`) with honest wording; a negative
-delta indicates a counter reset/wrap and is an invalid measurement (`3`).
+`PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000`. The requested suspend window
+sets the threshold (the default 10s window gives `7,000,000 µs`), but the
+delta itself is measured between the immediately-before-suspend and
+immediately-after-resume samples: the pre-/post-sleep waits are excluded. A
+small sudo handoff gap remains between each sample and the suspend/resume,
+so interpret the delta as an interval bracketing the suspend rather than a
+suspend-only counter. A delta of 0 is a failure (`1`) with honest wording; a
+negative delta indicates a counter reset/wrap and is an invalid measurement
+(`3`).
 
 In `--test-suspend` mode, BEFORE/AFTER counter validation and the
 `s2idle`/`mem_sleep` gate are strictly fail-closed: if `mem_sleep` is
 unreadable/empty, does not advertise `s2idle`, or the BEFORE PMC counter is
 unavailable/non-numeric/out-of-range, the script exits `3` **before** suspending
-and never invokes `rtcwake`.
+and never invokes `rtcwake`. Both BEFORE reads fail closed without suspending:
+the early availability gate before the probe/pre-sleep wait, and the effective
+baseline re-read immediately before suspend after the pre-sleep delay (if that
+re-read fails, the script exits `3` and refuses to suspend). An AFTER sample
+failure exits `3` immediately after resume, before the post-sleep wait.
 
 ### Privilege and Debugfs Model
 
@@ -121,9 +135,9 @@ and never invokes `rtcwake`.
 | :--- | :--- | :--- |
 | `C640_PMC_DIR` | `/sys/kernel/debug/pmc_core` | PMC debugfs directory; custom paths skip auto-mount |
 | `C640_MEM_SLEEP_FILE` | `/sys/power/mem_sleep` | Sleep-mode advertisement file |
-| `C640_S0IX_PRE_SLEEP_SECONDS` | `3` | ASCII decimal integer `0..86400` |
+| `C640_S0IX_PRE_SLEEP_SECONDS` | `3` | ASCII decimal integer `0..86400`; the effective BEFORE baseline is re-sampled immediately after this wait |
 | `C640_S0IX_SUSPEND_SECONDS` | `10` | ASCII decimal integer `1..86400`; pass threshold is 70% of this |
-| `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII decimal integer `0..86400` |
+| `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII decimal integer `0..86400`; the AFTER sample is taken before this wait, which elapses after sampling |
 | `C640_S0IX_MOUNTS_FILE` | `/proc/mounts` | Mount table used for debugfs detection |
 
 Counter validation accepts ASCII decimal digits with optional surrounding

@@ -6,7 +6,12 @@
 #   0  pass / assessable
 #        --test-suspend: SLP_S0 residency delta >= PASS_THRESHOLD_US, where
 #        PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000 us (70% of the
-#        configured suspend window; default 10s => 7000000 us / 7s).
+#        configured suspend window; default 10s => 7000000 us / 7s). The
+#        delta is measured between the effective BEFORE sample taken
+#        immediately before suspend and the AFTER sample taken immediately
+#        after resume; the pre-/post-sleep waits are excluded. A small sudo
+#        handoff gap remains, so the delta brackets the suspend rather than
+#        being a suspend-only counter.
 #        info mode: s2idle is advertised AND the PMC counter is readable
 #        and numeric. No suspend test is run in info mode, so 0 there
 #        means "supported and assessable", not a residency pass.
@@ -19,9 +24,11 @@
 #        configured suspend window).
 #   3  unavailable
 #        --test-suspend pre-suspend: mem_sleep unreadable/empty, s2idle not
-#        advertised, PMC SLP_S0 counter unavailable before suspend, or the
-#        privileged rtcwake availability probe itself could not run (sudo/shell
-#        probe failure; a missing rtcwake executable is exit 1).
+#        advertised, PMC SLP_S0 counter unavailable before suspend (early
+#        availability gate, or the effective-baseline re-read immediately
+#        before suspend after the pre-sleep wait), or the privileged rtcwake
+#        availability probe itself could not run (sudo/shell probe failure;
+#        a missing rtcwake executable is exit 1).
 #        --test-suspend post-suspend: PMC SLP_S0 counter unavailable after
 #        suspend, or delta < 0 (counter reset/wrap: measurement invalid and
 #        not comparable).
@@ -51,9 +58,13 @@
 # Env seams (used by tests; production defaults preserved):
 #   C640_PMC_DIR                    default /sys/kernel/debug/pmc_core
 #   C640_MEM_SLEEP_FILE             default /sys/power/mem_sleep
-#   C640_S0IX_PRE_SLEEP_SECONDS     default 3   (0..86400)
+#   C640_S0IX_PRE_SLEEP_SECONDS     default 3   (0..86400; the effective
+#                                   BEFORE baseline is re-sampled immediately
+#                                   after this wait, immediately before suspend)
 #   C640_S0IX_SUSPEND_SECONDS       default 10  (1..86400)
-#   C640_S0IX_POST_SLEEP_SECONDS    default 2   (0..86400)
+#   C640_S0IX_POST_SLEEP_SECONDS    default 2   (0..86400; the AFTER sample is
+#                                   taken immediately after resume, before
+#                                   this wait elapses)
 #   C640_S0IX_MOUNTS_FILE           default /proc/mounts (test-only seam:
 #                                   debugfs mount detection)
 # Test-only env seam C640_PRIV_PMC_DIR is handled by tests/check-s0ix-test.sh's
@@ -80,7 +91,13 @@ Info mode (default) reports s2idle support and the current SLP_S0
 residency counter without suspending. --test-suspend performs an
 rtcwake freeze suspend and measures the SLP_S0 delta. Test mode requires
 mem_sleep to advertise s2idle and a valid BEFORE PMC counter, otherwise
-it returns 3 before sleeping or invoking rtcwake.
+it returns 3 before sleeping or invoking rtcwake. The delta is the
+effective BEFORE sample taken immediately before suspend (re-read after
+the pre-sleep wait) to the AFTER sample taken immediately after resume
+(before the post-sleep wait): the pre-/post-sleep waits are excluded, a
+small sudo handoff gap remains, so the delta brackets the suspend rather
+than being a suspend-only counter. The requested suspend window sets the
+70% pass threshold; delta is measured over that bracketing interval.
 
 Exit codes:
   0  pass (test: delta >= 70% of configured suspend window,
@@ -91,7 +108,8 @@ Exit codes:
      environment / non-zero)
   2  partial (test: 0 < delta < 70% of configured suspend window)
   3  unavailable (mem_sleep unreadable/empty, s2idle not advertised;
-     PMC counter unavailable at BEFORE/AFTER read: privilege/sudo
+     PMC counter unavailable at BEFORE/AFTER read (including the
+     effective-baseline re-read immediately before suspend): privilege/sudo
      failure, missing path/debugfs not mounted/module not loaded,
      non-regular path, read failure, non-numeric/out-of-range value
      (counter accepts ASCII digits with optional surrounding ASCII
@@ -105,10 +123,14 @@ Exit codes:
 Env seams (production defaults preserved):
   C640_PMC_DIR                  default /sys/kernel/debug/pmc_core
   C640_MEM_SLEEP_FILE           default /sys/power/mem_sleep
-  C640_S0IX_PRE_SLEEP_SECONDS   default 3  (0..86400)
+  C640_S0IX_PRE_SLEEP_SECONDS   default 3  (0..86400; effective BEFORE
+                                baseline re-sampled after this wait,
+                                immediately before suspend)
   C640_S0IX_SUSPEND_SECONDS     default 10 (1..86400; pass threshold is
                                 70% of this: SUSPEND_SECONDS * 700000 us)
-  C640_S0IX_POST_SLEEP_SECONDS  default 2  (0..86400)
+  C640_S0IX_POST_SLEEP_SECONDS  default 2  (0..86400; AFTER sampled
+                                immediately after resume, before this
+                                wait elapses)
   C640_S0IX_MOUNTS_FILE         default /proc/mounts (test-only seam
                                 for debugfs mount detection)
 EOF
@@ -362,6 +384,10 @@ if [ "$MODE" = "test" ]; then
         log_error "S0ix Test UNAVAILABLE: s2idle is not advertised or mem_sleep could not be read; refusing to suspend."
         exit 3
     fi
+    # Early BEFORE read: availability gate only, before the privileged
+    # rtcwake probe and the pre-sleep wait. Its value is NOT the delta
+    # baseline; BEFORE_SLP is overwritten by the effective baseline re-read
+    # immediately before suspend below.
     if ! read_pmc_counter "$PMC_COUNTER_FILE"; then
         log_error "S0ix Test UNAVAILABLE: PMC SLP_S0 counter unavailable before suspend (${PMC_ERROR}); cannot measure residency."
         exit 3
@@ -395,18 +421,28 @@ if [ "$MODE" = "test" ]; then
     log_info "Going to sleep in ${PRE_SLEEP_SECONDS} seconds... System will automatically wake up after ${SUSPEND_SECONDS}s."
     sleep "$PRE_SLEEP_SECONDS"
     RTCWAKE_RC=0
+    # Effective baseline: re-read immediately before suspend (nothing between
+    # this read and the rtcwake call) so pre-sleep wait does not contaminate
+    # the delta. Unconditional, even when PRE_SLEEP_SECONDS is 0.
+    if ! read_pmc_counter "$PMC_COUNTER_FILE"; then
+        log_error "S0ix Test UNAVAILABLE: PMC SLP_S0 counter unavailable immediately before suspend (${PMC_ERROR}); refusing to suspend."
+        exit 3
+    fi
+    BEFORE_SLP="$PMC_VALUE"
     sudo rtcwake -m freeze -s "$SUSPEND_SECONDS" || RTCWAKE_RC=$?
     if [ "$RTCWAKE_RC" -ne 0 ]; then
         log_error "❌ S0ix Test FAILED: rtcwake/resume failed (rc=${RTCWAKE_RC}); residency not measured."
         exit 1
     fi
-    sleep "$POST_SLEEP_SECONDS"
-
+    # AFTER sample immediately after resume, before the post-sleep wait, so
+    # the post-sleep wait does not contaminate the delta. Fail-fast: on this
+    # failure the post-sleep wait is skipped.
     if ! read_pmc_counter "$PMC_COUNTER_FILE"; then
-        log_error "S0ix Test UNAVAILABLE: PMC SLP_S0 counter unavailable after suspend (${PMC_ERROR}); cannot measure residency."
+        log_error "S0ix Test UNAVAILABLE: PMC SLP_S0 counter unavailable after suspend (sampled immediately after resume, before post-sleep wait) (${PMC_ERROR}); cannot measure residency."
         exit 3
     fi
     AFTER_SLP="$PMC_VALUE"
+    sleep "$POST_SLEEP_SECONDS"
 
     DELTA=$((AFTER_SLP - BEFORE_SLP))
     if [ "$DELTA" -gt 0 ]; then
@@ -415,14 +451,15 @@ if [ "$MODE" = "test" ]; then
         DELTA_DISPLAY="${DELTA}"
     fi
     log_info "Post-suspend SLP_S0 Residency: ${AFTER_SLP} µs (Before: ${BEFORE_SLP} µs, Delta: ${DELTA_DISPLAY} µs)"
+    log_info "Measurement interval: delta between immediately-before-suspend and immediately-after-resume SLP_S0 samples (pre- and post-sleep waits excluded; a small sudo handoff gap remains)."
     if [ "$DELTA" -lt 0 ]; then
         log_error "❌ S0ix Test UNAVAILABLE: SLP_S0 counter reset/wrap detected (Delta: ${DELTA_DISPLAY} µs); measurement is invalid and not comparable."
         exit 3
     elif [ "$DELTA" -ge "$PASS_THRESHOLD_US" ]; then
-        log_success "🎉 S0ix Test PASSED! SLP_S0 delta ${DELTA} µs >= ${PASS_THRESHOLD_US} µs (70% of configured ${SUSPEND_SECONDS}s suspend window)."
+        log_success "🎉 S0ix Test PASSED! SLP_S0 delta ${DELTA} µs >= ${PASS_THRESHOLD_US} µs (70% of configured ${SUSPEND_SECONDS}s suspend window; delta measured between immediately-before-suspend and immediately-after-resume samples, pre/post waits excluded)."
         exit 0
     elif [ "$DELTA" -gt 0 ]; then
-        log_warn "⚠️ S0ix Test PARTIAL: SLP_S0 counter increased but residency ${DELTA} µs is below ${PASS_THRESHOLD_US} µs (70% of configured ${SUSPEND_SECONDS}s suspend window)."
+        log_warn "⚠️ S0ix Test PARTIAL: SLP_S0 counter increased but residency ${DELTA} µs is below ${PASS_THRESHOLD_US} µs (70% of configured ${SUSPEND_SECONDS}s suspend window; delta measured between immediately-before-suspend and immediately-after-resume samples, pre/post waits excluded)."
         exit 2
     else
         log_error "❌ S0ix Test FAILED: SLP_S0 counter did not increase (delta 0 µs); no SLP_S0 residency was measured during the configured ${SUSPEND_SECONDS}s suspend window."

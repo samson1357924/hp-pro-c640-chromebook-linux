@@ -33,14 +33,23 @@
 #                  sudo.test-f.fail     fail all `test -f` calls (incl sentinel)
 #                  sudo.cat.fail        fail `sudo cat` reads
 #                  sudo.cat.fail.after  fail `sudo cat` only after rtcwake.done
+#                  sudo.cat.fail.nth    fail only the Nth counter `sudo cat`
+#                                       (counted in counter-cat.count; test
+#                                       numbering: #1 info, #2 early BEFORE,
+#                                       #3 effective baseline, #4 AFTER)
 #       rtcwake  stateful: logs "$*" to rtcwake.log; exits rtcwake.rc if set;
 #                touches rtcwake.done, then writes after.txt into the
 #                privileged fixture counter, or removes the counter when
 #                rtcwake.remove-after is set, or replaces it with a directory
-#                when rtcwake.dir-after is set
+#                when rtcwake.dir-after is set, or additively applies
+#                rtcwake.delta (remove/dir markers take precedence, then
+#                delta, then after.txt)
 #       mount    logs to mount.log (should be empty except default-path
 #                mount-probe tests)
-#       sleep    logs to sleep.log and returns immediately
+#       sleep    logs to sleep.log and returns immediately; additively
+#                applies sleep.pre.delta (before rtcwake.done) or
+#                sleep.post.delta (after it) to the counter fixture when
+#                those markers are present (no marker => no-op)
 #       lspci    prints a fixed ASPM line
 #       cat      prints synthetic /sys/class/dmi/id/{board_name,product_name,
 #                sys_vendor} for lib/syscheck.sh check_dmi_board and
@@ -268,6 +277,31 @@ if [ "${1:-}" = "sh" ] && [ -n "${STUB_CASE_DIR:-}" ] \
 fi
 
 if [ "${1:-}" = "cat" ] && [ -n "${STUB_CASE_DIR:-}" ]; then
+    case "${@: -1}" in
+        *slp_s0_residency_usec)
+            cat_count=0
+            if [ -f "$STUB_CASE_DIR/counter-cat.count" ]; then
+                IFS= read -r cat_count < "$STUB_CASE_DIR/counter-cat.count" || true
+            fi
+            case "$cat_count" in
+                ''|*[!0-9]*) cat_count=0 ;;
+            esac
+            cat_count=$((cat_count + 1))
+            printf '%s\n' "$cat_count" > "$STUB_CASE_DIR/counter-cat.count"
+            if [ -f "$STUB_CASE_DIR/sudo.cat.fail.nth" ]; then
+                fail_nth=""
+                IFS= read -r fail_nth < "$STUB_CASE_DIR/sudo.cat.fail.nth" || true
+                case "$fail_nth" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        if [ "$cat_count" -eq "$fail_nth" ]; then
+                            exit 1
+                        fi
+                        ;;
+                esac
+            fi
+            ;;
+    esac
     if [ -f "$STUB_CASE_DIR/sudo.cat.fail" ]; then
         exit 1
     fi
@@ -299,6 +333,14 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
             mkdir -p -- "$C640_PRIV_PMC_DIR/slp_s0_residency_usec"
         elif [ -f "$STUB_CASE_DIR/rtcwake.remove-after" ]; then
             rm -f -- "$C640_PRIV_PMC_DIR/slp_s0_residency_usec"
+        elif [ -f "$STUB_CASE_DIR/rtcwake.delta" ]; then
+            delta=""
+            current=""
+            IFS= read -r delta < "$STUB_CASE_DIR/rtcwake.delta" || true
+            IFS= read -r current < "$C640_PRIV_PMC_DIR/slp_s0_residency_usec" || true
+            if [[ "$delta" =~ ^-?[0-9]+$ ]] && [[ "$current" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$((current + delta))" > "$C640_PRIV_PMC_DIR/slp_s0_residency_usec"
+            fi
         elif [ -f "$STUB_CASE_DIR/after.txt" ]; then
             cat "$STUB_CASE_DIR/after.txt" > "$C640_PRIV_PMC_DIR/slp_s0_residency_usec"
         fi
@@ -319,6 +361,22 @@ write_template_file "$TEMPLATE_STUB/sleep" << 'EOF'
 #!/usr/bin/env bash
 if [ -n "${STUB_CASE_DIR:-}" ]; then
     printf '%s\n' "$*" >> "$STUB_CASE_DIR/sleep.log"
+    if [ -n "${C640_PRIV_PMC_DIR:-}" ] && [ -f "$C640_PRIV_PMC_DIR/slp_s0_residency_usec" ]; then
+        if [ -f "$STUB_CASE_DIR/rtcwake.done" ]; then
+            delta_file="$STUB_CASE_DIR/sleep.post.delta"
+        else
+            delta_file="$STUB_CASE_DIR/sleep.pre.delta"
+        fi
+        if [ -f "$delta_file" ]; then
+            delta=""
+            current=""
+            IFS= read -r delta < "$delta_file" || true
+            IFS= read -r current < "$C640_PRIV_PMC_DIR/slp_s0_residency_usec" || true
+            if [[ "$delta" =~ ^-?[0-9]+$ ]] && [[ "$current" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$((current + delta))" > "$C640_PRIV_PMC_DIR/slp_s0_residency_usec"
+            fi
+        fi
+    fi
 fi
 exit 0
 EOF
@@ -481,6 +539,25 @@ set_counter() {
         || die "failed to write BEFORE counter fixture for $case_dir"
     printf '%s\n' "$after" > "$case_dir/after.txt" \
         || die "failed to write AFTER counter fixture for $case_dir"
+}
+
+set_additive_counter() {
+    # $1=case dir $2=base value $3=pre delta $4=rtcwake delta $5=post delta
+    # Writes only the delta markers (no after.txt): the sleep/rtcwake stubs
+    # additively apply each delta to the privileged counter fixture.
+    local case_dir="$1"
+    local base="$2"
+    local pre_delta="$3"
+    local rtc_delta="$4"
+    local post_delta="$5"
+    printf '%s\n' "$base" > "$case_dir/priv_pmc/slp_s0_residency_usec" \
+        || die "failed to write base counter fixture for $case_dir"
+    printf '%s\n' "$pre_delta" > "$case_dir/sleep.pre.delta" \
+        || die "failed to write sleep.pre.delta fixture for $case_dir"
+    printf '%s\n' "$rtc_delta" > "$case_dir/rtcwake.delta" \
+        || die "failed to write rtcwake.delta fixture for $case_dir"
+    printf '%s\n' "$post_delta" > "$case_dir/sleep.post.delta" \
+        || die "failed to write sleep.post.delta fixture for $case_dir"
 }
 
 build_restricted_path_without() {
@@ -1118,6 +1195,104 @@ test_sleep_duration_pre_post_and_suspend() {
         "sleep duration case: rtcwake uses configured suspend duration"
 }
 
+# ---------------------------------------------------------------------------
+# Measurement interval (R75-09): delta must exclude pre/post waits.
+# SUSPEND=10 => threshold 7,000,000 us; base=1,000,000; PRE=4/POST=5.
+# ---------------------------------------------------------------------------
+test_measurement_excludes_pre_wait() {
+    new_case measurement-excludes-pre
+    set_additive_counter "$CASE_DIR" "1000000" "8000000" "1000000" "0"
+    INVOKE_PRE=4
+    INVOKE_POST=5
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "2" "$LAST_RC" "excludes pre wait: rc 2 partial (pre delta not counted)"
+    assert_contains "Post-suspend SLP_S0 Residency: 10000000 µs (Before: 9000000 µs, Delta: +1000000 µs)" \
+        "$LAST_OUT" "excludes pre wait: Before 9M After 10M Delta +1M"
+    assert_contains "PARTIAL" "$LAST_OUT" "excludes pre wait: PARTIAL summary printed"
+    assert_not_contains "PASSED" "$LAST_OUT" "excludes pre wait: never reports PASSED"
+    assert_contains "immediately-before-suspend and immediately-after-resume" \
+        "$LAST_OUT" "excludes pre wait: measurement interval stated"
+    assert_contains "pre- and post-sleep waits excluded" \
+        "$LAST_OUT" "excludes pre wait: waits excluded stated"
+    assert_eq "$(printf '4\n5')" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "excludes pre wait: sleep.log is exactly 4 then 5"
+    assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
+        "excludes pre wait: rtcwake invoked exactly once with expected args"
+}
+
+test_measurement_excludes_post_wait() {
+    new_case measurement-excludes-post
+    set_additive_counter "$CASE_DIR" "1000000" "0" "1000000" "8000000"
+    INVOKE_PRE=4
+    INVOKE_POST=5
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "2" "$LAST_RC" "excludes post wait: rc 2 partial (post delta not counted)"
+    assert_contains "Post-suspend SLP_S0 Residency: 2000000 µs (Before: 1000000 µs, Delta: +1000000 µs)" \
+        "$LAST_OUT" "excludes post wait: Before 1M After 2M Delta +1M"
+    assert_contains "PARTIAL" "$LAST_OUT" "excludes post wait: PARTIAL summary printed"
+    assert_eq "$(printf '4\n5')" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "excludes post wait: sleep.log is exactly 4 then 5"
+    assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
+        "excludes post wait: rtcwake invoked exactly once with expected args"
+}
+
+test_measurement_excludes_both_waits() {
+    new_case measurement-excludes-both
+    set_additive_counter "$CASE_DIR" "1000000" "8000000" "0" "8000000"
+    INVOKE_PRE=4
+    INVOKE_POST=5
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "1" "$LAST_RC" "excludes both waits: rc 1 fail (suspend delta 0)"
+    assert_contains "Post-suspend SLP_S0 Residency: 9000000 µs (Before: 9000000 µs, Delta: 0 µs)" \
+        "$LAST_OUT" "excludes both waits: Before 9M After 9M Delta 0"
+    assert_contains "FAILED" "$LAST_OUT" "excludes both waits: FAILED summary printed"
+    assert_not_contains "PASSED" "$LAST_OUT" "excludes both waits: never reports PASSED"
+    assert_eq "$(printf '4\n5')" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "excludes both waits: sleep.log is exactly 4 then 5"
+    assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
+        "excludes both waits: rtcwake invoked exactly once with expected args"
+}
+
+test_measurement_suspend_pass_control() {
+    new_case measurement-suspend-pass
+    set_additive_counter "$CASE_DIR" "1000000" "8000000" "8000000" "8000000"
+    INVOKE_PRE=4
+    INVOKE_POST=5
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "0" "$LAST_RC" "suspend pass control: rc 0 pass (suspend delta counted)"
+    assert_contains "Post-suspend SLP_S0 Residency: 17000000 µs (Before: 9000000 µs, Delta: +8000000 µs)" \
+        "$LAST_OUT" "suspend pass control: Before 9M After 17M Delta +8M"
+    assert_contains "PASSED" "$LAST_OUT" "suspend pass control: PASSED summary printed"
+    assert_eq "$(printf '4\n5')" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "suspend pass control: sleep.log is exactly 4 then 5"
+    assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
+        "suspend pass control: rtcwake invoked exactly once with expected args"
+}
+
+test_second_before_failure_no_suspend() {
+    new_case second-before-fail
+    set_counter "$CASE_DIR" "1000000" "9000000"
+    printf '3\n' > "$CASE_DIR/sudo.cat.fail.nth" || die "failed to write sudo.cat.fail.nth fixture"
+    INVOKE_PRE=4
+    INVOKE_POST=5
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "3" "$LAST_RC" "second BEFORE failure: rc 3 unavailable"
+    assert_contains "immediately before suspend" "$LAST_STDERR" \
+        "second BEFORE failure: stderr names effective-baseline read"
+    assert_contains "read failure" "$LAST_STDERR" \
+        "second BEFORE failure: stderr carries read-failure reason"
+    assert_contains "UNAVAILABLE" "$LAST_STDERR" \
+        "second BEFORE failure: stderr carries UNAVAILABLE summary"
+    assert_contains "refusing to suspend" "$LAST_STDERR" \
+        "second BEFORE failure: stderr refuses to suspend"
+    assert_file_empty "$CASE_DIR/rtcwake.log" "second BEFORE failure: rtcwake never invoked"
+    assert_eq "4" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "second BEFORE failure: only PRE slept, POST never reached"
+    assert_eq "3" "$(cat "$CASE_DIR/counter-cat.count" 2> /dev/null || true)" \
+        "second BEFORE failure: AFTER never attempted (3 counter cats)"
+    assert_not_contains "PASSED" "$LAST_OUT" "second BEFORE failure: never reports PASSED"
+}
+
 test_default_durations() {
     new_case defaults-durations
     set_counter "$CASE_DIR" "1000000" "9000000"
@@ -1294,6 +1469,8 @@ test_after_missing() {
     assert_contains "UNAVAILABLE" "$LAST_OUT" "after missing: unavailable summary printed"
     assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
         "after missing: rtcwake invoked exactly once with expected args"
+    assert_eq "0" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "after missing: post-sleep skipped on AFTER failure (only PRE slept)"
 }
 
 test_after_readfail() {
@@ -1308,6 +1485,8 @@ test_after_readfail() {
     assert_contains "UNAVAILABLE" "$LAST_OUT" "after read failure: unavailable summary printed"
     assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
         "after read failure: rtcwake invoked exactly once with expected args"
+    assert_eq "0" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "after read failure: post-sleep skipped on AFTER failure (only PRE slept)"
 }
 
 test_after_nonnumeric() {
@@ -1321,6 +1500,8 @@ test_after_nonnumeric() {
     assert_contains "UNAVAILABLE" "$LAST_OUT" "after non-numeric: unavailable summary printed"
     assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
         "after non-numeric: rtcwake invoked exactly once with expected args"
+    assert_eq "0" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "after non-numeric: post-sleep skipped on AFTER failure (only PRE slept)"
 }
 
 test_after_sudo_deny() {
@@ -1336,6 +1517,8 @@ test_after_sudo_deny() {
     assert_contains "UNAVAILABLE" "$LAST_OUT" "after sudo denied: unavailable summary printed"
     assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
         "after sudo denied: rtcwake invoked exactly once with expected args"
+    assert_eq "0" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "after sudo denied: post-sleep skipped on AFTER failure (only PRE slept)"
 }
 
 test_after_nonregular() {
@@ -1350,6 +1533,8 @@ test_after_nonregular() {
     assert_contains "UNAVAILABLE" "$LAST_OUT" "after non-regular: unavailable summary printed"
     assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
         "after non-regular: rtcwake invoked exactly once with expected args"
+    assert_eq "0" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "after non-regular: post-sleep skipped on AFTER failure (only PRE slept)"
 }
 
 test_after_oversized() {
@@ -1364,6 +1549,8 @@ test_after_oversized() {
     assert_contains "UNAVAILABLE" "$LAST_OUT" "after oversized: unavailable summary printed"
     assert_eq "-m freeze -s 10" "$(cat "$CASE_DIR/rtcwake.log" 2> /dev/null || true)" \
         "after oversized: rtcwake invoked exactly once with expected args"
+    assert_eq "0" "$(cat "$CASE_DIR/sleep.log" 2> /dev/null || true)" \
+        "after oversized: post-sleep skipped on AFTER failure (only PRE slept)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1538,6 +1725,10 @@ test_help_long() {
     assert_contains "Exit codes:" "$LAST_STDOUT" "help --help: exit codes documented"
     assert_contains "64" "$LAST_STDOUT" "help --help: usage/config exit 64 documented"
     assert_contains "70% of configured" "$LAST_STDOUT" "help --help: threshold formula documented"
+    assert_contains "immediately before suspend" "$LAST_STDOUT" \
+        "help --help: effective BEFORE sample documented"
+    assert_contains "immediately after resume" "$LAST_STDOUT" \
+        "help --help: immediate AFTER sample documented"
     assert_contains "counter reset/wrap" "$LAST_STDOUT" "help --help: reset measurement documented"
     assert_eq "" "$LAST_STDERR" "help --help: stderr empty"
     assert_file_empty "$CASE_DIR/sudo.log" "help --help: no sudo/hardware probes"
@@ -1673,6 +1864,11 @@ test_leading_zeros
 test_leading_zero_range_boundary
 test_whitespace_padded_counter
 test_sleep_duration_pre_post_and_suspend
+test_measurement_excludes_pre_wait
+test_measurement_excludes_post_wait
+test_measurement_excludes_both_waits
+test_measurement_suspend_pass_control
+test_second_before_failure_no_suspend
 test_default_durations
 test_duration_leading_zeros_normalized
 test_delta_negative_reset

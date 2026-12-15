@@ -1245,7 +1245,10 @@ cat /sys/power/mem_sleep
 
 `check-s0ix.sh` exits `0` when info mode can assess S0ix (s2idle advertised and
 the PMC counter readable) or the suspend test passes; `1` fail, `2` partial,
-`3` unavailable, and `64` usage/config error. Both modes use `sudo` to probe and
+`3` unavailable, and `64` usage/config error. In `--test-suspend` mode the
+SLP_S0 delta is bracketed by samples taken immediately before suspend and
+immediately after resume, so the pre-/post-sleep waits are excluded from the
+measurement (a small sudo handoff gap remains). Both modes use `sudo` to probe and
 read the PMC counter (and may auto-mount debugfs for the default PMC path);
 `--test-suspend` additionally requires `rtcwake` (checked in the privileged
 sudo environment) and actually suspends the machine via `rtcwake` — see

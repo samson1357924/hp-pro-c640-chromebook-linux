@@ -58,9 +58,11 @@ info 模式不會進入休眠，也不會修改電源設定：回報支援的休
 residency 計數器與 PCIe ASPM 狀態；對預設 PMC 路徑可能自動掛載 debugfs，所有
 PMC 探測／讀取皆透過 sudo 執行，並可能寫入自身的診斷日誌。PMC substate
 requirements 僅在 `--test-suspend` 模式且量得 delta 為 0 時才會印出。
-`--test-suspend`（別名 `-t`）會先檢查休眠前閘門（已宣告 s2idle 且 BEFORE
-計數器有效），並在實際執行所用的同一個 `sudo` 特權環境中探測 `rtcwake` 是否
-可用，再執行 `sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"` 並比較
+`--test-suspend`（別名 `-t`）會先檢查休眠前閘門（已宣告 s2idle 且早期 BEFORE
+計數器有效——僅作可用性檢查），並在實際執行所用的同一個 `sudo` 特權環境中
+探測 `rtcwake` 是否可用，等待休眠前延遲後，於休眠前立即重新讀取有效的
+BEFORE 基準值，再執行 `sudo rtcwake -m freeze -s "$C640_S0IX_SUSPEND_SECONDS"`；
+喚醒後立即（休眠後延遲之前）取樣 AFTER，待休眠後延遲走完再比較有效
 BEFORE/AFTER 計數器。`--help`/`-h` 會印出用法並以 `0` 結束。
 
 ### 退出碼
@@ -74,14 +76,20 @@ BEFORE/AFTER 計數器。`--help`/`-h` 會印出用法並以 `0` 結束。
 | `64` | 用法／設定錯誤：未知選項、多餘位置參數，或 `C640_S0IX_*_SECONDS` 值無效；不會執行休眠／`rtcwake` |
 
 通過門檻 = 所設定休眠時間的 70%：
-`PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000`。預設 10 秒窗即為
-`7,000,000 µs`。delta 為 0 視為失敗（`1`）並使用誠實措辭；delta 為負代表
-計數器重置／回繞，屬於無效量測（`3`）。
+`PASS_THRESHOLD_US = SUSPEND_SECONDS * 700000`。所要求的休眠時間窗決定門檻
+（預設 10 秒窗即為 `7,000,000 µs`），但 delta 本身量測的是休眠前立即取樣與
+喚醒後立即取樣之間的差值：休眠前／後的等待皆不計入。每個取樣與休眠／喚醒
+之間仍有微小的 sudo 交接間隙，因此應將 delta 解讀為包覆休眠的區間，而非
+僅為休眠期間的計數器。delta 為 0 視為失敗（`1`）並使用誠實措辭；delta 為負
+代表計數器重置／回繞，屬於無效量測（`3`）。
 
 `--test-suspend` 模式下，BEFORE/AFTER 計數器驗證與 `s2idle`/`mem_sleep` 閘門
 嚴格 fail-closed：若 `mem_sleep` 不可讀／空白、未宣告 `s2idle`，或 BEFORE PMC
 計數器不可用／非數值／超出範圍，腳本會在**休眠前**以 `3` 結束，絕不呼叫
-`rtcwake`。
+`rtcwake`。兩次 BEFORE 讀取皆 fail-closed 且不會觸發休眠：探測／休眠前等待
+之前的早期可用性檢查，以及休眠前等待之後、休眠前立即重新讀取的有效基準值
+（若重新讀取失敗，腳本以 `3` 結束並拒絕休眠）。AFTER 取樣失敗時，腳本會在
+喚醒後立即以 `3` 結束，跳過休眠後等待。
 
 ### 權限與 Debugfs 模型
 
@@ -103,9 +111,9 @@ BEFORE/AFTER 計數器。`--help`/`-h` 會印出用法並以 `0` 結束。
 | :--- | :--- | :--- |
 | `C640_PMC_DIR` | `/sys/kernel/debug/pmc_core` | PMC debugfs 目錄；自訂路徑會略過自動掛載 |
 | `C640_MEM_SLEEP_FILE` | `/sys/power/mem_sleep` | 休眠模式宣告檔案 |
-| `C640_S0IX_PRE_SLEEP_SECONDS` | `3` | ASCII 十進位整數 `0..86400` |
+| `C640_S0IX_PRE_SLEEP_SECONDS` | `3` | ASCII 十進位整數 `0..86400`；有效 BEFORE 基準值會在此等待後立即重新取樣 |
 | `C640_S0IX_SUSPEND_SECONDS` | `10` | ASCII 十進位整數 `1..86400`；通過門檻為此值的 70% |
-| `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII 十進位整數 `0..86400` |
+| `C640_S0IX_POST_SLEEP_SECONDS` | `2` | ASCII 十進位整數 `0..86400`；AFTER 取樣在此等待之前進行，此等待在取樣後走完 |
 | `C640_S0IX_MOUNTS_FILE` | `/proc/mounts` | 用於偵測 debugfs 掛載的掛載表 |
 
 計數器驗證接受 ASCII 十進位數字，並容許前後 ASCII 空白（會去除）；時間長度
