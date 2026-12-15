@@ -1769,6 +1769,39 @@ _kbd_scope_active_state() {
     return 0
 }
 
+_kbd_scope_enabled_state() {
+    # $1 = user|system. Read-only is-enabled probe (user: --global
+    # exact form, system: plain systemctl, both forced LC_ALL=C
+    # through `sudo env`): rc 0+"enabled" => enabled; rc
+    # 1+"disabled" => disabled; anything else => unknown in
+    # _KBD_SCOPE_STATE (reused, set on every call). Only the
+    # verify-first Stage-8 path consumes this, and unknown there
+    # falls through to the unconditional verb path.
+    local scope="$1" out="" probe_rc=0
+    _KBD_SCOPE_STATE="unknown"
+    case "$scope" in
+        user)
+            out="$(sudo env LC_ALL=C systemctl --global is-enabled c640-kbd-backlight-sync.service 2>&1)" || probe_rc=$?
+            ;;
+        system)
+            out="$(sudo env LC_ALL=C systemctl is-enabled c640-kbd-backlight-sync.service 2>&1)" || probe_rc=$?
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    if [ "$probe_rc" -eq 0 ] && [ "$out" = "enabled" ]; then
+        _KBD_SCOPE_STATE="enabled"
+    elif [ "$probe_rc" -eq 1 ] && [ "$out" = "disabled" ]; then
+        _KBD_SCOPE_STATE="disabled"
+    else
+        _KBD_SCOPE_STATE="unknown"
+    fi
+    return 0
+}
+
 _kbd_scope_stop_once() {
     # $1 = user|system: one best-effort stop attempt; rc is the
     # stop verb's own rc (callers re-verify regardless).
@@ -1868,7 +1901,16 @@ _kbd_quiesce_scope() {
 }
 
 _kbd_restore_backlight_orig() {
-    # $1 = user|system $2 = was_enabled (0/1) $3 = was_active (0/1):
+    # $1 = user|system $2 = was_enabled (0/1) $3 = was_active (0/1)
+    # $4 = verify_first (0/1, default 0): when 1 (cleanup-done was
+    # already present at entry, so a prior run may have started the
+    # original service and crashed before consuming this record),
+    # probe active+enabled first and return 0 with ZERO verbs on an
+    # exact both-match with the original goal (the caller then
+    # consumes the record). Any mismatch or unknown probe falls
+    # through to the unconditional verb path below unchanged — an
+    # active goal's verb is start, never stop, so fall-through can
+    # never stop a goal-active service.
     # restore the ORIGINAL pre-install enable/active goal in
     # enable|disable-then-start|stop order against whatever unit
     # the file rollback left. The unit-absent exemption applies
@@ -1878,9 +1920,21 @@ _kbd_restore_backlight_orig() {
     # original goal can never be a success. No SERVICE_DST
     # pre-check: the systemctl verbs themselves are the probe.
     # rc 1 = goal not restored; the caller retains the record.
-    local scope="$1" was_enabled="${2:-0}" was_active="${3:-0}"
+    local scope="$1" was_enabled="${2:-0}" was_active="${3:-0}" verify_first="${4:-0}"
     local verb1="" verb2="" rc=0 err="" absent_goal=0 verb=""
     local -a verbs=()
+    if [ "$verify_first" = "1" ]; then
+        local _vf_active="" _vf_enabled=""
+        _kbd_scope_active_state "$scope"
+        _vf_active="$_KBD_SCOPE_STATE"
+        _kbd_scope_enabled_state "$scope"
+        _vf_enabled="$_KBD_SCOPE_STATE"
+        if { { [ "$_vf_active" = "active" ] && [ "$was_active" = "1" ]; } || { [ "$_vf_active" = "inactive" ] && [ "$was_active" = "0" ]; }; } && { { [ "$_vf_enabled" = "enabled" ] && [ "$was_enabled" = "1" ]; } || { [ "$_vf_enabled" = "disabled" ] && [ "$was_enabled" = "0" ]; }; }; then
+            log_info "c640-kbd-backlight-sync.service ($scope scope) original state already reached (active=$_vf_active enabled=$_vf_enabled vs was_active=$was_active was_enabled=$was_enabled; cleanup already completed in a prior run); consuming the record with no verbs."
+            return 0
+        fi
+        log_info "c640-kbd-backlight-sync.service ($scope scope) original state not yet verified (active=$_vf_active enabled=$_vf_enabled vs was_active=$was_active was_enabled=$was_enabled); restoring via verbs."
+    fi
     if [ "$was_enabled" = "1" ]; then verb1="enable"; else verb1="disable"; fi
     if [ "$was_active" = "1" ]; then verb2="start"; else verb2="stop"; fi
     case "$scope" in
@@ -2101,7 +2155,7 @@ _uninstall_keyboard_body() {
     # manifest drained to this actions[] entry alone still reads
     # tracked via manifest_component_state, so the retry reaches
     # here. Corrupt (rc 2) fails closed before any side effect.
-    local cleanup_marker_rc=0 cleanup_marker_present=0 cleanup_owed=0
+    local cleanup_marker_rc=0 cleanup_marker_present=0 cleanup_owed=0 cleanup_owed_at_entry=0
     manifest_has_action "keyboard" "kbd-backlight-cleanup" || cleanup_marker_rc=$?
     if [ "$cleanup_marker_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change kbd backlight cleanup state during uninstall (no side effects performed)."
@@ -2111,6 +2165,7 @@ _uninstall_keyboard_body() {
         cleanup_marker_present=1
     fi
     if [ "$backlight_owned" -eq 1 ] || [ "$cleanup_marker_present" -eq 1 ] || [ "$orphan_sidecar" -eq 1 ]; then
+        cleanup_owed_at_entry=1
         cleanup_owed=1
     fi
 
@@ -2134,6 +2189,31 @@ _uninstall_keyboard_body() {
     if [ "$restore_marker_rc" -eq 0 ]; then
         restore_marker_present=1
         svc_deferred_owed=1
+    fi
+
+    # Durable cleanup-completed marker (R73-04A): minted by gate-2
+    # in a prior run immediately after the brightness restore AND
+    # the state cleanup both verified, BEFORE the original service
+    # was restarted. Its presence at entry means cleanup already
+    # completed and the restored original service may own live
+    # runtime state again: cleanup_owed is therefore masked to 0
+    # (no mint, no gate-2 replay, no gate-1 quiesce), while
+    # cleanup_owed_at_entry above keeps the pre-mask snapshot for
+    # final-consume eligibility. cleanup_done_present is the
+    # mutable form (set again only after a verified in-run mint);
+    # the done marker alone never binds the deferred restore
+    # (binding trigger unchanged) and is not a cleanup source.
+    # Corrupt (rc > 1) fails closed before any disable.
+    local cleanup_done_rc=0 cleanup_done_at_entry=0 cleanup_done_present=0
+    manifest_has_action "keyboard" "kbd-backlight-cleanup-done" || cleanup_done_rc=$?
+    if [ "$cleanup_done_rc" -gt 1 ]; then
+        log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to change kbd backlight cleanup state during uninstall (no side effects performed)."
+        return 1
+    fi
+    if [ "$cleanup_done_rc" -eq 0 ]; then
+        cleanup_done_at_entry=1
+        cleanup_done_present=1
+        cleanup_owed=0
     fi
 
     # UID GATE (Stage 7, BEFORE any disable): a pending cleanup
@@ -2339,27 +2419,37 @@ _uninstall_keyboard_body() {
     # persist below and before rollback: a pre-existing marker is
     # retained, nothing is consumed, and the retry re-runs the
     # idempotent quiesce.
+    # Cleanup-done at entry skips ONLY the backlight quiesce calls
+    # below (quiesced flags stay 0, so gate-2 does no stop attempts
+    # either): cleanup already verified in a prior run and the
+    # original service may legitimately be running again. Rollback,
+    # group removal, the required reload and the keyd managed check
+    # after this block are RETAINED on the done path.
     local quiesced_user=0 quiesced_system=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        if [ "$backlight_user_rc" -eq 0 ]; then
-            if _kbd_quiesce_scope "user"; then
-                quiesced_user=1
-            else
-                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-                return 1
-            fi
+        if [ "$cleanup_done_at_entry" -eq 1 ]; then
+            log_info "Skipping kbd backlight quiesce (gate-1): kbd-backlight-cleanup-done already present at entry (cleanup completed in a prior run; the restored original service may own live state, so no backlight disable/stop is attempted)."
         else
-            log_info "Leaving c640-kbd-backlight-sync.service untouched in user/global scopes (no keyboard user-scope service record in the manifest; not managed by this project)."
-        fi
-        if [ "$backlight_system_rc" -eq 0 ]; then
-            if _kbd_quiesce_scope "system"; then
-                quiesced_system=1
+            if [ "$backlight_user_rc" -eq 0 ]; then
+                if _kbd_quiesce_scope "user"; then
+                    quiesced_user=1
+                else
+                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                    return 1
+                fi
             else
-                log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
-                return 1
+                log_info "Leaving c640-kbd-backlight-sync.service untouched in user/global scopes (no keyboard user-scope service record in the manifest; not managed by this project)."
             fi
-        else
-            log_info "Leaving c640-kbd-backlight-sync.service untouched in system scope (no keyboard system-scope service record in the manifest; not managed by this project)."
+            if [ "$backlight_system_rc" -eq 0 ]; then
+                if _kbd_quiesce_scope "system"; then
+                    quiesced_system=1
+                else
+                    log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                    return 1
+                fi
+            else
+                log_info "Leaving c640-kbd-backlight-sync.service untouched in system scope (no keyboard system-scope service record in the manifest; not managed by this project)."
+            fi
         fi
         # Only disable keyd when the manifest explicitly records it as a
         # keyboard service installed by this project. File/symlink existence
@@ -2380,14 +2470,19 @@ _uninstall_keyboard_body() {
             fi
         fi
     else
-        if [ "$backlight_user_rc" -eq 0 ]; then
+        if [ "$cleanup_done_at_entry" -eq 1 ]; then
+            log_dryrun "Would skip kbd backlight quiesce (gate-1): kbd-backlight-cleanup-done already present at entry (cleanup already completed; no backlight disable/stop would run in any scope, quiesced flags stay 0)"
+            log_dryrun "Would leave c640-kbd-backlight-sync.service untouched in user/global and system scopes for quiesce (cleanup-done at entry; rollback, group removal and the required reload per retained records still preview below)"
+        elif [ "$backlight_user_rc" -eq 0 ]; then
             quiesced_user=1
             log_dryrun "Would quiesce user service: c640-kbd-backlight-sync.service (disable --now --user where the bus exists plus --global disable, then verify inactive; project user-scope record present)"
             log_dryrun "Would disable user service: c640-kbd-backlight-sync.service (global + user scopes, project user-scope record present)"
         else
             log_dryrun "Would leave c640-kbd-backlight-sync.service untouched in user/global scopes (no project user-scope record)"
         fi
-        if [ "$backlight_system_rc" -eq 0 ]; then
+        if [ "$cleanup_done_at_entry" -eq 1 ]; then
+            :
+        elif [ "$backlight_system_rc" -eq 0 ]; then
             quiesced_system=1
             log_dryrun "Would quiesce system-scope service: c640-kbd-backlight-sync.service (disable --now, then verify inactive; project system-scope record present)"
             log_dryrun "Would disable system service: c640-kbd-backlight-sync.service (disable --now, project system-scope record present)"
@@ -2426,7 +2521,9 @@ _uninstall_keyboard_body() {
         restore_mint_needed=1
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        if [ "$cleanup_owed" -eq 1 ]; then
+        if [ "$cleanup_done_at_entry" -eq 1 ]; then
+            log_dryrun "Would use the pending kbd-backlight-cleanup-done marker (pending cleanup-done, no replay of brightness/state cleanup); no marker/saved-value or brightness write in dry-run"
+        elif [ "$cleanup_owed" -eq 1 ]; then
             if [ "$cleanup_marker_present" -eq 1 ]; then
                 log_dryrun "Would use the pending kbd-backlight-cleanup marker and its saved brightness (only if valid) after rollback; no marker/saved-value or brightness write in dry-run"
             else
@@ -2610,6 +2707,9 @@ _uninstall_keyboard_body() {
         if [ "$reload_rc" -ne 0 ]; then
             brightness_rc=1
             log_error "Skipping gate-2 and kbd backlight brightness/state cleanup: the required daemon-reload did not succeed (all evidence and service records retained for retry)."
+        elif [ "$cleanup_done_at_entry" -eq 1 ]; then
+            cleanup_succeeded=1
+            log_info "Skipping gate-2 kbd backlight brightness/state cleanup: cleanup already completed in a prior run (kbd-backlight-cleanup-done present at entry, recorded before the original service was restarted); brightness and state files untouched, no stop attempts."
         elif [ "$cleanup_owed" -ne 1 ]; then
             cleanup_succeeded=1
             log_info "Skipping kbd backlight brightness/state cleanup: backlight daemon/service is not owned by this project (missing daemon/service file or user-scope service record) and no pending cleanup marker exists; brightness and state files untouched."
@@ -2635,8 +2735,22 @@ _uninstall_keyboard_body() {
                         brightness_rc=1
                         log_error "kbd backlight state cleanup failed; saved state and cleanup marker retained for retry."
                     else
-                        cleanup_succeeded=1
-                        log_info "kbd backlight brightness/state cleanup verified complete; pending evidence retained until the original-service restore completes (consume last)."
+                        local done_write_rc=0 done_probe_rc=0
+                        manifest_add_action "keyboard" "kbd-backlight-cleanup-done" || done_write_rc=$?
+                        if [ "$done_write_rc" -eq 0 ]; then
+                            manifest_has_action "keyboard" "kbd-backlight-cleanup-done" || done_probe_rc=$?
+                            if [ "$done_probe_rc" -ne 0 ]; then
+                                done_write_rc=1
+                            fi
+                        fi
+                        if [ "$done_write_rc" -ne 0 ]; then
+                            brightness_rc=1
+                            log_error "Failed to record the kbd-backlight-cleanup-done marker after the verified brightness/state cleanup (rc=$done_write_rc); cleanup is NOT marked complete, the original-service restore is skipped and all evidence is retained for retry (the original service was never started, so replaying the cleanup on retry is safe)."
+                        else
+                            cleanup_done_present=1
+                            cleanup_succeeded=1
+                            log_info "kbd backlight brightness/state cleanup verified complete and recorded durably (kbd-backlight-cleanup-done) before the original-service restart; pending evidence retained until the original-service restore completes and the final consume drains it (consume last)."
+                        fi
                     fi
                 else
                     log_error "kbd backlight brightness cleanup not verified; state files and cleanup marker retained for retry."
@@ -2654,12 +2768,15 @@ _uninstall_keyboard_body() {
         if [ "$backlight_system_rc" -ne 0 ] && [ "$backlight_user_rc" -ne 0 ]; then
             log_dryrun "Would run the best-effort systemctl daemon-reload (no remaining backlight scope; hwdb/udev refresh stays best-effort)"
         fi
-        if [ "$cleanup_owed" -eq 1 ]; then
+        if [ "$cleanup_done_at_entry" -eq 1 ]; then
+            log_dryrun "Would skip gate-2 (already completed): kbd-backlight-cleanup-done present at entry, so no brightness write, state-file deletion or stop attempt would run; cleanup evidence would only be drained at the final consume"
+        elif [ "$cleanup_owed" -eq 1 ]; then
             if [ "$cleanup_marker_present" -eq 1 ]; then
                 log_dryrun "Would restore brightness only from the pending daemon-saved value if valid (no half-max heuristic; no write when already at the saved value), clean state files only after that verified restore, then consume the pending evidence last after the original-service restore: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
             else
                 log_dryrun "Would persist the kbd-backlight-cleanup marker and daemon-saved brightness (if valid) before rollback, then restore brightness only from that valid saved value (no half-max heuristic), clean state files only after the verified restore, then consume the evidence last after the original-service restore: /run/c640-kbd-backlight/state, /run/user/\$UID/c640-kbd-backlight.state*, TMPDIR fallback"
             fi
+            log_dryrun "Would record cleanup-done (kbd-backlight-cleanup-done) after verified cleanup, required before Stage-8 (the original-service restart); a failed record would retain all evidence with the original never started"
         else
             log_dryrun "Would skip kbd backlight brightness/state cleanup (backlight daemon/service not owned by this project and no pending cleanup marker)"
         fi
@@ -2668,11 +2785,14 @@ _uninstall_keyboard_body() {
         fi
         if [ "$svc_deferred_owed" -eq 1 ]; then
             log_dryrun "Would restore the original c640-kbd-backlight-sync.service enabled/active state per recorded scope after the verified cleanup and required daemon-reload (and consume its deferred service record), then consume the pending evidence last"
+            if [ "$cleanup_done_at_entry" -eq 1 ]; then
+                log_dryrun "Would verify-first the original c640-kbd-backlight-sync.service enabled/active goal per recorded scope (cleanup-done present at entry): an exact active+enabled match would consume the record with zero verbs; any mismatch or unknown would fall through to the restore verbs"
+            fi
         else
             log_dryrun "Would skip the original c640-kbd-backlight-sync.service state restore (no project service record)"
         fi
-        if [ "$cleanup_owed" -eq 1 ] || [ "$restore_marker_present" -eq 1 ] || [ "$restore_mint_needed" -eq 1 ]; then
-            log_dryrun "Would consume the pending evidence LAST, in order (each verified gone): kbd-backlight-cleanup action, cleanup sidecar, restore sidecar, kbd-backlight-service-restore action"
+        if [ "$cleanup_owed" -eq 1 ] || [ "$cleanup_done_at_entry" -eq 1 ] || [ "$cleanup_done_present" -eq 1 ] || [ "$restore_marker_present" -eq 1 ] || [ "$restore_mint_needed" -eq 1 ]; then
+            log_dryrun "Would consume the pending evidence LAST, in order (each verified gone): kbd-backlight-cleanup action, cleanup sidecar, kbd-backlight-cleanup-done action, restore sidecar, kbd-backlight-service-restore action"
         fi
     fi
 
@@ -2712,7 +2832,7 @@ _uninstall_keyboard_body() {
             fi
             local _restore_enabled=0 _restore_active=0
             read -r _restore_enabled _restore_active <<< "$_restore_out"
-            if ! _kbd_restore_backlight_orig "$_restore_scope" "$_restore_enabled" "$_restore_active"; then
+            if ! _kbd_restore_backlight_orig "$_restore_scope" "$_restore_enabled" "$_restore_active" "$cleanup_done_at_entry"; then
                 service_restore_rc=1
                 continue
             fi
@@ -2729,22 +2849,29 @@ _uninstall_keyboard_body() {
     # service records are restored and consumed (or were already
     # consumed by a prior partial run) — is the pending evidence
     # consumed, in order: cleanup action -> cleanup sidecar ->
-    # restore sidecar -> restore action, each verified gone, stop
-    # at the first failure with the remainder retained. Until this
-    # point both markers/sidecars (and therefore the bound identity
-    # and the install gate) survive EVERY earlier failure, so a
-    # crash anywhere after mint retries idempotently here; a
-    # marker-only tail (service records already consumed) drains
-    # through this same stage. Skipped entirely when Stage 8 was
-    # not eligible or a scope restore failed.
-    local final_consume_rc=0 evidence_cleanup_pending=0 evidence_restore_pending=0
-    if [ "$cleanup_owed" -eq 1 ]; then
+    # cleanup-done action -> restore sidecar -> restore action,
+    # each verified gone, stop at the first failure with the
+    # remainder retained. The done marker is removed only after
+    # the cleanup action and sidecar are verified gone, so its
+    # presence always means a retry must drain — never replay —
+    # the cleanup. Until this point all markers/sidecars (and
+    # therefore the bound identity and the install gate) survive
+    # EVERY earlier failure, so a crash anywhere after mint
+    # retries idempotently here; a marker-only tail (service
+    # records already consumed) drains through this same stage.
+    # Skipped entirely when Stage 8 was not eligible or a scope
+    # restore failed.
+    local final_consume_rc=0 evidence_cleanup_pending=0 evidence_done_pending=0 evidence_restore_pending=0
+    if [ "$cleanup_owed_at_entry" -eq 1 ] || [ "$cleanup_done_present" -eq 1 ]; then
         evidence_cleanup_pending=1
+    fi
+    if [ "$cleanup_done_at_entry" -eq 1 ] || [ "$cleanup_done_present" -eq 1 ]; then
+        evidence_done_pending=1
     fi
     if [ "$restore_marker_present" -eq 1 ] || [ "$_bind_restore_exists" -eq 1 ]; then
         evidence_restore_pending=1
     fi
-    if [ "${DRY_RUN:-0}" != "1" ] && [ "$stage8_eligible" -eq 1 ] && [ "$service_restore_rc" -eq 0 ] && { [ "$evidence_cleanup_pending" -eq 1 ] || [ "$evidence_restore_pending" -eq 1 ]; }; then
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$stage8_eligible" -eq 1 ] && [ "$service_restore_rc" -eq 0 ] && { [ "$evidence_cleanup_pending" -eq 1 ] || [ "$evidence_done_pending" -eq 1 ] || [ "$evidence_restore_pending" -eq 1 ]; }; then
         local _consume_rc=0 _consume_probe_rc=0 _consume_cleanup_sidecar="" _consume_restore_sidecar=""
         _consume_cleanup_sidecar="$(_kbd_backlight_cleanup_file)"
         _consume_restore_sidecar="$(_kbd_backlight_restore_file)"
@@ -2767,7 +2894,22 @@ _uninstall_keyboard_body() {
             fi
             if [ "$_consume_rc" -ne 0 ]; then
                 final_consume_rc=1
-                log_error "Failed to consume the pending kbd backlight cleanup evidence (rc=$_consume_rc); the remainder (cleanup sidecar if still present, restore sidecar and restore marker) is retained for retry — the retry re-verifies cleanup from the sidecar token and resumes the consume-last sequence."
+                log_error "Failed to consume the pending kbd backlight cleanup evidence (rc=$_consume_rc); the remainder (cleanup sidecar if still present, kbd-backlight-cleanup-done marker, restore sidecar and restore marker) is retained for retry — the retry resumes the consume-last sequence without replaying a recorded-complete cleanup."
+            fi
+        fi
+        if [ "$final_consume_rc" -eq 0 ] && [ "$evidence_done_pending" -eq 1 ]; then
+            _consume_rc=0
+            manifest_remove_action "keyboard" "kbd-backlight-cleanup-done" || _consume_rc=$?
+            if [ "$_consume_rc" -eq 0 ]; then
+                _consume_probe_rc=0
+                manifest_has_action "keyboard" "kbd-backlight-cleanup-done" || _consume_probe_rc=$?
+                if [ "$_consume_probe_rc" -ne 1 ]; then
+                    _consume_rc=1
+                fi
+            fi
+            if [ "$_consume_rc" -ne 0 ]; then
+                final_consume_rc=1
+                log_error "Failed to consume the pending kbd backlight cleanup-done evidence (rc=$_consume_rc); the done marker and the restore remainder are retained for retry (cleanup is already recorded complete and will not be replayed)."
             fi
         fi
         if [ "$final_consume_rc" -eq 0 ] && [ "$evidence_restore_pending" -eq 1 ]; then
@@ -2833,25 +2975,27 @@ _install_keyboard_body() {
     # Pending install gate (Stage 7 + Stage 6, inside the operation
     # lock, before log_step 1 / any mutation): while a kbd backlight
     # uninstall is still pending — the kbd-backlight-cleanup OR the
-    # kbd-backlight-service-restore marker present (rc 2 corrupt on
-    # either refuses too), OR either sidecar present including an
+    # kbd-backlight-service-restore OR the kbd-backlight-cleanup-done
+    # marker present (rc > 1 corrupt on any refuses too), OR either
+    # sidecar present including an
     # orphan left by a consume seam — a fresh install must NOT
     # redeploy over the pending evidence. Because evidence is now
     # consumed LAST, this gate covers the whole lifecycle including
     # the cleanup-done -> restore-pending window. Finish the
     # uninstall first. DRY_RUN refuses too: it is read-only, so
     # refusing costs nothing and previews the real gate faithfully.
-    local _install_gate_rc=0 _install_restore_gate_rc=0 _install_sidecar="" _install_restore_sidecar=""
+    local _install_gate_rc=0 _install_restore_gate_rc=0 _install_done_gate_rc=0 _install_sidecar="" _install_restore_sidecar=""
     manifest_has_action "keyboard" "kbd-backlight-cleanup" || _install_gate_rc=$?
     manifest_has_action "keyboard" "kbd-backlight-service-restore" || _install_restore_gate_rc=$?
+    manifest_has_action "keyboard" "kbd-backlight-cleanup-done" || _install_done_gate_rc=$?
     _install_sidecar="$(_kbd_backlight_cleanup_file)"
     _install_restore_sidecar="$(_kbd_backlight_restore_file)"
-    if [ "$_install_gate_rc" -gt 1 ] || [ "$_install_restore_gate_rc" -gt 1 ]; then
+    if [ "$_install_gate_rc" -gt 1 ] || [ "$_install_restore_gate_rc" -gt 1 ] || [ "$_install_done_gate_rc" -gt 1 ]; then
         log_error "Manifest at $MANIFEST_FILE is corrupt/invalid; refusing to install keyboard/backlight (no deployments performed) — repair the manifest first, then retry the install."
         return 1
     fi
-    if [ "$_install_gate_rc" -eq 0 ] || [ "$_install_restore_gate_rc" -eq 0 ] || [ -e "$_install_sidecar" ] || [ -L "$_install_sidecar" ] || [ -e "$_install_restore_sidecar" ] || [ -L "$_install_restore_sidecar" ]; then
-        log_error "A kbd backlight cleanup/restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-service-restore marker/sidecar); refusing to install keyboard/backlight over it — finish the cleanup first: run ./keyboard/install-keyboard.sh --uninstall to completion, then retry the install."
+    if [ "$_install_gate_rc" -eq 0 ] || [ "$_install_restore_gate_rc" -eq 0 ] || [ "$_install_done_gate_rc" -eq 0 ] || [ -e "$_install_sidecar" ] || [ -L "$_install_sidecar" ] || [ -e "$_install_restore_sidecar" ] || [ -L "$_install_restore_sidecar" ]; then
+        log_error "A kbd backlight cleanup/restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-cleanup-done and/or kbd-backlight-service-restore marker/sidecar); refusing to install keyboard/backlight over it — finish the cleanup first: run ./keyboard/install-keyboard.sh --uninstall to completion, then retry the install."
         return 1
     fi
 

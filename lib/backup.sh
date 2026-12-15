@@ -6294,6 +6294,7 @@ rollback_component() {
     # Keyboard pending-evidence guard (R73-04): a staged keyboard
     # uninstall that is mid-lifecycle owns durable evidence beside
     # the manifest — the kbd-backlight-cleanup and/or
+    # kbd-backlight-cleanup-done and/or
     # kbd-backlight-service-restore actions[] markers plus their
     # sidecars (kbd-backlight-cleanup-pending /
     # kbd-backlight-restore-pending, the exact filenames the
@@ -6328,19 +6329,20 @@ rollback_component() {
         *",keyboard,"*) _kbd_skip_components_exempt=1 ;;
     esac
     if { [ "$target_comp" = "keyboard" ] || [ "$target_comp" = "all" ]; } && [ -z "$skip_services" ] && [ "$_kbd_skip_components_exempt" -eq 0 ]; then
-        local _kbd_cleanup_rc=0 _kbd_restore_rc=0 _kbd_pending_dir="" _kbd_cleanup_sidecar="" _kbd_restore_sidecar=""
+        local _kbd_cleanup_rc=0 _kbd_restore_rc=0 _kbd_done_rc=0 _kbd_pending_dir="" _kbd_cleanup_sidecar="" _kbd_restore_sidecar=""
         manifest_has_action "keyboard" "kbd-backlight-cleanup" || _kbd_cleanup_rc=$?
         manifest_has_action "keyboard" "kbd-backlight-service-restore" || _kbd_restore_rc=$?
+        manifest_has_action "keyboard" "kbd-backlight-cleanup-done" || _kbd_done_rc=$?
         _kbd_pending_dir="${MANIFEST_FILE%/*}"
         if [ "$_kbd_pending_dir" = "$MANIFEST_FILE" ]; then
             _kbd_pending_dir="${MANIFEST_DIR:-.}"
         fi
         _kbd_cleanup_sidecar="$_kbd_pending_dir/kbd-backlight-cleanup-pending"
         _kbd_restore_sidecar="$_kbd_pending_dir/kbd-backlight-restore-pending"
-        if [ "$_kbd_cleanup_rc" -ne 1 ] || [ "$_kbd_restore_rc" -ne 1 ] \
+        if [ "$_kbd_cleanup_rc" -ne 1 ] || [ "$_kbd_restore_rc" -ne 1 ] || [ "$_kbd_done_rc" -ne 1 ] \
             || [ -e "$_kbd_cleanup_sidecar" ] || [ -L "$_kbd_cleanup_sidecar" ] \
             || [ -e "$_kbd_restore_sidecar" ] || [ -L "$_kbd_restore_sidecar" ]; then
-            log_error "Refusing generic rollback for $target_comp: a keyboard backlight cleanup/service-restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-service-restore marker/sidecar present; records retained) — finish via the keyboard uninstall first: bash keyboard/install-keyboard.sh --uninstall"
+            log_error "Refusing generic rollback for $target_comp: a keyboard backlight cleanup/service-restore uninstall is still pending (kbd-backlight-cleanup and/or kbd-backlight-cleanup-done and/or kbd-backlight-service-restore marker/sidecar present; records retained) — finish via the keyboard uninstall first: bash keyboard/install-keyboard.sh --uninstall"
             return 1
         fi
     fi

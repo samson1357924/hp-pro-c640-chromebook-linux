@@ -373,14 +373,20 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   過渡中／`failed`／未知的 is-active 輸出皆 fail closed）才進行亮度/state 清理；scope 仍
   active 或 probe 不明時，清理跳過，兩個 marker 與 sidecar 保留供重試。亮度僅能從
   sidecar token 還原（絕不用 half-max heuristic），並在寫入後讀回 sysfs 節點驗證；
-  無有效存檔值時亮度維持不變並提示手動設定方式。背光 service 紀錄會以 scope-qualified
+  無有效存檔值時亮度維持不變並提示手動設定方式。亮度還原與 state 清理都驗證成功後，會在
+  **原始 service 重啟之前**以 `kbd-backlight-cleanup-done` marker 持久記錄完成（此記錄失敗時
+  一切保留、原始 service 從未啟動，重試仍可安全重放清理）；看到此 marker 的重試會完全跳過
+  quiesce 與亮度/state 清理，只驗證／完成尚未完成的原始 service 還原並排空保留證據——絕不會
+  對已由還原後的原始 service 擁有的狀態重放亮度/state 清理。背光 service 紀錄會以 scope-qualified
   方式遞延於 rollback 之外，原始 service 的 enabled/active 狀態隨後還原——僅在檔案 rollback
   與 group 移除成功、必要 reload 成功、且清理（如有）已驗證之後——之後才消耗延遲的 service
   紀錄。**所有 pending 證據最後才消耗**，順序為 cleanup action → cleanup sidecar →
-  restore sidecar → restore action，每步驗證消失，第一次失敗即停並保留其餘；任何寫入／
+  cleanup-done action → restore sidecar → restore action，每步驗證消失，第一次失敗即停並
+  保留其餘（cleanup-done marker 僅在 cleanup action 與 sidecar 都消失後才移除）；任何寫入／
   讀回、刪除或消耗失敗都會回報為未完成（絕不宣稱「已還原」）並保留供重試，mint 之後的任何
   中斷都可冪等地重試（已消耗的 scope 跳過；僅剩 marker 的尾段由最後消耗階段排空）。清理
-  **或還原**尚未完成（任一 marker、任一 sidecar，含損壞的 marker probe）時安裝會被拒絕——請先完成卸載。
+  **或還原**尚未完成（cleanup、cleanup-done 或 restore marker、任一 sidecar，含損壞的
+  marker probe）時安裝會被拒絕——請先完成卸載。
   以既有 user-scope 背光 service 紀錄所記錄 owner 以外的身分安裝（或重新安裝）亦會在
   部署前被拒；legacy 無 owner 紀錄須先標註（見上）才可安裝，`DRY_RUN` 亦會預覽兩者拒絕。
 * **並行的安裝/解除安裝不會遺失追蹤紀錄，也不會留下未追蹤的部署。** 每個元件安裝器

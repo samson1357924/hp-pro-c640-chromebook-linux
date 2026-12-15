@@ -527,20 +527,32 @@ above).` instead:
   is restored only from the sidecar token (never a half-max heuristic),
   verified by reading the sysfs node back after the write; with no valid
   saved value the brightness is left unchanged with manual-setting
-  guidance. The backlight service records are deferred through the
+  guidance. As soon as the brightness restore and the state cleanup
+  have both verified, completion is recorded durably in a
+  `kbd-backlight-cleanup-done` marker **before the original service is
+  restarted** (if that record cannot be written, everything is
+  retained with the original never started, so replaying the cleanup
+  on retry remains safe); a retry that sees this marker skips the
+  quiesce and the brightness/state cleanup entirely and only
+  verifies/finishes any outstanding original-service restore before
+  draining the evidence — it never replays brightness/state cleanup
+  against state the restored original service now owns. The backlight service records are deferred through the
   rollback (scope-qualified) and their original enabled/active state is
   restored — only after the file rollback and group removal succeeded,
   the required reload succeeded, and the cleanup (if owed) verified —
   and only then is each deferred service record consumed. **All pending
   evidence is consumed last**, after that restore: cleanup action →
-  cleanup sidecar → restore sidecar → restore action, each verified
-  gone, stopping at the first failure with the remainder retained. Any
+  cleanup sidecar → cleanup-done action → restore sidecar → restore
+  action, each verified gone, stopping at the first failure with the
+  remainder retained (the cleanup-done marker is removed only after
+  the cleanup action and sidecar are gone). Any
   write/read-back, deletion or consume failure is reported as
   incomplete (never as "restored") and retained for retry, and a crash
   anywhere after mint retries idempotently (consumed scopes skip; a
   marker-only tail drains through the final consume). Installing while
-  a cleanup **or restore** is still pending (either marker, either
-  sidecar, corrupt marker probes included) is refused — finish the
+  a cleanup **or restore** is still pending (the cleanup,
+  cleanup-done or restore marker, either sidecar, corrupt marker
+  probes included) is refused — finish the
   uninstall first. Installing (or reinstalling) as anyone other than
   the recorded owner of an existing user-scope backlight service
   record is likewise refused before any deployment, as is every
