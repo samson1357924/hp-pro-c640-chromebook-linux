@@ -4,26 +4,46 @@
 set -e
 
 # Reset-command result contract (battery-full/battery-idle/fan-auto and,
-# symmetrically, fan-silent/fan-speed):
+# symmetrically, fan-silent/fan-speed/kblight):
 #   rc 0 DONE        provably reached: every applicable interface succeeded
 #                    (sysfs charge_behaviour read-back == want, incl. the
 #                    already-set case; ectool rc 0 when ectool is present.
-#                    Fan has no EC read-back, so rc 0 means ectool accepted).
+#                    Fan has no EC read-back, so rc 0 means ectool accepted.
+#                    Kblight: sysfs write succeeded, or ectool rc 0 when
+#                    no sysfs node exists.)
 #   rc 1 FAIL        an applicable interface existed but failed; a
 #                    "RESULT: failed action=<name> detail=..." line is
 #                    printed to stderr and no success line is printed.
 #                    (Usage errors also exit 1 — documented overlap.)
 #   rc 2 UNSUPPORTED no applicable interface (battery: no sysfs
-#                    charge_behaviour and no ectool; fan: no ectool); a
+#                    charge_behaviour and no ectool; fan: no ectool;
+#                    kblight: no sysfs node and no ectool); a
 #                    "RESULT: unsupported action=<name> ..." line is
 #                    printed to stderr and no success line is printed.
 # Test seams (production defaults unchanged): C640_EC_BAT0_DIR overrides
-# the BAT0 sysfs dir; C640_EC_ECTOOL_LOCAL_BIN overrides the absolute
+# the BAT0 sysfs dir; C640_EC_KBD_BACKLIGHT_DIR overrides the keyboard
+# backlight sysfs dir; C640_EC_ECTOOL_LOCAL_BIN overrides the absolute
 # /usr/local/bin/ectool fallback path consulted by check_ectool.
 BAT0_DIR="${C640_EC_BAT0_DIR:-/sys/class/power_supply/BAT0}"
+KBD_BACKLIGHT_DIR="${C640_EC_KBD_BACKLIGHT_DIR:-/sys/class/leds/chromeos::kbd_backlight}"
 ECTOOL_LOCAL_BIN="${C640_EC_ECTOOL_LOCAL_BIN:-/usr/local/bin/ectool}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve symlinks in the invocation path before deriving SCRIPT_DIR: a
+# symlink in e.g. ~/bin/c640-ec-control must not manufacture ~/ as a fake
+# installed root (*/bin -> ~/lib/c640-ec, missing) when the real script
+# lives in the installed layout (/usr/local/bin ->
+# /usr/local/lib/c640-ec, still resolved via the */bin candidate below).
+# Fall back to the raw invocation path when readlink is unavailable or
+# fails; the repo/dev layout (real path under scripts/) is unchanged.
+SOURCE_PATH="${BASH_SOURCE[0]}"
+if command -v readlink > /dev/null 2>&1; then
+    _resolved="$(readlink -f "${BASH_SOURCE[0]}" 2> /dev/null || echo "")"
+    if [ -n "$_resolved" ]; then
+        SOURCE_PATH="$_resolved"
+    fi
+    unset _resolved
+fi
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Resolve lib dir for both layouts (R73-04):
@@ -143,10 +163,10 @@ show_status() {
     fi
 
     log_info "=== Keyboard Backlight Status ==="
-    if [ -f "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
+    if [ -f "$KBD_BACKLIGHT_DIR/brightness" ]; then
         local kbd_curr kbd_max
-        kbd_curr=$(cat /sys/class/leds/chromeos::kbd_backlight/brightness 2> /dev/null || echo "0")
-        kbd_max=$(cat /sys/class/leds/chromeos::kbd_backlight/max_brightness 2> /dev/null || echo "100")
+        kbd_curr=$(cat "$KBD_BACKLIGHT_DIR/brightness" 2> /dev/null || echo "0")
+        kbd_max=$(cat "$KBD_BACKLIGHT_DIR/max_brightness" 2> /dev/null || echo "100")
         echo "  - Keyboard Backlight: $kbd_curr / $kbd_max"
     fi
 }
@@ -426,21 +446,36 @@ set_kblight() {
         log_error "Keyboard backlight must be an integer between 0 and 100 (got: $pct)."
         exit 1
     fi
-    if [ -f "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
+    if [ -f "$KBD_BACKLIGHT_DIR/brightness" ]; then
         local max
-        max=$(cat /sys/class/leds/chromeos::kbd_backlight/max_brightness 2> /dev/null || echo "100")
+        max=$(cat "$KBD_BACKLIGHT_DIR/max_brightness" 2> /dev/null || echo "100")
         local val
         val=$((pct * max / 100))
-        if [ -w "/sys/class/leds/chromeos::kbd_backlight/brightness" ]; then
-            echo "$val" > /sys/class/leds/chromeos::kbd_backlight/brightness
+        local write_ok=1
+        if [ -w "$KBD_BACKLIGHT_DIR/brightness" ]; then
+            echo "$val" 2> /dev/null > "$KBD_BACKLIGHT_DIR/brightness" || write_ok=0
         else
-            echo "$val" | sudo tee /sys/class/leds/chromeos::kbd_backlight/brightness > /dev/null
+            echo "$val" | sudo tee "$KBD_BACKLIGHT_DIR/brightness" > /dev/null 2>&1 || write_ok=0
+        fi
+        if [ "$write_ok" -eq 0 ]; then
+            echo "RESULT: failed action=kblight detail=sysfs-write-failed pct=${pct}" >&2
+            return 1
         fi
         log_success "Keyboard backlight set to $pct% ($val/$max)."
-    elif check_ectool; then
-        run_ec pwmsetkblight "$pct"
-        log_success "Keyboard backlight set to $pct% via ectool."
+        return 0
     fi
+    if ! check_ectool 2> /dev/null; then
+        echo "RESULT: unsupported action=kblight detail=no-sysfs-no-ectool pct=${pct}" >&2
+        return 2
+    fi
+    local rc=0
+    run_ec pwmsetkblight "$pct" > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "RESULT: failed action=kblight detail=ectool-failed rc=${rc} pct=${pct}" >&2
+        return 1
+    fi
+    log_success "Keyboard backlight set to $pct% via ectool."
+    return 0
 }
 
 case "${1:-status}" in

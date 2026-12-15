@@ -24047,16 +24047,18 @@ test_uninstall_ownership_audio_power_absent() {
 # with a RESULT line on stderr and no success line on rc 1/2. The REAL
 # script is copied into a sandbox layout (so ROOT_DIR/lib and the bundled
 # ectool fallback resolve inside the sandbox) and driven with a fake BAT0
-# dir (C640_EC_BAT0_DIR), a PATH ectool stub, the C640_EC_ECTOOL_LOCAL_BIN
-# seam pointing at a nonexistent path, and a sandboxed LOG_FILE. Host
-# /sys and host /usr/local/bin/ectool are never consulted. NEVER run the
-# real script without these seams (it would touch real EC hardware).
+# dir (C640_EC_BAT0_DIR), a fake keyboard-backlight dir
+# (C640_EC_KBD_BACKLIGHT_DIR), a PATH ectool stub, the
+# C640_EC_ECTOOL_LOCAL_BIN seam pointing at a nonexistent path, and a
+# sandboxed LOG_FILE. Host /sys and host /usr/local/bin/ectool are never
+# consulted. NEVER run the real script without these seams (it would
+# touch real EC hardware).
 # ---------------------------------------------------------------------------
 _setup_ec_control_unit_sandbox() {
     # $1=sandbox
     local sandbox="$1"
     rm -rf "$sandbox"
-    mkdir -p "$sandbox/scripts" "$sandbox/bat0" "$sandbox/stub" "$sandbox/ec/bin"
+    mkdir -p "$sandbox/scripts" "$sandbox/bat0" "$sandbox/kbd_backlight" "$sandbox/stub" "$sandbox/ec/bin"
     cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/scripts/c640-ec-control.sh"
     ln -s "$REPO_ROOT/lib" "$sandbox/lib"
     # sudo stub execs its arguments verbatim (only ever the sandbox ectool
@@ -24096,6 +24098,20 @@ _ec_unit_set_behaviour() {
     esac
 }
 
+_ec_unit_set_kblight() {
+    # $1=sandbox $2=sysfs | absent
+    local sandbox="$1"
+    rm -rf "$sandbox/kbd_backlight"
+    mkdir -p "$sandbox/kbd_backlight"
+    case "$2" in
+        absent) ;;
+        sysfs)
+            printf '0\n' > "$sandbox/kbd_backlight/brightness"
+            printf '10\n' > "$sandbox/kbd_backlight/max_brightness"
+            ;;
+    esac
+}
+
 _run_ec_control_unit() {
     # $1=sandbox $2=ectool stub rc, rest = script args. Records the
     # script rc in $sandbox/rc.txt; stdout/stderr in out.txt/err.txt.
@@ -24105,6 +24121,7 @@ _run_ec_control_unit() {
     (
         export PATH="$sandbox/stub:/usr/bin:/bin"
         export C640_EC_BAT0_DIR="$sandbox/bat0"
+        export C640_EC_KBD_BACKLIGHT_DIR="$sandbox/kbd_backlight"
         export C640_EC_ECTOOL_LOCAL_BIN="$sandbox/no-such-ectool"
         export LOG_FILE="$sandbox/log.txt"
         export ECTOOL_STUB_LOG="$sandbox/ectool.log"
@@ -24242,6 +24259,104 @@ EOF
     assert_contains "RESULT: unsupported action=fan-silent" "$err" \
         "#73 6a ec-control fan-silent no-ectool: RESULT unsupported line"
     assert_not_contains "Fan set to 0% duty" "$err" "#73 6a ec-control fan-silent no-ectool: no success line"
+
+    # 12. kblight no sysfs node + no ectool: UNSUPPORTED rc 2 (was a
+    # silent rc 0 fall-through with no RESULT and no success line).
+    _ec_unit_set_kblight "$sandbox" absent
+    _ec_unit_set_ectool "$sandbox" 0
+    _run_ec_control_unit "$sandbox" 0 kblight 50
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "2" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control kblight unsupported: rc 2"
+    assert_contains "RESULT: unsupported action=kblight detail=no-sysfs-no-ectool pct=50" "$err" \
+        "#73 6a ec-control kblight unsupported: RESULT unsupported line"
+    assert_not_contains "Keyboard backlight set to" "$err" \
+        "#73 6a ec-control kblight unsupported: no success line on stderr"
+    assert_not_contains "Keyboard backlight set to" "$(cat "$sandbox/out.txt")" \
+        "#73 6a ec-control kblight unsupported: no success line on stdout"
+
+    # 13. kblight no sysfs + ectool fails: FAIL rc 1, no success.
+    _ec_unit_set_kblight "$sandbox" absent
+    _ec_unit_set_ectool "$sandbox" 1
+    : > "$sandbox/ectool.log"
+    _run_ec_control_unit "$sandbox" 3 kblight 50
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "1" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control kblight ectool-fail: rc 1"
+    assert_contains "RESULT: failed action=kblight detail=ectool-failed rc=3 pct=50" "$err" \
+        "#73 6a ec-control kblight ectool-fail: RESULT failed line"
+    assert_contains "pwmsetkblight 50" "$(cat "$sandbox/ectool.log")" \
+        "#73 6a ec-control kblight ectool-fail: ectool pwmsetkblight called"
+    assert_not_contains "Keyboard backlight set to" "$err" \
+        "#73 6a ec-control kblight ectool-fail: no success line"
+
+    # 14. kblight no sysfs + ectool ok: DONE rc 0 via ectool.
+    _ec_unit_set_kblight "$sandbox" absent
+    _ec_unit_set_ectool "$sandbox" 1
+    : > "$sandbox/ectool.log"
+    _run_ec_control_unit "$sandbox" 0 kblight 50
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control kblight ectool-ok: rc 0"
+    assert_contains "pwmsetkblight 50" "$(cat "$sandbox/ectool.log")" \
+        "#73 6a ec-control kblight ectool-ok: ectool pwmsetkblight called"
+    assert_contains "Keyboard backlight set to 50% via ectool." "$err" \
+        "#73 6a ec-control kblight ectool-ok: success line"
+    assert_not_contains "RESULT:" "$err" "#73 6a ec-control kblight ectool-ok: no RESULT failure line"
+
+    # 15. kblight sysfs present: DONE rc 0, fake brightness driven to
+    # pct * max / 100 (50% of max 10 = 5); ectool path not taken.
+    _ec_unit_set_kblight "$sandbox" sysfs
+    _ec_unit_set_ectool "$sandbox" 1
+    : > "$sandbox/ectool.log"
+    _run_ec_control_unit "$sandbox" 0 kblight 50
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control kblight sysfs-ok: rc 0"
+    assert_contains "Keyboard backlight set to 50% (5/10)." "$err" \
+        "#73 6a ec-control kblight sysfs-ok: success line"
+    assert_eq "5" "$(head -n 1 "$sandbox/kbd_backlight/brightness")" \
+        "#73 6a ec-control kblight sysfs-ok: fake brightness driven to 5"
+    assert_not_contains "RESULT:" "$err" "#73 6a ec-control kblight sysfs-ok: no RESULT failure line"
+    assert_not_contains "pwmsetkblight" "$(cat "$sandbox/ectool.log")" \
+        "#73 6a ec-control kblight sysfs-ok: ectool path not taken"
+}
+
+test_ec_control_symlink_lib_resolution() {
+    # Symlinked invocation (e.g. ~/bin/c640-ec-control -> the installed
+    # /usr/local/bin/c640-ec-control) must resolve SCRIPT_DIR from the
+    # REAL path, not manufacture ~/ as a fake installed root
+    # (~/lib/c640-ec, missing -> hard exit 1 pre-fix). Fake installed
+    # layout in sandbox: usr-local/bin + usr-local/lib/c640-ec with
+    # minimal lib stubs sufficient to source (help path = show_help
+    # echo only, no log_* calls; no-op log_* defined anyway).
+    local sandbox="/tmp/rollback-test-ec-control-symlink"
+    local rc=0 out err
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/usr-local/bin" "$sandbox/usr-local/lib/c640-ec" "$sandbox/home/bin"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/usr-local/bin/c640-ec-control"
+    chmod +x "$sandbox/usr-local/bin/c640-ec-control"
+    cat > "$sandbox/usr-local/lib/c640-ec/logger.sh" << 'EOF'
+log_info() { :; }
+log_success() { :; }
+log_warn() { :; }
+log_error() { :; }
+log_section() { :; }
+EOF
+    printf '# stub syscheck (no functions needed on help path)\n' > "$sandbox/usr-local/lib/c640-ec/syscheck.sh"
+    ln -s "$sandbox/usr-local/bin/c640-ec-control" "$sandbox/home/bin/c640-ec-control"
+
+    # Symlinked invocation: rc 0 + help text.
+    rc=0
+    "$sandbox/home/bin/c640-ec-control" help > "$sandbox/out.txt" 2> "$sandbox/err.txt" || rc=$?
+    out="$(cat "$sandbox/out.txt")"
+    err="$(cat "$sandbox/err.txt")"
+    assert_eq "0" "$rc" "#73 ec-control symlink: rc 0 (lib resolved via real path)"
+    assert_contains "Usage:" "$out" "#73 ec-control symlink: help text"
+    assert_not_contains "required libraries" "$err" "#73 ec-control symlink: no lib-not-found exit"
+
+    # Direct installed-path invocation still resolves via */bin candidate.
+    rc=0
+    "$sandbox/usr-local/bin/c640-ec-control" help > "$sandbox/out.txt" 2> "$sandbox/err.txt" || rc=$?
+    out="$(cat "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#73 ec-control installed-path: rc 0"
+    assert_contains "Usage:" "$out" "#73 ec-control installed-path: help text"
 }
 
 _setup_ec_control_stub() {
@@ -33665,6 +33780,7 @@ test_uninstall_ownership_fingerprint_tracked_owned_package
 test_uninstall_ownership_fingerprint_legacy_package_left
 test_uninstall_ownership_fingerprint_package_removal_failure
 test_ec_control_provably_reports_results
+test_ec_control_symlink_lib_resolution
 test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds
 test_uninstall_ownership_ec_standard_install_no_reset
