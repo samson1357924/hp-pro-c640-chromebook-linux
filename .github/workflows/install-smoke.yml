@@ -8,6 +8,7 @@ on:
       - 'keyboard/**'
       - 'scripts/**'
       - 'lib/**'
+      - 'power/**'
       - 'setup.sh'
       - 'tests/**'
       - '.github/workflows/install-smoke.yml'
@@ -20,6 +21,7 @@ on:
       - 'keyboard/**'
       - 'scripts/**'
       - 'lib/**'
+      - 'power/**'
       - 'setup.sh'
       - 'tests/**'
       - '.github/workflows/install-smoke.yml'
@@ -50,6 +52,11 @@ jobs:
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run EC Control Stub Tests
+        run: |
+          set -euo pipefail
+          bash tests/ec-control-test.sh
 
       - name: Stub Boot-Time Tools (systemctl / udevadm / ectool)
         run: |
