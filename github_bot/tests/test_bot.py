@@ -25,7 +25,7 @@ from agent_orchestrator import (  # noqa: E402
     validate_triage_report,
 )
 from deterministic_scanner import DeterministicScanner  # noqa: E402
-from github_runner import GitHubAPIClient  # noqa: E402
+from github_runner import GitHubAPIClient, _validate_pinned_ref  # noqa: E402
 from llm_client import (  # noqa: E402
     LLMClientError,
     interpolate_env_vars,
@@ -488,8 +488,18 @@ class TestGithubRunnerFlows(unittest.TestCase):
     def test_review_mode_resolves_pr_number_from_issue_comment_event(self) -> None:
         import github_runner
         self._write_event({"issue": {"number": 7, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/7"}}})
+
+        def fake_git(cmd, **kwargs):
+            if cmd[:2] == ["git", "rev-parse"]:
+                return ("a" * 40 + "\n") if "origin/main" in cmd[3] else ("b" * 40 + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
         with mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
-            "github_runner.subprocess.check_output", return_value="fake diff content"
+            "github_runner.subprocess.check_output", side_effect=fake_git
         ):
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -497,6 +507,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(rc, 0)
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.pr_number, 7)
+        # Local fallback provenance is the resolved origin/main / HEAD SHAs.
+        self.assertEqual((ctx.base_sha, ctx.head_sha), ("a" * 40, "b" * 40))
 
     def test_review_mode_raises_without_diff(self) -> None:
         import github_runner
@@ -936,6 +948,245 @@ class TestPRFilesPagination(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.client.get_pr_files(42)
 
+    def test_get_pr_files_rejects_malformed_entries(self) -> None:
+        cases = {
+            "non-dict item": ["not-a-dict"],
+            "missing filename": [{"name": "x.txt"}],
+            "empty filename": [{"filename": ""}],
+            "filename int": [{"filename": 123}],
+            "filename None": [{"filename": None}],
+        }
+        for label, batch in cases.items():
+            with self.subTest(case=label):
+                with mock.patch.object(self.client, "_request", return_value=(batch, {})):
+                    with self.assertRaises(RuntimeError):
+                        self.client.get_pr_files(42)
+
+    def test_get_pr_files_rejects_duplicate_across_pages(self) -> None:
+        page1 = [{"filename": f"file-{i}.txt"} for i in range(100)]
+        page2 = [{"filename": "file-0.txt"}]
+
+        with mock.patch.object(self.client, "_request", side_effect=[(page1, {}), (page2, {})]) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+
+        self.assertEqual(mock_request.call_count, 2)
+
+    def test_get_pr_files_exactly_3000_files_succeeds_via_probe_page(self) -> None:
+        pages = [[{"filename": f"file-{p * 100 + i}.txt"} for i in range(100)] for p in range(30)]
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page, {}) for page in pages] + [([], {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(len(result), 3000)
+        self.assertEqual(result[-1], "file-2999.txt")
+        self.assertEqual(mock_request.call_count, 31)
+        self.assertEqual(
+            mock_request.call_args_list[-1],
+            mock.call("pulls/42/files?per_page=100&page=31", return_headers=True),
+        )
+
+    def test_get_pr_files_follows_link_after_empty_first_page(self) -> None:
+        link = '<https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2>; rel="next"'
+        page2 = [{"filename": "a.txt"}, {"filename": "b.txt"}]
+
+        with mock.patch.object(self.client, "_request", side_effect=[([], {"Link": link}), (page2, {})]) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(result, ["a.txt", "b.txt"])
+        self.assertEqual(mock_request.call_count, 2)
+        self.assertEqual(
+            mock_request.call_args_list[-1],
+            mock.call("https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2", return_headers=True),
+        )
+
+    def test_get_pr_files_follows_link_after_empty_second_page(self) -> None:
+        link = '<https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=3>; rel="next"'
+        page1 = [{"filename": f"file-{i}.txt"} for i in range(100)]
+        page3 = [{"filename": "z.txt"}]
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {}), ([], {"Link": link}), (page3, {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(len(result), 101)
+        self.assertEqual(result[-1], "z.txt")
+        self.assertEqual(mock_request.call_count, 3)
+
+    def test_get_pr_files_raises_when_probe_page_non_empty(self) -> None:
+        pages = [[{"filename": f"file-{p * 100 + i}.txt"} for i in range(100)] for p in range(30)]
+
+        with mock.patch.object(
+            self.client,
+            "_request",
+            side_effect=[(page, {}) for page in pages] + [([{"filename": "extra.txt"}], {})],
+        ) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+
+        self.assertEqual(mock_request.call_count, 31)
+
+    def test_get_pr_files_raises_when_probe_page_has_next_link(self) -> None:
+        pages = [[{"filename": f"file-{p * 100 + i}.txt"} for i in range(100)] for p in range(30)]
+        link = '<https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=32>; rel="next"'
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page, {}) for page in pages] + [([], {"Link": link})]
+        ) as mock_request:
+            with self.assertRaises(RuntimeError):
+                self.client.get_pr_files(42)
+
+        self.assertEqual(mock_request.call_count, 31)
+
+    def test_get_pr_files_rejects_untrusted_next_links(self) -> None:
+        cases = {
+            "evil host": "https://evil.example/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "http scheme": "http://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "userinfo": "https://user:pass@api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "different repo": "https://api.github.com/repos/other/repo/pulls/42/files?per_page=100&page=2",
+            "different pr": "https://api.github.com/repos/owner/repo/pulls/99/files?per_page=100&page=2",
+            "nonstandard port": "https://api.github.com:8443/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+            "invalid port": "https://api.github.com:abc/repos/owner/repo/pulls/42/files?per_page=100&page=2",
+        }
+        for label, url in cases.items():
+            with self.subTest(case=label):
+                page1 = [{"filename": "a.txt"}]
+                with mock.patch.object(
+                    self.client, "_request", side_effect=[(page1, {"Link": f'<{url}>; rel="next"'})]
+                ) as mock_request:
+                    with self.assertRaises(RuntimeError):
+                        self.client.get_pr_files(42)
+                self.assertEqual(mock_request.call_count, 1)
+
+    def test_get_pr_files_follows_link_with_explicit_443_port(self) -> None:
+        url = "https://api.github.com:443/repos/owner/repo/pulls/42/files?per_page=100&page=2"
+        page1 = [{"filename": "a.txt"}]
+        page2 = [{"filename": "b.txt"}]
+
+        with mock.patch.object(
+            self.client, "_request", side_effect=[(page1, {"Link": f"<{url}>; rel=\"next\""}), (page2, {})]
+        ) as mock_request:
+            result = self.client.get_pr_files(42)
+
+        self.assertEqual(result, ["a.txt", "b.txt"])
+        self.assertEqual(mock_request.call_args_list[-1], mock.call(url, return_headers=True))
+
+
+class TestGitHubAPIRequestURLGuard(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = GitHubAPIClient("owner/repo", "token")
+
+    def test_absolute_api_url_preserved_verbatim_and_headers_returned(self) -> None:
+        captured = []
+
+        class FakeResp:
+            headers = {"X-Test": "1"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"ok": True}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req)
+            return FakeResp()
+
+        url = "https://api.github.com/repos/owner/repo/pulls/42/files?per_page=100&page=2"
+        with mock.patch("github_runner.urllib.request.urlopen", side_effect=fake_urlopen):
+            parsed, headers = self.client._request(url, return_headers=True)
+
+        self.assertEqual(parsed, {"ok": True})
+        self.assertEqual(headers, {"X-Test": "1"})
+        self.assertEqual(captured[0].full_url, url)
+
+    def test_relative_endpoint_still_uses_base_url(self) -> None:
+        captured = []
+
+        class FakeResp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"number": 42}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req)
+            return FakeResp()
+
+        with mock.patch("github_runner.urllib.request.urlopen", side_effect=fake_urlopen):
+            parsed = self.client._request("pulls/42")
+
+        self.assertEqual(parsed, {"number": 42})
+        self.assertEqual(captured[0].full_url, "https://api.github.com/repos/owner/repo/pulls/42")
+
+    def test_absolute_http_url_rejected_without_urlopen(self) -> None:
+        with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
+            with self.assertRaises(ValueError):
+                self.client._request("http://api.github.com/repos/owner/repo/pulls/42")
+        mock_urlopen.assert_not_called()
+
+    def test_absolute_evil_host_rejected_without_urlopen(self) -> None:
+        with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
+            with self.assertRaises(ValueError):
+                self.client._request("https://evil.example/repos/owner/repo/pulls/42")
+        mock_urlopen.assert_not_called()
+
+    def test_absolute_userinfo_url_rejected_without_urlopen(self) -> None:
+        with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
+            with self.assertRaises(ValueError):
+                self.client._request("https://user@api.github.com/repos/owner/repo/pulls/42")
+        mock_urlopen.assert_not_called()
+
+    def test_absolute_uppercase_https_and_explicit_443_allowed_verbatim(self) -> None:
+        captured = []
+
+        class FakeResp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"ok": True}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req)
+            return FakeResp()
+
+        urls = [
+            "HTTPS://api.github.com/repos/owner/repo/pulls/42",
+            "https://api.github.com:443/repos/owner/repo/pulls/42",
+        ]
+        with mock.patch("github_runner.urllib.request.urlopen", side_effect=fake_urlopen):
+            for url in urls:
+                self.assertEqual(self.client._request(url), {"ok": True})
+
+        # Passed through unchanged, never mangled onto the base_url path.
+        self.assertEqual([req.full_url for req in captured], urls)
+
+    def test_absolute_nonstandard_or_invalid_port_rejected_without_urlopen(self) -> None:
+        for port in ("8443", "abc"):
+            with self.subTest(port=port):
+                with mock.patch("github_runner.urllib.request.urlopen") as mock_urlopen:
+                    with self.assertRaises(ValueError):
+                        self.client._request(f"https://api.github.com:{port}/repos/owner/repo/pulls/42")
+                mock_urlopen.assert_not_called()
+
 
 class TestPinnedReviewPaths(unittest.TestCase):
     """#68: pinned git refs win over the live API; API fallback is SHA-pinned."""
@@ -971,6 +1222,200 @@ class TestPinnedReviewPaths(unittest.TestCase):
             }
         })
 
+    @staticmethod
+    def _meta(base_sha, head_sha, title="meta title", body="meta body", changed_files=1):
+        return {
+            "number": 42,
+            "title": title,
+            "body": body,
+            "changed_files": changed_files,
+            "base": {"ref": "main", "sha": base_sha},
+            "head": {"ref": "feat", "sha": head_sha},
+        }
+
+    def _attempt_api_fallback(
+        self, metas, files, diff_text, event_base_sha=None, event_head_sha=None,
+        event_title="event title", event_body="event body",
+    ):
+        """Run review main() in API-fallback mode; capture rc/exception and mocks."""
+        from contextlib import ExitStack
+
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        first = metas[0] if metas else {}
+        first_base, first_head, _, _ = github_runner._pr_shas(first if isinstance(first, dict) else {})
+        self._write_event({
+            "pull_request": {
+                "number": 42,
+                "title": event_title,
+                "body": event_body,
+                "base": {"ref": "main", "sha": event_base_sha if event_base_sha is not None else first_base},
+                "head": {"ref": "feat", "sha": event_head_sha if event_head_sha is not None else first_head},
+            }
+        })
+        stack = ExitStack()
+        mock_api_cls = stack.enter_context(mock.patch("github_runner.GitHubAPIClient"))
+        stack.enter_context(mock.patch("github_runner.LLMClient"))
+        mock_orch = stack.enter_context(mock.patch("github_runner.AgentOrchestrator"))
+        api_instance = mock_api_cls.return_value
+        api_instance.get_pr.side_effect = list(metas)
+        api_instance.get_pr_files.return_value = files
+        api_instance.get_pr_diff.return_value = diff_text
+        orch_instance = mock_orch.return_value
+        orch_instance.run_pr_review.return_value = "REPORT"
+        orch_instance.config = {"commentMarker": "<!-- MARKER -->"}
+        rc, exc = None, None
+        try:
+            rc = github_runner.main(["--mode=review"])
+        except Exception as err:  # captured for assertion by callers
+            exc = err
+        finally:
+            stack.close()
+        ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
+        return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "ctx": ctx}
+
+    def _attempt_pinned_review(self, metadata, event_base_sha, event_head_sha):
+        """Run review main() on the pinned-git path with a fake git; capture outcome."""
+        from contextlib import ExitStack
+
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._write_event({
+            "pull_request": {
+                "number": 42,
+                "title": "event title",
+                "body": "event body",
+                "base": {"ref": "main", "sha": event_base_sha},
+                "head": {"ref": "feat", "sha": event_head_sha},
+            }
+        })
+        git_calls: list[list[str]] = []
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if cmd[:2] == ["git", "rev-parse"]:
+                return (base_sha + "\n") if "review-base" in cmd[3] else (head_sha + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        stack = ExitStack()
+        mock_api_cls = stack.enter_context(mock.patch("github_runner.GitHubAPIClient"))
+        stack.enter_context(mock.patch("github_runner.LLMClient"))
+        mock_orch = stack.enter_context(mock.patch("github_runner.AgentOrchestrator"))
+        stack.enter_context(mock.patch("github_runner.subprocess.check_output", side_effect=fake_git))
+        api_instance = mock_api_cls.return_value
+        api_instance.get_pr.return_value = metadata
+        orch_instance = mock_orch.return_value
+        orch_instance.run_pr_review.return_value = "REPORT"
+        orch_instance.config = {"commentMarker": "<!-- MARKER -->"}
+        rc, exc = None, None
+        try:
+            rc = github_runner.main(["--mode=review"])
+        except Exception as err:  # captured for assertion by callers
+            exc = err
+        finally:
+            stack.close()
+        ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
+        return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "ctx": ctx, "git_calls": git_calls}
+
+    def _attempt_local_review(self, event_base_sha=None, event_head_sha=None):
+        """Run review main() --dry-run on the local fallback path; capture outcome."""
+        from contextlib import ExitStack
+
+        import github_runner
+
+        os.environ.pop("GITHUB_TOKEN", None)
+        base_obj = {"ref": "main"} if event_base_sha is None else {"ref": "main", "sha": event_base_sha}
+        head_obj = {"ref": "feat"} if event_head_sha is None else {"ref": "feat", "sha": event_head_sha}
+        self._write_event({
+            "pull_request": {
+                "number": 42,
+                "title": "event title",
+                "body": "event body",
+                "base": base_obj,
+                "head": head_obj,
+            }
+        })
+        git_calls: list[list[str]] = []
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if cmd[:2] == ["git", "rev-parse"]:
+                return ("a" * 40 + "\n") if "origin/main" in cmd[3] else ("b" * 40 + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        stack = ExitStack()
+        mock_orch = stack.enter_context(mock.patch("github_runner.AgentOrchestrator"))
+        stack.enter_context(mock.patch("github_runner.subprocess.check_output", side_effect=fake_git))
+        orch_instance = mock_orch.return_value
+        orch_instance.run_pr_review.return_value = "REPORT"
+        rc, exc = None, None
+        try:
+            rc = github_runner.main(["--mode=review", "--dry-run"])
+        except Exception as err:  # captured for assertion by callers
+            exc = err
+        finally:
+            stack.close()
+        ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
+        return {"rc": rc, "exc": exc, "orch": orch_instance, "ctx": ctx, "git_calls": git_calls}
+
+    def _attempt_pinned_verify_mismatch(self, mismatch_ref):
+        """Run pinned review where rev-parse returns c*40 for exactly one ref."""
+        from contextlib import ExitStack
+
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._pr_event(base_sha, head_sha)
+        git_calls: list[list[str]] = []
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if cmd[:2] == ["git", "rev-parse"]:
+                if "review-base" in cmd[3]:
+                    return ("c" * 40 + "\n") if mismatch_ref == "base" else (base_sha + "\n")
+                return ("c" * 40 + "\n") if mismatch_ref == "head" else (head_sha + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        stack = ExitStack()
+        mock_api_cls = stack.enter_context(mock.patch("github_runner.GitHubAPIClient"))
+        stack.enter_context(mock.patch("github_runner.LLMClient"))
+        mock_orch = stack.enter_context(mock.patch("github_runner.AgentOrchestrator"))
+        stack.enter_context(mock.patch("github_runner.subprocess.check_output", side_effect=fake_git))
+        api_instance = mock_api_cls.return_value
+        orch_instance = mock_orch.return_value
+        rc, exc = None, None
+        try:
+            rc = github_runner.main(["--mode=review"])
+        except Exception as err:  # captured for assertion by callers
+            exc = err
+        finally:
+            stack.close()
+        return {"rc": rc, "exc": exc, "api": api_instance, "orch": orch_instance, "git_calls": git_calls}
+
     def test_pinned_refs_env_uses_git_path_with_api_client_present(self) -> None:
         import github_runner
 
@@ -983,16 +1428,19 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self._pr_event(base_sha, head_sha)
 
         git_calls: list[list[str]] = []
+        expected_range = f"{base_sha}...{head_sha}"
 
         def fake_git(cmd, **kwargs):
             git_calls.append(list(cmd))
-            if cmd[:2] == ["git", "rev-parse"] and cmd[2].endswith("review-base"):
+            if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "--verify" and "review-base" in cmd[3]:
                 return base_sha + "\n"
-            if cmd[:2] == ["git", "rev-parse"] and cmd[2].endswith("review-head"):
+            if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "--verify" and "review-head" in cmd[3]:
                 return head_sha + "\n"
             if "--name-only" in cmd:
+                self.assertEqual(cmd[-1], expected_range)
                 return "docs/x.md\n"
             if cmd[:2] == ["git", "diff"]:
+                self.assertEqual(cmd[-1], expected_range)
                 return _BENIGN_DIFF
             raise AssertionError(f"unexpected git command: {cmd}")
 
@@ -1014,22 +1462,39 @@ class TestPinnedReviewPaths(unittest.TestCase):
             github_runner.AgentOrchestrator, "run_pr_review", capturing_run
         ):
             api_instance = mock_api_cls.return_value
+            # Metadata pair equals the pinned pair, so its title/body are adopted
+            # even though the event already carried a (non-empty) title/body.
+            api_instance.get_pr.return_value = {
+                "title": "meta title",
+                "body": "meta body",
+                "base": {"ref": "main", "sha": base_sha},
+                "head": {"ref": "feat", "sha": head_sha},
+            }
             rc = github_runner.main(["--mode=review"])
 
         self.assertEqual(rc, 0)
-        # Exact diff range the code constructs from the pinned env refs (F5).
-        expected_range = "refs/c640-bot/review-base...refs/c640-bot/review-head"
-        self.assertIn(["git", "diff", expected_range], git_calls)
-        self.assertIn(["git", "diff", "--name-only", expected_range], git_calls)
+        # Refs are resolved with --verify <ref>^{commit} BEFORE any diff, and
+        # the diff range is built from the resolved SHAs, never the ref strings.
+        rev_parse_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "rev-parse"]]
+        diff_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "diff"]]
+        self.assertTrue(rev_parse_idx and diff_idx)
+        self.assertLess(max(rev_parse_idx), min(diff_idx))
+        self.assertIn(["git", "rev-parse", "--verify", "refs/c640-bot/review-base^{commit}"], git_calls)
+        self.assertIn(["git", "rev-parse", "--verify", "refs/c640-bot/review-head^{commit}"], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", "--name-only", expected_range], git_calls)
         api_instance.get_pr_diff.assert_not_called()
         api_instance.get_pr_files.assert_not_called()
         self.assertEqual(len(captured_ctxs), 1)
         self.assertEqual(captured_ctxs[0].base_sha, base_sha)
         self.assertEqual(captured_ctxs[0].head_sha, head_sha)
+        self.assertEqual(captured_ctxs[0].title, "meta title")
+        self.assertEqual(captured_ctxs[0].body, "meta body")
         api_instance.publish_sticky_comment.assert_called_once()
         published_body = api_instance.publish_sticky_comment.call_args.args[1]
         self.assertIn(head_sha, published_body)
         self.assertIn(base_sha, published_body)
+        self.assertEqual(api_instance.publish_sticky_comment.call_args.kwargs.get("expected_base_sha"), base_sha)
         self.assertEqual(api_instance.publish_sticky_comment.call_args.kwargs.get("expected_head_sha"), head_sha)
 
     def test_pinned_sha_mismatch_aborts_without_publish(self) -> None:
@@ -1059,6 +1524,24 @@ class TestPinnedReviewPaths(unittest.TestCase):
         mock_orch.return_value.run_pr_review.assert_not_called()
         api_instance.publish_sticky_comment.assert_not_called()
 
+    def test_pinned_base_sha_mismatch_only_aborts_without_diff_or_publish(self) -> None:
+        result = self._attempt_pinned_verify_mismatch("base")
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertTrue(result["git_calls"])
+        self.assertFalse(any(c[:2] == ["git", "diff"] for c in result["git_calls"]))
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_pinned_head_sha_mismatch_only_aborts_without_diff_or_publish(self) -> None:
+        result = self._attempt_pinned_verify_mismatch("head")
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertTrue(result["git_calls"])
+        self.assertFalse(any(c[:2] == ["git", "diff"] for c in result["git_calls"]))
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
     def test_api_fallback_aborts_when_head_moves_between_calls(self) -> None:
         import github_runner
 
@@ -1070,6 +1553,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
             "number": 42,
             "title": "title",
             "body": "body",
+            "changed_files": 1,
             "base": {"ref": "main", "sha": base_sha},
             "head": {"ref": "feat", "sha": head_before},
         }
@@ -1077,6 +1561,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
             "number": 42,
             "title": "title",
             "body": "body",
+            "changed_files": 1,
             "base": {"ref": "main", "sha": base_sha},
             "head": {"ref": "feat", "sha": head_after},
         }
@@ -1105,8 +1590,9 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self._pr_event(base_sha, head_sha)
         meta = {
             "number": 42,
-            "title": "title",
-            "body": "body",
+            "title": "snapshot title",
+            "body": "snapshot body",
+            "changed_files": 1,
             "base": {"ref": "main", "sha": base_sha},
             "head": {"ref": "feat", "sha": head_sha},
         }
@@ -1128,8 +1614,12 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ctx = orch_instance.run_pr_review.call_args.args[0]
         self.assertEqual((ctx.base_sha, ctx.head_sha), (base_sha, head_sha))
         self.assertEqual(ctx.changed_files, ["docs/x.md"])
+        # Snapshot wins unconditionally, and the diff is the pinned snapshot's.
+        self.assertEqual(ctx.title, "snapshot title")
+        self.assertEqual(ctx.body, "snapshot body")
+        self.assertEqual(ctx.diff_text, _BENIGN_DIFF)
         api_instance.publish_sticky_comment.assert_called_once_with(
-            42, "REPORT", "<!-- MARKER -->", expected_head_sha=head_sha
+            42, "REPORT", "<!-- MARKER -->", expected_base_sha=base_sha, expected_head_sha=head_sha
         )
 
     def test_invalid_pinned_ref_aborts_before_any_git_call(self) -> None:
@@ -1185,7 +1675,9 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ), mock.patch.object(client, "get_issue_comments", return_value=[]) as mock_comments, mock.patch.object(
             client, "_request"
         ) as mock_request:
-            client.publish_sticky_comment(42, "body", "<!-- MARKER -->", expected_head_sha="b" * 40)
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
 
         mock_request.assert_not_called()
         mock_comments.assert_not_called()
@@ -1195,9 +1687,11 @@ class TestPinnedReviewPaths(unittest.TestCase):
         with mock.patch.object(
             client, "get_pr", return_value={"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
         ), mock.patch.object(client, "get_issue_comments", return_value=[]), mock.patch.object(
-            client, "_request"
-        ) as mock_request:
-            client.publish_sticky_comment(42, "body", "<!-- MARKER -->", expected_head_sha="b" * 40)
+            client, "_resolve_bot_login", return_value=None
+        ), mock.patch.object(client, "_request") as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
 
         mock_request.assert_called_once_with("issues/42/comments", method="POST", data={"body": "body"})
 
@@ -1213,15 +1707,688 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
             client, "_request"
         ) as mock_request:
-            client.publish_sticky_comment(42, "body", "<!-- MARKER -->", expected_head_sha="b" * 40)
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
 
         self.assertEqual(mock_get_pr.call_count, 2)
         mock_request.assert_not_called()
 
+    def test_sticky_base_move_at_entry_skips_without_fetching_comments(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        moved_base = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "c" * 40, "ref": "main"}}
+        with mock.patch.object(client, "get_pr", return_value=moved_base) as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=[]
+        ) as mock_comments, mock.patch.object(client, "_request") as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        self.assertEqual(mock_get_pr.call_count, 1)
+        mock_comments.assert_not_called()
+        mock_request.assert_not_called()
+
+    def test_sticky_base_move_late_before_post_skips(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        matching = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        moved_base = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "c" * 40, "ref": "main"}}
+        with mock.patch.object(client, "get_pr", side_effect=[matching, moved_base]) as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=[]
+        ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        self.assertEqual(mock_get_pr.call_count, 2)
+        mock_request.assert_not_called()
+
+    def test_sticky_base_move_late_before_patch_skips(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        matching = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        moved_base = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "c" * 40, "ref": "main"}}
+        bot_comment = [
+            {"id": 42, "body": "<!-- MARKER -->\nold", "user": {"login": "github-actions[bot]", "type": "Bot"}}
+        ]
+        with mock.patch.object(client, "get_pr", side_effect=[matching, moved_base]) as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=bot_comment
+        ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        self.assertEqual(mock_get_pr.call_count, 2)
+        mock_request.assert_not_called()
+
+    def test_sticky_partial_pair_never_publishes(self) -> None:
+        for kwargs in ({"expected_head_sha": "b" * 40}, {"expected_base_sha": "a" * 40}):
+            with self.subTest(kwargs=kwargs):
+                client = GitHubAPIClient("owner/repo", "token")
+                with mock.patch.object(client, "get_pr") as mock_get_pr, mock.patch.object(
+                    client, "get_issue_comments", return_value=[]
+                ) as mock_comments, mock.patch.object(client, "_request") as mock_request:
+                    client.publish_sticky_comment(42, "body", "<!-- MARKER -->", **kwargs)
+
+                mock_get_pr.assert_not_called()
+                mock_comments.assert_not_called()
+                mock_request.assert_not_called()
+
+    def test_sticky_recheck_exception_skips_publish(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(client, "get_pr", side_effect=RuntimeError("boom")), mock.patch.object(
+            client, "get_issue_comments", return_value=[]
+        ) as mock_comments, mock.patch.object(client, "_request") as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        mock_comments.assert_not_called()
+        mock_request.assert_not_called()
+
+    def test_sticky_non_dict_recheck_skips_publish(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(client, "get_pr", return_value=["not-a-dict"]), mock.patch.object(
+            client, "get_issue_comments", return_value=[]
+        ) as mock_comments, mock.patch.object(client, "_request") as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        mock_comments.assert_not_called()
+        mock_request.assert_not_called()
+
+    def test_sticky_duplicate_bot_comments_patch_every_candidate(self) -> None:
+        client = GitHubAPIClient("owner/repo", "token")
+        matching = {"head": {"sha": "b" * 40, "ref": "feat"}, "base": {"sha": "a" * 40, "ref": "main"}}
+        comments = [
+            {"id": 1, "body": "<!-- MARKER -->\nfirst", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+            {"id": 2, "body": "<!-- MARKER -->\nsecond", "user": {"login": "github-actions[bot]", "type": "Bot"}},
+        ]
+        with mock.patch.object(client, "get_pr", return_value=matching) as mock_get_pr, mock.patch.object(
+            client, "get_issue_comments", return_value=comments
+        ), mock.patch.object(client, "_resolve_bot_login", return_value=None), mock.patch.object(
+            client, "_request"
+        ) as mock_request:
+            client.publish_sticky_comment(
+                42, "body", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+            )
+
+        # Entry + one late re-check, then PATCH each duplicate and never POST.
+        self.assertEqual(mock_get_pr.call_count, 2)
+        self.assertEqual(
+            mock_request.call_args_list,
+            [
+                mock.call("issues/comments/1", method="PATCH", data={"body": "body"}),
+                mock.call("issues/comments/2", method="PATCH", data={"body": "body"}),
+            ],
+        )
+
     def test_explain_report_includes_pinned_head_sha(self) -> None:
         orch, _stub = _make_stub_orchestrator(["### 💡 Plain-Language Summary\n- **Overview**: hi"])
-        summary = orch.run_explanation("title", "body", _BENIGN_DIFF, head_sha="b" * 40)
+        summary = orch.run_explanation("title", "body", _BENIGN_DIFF, head_sha="b" * 40, base_sha="a" * 40)
         self.assertIn("b" * 40, summary)
+        self.assertIn("a" * 40, summary)
+
+    # --- API completeness (R76-03): count + header reconciliation ---
+
+    def test_api_fallback_base_only_move_between_snapshots_aborts(self) -> None:
+        before = self._meta("a" * 40, "b" * 40)
+        after = self._meta("c" * 40, "b" * 40)
+        result = self._attempt_api_fallback([before, after], ["docs/x.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertEqual(result["api"].get_pr.call_count, 2)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_count_mismatch_aborts(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=2)
+        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_count_after_differs_aborts(self) -> None:
+        before = self._meta("a" * 40, "b" * 40, changed_files=1)
+        after = self._meta("a" * 40, "b" * 40, changed_files=2)
+        result = self._attempt_api_fallback([before, after], ["docs/x.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_non_hex_api_sha_aborts(self) -> None:
+        meta = self._meta("a" * 40, "not-a-hex-sha")
+        result = self._attempt_api_fallback([meta, meta], ["docs/x.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["api"].get_pr_files.assert_not_called()
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_non_dict_metadata_after_aborts(self) -> None:
+        before = self._meta("a" * 40, "b" * 40)
+        result = self._attempt_api_fallback([before, ["not-a-dict"]], ["docs/x.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        self.assertEqual(result["api"].get_pr.call_count, 2)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_diff_missing_file_header_aborts(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=2)
+        result = self._attempt_api_fallback([meta, meta], ["docs/x.md", "docs/y.md"], _BENIGN_DIFF)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_fallback_rename_diff_header_uses_new_path(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        rename_diff = "diff --git a/old.txt b/new.txt\n@@ -0,0 +1 @@\n+hi\n"
+        result = self._attempt_api_fallback([meta, meta], ["new.txt"], rename_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["new.txt"])
+        result["api"].publish_sticky_comment.assert_called_once()
+
+    def test_api_fallback_quoted_diff_header_with_space_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        quoted_diff = 'diff --git "a/docs/my file.md" "b/docs/my file.md"\n@@ -0,0 +1 @@\n+hi\n'
+        result = self._attempt_api_fallback([meta, meta], ["docs/my file.md"], quoted_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["docs/my file.md"])
+
+    def test_api_fallback_c_style_quoted_diff_header_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        # Git C-quotes non-ASCII paths as octal escapes: café.py -> caf\303\251.py.
+        quoted_diff = 'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n@@ -0,0 +1 @@\n+hi\n'
+        result = self._attempt_api_fallback([meta, meta], ["café.py"], quoted_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["café.py"])
+
+    def test_api_fallback_empty_diff_and_empty_file_list_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=0)
+        result = self._attempt_api_fallback([meta, meta], [], "")
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, [])
+
+    def test_api_fallback_binary_diff_header_passes(self) -> None:
+        meta = self._meta("a" * 40, "b" * 40, changed_files=1)
+        binary_diff = "diff --git a/bin.dat b/bin.dat\nBinary files a/bin.dat and b/bin.dat differ\n"
+        result = self._attempt_api_fallback([meta, meta], ["bin.dat"], binary_diff)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].changed_files, ["bin.dat"])
+        result["api"].publish_sticky_comment.assert_called_once()
+
+    # --- Snapshot wins (R76-04) ---
+
+    def test_api_snapshot_mismatch_with_event_aborts_before_orchestrator(self) -> None:
+        meta = self._meta("a" * 40, "c" * 40, title="new title", body="new body")
+        result = self._attempt_api_fallback(
+            [meta, meta], ["docs/x.md"], _BENIGN_DIFF,
+            event_base_sha="a" * 40, event_head_sha="b" * 40,
+            event_title="old title", event_body="old body",
+        )
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_api_snapshot_base_mismatch_with_event_aborts_before_orchestrator(self) -> None:
+        # Base-only variant: event base disagrees with the stable snapshot base, head matches.
+        meta = self._meta("c" * 40, "b" * 40, title="new title", body="new body")
+        result = self._attempt_api_fallback(
+            [meta, meta], ["docs/x.md"], _BENIGN_DIFF,
+            event_base_sha="a" * 40, event_head_sha="b" * 40,
+            event_title="old title", event_body="old body",
+        )
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+
+    def test_pinned_metadata_pair_mismatch_keeps_event_title_body(self) -> None:
+        metadata = self._meta("a" * 40, "c" * 40, title="meta title", body="meta body")
+        result = self._attempt_pinned_review(metadata, "a" * 40, "b" * 40)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].title, "event title")
+        self.assertEqual(result["ctx"].body, "event body")
+
+    def test_pinned_metadata_pair_match_adopts_title_body(self) -> None:
+        metadata = self._meta("a" * 40, "b" * 40, title="meta title", body="meta body")
+        result = self._attempt_pinned_review(metadata, "a" * 40, "b" * 40)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["ctx"].title, "meta title")
+        self.assertEqual(result["ctx"].body, "meta body")
+
+    def test_pinned_event_sha_mismatch_aborts_before_diff_and_publish(self) -> None:
+        result = self._attempt_pinned_review(self._meta("a" * 40, "b" * 40), "a" * 40, "d" * 40)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+        self.assertFalse(any(c[:2] == ["git", "diff"] for c in result["git_calls"]))
+
+    def test_pinned_event_base_mismatch_aborts_before_diff_and_publish(self) -> None:
+        # Base-only variant: event base disagrees with pinned base, head matches.
+        result = self._attempt_pinned_review(self._meta("a" * 40, "b" * 40), "d" * 40, "b" * 40)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+        result["api"].publish_sticky_comment.assert_not_called()
+        self.assertFalse(any(c[:2] == ["git", "diff"] for c in result["git_calls"]))
+
+    # --- Local fallback provenance (R76-06) ---
+
+    def test_local_fallback_event_sha_mismatch_aborts(self) -> None:
+        result = self._attempt_local_review(event_base_sha="a" * 40, event_head_sha="d" * 40)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+
+    def test_local_fallback_event_base_mismatch_aborts(self) -> None:
+        # Base-only variant: event base disagrees with resolved origin/main, head matches.
+        result = self._attempt_local_review(event_base_sha="d" * 40, event_head_sha="b" * 40)
+
+        self.assertIsInstance(result["exc"], RuntimeError)
+        result["orch"].run_pr_review.assert_not_called()
+
+    def test_local_fallback_matching_event_shas_use_resolved_provenance(self) -> None:
+        result = self._attempt_local_review(event_base_sha="a" * 40, event_head_sha="b" * 40)
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
+        self.assertEqual((result["ctx"].base_ref, result["ctx"].head_ref), ("origin/main", "HEAD"))
+
+    def test_local_fallback_without_event_shas_uses_resolved_provenance(self) -> None:
+        result = self._attempt_local_review()
+
+        self.assertIsNone(result["exc"])
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
+        self.assertEqual((result["ctx"].base_ref, result["ctx"].head_ref), ("origin/main", "HEAD"))
+
+    # --- Lone pinned env (R76-06 both-or-neither) ---
+
+    def test_lone_base_ref_env_aborts_before_git_api_orchestrator(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        self._pr_event("a" * 40, "b" * 40)
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output"
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+
+        mock_git.assert_not_called()
+        api_instance.get_pr.assert_not_called()
+        mock_orch.return_value.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_lone_base_sha_env_aborts_before_git_api_orchestrator(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_SHA"] = "a" * 40
+        self._pr_event("a" * 40, "b" * 40)
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output"
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+
+        mock_git.assert_not_called()
+        api_instance.get_pr.assert_not_called()
+        mock_orch.return_value.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_pinned_refs_from_env_rejects_all_lone_combos(self) -> None:
+        import github_runner
+
+        lone_cases = {
+            "only base_ref": {"REVIEW_BASE_REF": "refs/c640-bot/review-base"},
+            "only head_ref": {"REVIEW_HEAD_REF": "refs/c640-bot/review-head"},
+            "only base_sha": {"REVIEW_BASE_SHA": "a" * 40},
+            "only head_sha": {"REVIEW_HEAD_SHA": "b" * 40},
+        }
+        for label, env in lone_cases.items():
+            with self.subTest(case=label):
+                for name in ("REVIEW_BASE_REF", "REVIEW_HEAD_REF", "REVIEW_BASE_SHA", "REVIEW_HEAD_SHA"):
+                    os.environ.pop(name, None)
+                os.environ.update(env)
+                with self.assertRaises(RuntimeError):
+                    github_runner._pinned_refs_from_env()
+
+    def test_pinned_refs_from_env_accepts_complete_pairs(self) -> None:
+        import github_runner
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "REVIEW_BASE_REF": "refs/c640-bot/review-base",
+                "REVIEW_HEAD_REF": "refs/c640-bot/review-head",
+                "REVIEW_BASE_SHA": "a" * 40,
+                "REVIEW_HEAD_SHA": "b" * 40,
+            },
+        ):
+            self.assertEqual(
+                github_runner._pinned_refs_from_env(),
+                ("refs/c640-bot/review-base", "refs/c640-bot/review-head", "a" * 40, "b" * 40),
+            )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("REVIEW_BASE_REF", "REVIEW_HEAD_REF", "REVIEW_BASE_SHA", "REVIEW_HEAD_SHA"):
+                os.environ.pop(name, None)
+            self.assertEqual(github_runner._pinned_refs_from_env(), ("", "", "", ""))
+
+    def test_lone_base_ref_env_aborts_explain(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 42, "title": "t", "body": "b", "pull_request": {"url": "x"}},
+        })
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output"
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=explain"])
+
+        mock_git.assert_not_called()
+        api_instance.get_pr.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+        mock_orch.return_value.run_explanation.assert_not_called()
+
+    def test_lone_head_ref_env_aborts_explain(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 42, "title": "t", "body": "b", "pull_request": {"url": "x"}},
+        })
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output"
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=explain"])
+
+        mock_git.assert_not_called()
+        api_instance.get_pr.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+        mock_orch.return_value.run_explanation.assert_not_called()
+
+    # --- Explain snapshot wiring (R76-02/R76-04) ---
+
+    def test_explain_api_branch_uses_snapshot_and_both_shas(self) -> None:
+        import github_runner
+
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 42, "title": "event title", "body": "event body", "pull_request": {"url": "x"}},
+        })
+        meta = self._meta("a" * 40, "b" * 40, title="snapshot title", body="snapshot body")
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = [meta, meta]
+            api_instance.get_pr_diff.return_value = _BENIGN_DIFF
+            orch_instance = mock_orch.return_value
+            orch_instance.run_explanation.return_value = "SUMMARY"
+            orch_instance.config = {"commandMarker": "<!-- MARKER -->"}
+            rc = github_runner.main(["--mode=explain"])
+
+        self.assertEqual(rc, 0)
+        args, kwargs = orch_instance.run_explanation.call_args
+        self.assertEqual(args[0], "snapshot title")
+        self.assertEqual(args[1], "snapshot body")
+        self.assertEqual(kwargs.get("base_sha"), "a" * 40)
+        self.assertEqual(kwargs.get("head_sha"), "b" * 40)
+        api_instance.publish_sticky_comment.assert_called_once_with(
+            42, "SUMMARY", "<!-- MARKER -->", expected_base_sha="a" * 40, expected_head_sha="b" * 40
+        )
+
+    def test_explain_pinned_branch_metadata_match_adopts_title_and_both_shas(self) -> None:
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 42, "title": "event title", "body": "event body", "pull_request": {"url": "x"}},
+        })
+
+        def fake_git(cmd, **kwargs):
+            if cmd[:2] == ["git", "rev-parse"]:
+                return (base_sha + "\n") if "review-base" in cmd[3] else (head_sha + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=fake_git
+        ):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._meta(
+                base_sha, head_sha, title="meta title", body="meta body"
+            )
+            orch_instance = mock_orch.return_value
+            orch_instance.run_explanation.return_value = "SUMMARY"
+            orch_instance.config = {"commandMarker": "<!-- MARKER -->"}
+            rc = github_runner.main(["--mode=explain"])
+
+        self.assertEqual(rc, 0)
+        args, kwargs = orch_instance.run_explanation.call_args
+        self.assertEqual(args[0], "meta title")
+        self.assertEqual(args[1], "meta body")
+        self.assertEqual(kwargs.get("base_sha"), base_sha)
+        self.assertEqual(kwargs.get("head_sha"), head_sha)
+        api_instance.publish_sticky_comment.assert_called_once_with(
+            42, "SUMMARY", "<!-- MARKER -->", expected_base_sha=base_sha, expected_head_sha=head_sha
+        )
+
+    def test_explain_pinned_metadata_pair_mismatch_keeps_event_title(self) -> None:
+        import github_runner
+
+        base_sha, head_sha = "a" * 40, "b" * 40
+        os.environ["GITHUB_TOKEN"] = "fake-token"
+        os.environ["REVIEW_BASE_REF"] = "refs/c640-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/c640-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = base_sha
+        os.environ["REVIEW_HEAD_SHA"] = head_sha
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 42, "title": "event title", "body": "event body", "pull_request": {"url": "x"}},
+        })
+
+        def fake_git(cmd, **kwargs):
+            if cmd[:2] == ["git", "rev-parse"]:
+                return (base_sha + "\n") if "review-base" in cmd[3] else (head_sha + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            if cmd[:2] == ["git", "diff"]:
+                return _BENIGN_DIFF
+            raise AssertionError(f"unexpected git command: {cmd}")
+
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch(
+            "github_runner.LLMClient"
+        ), mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=fake_git
+        ):
+            api_instance = mock_api_cls.return_value
+            # Metadata pair differs from the pinned pair: ignore it entirely.
+            api_instance.get_pr.return_value = self._meta(
+                base_sha, "c" * 40, title="meta title", body="meta body"
+            )
+            orch_instance = mock_orch.return_value
+            orch_instance.run_explanation.return_value = "SUMMARY"
+            orch_instance.config = {"commandMarker": "<!-- MARKER -->"}
+            rc = github_runner.main(["--mode=explain"])
+
+        self.assertEqual(rc, 0)
+        args, kwargs = orch_instance.run_explanation.call_args
+        self.assertEqual(args[0], "event title")
+        self.assertEqual(args[1], "event body")
+        self.assertEqual(kwargs.get("base_sha"), base_sha)
+        self.assertEqual(kwargs.get("head_sha"), head_sha)
+
+
+class TestPinnedRefValidation(unittest.TestCase):
+    """R76-06: revspec tightening on ref validation and rev-parse shape."""
+
+    def test_validator_rejects_dangerous_refs(self) -> None:
+        rejected = [
+            "HEAD~1",
+            "HEAD^{tree}",
+            "refs/heads/main@{0}",
+            "/tmp",
+            "--output=/tmp/x",
+            "a//b",
+            "refs/heads/x.lock",
+            "@",
+            ".hidden",
+            "refs/heads/",
+            "a\\b",
+            "fix/a?b",
+            "fix/a*b",
+            "fix/a[b",
+            "fix/a^b",
+            "fix/a~b",
+            "a..b",
+            "a:b",
+            "a b",
+            "a\tb",
+            "a\x01b",
+        ]
+        for ref in rejected:
+            with self.subTest(ref=ref):
+                with self.assertRaises(RuntimeError):
+                    _validate_pinned_ref(ref, "base")
+
+    def test_validator_accepts_plain_refs(self) -> None:
+        for ref in ["refs/c640-bot/review-head", "origin/main", "HEAD", "fix/x", "fix/branch", "main"]:
+            with self.subTest(ref=ref):
+                _validate_pinned_ref(ref, "base")  # must not raise
+
+    def test_git_rev_parse_uses_verify_commit_suffix(self) -> None:
+        import github_runner
+
+        with mock.patch("github_runner.subprocess.check_output", return_value="abc123\n") as mock_git:
+            resolved = github_runner._git_rev_parse("origin/main")
+
+        self.assertEqual(resolved, "abc123")
+        mock_git.assert_called_once_with(
+            ["git", "rev-parse", "--verify", "origin/main^{commit}"], text=True, errors="replace"
+        )
+
+    def test_git_rev_parse_rejects_invalid_ref_before_git(self) -> None:
+        import github_runner
+
+        with mock.patch("github_runner.subprocess.check_output") as mock_git:
+            with self.assertRaises(RuntimeError):
+                github_runner._git_rev_parse("HEAD~1")
+        mock_git.assert_not_called()
+
+    def test_git_rev_parse_empty_ref_raises_without_git_call(self) -> None:
+        import github_runner
+
+        with mock.patch("github_runner.subprocess.check_output") as mock_git:
+            with self.assertRaises(RuntimeError):
+                github_runner._git_rev_parse("")
+        mock_git.assert_not_called()
+
+    def test_git_diff_between_refs_empty_ref_raises_without_git_call(self) -> None:
+        import github_runner
+
+        with mock.patch("github_runner.subprocess.check_output") as mock_git:
+            with self.assertRaises(RuntimeError):
+                github_runner._git_diff_between_refs("", "HEAD")
+        mock_git.assert_not_called()
+
+    def test_diff_b_paths_decodes_c_quoted_escapes(self) -> None:
+        from github_runner import _diff_b_paths
+
+        diff_text = (
+            'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n'
+            r'diff --git "a/we\"ird\\name.txt" "b/we\"ird\\name.txt"' + "\n"
+            "diff --git a/plain.txt b/plain.txt\n"
+        )
+        self.assertEqual(_diff_b_paths(diff_text), ["café.py", 'we"ird\\name.txt', "plain.txt"])
+
+    def test_git_diff_between_refs_resolves_first_and_diffs_sha_range(self) -> None:
+        import github_runner
+
+        git_calls: list[list[str]] = []
+
+        def fake_git(cmd, **kwargs):
+            git_calls.append(list(cmd))
+            if cmd[:2] == ["git", "rev-parse"]:
+                return ("a" * 40 + "\n") if "origin/main" in cmd[3] else ("b" * 40 + "\n")
+            if "--name-only" in cmd:
+                return "docs/x.md\n"
+            return _BENIGN_DIFF
+
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_git):
+            diff_text, files = github_runner._git_diff_between_refs("origin/main", "HEAD")
+
+        self.assertEqual(diff_text, _BENIGN_DIFF)
+        self.assertEqual(files, ["docs/x.md"])
+        expected_range = f"{'a' * 40}...{'b' * 40}"
+        rev_parse_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "rev-parse"]]
+        diff_idx = [i for i, c in enumerate(git_calls) if c[:2] == ["git", "diff"]]
+        self.assertLess(max(rev_parse_idx), min(diff_idx))
+        self.assertIn(["git", "diff", "--no-ext-diff", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", "--name-only", expected_range], git_calls)
 
 
 class TestReviewVerdictFailClosed(unittest.TestCase):
