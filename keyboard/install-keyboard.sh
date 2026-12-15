@@ -1019,10 +1019,18 @@ _install_keyd_step_body() {
         return 3
     fi
 
-    if ! sudo systemctl enable keyd 2> /dev/null; then
-        log_warn "Failed to enable keyd (try: sudo systemctl enable keyd)"
-    fi
+    # Capture the enable rc explicitly (system scope, no --now) but
+    # still attempt the restart below: restart proves the deployed
+    # config loads. Enablement is what makes keyd start at boot, so an
+    # enable failure must not be reported as dual-role included (see
+    # the post-restart check); the --with-keyd help promises failure
+    # (rc 1/3) when the service cannot be activated.
+    local keyd_enable_rc=0
+    sudo systemctl enable keyd || keyd_enable_rc=$?
     if ! sudo systemctl restart keyd 2> /dev/null; then
+        if [ "$keyd_enable_rc" -ne 0 ]; then
+            log_error "keyd enable also failed (rc=$keyd_enable_rc) before the restart failure; attempting recovery of the previous config below"
+        fi
         KEYD_STATE="failed"
         log_warn "Failed to restart keyd after deploying $KEYD_DST; restoring previous config and retrying"
         local recovery_rc=0
@@ -1051,6 +1059,20 @@ _install_keyd_step_body() {
                 return 1
                 ;;
         esac
+    fi
+
+    if [ "$keyd_enable_rc" -ne 0 ]; then
+        # Restart succeeded, so the deployed config is loaded and
+        # running, but keyd is NOT enabled at boot: the caller must not
+        # claim dual-role included. Retain the snapshot (marked) for
+        # retry/manual recovery instead of consuming it, mirroring the
+        # restart-failure retain branch above; a retry re-captures a
+        # fresh per-deploy snapshot and the first-wins service record
+        # above is preserved.
+        KEYD_STATE="failed"
+        log_error "Failed to enable keyd (rc=$keyd_enable_rc); keyd config is deployed and running (restart succeeded) but keyd is not enabled at boot, so dual-role is NOT included. Fix enablement (e.g. unmask keyd) and retry the install, or enable manually: sudo systemctl enable keyd"
+        _keyd_snapshot_retain_notice "keyd enable failed"
+        return 1
     fi
 
     # Recommend libinput quirk for GNOME Wayland
@@ -3154,7 +3176,18 @@ _install_keyboard_body() {
                 sudo -u "$real_user3" XDG_RUNTIME_DIR="/run/user/$uid3" systemctl --user daemon-reload 2> /dev/null || true
             fi
         fi
-        sudo systemctl --global enable c640-kbd-backlight-sync.service 2> /dev/null || true
+        # daemon-reload above stays best-effort (no bus/session may
+        # exist), but --global enable differs: it is a pure file
+        # operation needing no bus, and it is this step's core goal.
+        # Check its rc explicitly (errexit may be suppressed by the
+        # caller's dispatch) and refuse to claim success on failure;
+        # the original-state record above is retained for retry.
+        local global_enable_rc=0
+        sudo systemctl --global enable c640-kbd-backlight-sync.service || global_enable_rc=$?
+        if [ "$global_enable_rc" -ne 0 ]; then
+            log_error "Failed to enable c640-kbd-backlight-sync.service globally (rc=$global_enable_rc); refusing to claim success - unmask/fix and retry (original-state record retained for uninstall/retry)."
+            return 1
+        fi
         # Try to start for current user if graphical session is active.
         # Use restart (not start): an upgrade replaces the daemon binary, but
         # `start` is a no-op when the service is already active, so the OLD
@@ -3218,7 +3251,7 @@ _install_keyboard_body() {
                 log_warn "keyd config deployed but no keyd service is active; dual-role NOT active (install keyd or use --keyd-config-only to accept this explicitly)"
                 ;;
             *)
-                log_error "keyd step did not complete (config rejected, install failed or restart failed/reverted; rc=$keyd_rc); keyboard hwdb/backlight changes are still installed"
+                log_error "keyd step did not complete (config rejected, install failed, enable failed or restart failed/reverted; rc=$keyd_rc); keyboard hwdb/backlight changes are still installed"
                 ;;
         esac
     fi
@@ -3240,7 +3273,7 @@ _install_keyboard_body() {
                 # explains the missing service.
                 ;;
             failed)
-                log_error "keyd dual-role NOT deployed (restart failed or config rejected; see errors above)"
+                log_error "keyd dual-role NOT deployed (enable/restart failed or config rejected; see errors above)"
                 ;;
             *)
                 log_error "keyd dual-role NOT deployed (keyd step reported state '${KEYD_STATE:-unset}'; see errors above)"

@@ -208,8 +208,25 @@ _install_power_body() {
             log_error "Failed to record the tlp system-scope service state; refusing to enable tlp (uninstall would not restore service state)."
             return 1
         fi
-        sudo systemctl enable --now thermald 2> /dev/null || true
-        sudo systemctl enable --now tlp 2> /dev/null || true
+        # Attempt BOTH enables (no fail-fast between them) and capture
+        # each rc explicitly: this body can run under an
+        # errexit-suppressed dispatch, where `set -e` alone would not
+        # stop a failed enable. A failed enable (e.g. masked/absent
+        # unit) must not be followed by the success banner below; the
+        # pre-enable records above are retained for uninstall/retry
+        # (first-wins on retry preserves the originals).
+        local thermald_enable_rc=0 tlp_enable_rc=0
+        sudo systemctl enable --now thermald || thermald_enable_rc=$?
+        if [ "$thermald_enable_rc" -ne 0 ]; then
+            log_error "Failed to enable thermald (rc=$thermald_enable_rc); the thermald original-state record is retained for uninstall/retry - unmask/fix thermald and retry the install."
+        fi
+        sudo systemctl enable --now tlp || tlp_enable_rc=$?
+        if [ "$tlp_enable_rc" -ne 0 ]; then
+            log_error "Failed to enable tlp (rc=$tlp_enable_rc); the tlp original-state record is retained for uninstall/retry - unmask/fix tlp and retry the install."
+        fi
+        if [ "$thermald_enable_rc" -ne 0 ] || [ "$tlp_enable_rc" -ne 0 ]; then
+            return 1
+        fi
     fi
 
     log_section "Power optimizations installed successfully! ⚡"

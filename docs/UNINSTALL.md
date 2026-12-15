@@ -8,7 +8,10 @@ backlight user service, "lossless" covers the **global** enablement the
 installer changed (`--global enable`/`--global disable`); a pre-existing
 per-user **local** enablement is never captured and is left untouched by
 uninstall (see the keyboard backlight bullet under Rollback safety
-guarantees).
+guarantees). Relatedly, if a power (`thermald`/`tlp`), backlight
+global, or `keyd` enable fails during install, that install now
+fails with rc 1 and no success claim for that enablement, with the
+captured original-state records retained for uninstall/retry.
 
 ---
 

@@ -9807,6 +9807,15 @@ case "$*" in
             exit 1
         fi
         ;;
+    # Stage-4 keyd enable-failure knob: only the `enable keyd` verb
+    # fails rc 1 (restart still succeeds). The trailing space in the
+    # pattern keeps `is-enabled keyd` (worded probes) out of this arm.
+    *"enable keyd"*)
+        if [ "${STUB_KEYD_ENABLE_FAIL:-0}" = "1" ]; then
+            printf 'stub: forced keyd enable failure\n' >&2
+            exit 1
+        fi
+        ;;
     # uninstall_keyboard() queries with --quiet; match both spellings so the
     # ownership guard is actually exercised (default: keyd active/enabled).
     # Worded forms print the exact token the strict capture/probes
@@ -11159,6 +11168,141 @@ test_keyd_restart_unrecoverable_returns_failure() {
     fi
     assert_contains "RETAINED at $retained" "$(cat "$caller_sandbox/log.txt" 2> /dev/null || echo "")" \
         "unrecoverable restart: log names the retained snapshot"
+}
+
+test_keyd_enable_failure_restart_ok_refuses_success() {
+    # Stage-4 keyd enable-failure honesty: `enable keyd` fails rc 1
+    # (STUB_KEYD_ENABLE_FAIL; restart still succeeds, proving the
+    # deployed config loads/runs). The step must return 1 with
+    # KEYD_STATE=failed — keyd is not enabled at boot, so dual-role
+    # must not be claimed included/active (the _install_keyboard_body
+    # caller maps state=failed to KEYD_DEPLOYED=0, a NOT-deployed
+    # line and final rc 1; that caller mapping is already pinned by
+    # the restart-failure tests). The snapshot is retained (marked)
+    # instead of cleaned, and the first-wins keyd service record is
+    # retained. Heal (knob off): rc 0 verified, the heal run's own
+    # snapshot is cleaned, and only the first marked snapshot
+    # remains (mirrors the service-manifest-failure recovery
+    # pattern: two snapshots at restart, one retained dir after).
+    # Direct-step harness (run_keyd_install_step) is used so the
+    # full-caller backlight step cannot mint an incidental record
+    # from host state in this sandbox.
+    local sandbox="/tmp/rollback-test-keyd-enable-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local retained="" snap_dirs="" step_rc=0
+    setup_keyd_caller_sandbox "$sandbox" valid
+    : > "$sandbox/systemctl.log"
+
+    export STUB_KEYD_ENABLE_FAIL=1
+    step_rc=0
+    run_keyd_install_step "$sandbox" > "$sandbox/step.log" 2>&1 || step_rc=$?
+    unset STUB_KEYD_ENABLE_FAIL
+    assert_eq "1" "$step_rc" "Stage4 keyd enable-fail: install_keyd_step returns 1"
+    assert_eq "1" "$(cat "$sandbox/step-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail: step-rc.txt records rc 1"
+    assert_eq "failed" "$(cat "$sandbox/step-state.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail: KEYD_STATE=failed"
+    assert_contains "Failed to enable keyd (rc=1)" "$(cat "$sandbox/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: enable failure logged with rc"
+    assert_contains "sudo systemctl enable keyd" "$(cat "$sandbox/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: manual recovery command logged"
+    assert_contains "config is deployed and running (restart succeeded)" "$(cat "$sandbox/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: log states config deployed+running via restart"
+    assert_contains "dual-role is NOT included" "$(cat "$sandbox/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: dual-role-not-included wording logged"
+    assert_not_contains "keyd dual-role included" "$(cat "$sandbox/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: no dual-role included claim"
+    assert_not_contains "keyd dual-role active" "$(cat "$sandbox/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: no dual-role active claim"
+    assert_eq "1" "$(grep -c 'enable keyd' "$sandbox/systemctl.log" 2> /dev/null || true)" \
+        "Stage4 keyd enable-fail: enable keyd attempted exactly once"
+    assert_eq "1" "$(grep -c 'restart keyd' "$sandbox/systemctl.log" 2> /dev/null || true)" \
+        "Stage4 keyd enable-fail: restart keyd still attempted exactly once (and succeeded)"
+    assert_eq "VALID_CROS_CONF" "$(cat "$sandbox/etc/keyd/cros.conf" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail: config remains deployed after restart-ok"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail: keyd service record retained (first-wins)"
+    assert_eq "keyd" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail: retained record is the keyd system record"
+    retained="$(snapshot_dir "$sandbox")"
+    if [ -n "$retained" ] && sudo test -d "$retained"; then
+        ok
+    else
+        fail "Stage4 keyd enable-fail: snapshot retained on disk (not cleaned)"
+    fi
+    if [ -n "$retained" ] && sudo test -f "$retained/.failed"; then
+        ok
+    else
+        fail "Stage4 keyd enable-fail: retained snapshot carries a .failed marker"
+    fi
+    assert_contains "RETAINED at $retained" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail: log names the retained snapshot"
+
+    # Heal: knob off. Retry captures a fresh per-deploy snapshot,
+    # enables+restarts OK, cleans only its own snapshot; the first
+    # marked snapshot is retained and the service record stays
+    # first-wins (still exactly one).
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/step.log"
+    step_rc=0
+    run_keyd_install_step "$sandbox" > "$sandbox/step.log" 2>&1 || step_rc=$?
+    assert_eq "0" "$step_rc" "Stage4 keyd enable-fail heal: step returns 0 once enable succeeds"
+    assert_eq "0" "$(cat "$sandbox/step-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail heal: step-rc.txt records rc 0"
+    assert_eq "verified" "$(cat "$sandbox/step-state.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail heal: KEYD_STATE=verified"
+    assert_contains "enable keyd" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail heal: enable keyd ran on heal"
+    assert_contains "restart keyd" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd enable-fail heal: restart keyd ran on heal"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd enable-fail heal: still exactly one keyd service record (first-wins)"
+    snap_dirs="$(sudo find "$sandbox/snapshots" -mindepth 1 -maxdepth 1 -type d 2> /dev/null | wc -l | tr -d '[:space:]')"
+    assert_eq "1" "$snap_dirs" \
+        "Stage4 keyd enable-fail heal: heal snapshot cleaned, only the first retained snapshot remains"
+    assert_eq "$retained" "$(snapshot_dir "$sandbox")" \
+        "Stage4 keyd enable-fail heal: retained dir is the first run's snapshot"
+    if [ -n "$retained" ] && sudo test -f "$retained/.failed"; then
+        ok
+    else
+        fail "Stage4 keyd enable-fail heal: retained snapshot still carries its .failed marker"
+    fi
+
+    # Both-fail sub-case (P4-2): enable AND restart both fail. The
+    # existing restart-failure recovery path must run unchanged
+    # (previous config restored attempt, unrecoverable branch with
+    # STUB_RESTART_FAIL_ALWAYS), the enable-failure note must be
+    # logged, state must be failed, and dual-role must not be
+    # claimed. Both stub knobs combine in one direct-step run.
+    local sandbox2="/tmp/rollback-test-keyd-enable-restart-fail"
+    local retained2=""
+    setup_keyd_restart_recoverable_sandbox "$sandbox2" yes
+    : > "$sandbox2/systemctl.log"
+    export STUB_KEYD_ENABLE_FAIL=1 STUB_RESTART_FAIL_ALWAYS=1
+    step_rc=0
+    run_keyd_install_step "$sandbox2" > "$sandbox2/step.log" 2>&1 || step_rc=$?
+    unset STUB_KEYD_ENABLE_FAIL STUB_RESTART_FAIL_ALWAYS
+    assert_eq "1" "$step_rc" "Stage4 keyd both-fail: install_keyd_step returns 1"
+    assert_eq "failed" "$(cat "$sandbox2/step-state.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd both-fail: KEYD_STATE=failed"
+    assert_contains "keyd enable also failed (rc=1)" "$(cat "$sandbox2/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd both-fail: enable-failure note logged before recovery"
+    assert_contains "Failed to restart keyd after deploying" "$(cat "$sandbox2/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd both-fail: existing restart-failure recovery path taken"
+    assert_contains "keyd restart could not be recovered" "$(cat "$sandbox2/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd both-fail: unrecoverable restart branch logged"
+    assert_contains "dual-role config is not active" "$(cat "$sandbox2/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd both-fail: dual-role-not-active wording logged"
+    assert_not_contains "keyd dual-role included" "$(cat "$sandbox2/step.log" 2> /dev/null || echo "")" \
+        "Stage4 keyd both-fail: no dual-role included claim"
+    assert_eq "ORIGINAL" "$(cat "$sandbox2/etc/keyd/cros.conf" 2> /dev/null || echo MISSING)" \
+        "Stage4 keyd both-fail: previous cros.conf restored by recovery"
+    retained2="$(snapshot_dir "$sandbox2")"
+    if [ -n "$retained2" ] && sudo test -f "$retained2/.failed"; then
+        ok
+    else
+        fail "Stage4 keyd both-fail: snapshot retained with .failed marker after failed recovery"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -26928,6 +27072,112 @@ EOF
         "R73-03 power enabled-runtime positive twin: success banner logged"
 }
 
+test_power_install_enable_failure_no_success_banner() {
+    # Stage-4 enable-failure honesty: a failed `enable --now` (e.g.
+    # masked/absent unit) must NOT be swallowed by `|| true` into a
+    # success banner. Both enables are attempted (no fail-fast), each
+    # failure is log_error-ed by unit, the install returns 1 before
+    # the banner/follow-up echoes, and both pre-enable records
+    # (false/false, captured before any enable) are retained for
+    # uninstall/retry. Symmetric tlp-fail sub-case swaps the unit.
+    # Positive twin (both succeed rc 0 + banner) is the Stage1 test
+    # above and must keep passing.
+    local sandbox="/tmp/rollback-test-power-enable-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local enable_count dump
+
+    setup_caller_uninstall_sandbox "$sandbox" power
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *"enable --now thermald"*) printf 'stub: forced thermald enable failure\n' >&2; exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(thermald): install rc 1 (errexit-suppressed dispatch)"
+    assert_contains "Failed to enable thermald (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): log_error names the failed thermald enable"
+    assert_not_contains "Failed to enable tlp" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): no tlp failure logged (tlp enable succeeded)"
+    assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): NO success banner in install.stdout"
+    assert_not_contains "To test your S0ix Modern Standby health" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): no follow-up echo after failure"
+    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "Stage4 power enable-fail(thermald): enable --now thermald attempted exactly once"
+    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "Stage4 power enable-fail(thermald): enable --now tlp attempted exactly once (no fail-fast)"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(thermald): both service records retained (capture precedes enable)"
+    assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(thermald): thermald+tlp records retained"
+    dump="$(python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}/{}".format(s["name"], str(s["was_enabled"]).lower(), str(s["was_active"]).lower()) for s in ss))' "$mp" 2> /dev/null || echo MISSING)"
+    assert_eq "thermald:false/false tlp:false/false" "$dump" \
+        "Stage4 power enable-fail(thermald): records are false/false (pre-enable capture)"
+
+    # Heal sub-case (same sandbox): stub swapped to canonical success,
+    # rerun converges rc 0 with the banner, and the first-wins records
+    # stay exactly two (no duplicates, originals preserved).
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(thermald) heal: install rc 0 in same sandbox"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald) heal: success banner present on heal"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(thermald) heal: still exactly 2 service records (first-wins)"
+    assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(thermald) heal: thermald+tlp records preserved"
+
+    # Symmetric sub-case: tlp fails, thermald succeeds.
+    setup_caller_uninstall_sandbox "$sandbox" power
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *"enable --now tlp"*) printf 'stub: forced tlp enable failure\n' >&2; exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(tlp): install rc 1"
+    assert_contains "Failed to enable tlp (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(tlp): log_error names the failed tlp enable"
+    assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(tlp): NO success banner in install.stdout"
+    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "Stage4 power enable-fail(tlp): enable --now thermald attempted exactly once"
+    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$enable_count" "Stage4 power enable-fail(tlp): enable --now tlp attempted exactly once"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(tlp): both service records retained"
+    assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "Stage4 power enable-fail(tlp): thermald+tlp records retained"
+}
+
 test_uninstall_ownership_ec_pending_only_reset() {
     # Stage 6A minimal wiring: a battery-full-pending-only install
     # (crash on the enable/write seam: intent durable, battery-full
@@ -29094,7 +29344,9 @@ EOF
     # STUB_KBD_REACTIVATE_ON_RELOAD (daemon-reload
     # re-sets both active flags), STUB_KBD_STUCK_ACTIVE (is-active
     # always active), STUB_KBD_START_FAIL, STUB_KBD_SYSTEM_START_FAIL
-    # (scope-split: only the system-scope start/restart fails).
+    # (scope-split: only the system-scope start/restart fails),
+    # STUB_KBD_GLOBAL_ENABLE_FAIL (only the --global enable verb
+    # fails rc 1 before setting the enabled flag).
     # keyd queries keep the setup_keyd_stubs semantics exactly.
     {
         printf '#!/usr/bin/env bash\n'
@@ -29216,6 +29468,10 @@ case "$*" in
                 exit 0
                 ;;
             enable)
+                if [ "$_scope" = "global" ] && [ "${STUB_KBD_GLOBAL_ENABLE_FAIL:-0}" = "1" ]; then
+                    printf 'stub: forced global enable failure\n' >&2
+                    exit 1
+                fi
                 if [ "${STUB_KBD_ENABLE_FAIL:-0}" = "1" ]; then
                     printf 'stub: forced enable failure\n' >&2
                     exit 1
@@ -30851,6 +31107,58 @@ test_uninstall_ownership_keyboard_enabled_runtime_refuses_enable() {
         "#73 R73-03 KBD enabled-runtime: --global enable ran on heal"
     assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "#73 R73-03 KBD enabled-runtime: service record written on heal"
+}
+
+test_uninstall_ownership_keyboard_global_enable_failure_refuses_success() {
+    # Stage-4 enable-failure honesty: --global enable is a pure file
+    # operation (no bus needed) and this step's core goal, unlike the
+    # best-effort daemon-reload/--user restart. STUB_KBD_GLOBAL_ENABLE_FAIL
+    # fails only that verb (rc 1, no enabled flag set). The install
+    # must abort rc 1 BEFORE the --user restart attempt and the
+    # success line, with the original-state service record retained
+    # for retry. Heal (knob off): rc 0, enable runs, success line.
+    local sandbox="/tmp/rollback-test-own-kbd-global-enable-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    _setup_kbd_backlight_uninstall_sandbox "$sandbox" hwdb-only
+    export STUB_KBD_GLOBAL_ENABLE_FAIL=1
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    unset STUB_KBD_GLOBAL_ENABLE_FAIL
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 KBD global-enable-fail: install rc 1 when --global enable fails"
+    assert_contains "Failed to enable c640-kbd-backlight-sync.service globally (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: failure logged with rc"
+    assert_not_contains "User service enabled (global)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: NO success line in log.txt"
+    assert_not_contains "Chromebook top-row keyboard mapping and backlight sync installed!" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: NO final install banner in log.txt"
+    assert_not_contains "Installing kbd backlight sleep hook" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: sleep-hook step NOT reached after failure"
+    assert_contains "--global enable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: --global enable attempted"
+    assert_not_contains "restart c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: --user restart NOT attempted after failure (systemctl log)"
+    assert_not_contains "restart c640-kbd-backlight-sync" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: --user restart NOT attempted after failure (caller log)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 KBD global-enable-fail: original-state service record retained"
+    local rec_count=""
+    rec_count="$(manifest_count "$mp" records 2> /dev/null || echo MISSING)"
+    if [ "$rec_count" != "MISSING" ] && [ "$rec_count" -ge 1 ]; then ok; else fail "Stage4 KBD global-enable-fail: file records retained for retry (count=$rec_count)"; fi
+    if [ ! -e "$sandbox/kbd-enabled-global" ]; then ok; else fail "Stage4 KBD global-enable-fail: global enabled flag NOT set by the failed enable"; fi
+
+    : > "$sandbox/systemctl.log"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_kbd_backlight_install "$sandbox" 0 testuser
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage4 KBD global-enable-fail: healed install rc 0 (knob off)"
+    assert_contains "User service enabled (global)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: success line on heal"
+    assert_contains "--global enable c640-kbd-backlight-sync" "$(cat "$sandbox/systemctl.log" 2> /dev/null || echo "")" \
+        "Stage4 KBD global-enable-fail: --global enable ran on heal"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage4 KBD global-enable-fail: service record retained (first-wins) on heal"
+    if [ -e "$sandbox/kbd-enabled-global" ]; then ok; else fail "Stage4 KBD global-enable-fail: global enabled flag set on heal"; fi
 }
 
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved() {
@@ -33222,6 +33530,7 @@ test_keyd_prepare_link_without_backup
 test_keyd_prepare_link_bound_missing_no_placeholder
 test_keyd_find_rollback_backup_shared_resolver
 test_keyd_restart_unrecoverable_returns_failure
+test_keyd_enable_failure_restart_ok_refuses_success
 test_keyd_was_existing_false_removes_new_link
 test_keyd_legacy_manifest_without_component
 test_keyd_legacy_upgrade_link_already_removed
@@ -33377,6 +33686,7 @@ test_ec_enable_cat_confirmed_absent_refuses_expected_record
 test_ec_enable_state_query_error_blocks_enable
 test_ec_enable_enabled_runtime_blocks_enable
 test_power_install_enabled_runtime_service_record_failure_refuses_enable
+test_power_install_enable_failure_no_success_banner
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
@@ -33447,6 +33757,7 @@ test_uninstall_ownership_keyboard_r3_uid_mismatch_refuses
 test_uninstall_ownership_keyboard_r3_install_while_pending_refused
 test_uninstall_ownership_keyboard_r5_service_record_failure_refuses_enable
 test_uninstall_ownership_keyboard_enabled_runtime_refuses_enable
+test_uninstall_ownership_keyboard_global_enable_failure_refuses_success
 test_uninstall_ownership_keyboard_r3_ln_race_winner_preserved
 test_uninstall_ownership_keyboard_r3_consume_failure_seams
 test_uninstall_ownership_keyboard_r3_restore_action_noop_remove_detected
