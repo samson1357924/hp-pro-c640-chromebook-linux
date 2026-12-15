@@ -25223,6 +25223,109 @@ EOF
     chmod +x "$sandbox/stub/python3"
 }
 
+_setup_ec_remove_action_fail_stub() {
+    # $1=sandbox $2=action name (Stage C P1 fault injection): replace
+    # the caller sandbox's python3 stub with one that fails ONLY the
+    # manifest_remove_action writer for $2 (its python code carries
+    # the MANIFEST_REMOVE_ACTION marker and $5 is the action name,
+    # argc=6 exactly like the STUB_FAIL_ACTION pattern in
+    # _setup_ec_enable_install_sandbox) while the flag file
+    # $sandbox/remove-action-fail-on exists; every other python call
+    # passes through to the real interpreter. Removing the flag
+    # between two uninstall runs models a transient writer failure
+    # (e.g. the Stage 8 first cleanup consume of
+    # uninstall-files-rolled-back) that heals for the retry.
+    local sandbox="$1" marker="$2"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_REMOVE_ACTION_FAIL_FLAG=%q\n' "$sandbox/remove-action-fail-on"
+        printf '_REMOVE_ACTION_FAIL_MARKER=%q\n' "$marker"
+        cat << 'EOF'
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_ACTION"* ]] && [ "${5:-}" = "$_REMOVE_ACTION_FAIL_MARKER" ] && [ -e "$_REMOVE_ACTION_FAIL_FLAG" ]; then
+    printf 'stub: forced manifest_remove_action writer failure for %s\n' "$_REMOVE_ACTION_FAIL_MARKER" >&2
+    exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    } > "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/python3"
+}
+
+_setup_ec_remove_action_fail_stub_stage8() {
+    # $1=sandbox $2=action name (W6/W7 Stage 8-only fault
+    # injection): like _setup_ec_remove_action_fail_stub, but the
+    # forced manifest_remove_action failure for $2 fires ONLY
+    # once the on-disk manifest ($3 in the writer call) contains
+    # uninstall-service-restored -- i.e. only at Stage 8 cleanup
+    # time. This modelling is necessary because UNGATED, a
+    # battery-full/-pending remove failure trips Stage 3's
+    # REQUIRED auth consume first (reset verified, abort before
+    # any rollback, service record retained: a different, already
+    # converging window), while a Stage 8-only writer/lock fault
+    # is the W6/W7 window. While
+    # $sandbox/remove-action-fail-on exists and the manifest gate
+    # matches, the writer exits 1; every other python call passes
+    # through to the real interpreter. Removing the flag between
+    # runs models the fault healing for the retry.
+    local sandbox="$1" marker="$2"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_REMOVE_ACTION_FAIL_FLAG=%q\n' "$sandbox/remove-action-fail-on"
+        printf '_REMOVE_ACTION_FAIL_MARKER=%q\n' "$marker"
+        cat << 'EOF'
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_ACTION"* ]] && [ "${5:-}" = "$_REMOVE_ACTION_FAIL_MARKER" ] && [ -e "$_REMOVE_ACTION_FAIL_FLAG" ] && grep -q 'uninstall-service-restored' "${3:-/nonexistent}" 2> /dev/null; then
+    printf 'stub: forced Stage 8 manifest_remove_action writer failure for %s\n' "$_REMOVE_ACTION_FAIL_MARKER" >&2
+    exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    } > "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/python3"
+}
+
+_setup_ec_trust_flip_stub() {
+    # $1=sandbox (Stage C TOCTOU seam): replace the caller sandbox's
+    # python3 stub with one that, while $sandbox/trust-flip-on
+    # exists, touches $sandbox/daemon-active-on the moment the
+    # uninstaller's trust compute runs its manifest_has_target probe
+    # (the probe python carries the R73_PROBE_HAS_TARGET marker;
+    # _ec_trust_compute is the only caller on the svc_owned=0
+    # auth-only path, and it runs AFTER the entry auth gate's
+    # is-active probe and BEFORE Stage 2 writes any marker). That
+    # models a same-name daemon (re)started during the trust-compute
+    # window: the entry probe legitimately read inactive, and only
+    # the Stage 2 immediately-before-write re-probe can still catch
+    # it. Every other python call passes through (rollback-fail
+    # branch preserved like _setup_ec_remove_service_fail_stub);
+    # removing trust-flip-on heals the seam for a retry.
+    local sandbox="$1"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_TRUST_FLIP_ON=%q\n' "$sandbox/trust-flip-on"
+        printf '_DAEMON_ACTIVE_ON=%q\n' "$sandbox/daemon-active-on"
+        cat << 'EOF'
+if [ "$1" = "-c" ] && [[ "$2" == *"R73_PROBE_HAS_TARGET"* ]] && [ -e "$_TRUST_FLIP_ON" ]; then
+    printf 'stub: daemon (re)started during trust compute\n' >> "$_DAEMON_ACTIVE_ON.flip-log" 2> /dev/null || true
+    : > "$_DAEMON_ACTIVE_ON"
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    } > "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/python3"
+}
+
 # ---------------------------------------------------------------------------
 # R73-03B: the REAL scripts/backup-restore.sh entry point must route ec
 # (explicit or via the default "all") through the staged EC uninstall
@@ -26957,8 +27060,20 @@ test_uninstall_ownership_ec_standard_install_no_reset() {
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#73 6b EC standard-install: rc 0 (no spurious disable failure)"
-    assert_not_contains "c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#73 6b EC standard-install: service disable never called"
+    # F5 strengthened form: EVERY caller.log line mentioning the
+    # battery unit must be the strict is-active probe line -- the
+    # count of unit-mentioning lines must equal the count of
+    # is-active probe lines (no disable/enable/start/stop/show
+    # line for the unit may hide among them).
+    local _unit_lines _probe_lines
+    _unit_lines="$(grep -c 'c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)"
+    _probe_lines="$(grep -c '^is-active c640-battery-limit\.service$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "$_probe_lines" "$_unit_lines" \
+        "#73 6b EC standard-install: every unit-mentioning caller.log line is the is-active probe (unit=$_unit_lines probe=$_probe_lines)"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC standard-install: strict is-active re-probe ran before the quiesced marker (Stage C F6 fresh tools-only probe; read-only, no disable)"
     assert_contains "skipping service disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC standard-install: skip logged as never deployed"
     assert_contains "Skipping EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -29939,6 +30054,350 @@ test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce() {
     _ec_trust_seams_clear
 }
 
+test_uninstall_ownership_ec_authonly_toctou_reprobe_refuses() {
+    # Stage C TOCTOU: svc_owned=0 + battery-full authorization, daemon
+    # strict-inactive at the ENTRY auth-gate probe, then the daemon
+    # (re)starts during the trust compute (the _setup_ec_trust_flip_stub
+    # seam flips daemon-active-on when _ec_trust_compute's
+    # manifest_has_target probe runs -- for svc_owned=0 the trust
+    # compute invokes no systemctl show, so its python3 manifest probe
+    # is the faithful in-window seam). Pre-fix, Stage 2 wrote
+    # uninstall-quiesced with quiesce_probe_needed still 0 and the run
+    # proceeded to reset/rollback under the running daemon. Fixed:
+    # Stage 2 re-probes strict is-active immediately before the marker
+    # write and refuses rc 1 with NO marker, no reset, files intact.
+    # Healing the flip (and the daemon stopping) lets the retry drain.
+    local sandbox="/tmp/rollback-test-own-ec-authonly-toctou"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_trust_flip_stub "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/trust-flip-on"
+    rm -f "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run1: rc 1 (daemon restarted during trust compute)"
+    if [ -e "$sandbox/daemon-active-on" ]; then ok; else fail "Stage C TOCTOU run1: flip seam must have fired during trust compute"; fi
+    assert_eq "2" "$(grep -c 'is-active c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C TOCTOU run1: strict is-active probed at entry AND re-probed at Stage 2"
+    assert_contains "not verified inactive immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: Stage 2 re-probe refusal logged"
+    assert_contains "verdict: active" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: re-probe verdict active logged"
+    assert_eq "battery-full" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run1: authorization retained, uninstall-quiesced NOT written"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C TOCTOU run1: no reset execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C TOCTOU run1: reset must NOT execute"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C TOCTOU run1: tracked file intact (no rollback)"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "Stage C TOCTOU run1: binary intact (no rollback)"; fi
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run1: file records retained"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: no success claim"
+
+    # Run 2: arm removed (no more flip) and daemon stopped: the retry
+    # passes the entry gate and the Stage 2 re-probe, resets once, drains.
+    rm -f "$sandbox/trust-flip-on" "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run2: rc 0 after daemon stopped"
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C TOCTOU run2: explicit reset executed exactly once"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run2: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run2: authorization + stage markers drained"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run2: file records consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_tools_only_active_daemon_refuses_quiesce() {
+    # Stage C F6 (fresh tools-only): binary record only -- no battery
+    # service record, no battery-full authorization, no stage markers.
+    # Pre-fix Stage 2 wrote uninstall-quiesced with no probe at all, so
+    # a concurrently running same-name daemon was staged as quiesced
+    # and the rollback proceeded under it. Fixed: the unified Stage 2
+    # re-probe requires strict inactive before the marker (fail closed
+    # exactly like the auth gate); active/unknown refuses rc 1 with no
+    # marker and the payload untouched. The inactive fresh case still
+    # drains (covered by the standard-install and real tools-only
+    # tests, plus the healed retry below).
+    local sandbox="/tmp/rollback-test-own-ec-toolsonly-active"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 ""
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only active: rc 1 refusal (fresh entry probed before any marker)"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: strict is-active probe ran"
+    assert_contains "not verified inactive immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: Stage 2 re-probe refusal logged"
+    assert_contains "will not restart" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: no-restart warning logged (F3 message pin)"
+    assert_eq "" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only active: NO uninstall-quiesced (or any stage) marker written"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C F6 tools-only active: no reset execution"
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: no disable attempted (no owned record)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C F6 tools-only active: ec binary must NEVER execute"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C F6 tools-only active: tracked payload RETAINED untouched"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "Stage C F6 tools-only active: binary payload RETAINED untouched"; fi
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: no success claim"
+
+    # F2 dry parity: the same fresh active fixture under DRY_RUN
+    # must preview the Stage 2 Would-REFUSE (the entry gate cannot
+    # fire here: no auth, no markers), rc 0, with the read-only
+    # probe actually run and the manifest byte-identical.
+    local tools_dry_before=""
+    tools_dry_before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only active dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall: c640-battery-limit.service is not verified inactive immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: Stage 2 Would-REFUSE preview logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: manual-stop guidance in preview"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: read-only probe ran under DRY_RUN"
+    assert_eq "$tools_dry_before" "$(file_hex "$mp")" \
+        "Stage C F6 tools-only active dry: manifest byte-identical"
+    assert_not_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: no exemption skip preview"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C F6 tools-only active dry: ec binary must NEVER execute"; fi
+
+    # Unknown verdict (daemon-unknown-on): same rc 1, still no marker.
+    rm -f "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-unknown-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only unknown: rc 1 refusal (inconclusive is not inactive)"
+    assert_contains "verdict: unknown" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only unknown: unknown-verdict refusal logged"
+    assert_eq "" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only unknown: still NO marker written"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C F6 tools-only unknown: tracked payload RETAINED"; fi
+
+    # Healed retry: daemon strict-inactive -> fresh tools-only drains
+    # rc 0 with no reset (need_reset=0) and no disable.
+    rm -f "$sandbox/daemon-unknown-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only inactive retry: rc 0 (fresh inactive still drains)"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C F6 tools-only inactive retry: no reset (no authorization)"
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only inactive retry: still no disable verb"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C F6 tools-only inactive retry: ec binary must NEVER execute"; fi
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only inactive retry: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only inactive retry: markers drained"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only inactive retry: file records consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_restored_without_files_done_not_exempt() {
+    # Stage C P1 exemption negative: a PLANTED uninstall-service-restored
+    # marker WITHOUT uninstall-files-rolled-back (plus quiesced/
+    # reset-done/daemon-reload and a battery-full auth), svc_owned=0,
+    # daemon active. The restored marker legitimately exists only
+    # post-files (Stage 7's tail), so this shape must NOT exempt: the
+    # auth-only gate still refuses rc 1 before any marker/reset/rollback
+    # (the Stage 2 re-probe text must NOT appear -- the entry gate owns
+    # this refusal), and DRY_RUN previews the same refusal.
+    local sandbox="/tmp/rollback-test-own-ec-restored-nofiles-unowned"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full,uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-service-restored"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: rc 1 refusal (planted marker without files-done never exempts)"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage C restored-nofiles-unowned: manifest byte-identical (refusal before any mutation)"
+    assert_eq "battery-full uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: all planted markers retained verbatim"
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: file records retained (no rollback)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: still no service record (unchanged)"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C restored-nofiles-unowned: no reset execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-nofiles-unowned: ec binary must NEVER execute"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C restored-nofiles-unowned: tracked file RETAINED"; fi
+    assert_contains "no c640-battery-limit.service service record owns the daemon" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: entry auth-gate refusal logged (gate not exempted)"
+    assert_not_contains "immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: refusal is the entry gate, not the Stage 2 re-probe"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: no success claim"
+
+    # DRY_RUN mirror: same refusal preview, manifest unchanged.
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned dry: would-refuse preview logged (exemption does not leak into dry)"
+    assert_not_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned dry: no exemption skip preview"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage C restored-nofiles-unowned dry: manifest byte-identical"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-nofiles-unowned dry: ec binary must NEVER execute"; fi
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_restored_evidence_negative_controls() {
+    # F1 evidence negatives: the restored marker plus files_done
+    # alone must NOT exempt. (a) binary record ABSENT and auth
+    # consumed, but the on-disk unit is still the PROJECT copy
+    # (byte-identical to src): present-and-different fails, so
+    # the entry gate refuses rc 1 byte-identical. (b) restored
+    # marker with a FOREIGN unit on disk, but the binary record
+    # is still PRESENT (Stage 5 rollback never consumed it):
+    # manifest_has_target returns 0, not the required exactly-1,
+    # so the gate refuses rc 1 byte-identical. (c) Same as (a) but
+    # the sandbox checkout unit SRC copy is removed: cmp rc 2
+    # (uncomparable) must NOT count as "differs" -- without the
+    # readable-src guards a byte-identical project dst would
+    # wrongly exempt and drain under the active daemon. All shapes have
+    # svc_owned=0, reset_auth=0 (no battery-full action planted),
+    # quiesced/reset-done/files/restored markers planted, and an
+    # active daemon. Pre-fixer (files_done && restored predicate)
+    # BOTH shapes exempted and drained under the active daemon.
+    local variant sandbox mp before expect_records
+    for variant in project-unit binary-present project-unit-src-missing; do
+        sandbox="/tmp/rollback-test-own-ec-restored-neg-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        if [ "$variant" = "binary-present" ]; then
+            _add_ec_target_records "$sandbox" 1 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+            printf 'FOREIGN-ORIGINAL-UNIT\n' > "$sandbox/etc/systemd/system/c640-battery-limit.service"
+            expect_records="2"
+        elif [ "$variant" = "project-unit-src-missing" ]; then
+            # dst stays the byte-identical project copy planted by
+            # _setup_ec_control_stub; only the sandbox SRC copy
+            # (CROS_ENABLEMENT_EC_UNIT_SRC seam) is removed.
+            _add_ec_target_records "$sandbox" 0 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+            expect_records="1"
+            rm -f "$sandbox/ec/c640-battery-limit.service.src"
+        else
+            _add_ec_target_records "$sandbox" 0 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+            expect_records="1"
+        fi
+        _ec_trust_seams "$sandbox"
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/daemon-active-on"
+        rm -f "$sandbox/ec-marker"
+        before="$(file_hex "$mp")"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): rc 1 refusal (evidence incomplete, never exempts)"
+        assert_eq "$before" "$(file_hex "$mp")" \
+            "Stage C restored-neg($variant): manifest byte-identical (refusal before any mutation)"
+        assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+            "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): all planted markers retained verbatim"
+        assert_eq "$expect_records" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): file records retained (no rollback)"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): still no service record (unchanged)"
+        assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C restored-neg($variant): no reset execution"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-neg($variant): ec binary must NEVER execute"; fi
+        if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C restored-neg($variant): tracked file RETAINED"; fi
+        assert_contains "no c640-battery-limit.service service record owns the daemon" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): entry auth-gate refusal logged (gate not exempted)"
+        assert_not_contains "immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): refusal is the entry gate, not the Stage 2 re-probe"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): no success claim"
+
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        _run_ec_ownership_uninstall_dryrun "$sandbox"
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant) dry: preview rc 0"
+        assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant) dry: would-refuse preview logged"
+        assert_not_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant) dry: no exemption skip preview"
+        assert_eq "$before" "$(file_hex "$mp")" \
+            "Stage C restored-neg($variant) dry: manifest byte-identical"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-neg($variant) dry: ec binary must NEVER execute"; fi
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry() {
     # Stage 6B (R73-03 acceptance): a REAL partial rollback — the
     # files rollback succeeds (binary deleted, foreign original unit
@@ -31290,6 +31749,285 @@ PY
     assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-03B EC restored-planted: success line"
     _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains() {
+    # Stage C P1 (organic, F1-parameterized over every Stage 8
+    # window): a REAL Stage 7 restore (foreign-unit fixture,
+    # staged-toggle) writes uninstall-service-restored and
+    # CONSUMES the service record, then Stage 8 cleanup fails
+    # transiently on exactly one consume (via the
+    # _setup_ec_remove_action_fail_stub writer knob): the FIRST
+    # consume (uninstall-files-rolled-back) and each LATER stage
+    # consume (uninstall-reset-done, uninstall-quiesced,
+    # uninstall-daemon-reload, uninstall-service-restored). Run 1
+    # must be rc 1 with the not-yet-consumed markers retained
+    # (per-window expectations below) and ZERO service records.
+    # The retry (svc_owned=0, restored retained, restored
+    # original legitimately active for orig 1/1) must drain rc 0
+    # via the evidence-based exemption (restored retained + no
+    # reset authorization + binary record consumed + unit not
+    # the project copy) with ZERO stop/disable/enable/start
+    # verbs and the original still enabled+active at the end --
+    # pre-fixer (files_done+restored predicate) every later
+    # window had already consumed files_done, so the auth-only
+    # gate refused those retries forever ("stop first"), and
+    # stopping the original by hand then let Stage 7 log
+    # goal-reached on the absent record without re-starting it.
+    # Orig 1/1 runs for every window; orig 1/0 spots the
+    # files window (kept) and the restored window. A DRY_RUN
+    # between the runs previews the exemption identically
+    # (the W4/W5 shapes included).
+    local combo variant fail_marker sandbox mp before
+    local orig_enabled="" orig_active="" expect_retained=""
+    for combo in "uninstall-files-rolled-back:11" "uninstall-files-rolled-back:10" "uninstall-reset-done:11" "uninstall-quiesced:11" "uninstall-daemon-reload:11" "uninstall-service-restored:11" "uninstall-service-restored:10"; do
+        fail_marker="${combo%:*}"
+        variant="${combo##*:}"
+        sandbox="/tmp/rollback-test-own-ec-stage8fail-${fail_marker#uninstall-}-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        if [ "$variant" = "11" ]; then
+            orig_enabled="1"
+            orig_active="1"
+        else
+            orig_enabled="1"
+            orig_active="0"
+        fi
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full" ec "$orig_enabled" "$orig_active"
+        _add_ec_foreign_unit_record "$sandbox"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        _setup_ec_remove_action_fail_stub "$sandbox" "$fail_marker"
+        case "$fail_marker" in
+            uninstall-files-rolled-back)
+                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" ;;
+            uninstall-reset-done)
+                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-service-restored" ;;
+            uninstall-quiesced)
+                expect_retained="uninstall-quiesced uninstall-daemon-reload uninstall-service-restored" ;;
+            uninstall-daemon-reload)
+                expect_retained="uninstall-daemon-reload uninstall-service-restored" ;;
+            uninstall-service-restored)
+                expect_retained="uninstall-service-restored" ;;
+            *)
+                expect_retained="MISSING" ;;
+        esac
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/remove-action-fail-on"
+        rm -f "$sandbox/ec-marker" "$sandbox/daemon-active-on" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: rc 1 (Stage 8 consume of $fail_marker failed)"
+        assert_eq "$expect_retained" \
+            "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: not-yet-consumed markers retained (restored durable)"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: service record ALREADY CONSUMED by Stage 7 (svc_owned=0 on retry)"
+        assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run1: battery reset executed exactly once"
+        assert_contains "Failed to consume the ec $fail_marker marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run1: Stage 8 consume failure logged"
+        assert_eq "FOREIGN-ORIGINAL-UNIT" \
+            "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: foreign unit bytes in place"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run1: incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run1: no success claim"
+        if [ "$variant" = "11" ]; then
+            assert_contains "start c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                "Stage C P1 stage8-fail($combo) run1: post-restore start ran against the foreign unit"
+            if [ -e "$sandbox/daemon-started-on" ]; then ok; else fail "Stage C P1 stage8-fail($combo) run1: restored original must read active after run1"; fi
+        else
+            assert_contains "stop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                "Stage C P1 stage8-fail($combo) run1: post-restore stop ran for the active=0 original"
+            if [ ! -e "$sandbox/daemon-started-on" ]; then ok; else fail "Stage C P1 stage8-fail($combo) run1: restored original must read inactive after run1"; fi
+        fi
+
+        # Heal the writer knob. DRY_RUN first: the exemption must
+        # preview identically (skip line, no refusal, manifest
+        # byte-identical) even though the restored original is active.
+        rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+        before="$(file_hex "$mp")"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        _run_ec_ownership_uninstall_dryrun "$sandbox"
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) dry: preview rc 0"
+        assert_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) dry: evidence exemption preview logged"
+        assert_not_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) dry: NO refusal preview (exemption honored identically)"
+        assert_eq "$before" "$(file_hex "$mp")" \
+            "Stage C P1 stage8-fail($combo) dry: manifest byte-identical"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C P1 stage8-fail($combo) dry: ec binary must NEVER execute"; fi
+
+        # Run 2 (healed): the cleanup retry must drain WITHOUT the
+        # auth gate firing: zero stop/disable (and zero
+        # enable/start -- Stage 7 sees the absent record and has
+        # nothing to redo), zero ec executions, all markers drained.
+        rm -f "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: rc 0 (cleanup retry drains via evidence exemption)"
+        assert_contains "the binary record is consumed and the on-disk unit is not the project copy: the Stage 7-verified restore and the Stage 5 rollback already completed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run2: evidence exemption logged on the retry"
+        assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO stop verbs (restored original never stopped)"
+        assert_eq "0" "$(grep -c 'disable' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO disable verbs"
+        assert_eq "0" "$(grep -c 'enable c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO enable verbs (absent-record goal already reached)"
+        assert_eq "0" "$(grep -c 'start c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO start verbs"
+        assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: zero ec executions (no re-reset)"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C P1 stage8-fail($combo) run2: ec binary must NEVER execute"; fi
+        assert_eq "1" "$(grep -c '^daemon-reload$' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: daemon-reload retried exactly once"
+        assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: all markers drained"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: service records drained"
+        assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: file records drained"
+        assert_eq "FOREIGN-ORIGINAL-UNIT" \
+            "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: foreign unit bytes untouched by the retry"
+        assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run2: success line"
+        # The restored original must still be in its original state:
+        # enabled in both variants; active exactly for orig 1/1 (the
+        # pre-fix brick forced the operator to stop it and left it
+        # stopped). Probe through the stub's own state model.
+        local probe_out=""
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-enabled c640-battery-limit.service 2> /dev/null || true)"
+        assert_eq "enabled" "$probe_out" \
+            "Stage C P1 stage8-fail($combo) run2: original still ENABLED at end"
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-active c640-battery-limit.service 2> /dev/null || true)"
+        if [ "$variant" = "11" ]; then
+            assert_eq "active" "$probe_out" \
+                "Stage C P1 stage8-fail($combo) run2: original still ACTIVE at end (never stopped)"
+        else
+            assert_eq "inactive" "$probe_out" \
+                "Stage C P1 stage8-fail($combo) run2: original still INACTIVE at end"
+        fi
+        _ec_trust_seams_clear
+    done
+}
+
+test_uninstall_ownership_ec_stage8_battery_remnant_consume_fail_retry_drains() {
+    # W6/W7 (battery-full / battery-full-pending Stage 8 consume
+    # failure), orig 1/1: trace with the CURRENT order first. The
+    # UNGATED remove-action stub cannot model this window: it
+    # trips Stage 3's REQUIRED auth consume (reset-done recorded,
+    # then rc 1 before any rollback with the service record
+    # retained), so a from-the-start battery-remove fault never
+    # reaches Stage 8 and its retry converges via the owned
+    # reset-done entry -- the normal drain/no-op case (Stage 3
+    # also empties both battery remnants before Stage 5 in every
+    # organic run, so at Stage 8 they are normally absent
+    # targets). The Stage 8-GATED stub
+    # (_setup_ec_remove_action_fail_stub_stage8) models the
+    # remaining shape: a writer/lock fault that appears only at
+    # Stage 8 cleanup. With restored consumed LAST, run 1 fails
+    # on the battery remnant with uninstall-service-restored
+    # still retained and the service record already consumed;
+    # the healed retry (fault present run1, healed run2) must
+    # drain rc 0 via the evidence exemption with ZERO
+    # stop/disable/enable/start verbs, markers drained, and the
+    # original still enabled+active. (Pre-fixer order consumed
+    # restored BEFORE the battery remnants, leaving no markers
+    # at all on the retry -- a Stage 2 probe refusal shape.)
+    local variant sandbox mp
+    for variant in battery-full battery-full-pending; do
+        sandbox="/tmp/rollback-test-own-ec-stage8batt-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full,battery-full-pending" ec 1 1
+        _add_ec_foreign_unit_record "$sandbox"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        _setup_ec_remove_action_fail_stub_stage8 "$sandbox" "$variant"
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/remove-action-fail-on"
+        rm -f "$sandbox/ec-marker" "$sandbox/daemon-active-on" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: rc 1 (Stage 8-only $variant consume failed)"
+        assert_eq "uninstall-service-restored" \
+            "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: only the restored marker retained (restored consumed last; Stage 3 already consumed both battery auths)"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: service record already consumed by Stage 7"
+        assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: battery reset executed exactly once (Stage 3 consume passed the Stage 8 gate)"
+        assert_contains "Failed to consume the ec $variant marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run1: Stage 8 battery-remnant failure logged"
+        assert_eq "FOREIGN-ORIGINAL-UNIT" \
+            "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: foreign unit bytes in place"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run1: incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run1: no success claim"
+
+        rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: rc 0 (healed retry drains via evidence exemption)"
+        assert_contains "the Stage 7-verified restore and the Stage 5 rollback already completed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run2: evidence exemption logged on the retry"
+        assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO stop verbs"
+        assert_eq "0" "$(grep -c 'disable' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO disable verbs"
+        assert_eq "0" "$(grep -c 'enable c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO enable verbs"
+        assert_eq "0" "$(grep -c 'start c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO start verbs"
+        assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: zero ec executions (no re-reset)"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C W6/W7 stage8-batt($variant) run2: ec binary must NEVER execute"; fi
+        assert_eq "1" "$(grep -c '^daemon-reload$' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: daemon-reload retried exactly once"
+        assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: all markers drained"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: service records drained"
+        assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: file records drained"
+        assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run2: success line"
+        local probe_out=""
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-enabled c640-battery-limit.service 2> /dev/null || true)"
+        assert_eq "enabled" "$probe_out" \
+            "Stage C W6/W7 stage8-batt($variant) run2: original still ENABLED at end"
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-active c640-battery-limit.service 2> /dev/null || true)"
+        assert_eq "active" "$probe_out" \
+            "Stage C W6/W7 stage8-batt($variant) run2: original still ACTIVE at end (never stopped)"
+        _ec_trust_seams_clear
+    done
 }
 
 test_uninstall_ownership_ec_restored_crash_window_goal_verified() {
@@ -36717,6 +37455,10 @@ test_power_pending_after_interruption_and_autoclear
 test_power_attempt_journal_compat_seeds
 test_uninstall_ownership_ec_pending_only_reset
 test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce
+test_uninstall_ownership_ec_authonly_toctou_reprobe_refuses
+test_uninstall_ownership_ec_tools_only_active_daemon_refuses_quiesce
+test_uninstall_ownership_ec_restored_without_files_done_not_exempt
+test_uninstall_ownership_ec_restored_evidence_negative_controls
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
 test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset
@@ -36734,6 +37476,8 @@ test_uninstall_ownership_ec_reactivation_quiesced_only
 test_uninstall_ownership_ec_unknown_quiescence_refuses
 test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains
 test_uninstall_ownership_ec_restored_consume_fail_retry_converges
+test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains
+test_uninstall_ownership_ec_stage8_battery_remnant_consume_fail_retry_drains
 test_uninstall_ownership_ec_restored_crash_window_goal_verified
 test_uninstall_ownership_ec_transitional_quiescence_refuses
 test_uninstall_ownership_ec_unit_absent_exemption_reverify_refuses

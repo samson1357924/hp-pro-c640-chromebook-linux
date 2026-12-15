@@ -668,7 +668,14 @@ _uninstall_ec_tools_body() {
     #     succeeds or is exempt (unit already absent) AND, when the
     #     disable/exemption ran, a strict post-quiesce re-probe
     #     verifies inactive (active/transitional/unknown refuses rc 1
-    #     with no marker, so the retry re-runs the disable).
+    #     with no marker, so the retry re-runs the disable). With no
+    #     owned service record (svc_owned=0: auth-only retry or fresh
+    #     tools-only) there is no disable, so Stage 2 instead
+    #     strict-probes is-active immediately before writing the
+    #     marker (TOCTOU/F6) -- except the evidence-based
+    #     cleanup-retry exemption below (authonly_restored_exempt),
+    #     where the Stage 7-verified restore plus the completed
+    #     Stage 5 rollback already prove the original state.
     #   * "uninstall-reset-done": the explicit battery-full reset was
     #     verified (rc 0) after quiesce. From the next run on, no trust
     #     re-check, disable, or reset execution happens — the binary
@@ -1053,8 +1060,73 @@ _uninstall_ec_tools_body() {
     # daemon kept enforcing limits. The quiesced/reset_done locals
     # are the existing read-only probe computations above (no
     # re-derivation); tools-only manifests with neither auth nor
-    # markers stay untouched.
-    if [ "$svc_owned" -eq 0 ] && { [ "$reset_auth" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$quiesced" -eq 1 ]; }; then
+    # markers stay untouched (Stage 2 below re-probes those fresh
+    # entries immediately before it writes any marker).
+    # Stage C P1 exemption (record-consumed sibling of the E/E'
+    # restored-original exemption in the retained-stage gate
+    # above), evidence-based (F1): this gate must NOT fire when
+    # ALL of the following hold at entry -- svc_owned==0,
+    # uninstall-service-restored (restored) retained,
+    # reset_auth==0, the ec binary manifest record is ABSENT
+    # (manifest_has_target rc exactly 1: 0=tracked/present,
+    # 1=absent, 2=corrupt per lib/backup.sh), and the on-disk
+    # unit dst exists as a readable regular file that is NOT
+    # byte-identical to the project unit src (present-and-
+    # different, the inverse of the E precedent's unit check:
+    # an absent dst or a byte-identical project unit never
+    # exempts). Stage 7 writes the restored marker only AFTER
+    # live-verifying the original goal (is-active strictly
+    # matching was_active; the unit-absent 0/0 branch
+    # strict-inactive), and only then consumes the service
+    # record; Stage 5's rollback is what consumed the binary
+    # record and left a non-project (restored original, or
+    # absent-then-restored) unit in place. Markers alone are
+    # NOT trusted: a planted restored marker with the binary
+    # record still present, a project-copy unit still on disk,
+    # or a battery-full/-pending authorization still pending
+    # (reset_auth==1: no verified reset has consumed it yet)
+    # fails at least one evidence check and the refusal below
+    # is kept. This evidence bundle covers every Stage 8
+    # cleanup window without relying on the files marker: a
+    # failure on the FIRST cleanup consume retains files_done,
+    # while a failure on any LATER consume (reset-done,
+    # quiesced, daemon-reload, restored, or a battery remnant
+    # with the restored-last order below) has already consumed
+    # files_done -- in every window the retry sees the
+    # legitimately restored original active (orig 1/1) with
+    # svc_owned already 0, and without this exemption it would
+    # refuse forever with "stop the service first", and once
+    # the operator stopped the restored original a later retry
+    # would pass only for Stage 7 to log goal-reached on the
+    # absent record WITHOUT re-starting it -- the
+    # lossless-restore guarantee broken on the designed
+    # fault-recovery path. The cleanup retry therefore drains
+    # without probing or stopping: Stage 2 does not arm its
+    # re-probe (authonly_restored_exempt) and Stage 7 has
+    # nothing to redo on the absent record. The refusal is
+    # KEPT for restored WITHOUT this evidence (planted or
+    # incomplete) and for quiesced/reset_done WITHOUT restored
+    # (a daemon restarted mid-uninstall still needs live
+    # quiescence, and with no owned record it cannot be
+    # disabled from here). All probes here are read-only
+    # (manifest_has_target + cmp), safe in DRY_RUN: there the
+    # gate is likewise skipped, daemon_refuse is never set,
+    # and the dry block previews the drain instead of a
+    # refusal.
+    local authonly_restored_exempt=0
+    if [ "$svc_owned" -eq 0 ] && [ "$restored" -eq 1 ] && [ "$reset_auth" -eq 0 ]; then
+        local authonly_bin_rc=0
+        manifest_has_target "$ec_binary" "ec" || authonly_bin_rc=$?
+        # cmp rc 2 (src missing/unreadable: uncomparable) must not
+        # count as "differs" -- require a readable src; fail closed.
+        if [ "$authonly_bin_rc" -eq 1 ] && [ -f "$ec_unit_dst" ] && [ -r "$ec_unit_dst" ] && [ -f "$ec_unit_src" ] && [ -r "$ec_unit_src" ] && ! cmp -s "$ec_unit_dst" "$ec_unit_src"; then
+            authonly_restored_exempt=1
+        fi
+    fi
+    if [ "$svc_owned" -eq 0 ] && [ "$authonly_restored_exempt" -eq 1 ] && [ "${DRY_RUN:-0}" != "1" ]; then
+        log_info "c640-battery-limit.service has no service record (already consumed by the original-service restore) but uninstall-service-restored is retained, no battery-full authorization remains, the binary record is consumed and the on-disk unit is not the project copy: the Stage 7-verified restore and the Stage 5 rollback already completed, so this cleanup retry drains without the auth-only quiesce gate (no probe, no stop/disable of the restored original)."
+    fi
+    if [ "$svc_owned" -eq 0 ] && [ "$authonly_restored_exempt" -eq 0 ] && { [ "$reset_auth" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$quiesced" -eq 1 ]; }; then
         _EC_BATTERY_DAEMON_STATE=""
         _ec_battery_daemon_state
         if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
@@ -1141,6 +1213,26 @@ _uninstall_ec_tools_body() {
         fi
         if [ "$restored_exempt" -eq 1 ]; then
             log_dryrun "Would skip the reactivation refusal for the active c640-battery-limit.service: it is the already-restored original service (uninstall-service-restored stage / live enabled-state goal verified, was_enabled=$orig_enabled was_active=$orig_active, on-disk unit is not the project unit); Stage 7 would re-verify the live goal and only then consume the service record, without stopping the original service"
+        fi
+        if [ "$svc_owned" -eq 0 ] && [ "$authonly_restored_exempt" -eq 1 ]; then
+            log_dryrun "Would skip the auth-only not-inactive refusal: uninstall-service-restored is retained with no service record and no battery-full authorization, the binary record is consumed and the on-disk unit is not the project copy, proving the Stage 7-verified restore and the Stage 5 rollback already completed; the cleanup retry would drain without probing, stopping or disabling the restored original service"
+        fi
+        # F2 Stage 2 dry parity: a fresh svc_owned==0 entry with no
+        # retained quiesce evidence and no exemption never reaches
+        # the entry gate above (no auth, no markers), yet the real
+        # Stage 2 strict-probes is-active immediately before writing
+        # the uninstall-quiesced marker and refuses a non-inactive
+        # daemon. Preview that refusal here so a dry run cannot
+        # promise a drain the real run would refuse. The probe is
+        # the same read-only helper the entry gate uses (safe in
+        # DRY_RUN: unprivileged is-active, no writes or locks).
+        if [ "$svc_owned" -eq 0 ] && [ "$quiesced" -eq 0 ] && [ "$authonly_restored_exempt" -eq 0 ]; then
+            _EC_BATTERY_DAEMON_STATE=""
+            _ec_battery_daemon_state
+            if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
+                log_dryrun "Would REFUSE to continue the EC uninstall: c640-battery-limit.service is not verified inactive immediately before recording the uninstall-quiesced marker (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive) and no service record owns the daemon, so this uninstall cannot disable it; stop the service first (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall"
+                return 0
+            fi
         fi
         if [ "$need_trust" -eq 1 ] && [ "$trusted" -eq 0 ]; then
             log_dryrun "Would REFUSE to disable c640-battery-limit.service or execute $ec_binary (untrusted artifacts: ${trust_reason}); nothing would execute"
@@ -1265,26 +1357,56 @@ _uninstall_ec_tools_body() {
                 fi
             fi
         elif [ "$svc_owned" -eq 0 ]; then
-            log_info "c640-battery-limit.service was never deployed by this project (battery-limit opt-in not enabled); skipping service disable."
+            log_info "c640-battery-limit.service has no service record owning it in this uninstall (no project service record; a record-consumed retry or a foreign/pre-existing unit is not owned here); skipping service disable."
+            # Stage C TOCTOU/F6 re-probe: with no owned record there
+            # is no disable to quiesce with, yet this branch still
+            # writes the uninstall-quiesced marker below. The entry
+            # auth-only gate probed is-active BEFORE the trust
+            # compute, so a daemon (re)started in that window would
+            # be staged as quiesced with no re-probe; and a fresh
+            # tools-only entry (no auth, no markers) never probed at
+            # all. Arm the SAME strict probe the owned path uses
+            # (quiesce_probe_needed below): it runs immediately
+            # before the marker write, with nothing between the
+            # probe and the write except the write itself. The sole
+            # exception is the evidence-based exemption above
+            # (authonly_restored_exempt): there the quiesce
+            # marker is only being re-recorded for the Stage 8
+            # drain of an already-restored original, so probing
+            # would re-brick the cleanup retry. (In the earliest
+            # Stage 8 window quiesced is still retained and this
+            # branch is not reached; in later windows Stage 8
+            # has consumed it, so this branch IS reached and the
+            # exemption is what disarms the probe.)
+            if [ "$authonly_restored_exempt" -eq 0 ]; then
+                quiesce_probe_needed=1
+            fi
         else
             log_info "Skipping service pre-disable: staged uninstall is already past the quiesce stage."
         fi
         # R73-03B post-quiesce re-verify: only when the disable above
         # actually ran (rc 0) or its unit-absent exemption was claimed
         # (svc_owned=1 && reset_done=0 && files_done=0 — the same
-        # branch that set quiesce_probe_needed; svc_owned=0 never
-        # probes: there is no project daemon to quiesce). Require the
+        # branch that set quiesce_probe_needed), or when the
+        # svc_owned=0 branch above armed it (Stage C TOCTOU/F6: no
+        # disable ran there, so the probe is the only quiescence
+        # evidence for the marker about to be written). Require the
         # STRICT inactive verdict before the quiesced marker is
         # written: a disable reported success (or exempted) while the
         # daemon is in fact active, transitional, or unprobeable must
         # not be staged as done — rc 1 with all records retained and
-        # NO marker, so the retry re-runs the disable. Read-only probe
-        # (unprivileged is-active, never sudo).
+        # NO marker, so the retry re-runs the disable (owned) or
+        # re-probes after the operator stops the daemon (unowned).
+        # Read-only probe (unprivileged is-active, never sudo).
         if [ "$quiesce_probe_needed" -eq 1 ]; then
             _EC_BATTERY_DAEMON_STATE=""
             _ec_battery_daemon_state
             if [ "$_EC_BATTERY_DAEMON_STATE" != "inactive" ]; then
-                log_error "c640-battery-limit.service is not verified quiesced after the pre-disable (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive); refusing to record the uninstall-quiesced marker. Records retained for retry (the retry re-runs the disable)."
+                if [ "$svc_owned" -eq 1 ]; then
+                    log_error "c640-battery-limit.service is not verified quiesced after the pre-disable (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive); refusing to record the uninstall-quiesced marker. Records retained for retry (the retry re-runs the disable)."
+                else
+                    log_error "c640-battery-limit.service is not verified inactive immediately before recording the uninstall-quiesced marker (systemctl is-active verdict: ${_EC_BATTERY_DAEMON_STATE:-unknown}; expected strict inactive) and no service record owns the daemon, so this uninstall cannot disable it; refusing to stage the daemon as quiesced. Recovery: stop the service (sudo systemctl stop c640-battery-limit.service), then retry the EC uninstall. Records retained for retry; no marker was written. Warning: this uninstaller will not restart the service (no service record owns it); if it is a foreign/pre-existing service, restart it manually. Its enabled state is untouched, so a boot-enabled unit will return at boot where applicable."
+                fi
                 log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                 return 1
             fi
@@ -1680,16 +1802,32 @@ _uninstall_ec_tools_body() {
         # service record was already consumed), and cleanup retries
         # only the remaining markers. That Stage 5 re-entry
         # converges instead of stranding the retry.
-        # uninstall-service-restored sits AFTER uninstall-daemon-reload
-        # and BEFORE the battery-full remnants: a consume failure on
-        # it leaves the marker plus those remnants for the retry while
-        # every earlier consume above is an idempotent rc 0 when
-        # re-attempted (absent markers write nothing), and the retry
-        # re-enters Stage 5 as described, re-records the consumed
-        # stage markers, re-verifies Stage 7's absent goal, and drains
-        # the remaining markers in the same order.
+        # uninstall-service-restored is consumed LAST, after the
+        # battery-full/-pending remnants (F1/W6-W7): any Stage 8
+        # consume failure then leaves the restored marker retained
+        # for the retry, which is the evidence the entry exemption
+        # above keys on (with the binary record consumed and the
+        # unit no longer the project copy) -- so a failure on a
+        # battery remnant can no longer strand the retry with the
+        # restored marker already gone. This ordering is a pure
+        # consume-order change: every consume is still gated on
+        # the same proven stages, absent markers are idempotent
+        # rc 0, and the retry re-enters Stage 5 as described,
+        # re-records the consumed stage markers, re-verifies
+        # Stage 7's absent goal, and drains the remaining markers
+        # in the same order. Residual (documented, not covered):
+        # a manifest ALREADY in the post-drain remnant shape the
+        # old order could leave behind (restored consumed, a
+        # battery remnant still retained, no stage markers) has
+        # no restored marker for the exemption to key on and the
+        # retry refuses at the entry / Stage 1 trust / Stage 2
+        # gates as applicable (an inactive remnant, binary record
+        # absent => untrusted, fails the Stage 1 trust gate); organic runs
+        # under this order can no longer create that shape
+        # (Stage 3's required auth consume also normally empties
+        # the battery remnants long before Stage 8).
         local cleanup_marker="" cleanup_rc=0
-        for cleanup_marker in uninstall-files-rolled-back uninstall-reset-done uninstall-quiesced uninstall-daemon-reload uninstall-service-restored battery-full battery-full-pending; do
+        for cleanup_marker in uninstall-files-rolled-back uninstall-reset-done uninstall-quiesced uninstall-daemon-reload battery-full battery-full-pending uninstall-service-restored; do
             cleanup_rc=0
             manifest_remove_action "ec" "$cleanup_marker" || cleanup_rc=$?
             if [ "$cleanup_rc" -ne 0 ]; then
