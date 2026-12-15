@@ -26303,6 +26303,534 @@ test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
     _ec_trust_seams_clear
 }
 
+# ---------------------------------------------------------------------------
+# R74-06: staged EC uninstall driven by the REAL c640-ec-control in an
+# installed-prefix layout (byte-identical copies of the repo binary,
+# lib/*.sh and the battery unit), instead of the _setup_ec_control_stub
+# double above. The installer sandbox copy is repointed from the stub
+# paths ($sandbox/ec/c640-ec-control, $sandbox/ec-lib) to the prefix
+# ($sandbox/bin + $sandbox/lib/c640-ec — the layout the real binary's
+# */bin lib pinning resolves; cf. test_ec_control_installed_layout_
+# lib_pinning), the effective-unit systemctl stub is repointed to
+# match, and the trust seams point at byte-identical trusted copies.
+# Stage 3 execs the binary DIRECTLY (`"$ec_binary" battery-full`), so
+# the C640_BAT0_DIR/C640_AC_DIR/C640_ECTOOL seams exported by the
+# runner reach the real script unfiltered (no sudo env scrubbing on
+# that path; the ectool call INSIDE the binary goes through the
+# sandbox sudo stub, which execs the PATH stub verbatim — the seam is
+# the bare name "ectool", so a real sudo would resolve the same PATH
+# stub). C640_ECTOOL is always set explicitly ("none" or "ectool") so
+# the host /usr/local/bin/ectool ELF can never be reached. Both the
+# systemctl stub (via STUB_CALL_LOG) and the ectool stub append to one
+# shared sequence log ($sandbox/seq.log), so cross-tool ordering is
+# asserted on append order, not timestamps.
+# ---------------------------------------------------------------------------
+_setup_real_ec_installed_layout() {
+    # $1=sandbox. Byte-identical installed prefix: binary, runtime
+    # libs, trusted checkout copies for the trust seams, installed
+    # unit, fake AC dir, and the logging ectool stub (rc from
+    # $sandbox/ectool.rc, default 0). BAT0 content is per-case state
+    # set via _real_ec_set_behaviour.
+    local sandbox="$1"
+    mkdir -p "$sandbox/bin" "$sandbox/lib/c640-ec" "$sandbox/ec" \
+        "$sandbox/etc/systemd/system" "$sandbox/bat0" "$sandbox/ac"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/bin/c640-ec-control"
+    chmod +x "$sandbox/bin/c640-ec-control"
+    cp "$REPO_ROOT"/lib/*.sh "$sandbox/lib/c640-ec/"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/ec/c640-ec-control.src"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" \
+        "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" \
+        "$sandbox/ec/c640-battery-limit.service.src"
+    printf '1\n' > "$sandbox/ac/online"
+    printf '0\n' > "$sandbox/ectool.rc"
+    cat > "$sandbox/stub/ectool" << 'EOF'
+#!/usr/bin/env bash
+_sb="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'ectool %s\n' "$*" >> "$_sb/seq.log"
+printf 'ectool %s\n' "$*" >> "$_sb/ectool.log"
+_rc=0
+[ -f "$_sb/ectool.rc" ] && _rc="$(cat "$_sb/ectool.rc")"
+exit "$_rc"
+EOF
+    chmod +x "$sandbox/stub/ectool"
+    : > "$sandbox/ectool.log"
+    : > "$sandbox/seq.log"
+    if cmp -s "$sandbox/bin/c640-ec-control" "$REPO_ROOT/scripts/c640-ec-control.sh"; then ok; else fail "R74-06 real-ec fixture: installed binary is NOT byte-identical to scripts/c640-ec-control.sh"; fi
+    if cmp -s "$sandbox/lib/c640-ec/logger.sh" "$REPO_ROOT/lib/logger.sh"; then ok; else fail "R74-06 real-ec fixture: installed logger.sh is NOT byte-identical"; fi
+    if cmp -s "$sandbox/lib/c640-ec/syscheck.sh" "$REPO_ROOT/lib/syscheck.sh"; then ok; else fail "R74-06 real-ec fixture: installed syscheck.sh is NOT byte-identical"; fi
+    if cmp -s "$sandbox/etc/systemd/system/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-battery-limit.service"; then ok; else fail "R74-06 real-ec fixture: installed unit is NOT byte-identical"; fi
+}
+
+_repoint_real_ec_paths() {
+    # $1=sandbox. Rewrite the stub paths baked into the generated
+    # installer copy and systemctl stub to the installed prefix.
+    # Must run AFTER _setup_ec_systemctl_stub.
+    local sandbox="$1"
+    sed -i \
+        -e "s|$sandbox/ec/c640-ec-control|$sandbox/bin/c640-ec-control|g" \
+        -e "s|$sandbox/ec-lib|$sandbox/lib/c640-ec|g" \
+        "$sandbox/install-caller-sandbox.sh"
+    sed -i \
+        -e "s|_CROS_SANDBOX/ec/c640-ec-control|_CROS_SANDBOX/bin/c640-ec-control|g" \
+        "$sandbox/stub/systemctl"
+    # Remnant guard: both seds must LAND COMPLETELY in the generated
+    # files. If a future stub refactor splits the _bin format from
+    # the start-snapshot presence-check format, one sed could miss
+    # its target and the happy-path binary-absent snapshot assert
+    # would silently read the never-deployed stub path (vacuous).
+    # Assert the exact NEW strings landed (installer ec_binary
+    # assignment; stub _bin AND snapshot check; lib dir) and the
+    # exact OLD sed-target strings are gone. Legitimate remaining
+    # ec/ references match neither needle: SCRIPT_DIR=$sandbox/ec
+    # and installer comments in the installer copy, and the trusted
+    # .src/unit seam paths (runtime env, not file text).
+    assert_contains "local ec_binary=\"$sandbox/bin/c640-ec-control\"" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: installer ec_binary assignment repointed to the prefix bin path"
+    assert_not_contains "$sandbox/ec/c640-ec-control" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: no stub binary path remnant in the installer copy"
+    assert_contains "$sandbox/lib/c640-ec" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: installer lib dir repointed to the prefix lib path"
+    assert_not_contains "$sandbox/ec-lib" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: no ec-lib remnant in the installer copy"
+    assert_contains '_bin="$_CROS_SANDBOX/bin/c640-ec-control"' \
+        "$(cat "$sandbox/stub/systemctl")" \
+        "R74-06 real-ec repoint: stub effective-unit _bin repointed to the prefix bin path"
+    assert_contains '[ -e "$_CROS_SANDBOX/bin/c640-ec-control" ]' \
+        "$(cat "$sandbox/stub/systemctl")" \
+        "R74-06 real-ec repoint: stub start-snapshot presence check repointed to the prefix bin path"
+    assert_not_contains '$_CROS_SANDBOX/ec/c640-ec-control' \
+        "$(cat "$sandbox/stub/systemctl")" \
+        "R74-06 real-ec repoint: no stub binary path remnant in the systemctl stub"
+}
+
+_add_real_ec_records() {
+    # $1=sandbox $2=add binary record 1/0, $3=add service record 1/0,
+    # $4=comma-separated ec actions (empty = none), $5=was_enabled
+    # 1/0, $6=was_active 1/0. Same manifest shapes as
+    # _add_ec_target_records, with the binary record target at the
+    # installed-prefix path.
+    local sandbox="$1" mp="$1/manifest/install-manifest.json"
+    python3 - "$mp" "$sandbox" "$2" "$3" "${4:-}" "${5:-0}" "${6:-0}" << 'PY'
+import json, sys
+mp, sandbox, want_binary, want_service, actions, was_enabled, was_active = sys.argv[1:8]
+data = json.load(open(mp))
+if want_binary == "1":
+    data["records"].append({"target": sandbox + "/bin/c640-ec-control",
+                            "component": "ec", "was_existing": False})
+if want_service == "1":
+    data["services"].append({"name": "c640-battery-limit.service",
+                             "component": "ec", "was_enabled": was_enabled == "1",
+                             "was_active": was_active == "1", "scope": "system"})
+data.setdefault("actions", [])
+for name in [a for a in actions.split(",") if a]:
+    data["actions"].append({"component": "ec", "name": name,
+                            "installed_at": "2026-01-01 00:00:00"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_real_ec_trust_seams() {
+    # $1=sandbox. Same seam variables as _ec_trust_seams, pointed at
+    # the installed-prefix copies. Cleared by _ec_trust_seams_clear.
+    export CROS_ENABLEMENT_EC_CONTROL_SRC="$1/ec/c640-ec-control.src"
+    export CROS_ENABLEMENT_EC_LIB_DIR="$1/lib/c640-ec"
+    export CROS_ENABLEMENT_EC_UNIT_DST="$1/etc/systemd/system/c640-battery-limit.service"
+    export CROS_ENABLEMENT_EC_UNIT_SRC="$1/ec/c640-battery-limit.service.src"
+}
+
+_setup_real_ec_case() {
+    # $1=sandbox $2=add binary record, $3=add service record,
+    # $4=actions, $5=was_enabled, $6=was_active. Full R74-06 fixture:
+    # caller sandbox + installed prefix + staged-toggle systemctl
+    # stub (repointed) + tracked manifest + trust seams.
+    local sandbox="$1"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_real_ec_installed_layout "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _repoint_real_ec_paths "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_real_ec_records "$sandbox" "$2" "$3" "$4" "$5" "$6"
+    _real_ec_trust_seams "$sandbox"
+}
+
+_real_ec_set_behaviour() {
+    # $1=sandbox $2=raw charge_behaviour content | absent
+    local sandbox="$1"
+    rm -rf "$sandbox/bat0"
+    mkdir -p "$sandbox/bat0"
+    if [ "$2" != "absent" ]; then
+        printf '%s\n' "$2" > "$sandbox/bat0/charge_behaviour"
+    fi
+}
+
+_real_ec_set_ectool_rc() {
+    # $1=sandbox $2=rc the ectool stub exits with on chargecontrol
+    printf '%s\n' "$2" > "$1/ectool.rc"
+}
+
+_run_real_ec_uninstall() {
+    # $1=sandbox $2=C640_ECTOOL seam value (none|ectool). Mirrors
+    # run_ownership_uninstall's essential exports, with STUB_CALL_LOG
+    # pointed at the shared sequence log and the fake-sysfs seams
+    # exported into the uninstaller environment (Stage 3's direct
+    # exec inherits them). rc lands in uninstall-rc.txt.
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/seq.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
+            C640_BAT0_DIR="$2/bat0" C640_AC_DIR="$2/ac" \
+            C640_ECTOOL="$3" \
+            CROS_ENABLEMENT_EC_CONTROL_SRC="${CROS_ENABLEMENT_EC_CONTROL_SRC:-}" \
+            CROS_ENABLEMENT_EC_LIB_DIR="${CROS_ENABLEMENT_EC_LIB_DIR:-}" \
+            CROS_ENABLEMENT_EC_UNIT_DST="${CROS_ENABLEMENT_EC_UNIT_DST:-}" \
+            CROS_ENABLEMENT_EC_UNIT_SRC="${CROS_ENABLEMENT_EC_UNIT_SRC:-}"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        DISTRO_FAMILY=debian
+        uninstall_ec_tools < /dev/null
+    ' "$2"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+_real_ec_seq_at() {
+    # $1=sandbox $2=needle: first line number in seq.log, empty when
+    # the needle never appears.
+    grep -n -m 1 -F -- "$2" "$1/seq.log" 2> /dev/null | cut -d: -f1 || true
+}
+
+test_uninstall_ownership_ec_real_binary_happy_path_order() {
+    # R74-06 case 1: owned+enabled service, sysfs supports
+    # charge_behaviour, ectool ok. The REAL binary drives the fake
+    # sysfs file to auto and answers chargecontrol; the shared
+    # sequence log must show disable --now BEFORE the ectool reset,
+    # the file rollback and post-restore verbs after it, and every
+    # record/marker drained at the end.
+    local sandbox="/tmp/rollback-test-own-ec-real-happy"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: rc 0"
+    local disable_at="" reset_at="" reload_at="" enable_at="" start_at=""
+    disable_at="$(_real_ec_seq_at "$sandbox" 'disable --now c640-battery-limit.service')"
+    reset_at="$(_real_ec_seq_at "$sandbox" 'chargecontrol normal')"
+    reload_at="$(_real_ec_seq_at "$sandbox" 'daemon-reload')"
+    enable_at="$(_real_ec_seq_at "$sandbox" 'enable c640-battery-limit.service')"
+    start_at="$(_real_ec_seq_at "$sandbox" 'start-snapshot binary-absent')"
+    if [ -n "$disable_at" ] && [ -n "$reset_at" ] && [ "$disable_at" -lt "$reset_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: disable --now (line $disable_at) must precede the ectool chargecontrol reset (line $reset_at)"
+    fi
+    if [ -n "$reset_at" ] && [ -n "$reload_at" ] && [ "$reset_at" -lt "$reload_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: ectool reset (line $reset_at) must precede daemon-reload (line $reload_at)"
+    fi
+    if [ -n "$reload_at" ] && [ -n "$enable_at" ] && [ "$enable_at" -gt "$reload_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: post-restore enable (line $enable_at) must follow daemon-reload (line $reload_at)"
+    fi
+    if [ -n "$reset_at" ] && [ -n "$start_at" ] && [ "$start_at" -gt "$reset_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: post-restore start (snapshot line $start_at) must follow the reset (line $reset_at)"
+    fi
+    assert_contains "start-snapshot unit-present" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: post-restore start ran against the rolled-back unit file"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: REAL binary drove fake charge_behaviour to auto"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: REAL binary called ectool chargecontrol normal"
+    assert_not_contains "RESULT:" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: no RESULT failure detail in the uninstall log"
+    assert_not_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: no reset-failure claim on the happy path"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: success line"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real-ec happy: installed binary consumed by rollback"; fi
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real-ec happy: tracked file consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_rc2_retained_then_healed() {
+    # R74-06 case 2: no reset channel at all (empty BAT0 dir +
+    # C640_ECTOOL=none). The REAL binary's unsupported path returns
+    # rc 2 with a RESULT line (precondition asserted by direct
+    # execution first); Stage 3 must fold that rc to uninstall rc 1,
+    # log the RESULT detail (P1b), and retain binary, service record,
+    # battery-full authorization and the quiesced marker. Healing the
+    # channel (charge_behaviour file + ectool stub) makes run 2
+    # succeed and drain everything.
+    local sandbox="/tmp/rollback-test-own-ec-real-rc2"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" absent
+    _real_ec_set_ectool_rc "$sandbox" 0
+
+    local direct_rc=0
+    (
+        export C640_BAT0_DIR="$sandbox/bat0" C640_AC_DIR="$sandbox/ac" \
+            C640_ECTOOL=none LOG_FILE="$sandbox/direct.log"
+        "$sandbox/bin/c640-ec-control" battery-full \
+            > "$sandbox/direct-out.txt" 2> "$sandbox/direct-err.txt"
+    ) || direct_rc=$?
+    assert_eq "2" "$direct_rc" \
+        "R74-06 real rc2 precondition: REAL binary rc 2 with no sysfs channel and ectool disabled"
+    assert_contains "RESULT: unsupported action=battery-full detail=no-sysfs-no-ectool" \
+        "$(cat "$sandbox/direct-err.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 precondition: REAL binary RESULT unsupported line"
+
+    _run_real_ec_uninstall "$sandbox" none
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: rc 1 (real rc 2 folded, not consumed)"
+    assert_contains "battery-full failed (rc=2)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: Stage 3 logged the REAL binary rc 2"
+    assert_contains "RESULT: unsupported action=battery-full detail=no-sysfs-no-ectool" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: RESULT detail from the REAL script is logged (P1b)"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: incomplete uninstall logged explicitly"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: ectool stub never invoked (seam=none)"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: no chargecontrol in the sequence log"
+    if [ -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc2 run1: installed binary RETAINED for retry"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real rc2 run1: tracked file RETAINED (rollback must not consume)"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: service record retained"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: battery-full authorization + quiesced marker retained"
+
+    # Run 2: channel healed (sysfs file appears, ectool seam live).
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    : > "$sandbox/seq.log"
+    : > "$sandbox/ectool.log"
+    _run_real_ec_uninstall "$sandbox" ectool
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: rc 0 after channel healed"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: REAL binary drove fake charge_behaviour to auto"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run2: REAL binary called ectool chargecontrol normal"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc2 run2: installed binary consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_rc1_retained_then_healed() {
+    # R74-06 case 3: sysfs writable but the ectool stub fails
+    # chargecontrol. The REAL binary's dual-track aggregation
+    # returns rc 1 (ectool-failed) after driving sysfs to auto;
+    # Stage 3 retains everything exactly like the rc 2 case, and a
+    # healed ectool (rc 0) drains run 2.
+    local sandbox="/tmp/rollback-test-own-ec-real-rc1"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 1
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: rc 1 (real ectool failure folded, not consumed)"
+    assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run1: Stage 3 logged the REAL binary rc 1"
+    assert_contains "RESULT: failed action=battery-full detail=ectool-failed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run1: RESULT ectool-failed detail from the REAL script is logged"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: REAL binary drove sysfs to auto before the ectool call"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run1: REAL binary attempted ectool chargecontrol normal"
+    if [ -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc1 run1: installed binary RETAINED for retry"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real rc1 run1: tracked file RETAINED (rollback must not consume)"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: service record retained"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: battery-full authorization + quiesced marker retained"
+
+    # Run 2: ectool healed.
+    _real_ec_set_ectool_rc "$sandbox" 0
+    : > "$sandbox/seq.log"
+    : > "$sandbox/ectool.log"
+    _run_real_ec_uninstall "$sandbox" ectool
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: rc 0 after ectool healed"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run2: REAL binary re-ran ectool chargecontrol normal"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc1 run2: installed binary consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_tools_only_never_executes() {
+    # R74-06 case 4: tools-only install (binary record, NO service
+    # record, NO battery-full authorization). The REAL binary must
+    # NEVER execute: the fake charge_behaviour keeps its
+    # inhibit-charge content (execution would rewrite it to auto),
+    # the ectool stub log stays empty, and no disable is attempted,
+    # while the component record still drains rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-real-tools"
+    _setup_real_ec_case "$sandbox" 1 0 "" 0 0
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: rc 0"
+    assert_eq "[inhibit-charge] auto" "$(cat "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: charge_behaviour UNCHANGED (REAL binary never executed)"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: ectool stub log empty (REAL binary never executed)"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: no chargecontrol in the sequence log"
+    assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: no service disable attempted"
+    assert_contains "Skipping EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: reset skip logged"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: success line"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real tools-only: binary record drained by rollback"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_reactivation_between_runs() {
+    # R74-06 case 5: run 1 fails rc 2 (no channel) after quiescing;
+    # an admin restart flips the service back active through the
+    # systemctl stub between runs. Run 2 (channel healed) must
+    # detect the reactivation, invalidate the stale quiesced marker
+    # under a full trust preflight, re-disable --now BEFORE the
+    # reset, and drain rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-real-reactivate"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" absent
+    _real_ec_set_ectool_rc "$sandbox" 0
+    _run_real_ec_uninstall "$sandbox" none
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run1: rc 1 (rc 2 failure retained)"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run1: quiesced marker retained for the retry"
+
+    # Admin restart through the systemctl stub (its state model then
+    # reports active), verified with the stub's own is-active.
+    if STUB_CALL_LOG="$sandbox/admin.log" "$sandbox/stub/systemctl" start c640-battery-limit.service > /dev/null 2>&1; then
+        ok
+    else
+        fail "R74-06 real reactivation: admin start via systemctl stub failed"
+    fi
+    local admin_probe=""
+    admin_probe="$(STUB_CALL_LOG="$sandbox/admin.log" "$sandbox/stub/systemctl" is-active c640-battery-limit.service 2> /dev/null || echo MISSING)"
+    assert_eq "active" "$admin_probe" \
+        "R74-06 real reactivation: stub reports the service active again"
+
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    : > "$sandbox/seq.log"
+    : > "$sandbox/ectool.log"
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: rc 0 after re-quiesce and healed channel"
+    assert_contains "active again despite a retained staged EC uninstall" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real reactivation run2: stale quiesce evidence invalidated and logged"
+    local disable_at="" reset_at=""
+    disable_at="$(_real_ec_seq_at "$sandbox" 'disable --now c640-battery-limit.service')"
+    reset_at="$(_real_ec_seq_at "$sandbox" 'chargecontrol normal')"
+    if [ -n "$disable_at" ] && [ -n "$reset_at" ] && [ "$disable_at" -lt "$reset_at" ]; then
+        ok
+    else
+        fail "R74-06 real reactivation run2: re-disable --now (line $disable_at) must precede the reset (line $reset_at)"
+    fi
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: REAL binary drove fake charge_behaviour to auto"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real reactivation run2: REAL binary called ectool chargecontrol normal"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_tampered_binary_refused() {
+    # R74-06 case 6: one flipped byte in the installed binary copy
+    # must fail the trust byte-compare BEFORE any disable/execute:
+    # rc 1, ectool log empty, no disable --now, all records retained.
+    local sandbox="/tmp/rollback-test-own-ec-real-tampered"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    printf 'x' >> "$sandbox/bin/c640-ec-control"
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: rc 1 (trust refusal)"
+    assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: refusal logged"
+    assert_contains "differs from the project artifact" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: byte-compare reason logged"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: ectool stub never invoked"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: no chargecontrol in the sequence log"
+    assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: NO disable before trust (ExecStop ordering proof)"
+    assert_eq "[inhibit-charge] auto" "$(cat "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: charge_behaviour UNCHANGED (tampered binary never executed)"
+    if [ -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real tampered: binary RETAINED"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real tampered: tracked file RETAINED"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: service record retained"
+    assert_eq "battery-full" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: battery-full authorization retained"
+    _ec_trust_seams_clear
+}
+
 test_uninstall_ownership_ec_standard_install_no_reset() {
     # Stage 6b (R73-04) supersedes the B1 no-service-record case: a
     # standard install (no --enable-battery-limit) has ec records, a
@@ -35140,6 +35668,12 @@ test_ec_control_provably_reports_results
 test_ec_control_symlink_lib_resolution
 test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds
+test_uninstall_ownership_ec_real_binary_happy_path_order
+test_uninstall_ownership_ec_real_rc2_retained_then_healed
+test_uninstall_ownership_ec_real_rc1_retained_then_healed
+test_uninstall_ownership_ec_real_tools_only_never_executes
+test_uninstall_ownership_ec_real_reactivation_between_runs
+test_uninstall_ownership_ec_real_tampered_binary_refused
 test_uninstall_ownership_ec_standard_install_no_reset
 test_uninstall_ownership_ec_service_record_disable_failure_retains
 test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved
