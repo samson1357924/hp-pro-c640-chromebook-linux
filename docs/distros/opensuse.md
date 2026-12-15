@@ -24,15 +24,17 @@ sudo zypper install -y patterns-devel-base-devel_basis meson ninja pkg-config \
                        glib2-devel libgusb-devel libpixman-1-0-devel \
                        libgudev-1_0-devel json-glib-devel \
                        gobject-introspection-devel fprintd fprintd-pam \
-                       sof-firmware pipewire wireplumber alsa-ucm-conf
+                       sof-firmware pipewire wireplumber alsa-ucm-conf alsa-utils
 ```
 
 ### (2) Deploy Audio UCM Configuration
 
 ```bash
 sudo cp -r audio/ucm/ucm2/* /usr/share/alsa/ucm2/
-sudo alsactl init
-systemctl --user restart wireplumber
+sudo alsactl init    # requires alsa-utils; automated path warns and skips if absent
+systemctl --user restart pipewire wireplumber
+wpctl status         # verify: default Speaker sink
+aplay -l             # verify: sofrt5682 card
 ```
 
 ### (3) Deploy Keyboard Top-Row Mapping + Backlight Sync

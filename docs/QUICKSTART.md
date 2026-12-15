@@ -56,7 +56,7 @@ sudo -k && sudo whoami
 ## 🔊 Test Audio Immediately
 
 ```bash
-# Test stereo speaker output
+# Test stereo speaker output (speaker-test/aplay come from alsa-utils; wpctl ships with wireplumber)
 speaker-test -c 2 -t wav
 
 # Check the current audio device status

@@ -37,25 +37,25 @@ verification evidence** (see [VERIFICATION.md](../docs/verification.md)).
 * **Ubuntu / Debian**:
 
   ```bash
-  sudo apt install -y firmware-sof-signed pipewire wireplumber alsa-ucm-conf
+  sudo apt install -y firmware-sof-signed pipewire wireplumber alsa-ucm-conf alsa-utils
   ```
 
 * **Fedora**:
 
   ```bash
-  sudo dnf install -y alsa-sof-firmware pipewire wireplumber alsa-ucm
+  sudo dnf install -y alsa-sof-firmware pipewire wireplumber alsa-ucm alsa-utils
   ```
 
 * **Arch Linux / EndeavourOS**:
 
   ```bash
-  sudo pacman -S --needed sof-firmware pipewire pipewire-pulse wireplumber alsa-ucm-conf
+  sudo pacman -S --needed sof-firmware pipewire pipewire-pulse wireplumber alsa-ucm-conf alsa-utils
   ```
 
 * **openSUSE (Tumbleweed / Leap)**:
 
   ```bash
-  sudo zypper install -y sof-firmware pipewire wireplumber alsa-ucm-conf
+  sudo zypper install -y sof-firmware pipewire wireplumber alsa-ucm-conf alsa-utils
   ```
 
 ---
@@ -79,12 +79,49 @@ chmod +x audio/install-audio.sh
 * `./audio/install-audio.sh --dry-run` : Preview file operations without modifying the filesystem.
 * `./audio/install-audio.sh --uninstall` : Remove installed UCM profiles and revert changes.
 
+#### Installer outcomes and exit codes
+
+Verification checks enumeration of the default `sofrt5682`-associated
+Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
+
+* **Restarted + routing verified → exit 0**: success banner
+  (`Audio UCM configuration completed successfully! … routing verified.`;
+  caller-fallback variant: `… installed and WirePlumber restarted
+  (caller session); routing verified.`).
+* **Deferred (no reachable user manager: no active session / unreachable)
+  → exit 0**: qualified success banner (`… completed successfully
+  (deferred activation): profiles installed; PipeWire/WirePlumber will
+  activate on next login or reboot.`); `alsactl init` and verification
+  misses are warn-only in this state. Exception: an `alsactl` sudo probe
+  failure (`Could not probe alsactl via sudo …`) exits 1 (FAIL banner).
+* **Restart failed, or manager probe indeterminate → exit 1**: FAIL
+  banner (`Audio UCM configuration FAILED; profiles may be installed but
+  audio is NOT fully active …`); profiles installed but audio not active,
+  remediation in the log (session-user path: `Log out/reboot, or re-run:
+  systemctl --user restart pipewire wireplumber`; caller fallback:
+  `… re-run: systemctl --user restart wireplumber`, omitted when
+  `systemctl` itself is missing); no restart is attempted when the probe
+  is indeterminate.
+* **Restarted but verification fails → exit 1**: FAIL banner; the sink/card
+  is absent, not the default, or not associated with `sofrt5682`, or a
+  verification tool is missing/failed (`aplay` comes from `alsa-utils`;
+  `wpctl` ships with `wireplumber`).
+* **Present-but-failing `alsactl init` with a restarted session → exit 1**;
+  a missing `alsactl` binary alone → warn-only (`alsactl not found;
+  skipping ALSA control initialization …`), UCM profiles still deployed.
+  With no restarted session, a present-but-failing `alsactl init` is also
+  warn-only.
+* **`--dry-run` → exit 0**: no changes, dry-run lines only (unless a
+  source UCM file is missing, which fails rc 1 even in dry-run).
+
 #### Option B: Manual Steps (Declarative)
 
 ```bash
 sudo cp -r audio/ucm/ucm2/* /usr/share/alsa/ucm2/
-sudo alsactl init
-systemctl --user restart wireplumber
+sudo alsactl init    # requires alsa-utils; automated path warns and skips if absent
+systemctl --user restart pipewire wireplumber
+wpctl status         # verify: default Speaker sink
+aplay -l             # verify: sofrt5682 card
 ```
 
 ---
@@ -103,7 +140,9 @@ systemctl --user restart wireplumber
    ```bash
    wpctl status
    # Output should list:
-   # Sinks: Comet Lake PCH-LP cAVS Speaker (* default), Headphones, HDMI 1-3
+   # Sinks: <Speaker> (* default) — display name varies by WirePlumber version
+   # (e.g. "400 Series Chipset Family On-Package HD Audio Speaker" on WP 1.6.x,
+   # "Comet Lake PCH-LP cAVS Speaker" on older releases), Headphones, HDMI 1-3
    # Sources: Comet Lake PCH-LP cAVS 1 (Mic1 Split), Headset Microphone
    ```
 
