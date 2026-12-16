@@ -351,7 +351,13 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `battery-full-pending`，啟用成功後記錄 `battery-full`，最後部署喚醒掛鉤。
   任一授權都代表充電模式可能已變更。若首次安裝的服務原本停用且未執行，
   能確認尚未派送啟用命令，也沒有先前的授權或掛鉤可能改變充電模式，
-  解除安裝就只回復檔案，不重置充電模式或停止服務。結果不明時會保留復原證據。
+  解除安裝就只回復檔案，不重置充電模式或停止服務。寫入 `uninstall-quiesced` 前，
+  程式會再次確認服務未執行，且已停用或確認不存在。若服務已啟動、已啟用或無法
+  確認狀態，程式會保留檔案和紀錄。預演也會顯示相同的拒絕原因。
+  舊版安裝若中途停止，可能只留下 EC 喚醒掛鉤的紀錄，沒有服務紀錄或重置授權。
+  掛鉤可能已在喚醒時執行，因此解除安裝時會提示充電狀態未知，並跳過重置。
+  請在解除安裝後檢查充電模式。若希望恢復完整充電，可在可信任的專案目錄內
+  執行 `scripts/c640-ec-control.sh battery-full`。
   Service 紀錄帶有**明確 scope**：`manifest_add_service` 要求呼叫者明示 `system`／
   `user`，絕不由另一 scope 的同名 unit 推論而來（dedup key 為 name＋component＋scope，
   rollback deferral 亦為 scope-specific，例如

@@ -27196,6 +27196,115 @@ test_uninstall_ownership_ec_real_symlink_sibling_poison_refused() {
     _ec_trust_seams_clear
 }
 
+test_uninstall_ownership_ec_undispatched_reprobe() {
+    local sandbox="/tmp/rollback-test-ec-undispatched-reprobe" mp mode dry verb
+    mp="$sandbox/manifest/install-manifest.json"
+    for dry in 0 1; do
+        for mode in active enabled unknown off; do
+            setup_caller_uninstall_sandbox "$sandbox" ec
+            mkdir -p "$sandbox/etc"
+            printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+            _setup_ec_control_stub "$sandbox"
+            _write_ownership_manifest "$sandbox" ec tracked
+            _add_ec_target_records "$sandbox" 1 1 ""
+            python3 - "$mp" << 'PYCODE'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d['services'][0]['activation_undispatched'] = True
+json.dump(d, open(p, 'w'))
+PYCODE
+            _ec_trust_seams "$sandbox"
+            _setup_ec_systemctl_stub "$sandbox" show-ok
+            # Change the second observation, after the entry gate has seen off.
+            case "$mode" in enabled) verb=is-enabled ;; *) verb=is-active ;; esac
+            if [ "$mode" != off ]; then
+                python3 - "$sandbox/stub/systemctl" "$sandbox" "$verb" "$mode" << 'PYCODE'
+import sys
+p, sandbox, verb, mode = sys.argv[1:]
+s = open(p).read()
+needle = '    *' + verb + '*c640-battery-limit.service*)\n'
+flag = sandbox + '/probe-count-' + verb
+reply = {'active': "printf 'active\n'; exit 0", 'enabled': "printf 'enabled\n'; exit 0", 'unknown': "printf 'unknown\n'; exit 1"}[mode]
+inject = '        if [ -e "' + flag + '" ]; then ' + reply + '; fi\n        : > "' + flag + '"\n'
+assert needle in s
+open(p, 'w').write(s.replace(needle, needle + inject, 1))
+PYCODE
+            fi
+            : > "$sandbox/caller.log"
+            if [ "$dry" = 1 ]; then
+                _run_ec_ownership_uninstall_dryrun "$sandbox"
+            else
+                run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            fi
+            if [ "$mode" = off ]; then
+                assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "R74-20 $dry stable off succeeds"
+                if [ "$dry" = 0 ]; then
+                    assert_eq 0 "$(manifest_count "$mp" records)" 'R74-20 stable off drains records'
+                fi
+            else
+                if [ "$dry" = 0 ]; then
+                    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "R74-20 $mode refuses"
+                else
+                    assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "R74-20 dry $mode preview succeeds"
+                fi
+                assert_eq 1 "$(manifest_count "$mp" services)" "R74-20 $dry $mode service retained"
+                assert_contains 'immediately before recording uninstall-quiesced' "$(cat "$sandbox/log.txt")" "R74-20 $dry $mode recheck reported"
+                assert_not_contains 'uninstall-quiesced' "$(manifest_names "$mp" actions name)" "R74-20 $dry $mode no marker"
+                assert_eq 2 "$(manifest_count "$mp" records)" "R74-20 $dry $mode records retained"
+                if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-20 $dry $mode file retained"; fi
+            fi
+            if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R74-20 $dry $mode no reset"; fi
+            for verb in stop disable reset; do
+                assert_not_contains "$verb " "$(cat "$sandbox/caller.log")" "R74-20 $dry $mode no $verb"
+            done
+            _ec_trust_seams_clear
+        done
+    done
+}
+
+test_uninstall_ownership_ec_legacy_hook_uncertainty() {
+    local sandbox="/tmp/rollback-test-ec-legacy-hook" mp mode target comp
+    mp="$sandbox/manifest/install-manifest.json"
+    for mode in hook dry_hook foreign tools; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 0 ""
+        if [ "$mode" != tools ]; then
+            target="$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+            mkdir -p "$(dirname "$target")"
+            : > "$target"
+            comp=ec
+            [ "$mode" = foreign ] && comp=keyboard
+            python3 - "$mp" "$target" "$comp" << 'PYCODE'
+import json, sys
+p, target, comp = sys.argv[1:]
+d = json.load(open(p))
+d['records'].append({'target': target, 'component': comp, 'was_existing': False})
+json.dump(d, open(p, 'w'))
+PYCODE
+        fi
+        sed -i "s|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|g" "$sandbox/install-caller-sandbox.sh"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" nonexistent
+        if [ "$mode" = dry_hook ]; then
+            _run_ec_ownership_uninstall_dryrun "$sandbox"
+        else
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        fi
+        assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "R74-21 $mode uninstall succeeds"
+        if [ "$mode" = hook ] || [ "$mode" = dry_hook ]; then
+            assert_contains 'legacy EC resume hook may have changed charging state' "$(cat "$sandbox/log.txt")" 'R74-21 hook uncertainty'
+            assert_contains 'scripts/c640-ec-control.sh battery-full' "$(cat "$sandbox/log.txt")" 'R74-21 recovery guidance'
+        else
+            assert_not_contains 'legacy EC resume hook may have changed charging state' "$(cat "$sandbox/log.txt")" 'R74-21 tools control'
+        fi
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R74-21 $mode no reset"; fi
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_standard_install_no_reset() {
     # Stage 6b (R73-04) supersedes the B1 no-service-record case: a
     # standard install (no --enable-battery-limit) has ec records, a
@@ -38814,6 +38923,8 @@ test_uninstall_ownership_ec_real_tools_only_never_executes
 test_uninstall_ownership_ec_real_reactivation_between_runs
 test_uninstall_ownership_ec_real_tampered_binary_refused
 test_uninstall_ownership_ec_real_symlink_sibling_poison_refused
+test_uninstall_ownership_ec_undispatched_reprobe
+test_uninstall_ownership_ec_legacy_hook_uncertainty
 test_uninstall_ownership_ec_standard_install_no_reset
 test_uninstall_ownership_ec_service_record_disable_failure_retains
 test_uninstall_ownership_ec_detail_flatten_bound

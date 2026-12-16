@@ -1003,6 +1003,21 @@ _uninstall_ec_tools_body() {
     if [ "$reset_auth" = 1 ]; then undispatched=0; fi
     if [ "$reset_auth" = 1 ] || { [ "$svc_owned" = 1 ] && [ "$undispatched" != 1 ]; }; then need_reset=1; fi
 
+    # Older installers could publish the resume hook before recording
+    # the service or intent. Its record warns of a possible change but
+    # does not authorize a reset. Rollback may consume it before a retry.
+    local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    local hook_rc=0 hook_warning=""
+    if [ "$svc_owned" = 0 ] && [ "$reset_auth" = 0 ] && [ "$reset_done" = 0 ]; then
+        manifest_has_target "$sleep_dst" ec || hook_rc=$?
+        if [ "$hook_rc" -gt 1 ]; then
+            log_error "Cannot verify the EC resume hook record. Refusing to continue the EC uninstall."
+            return 1
+        elif [ "$hook_rc" = 0 ]; then
+            hook_warning="A legacy EC resume hook may have changed charging state. The current state is unknown. After uninstall, check charging and, if full charging is desired, run scripts/c640-ec-control.sh battery-full from a trusted checkout."
+        fi
+    fi
+
     # Stage 5 stores the identity of the file actually restored from
     # backup on the reload marker. Stage 7 copies it and both goals to
     # the restored marker before consuming the service record. Stage 8
@@ -1333,6 +1348,10 @@ _uninstall_ec_tools_body() {
         if [ "$svc_owned" -eq 0 ] && [ "$authonly_restored_exempt" -eq 1 ]; then
             log_dryrun "Would skip the auth-only not-inactive refusal: uninstall-service-restored is retained with no service record and no battery-full authorization, the binary record is consumed and the restored original is identified, proving the Stage 7-verified restore and the Stage 5 rollback already completed; the cleanup retry would drain without stopping or disabling the restored original service"
         fi
+        if [ "$undispatched" = 1 ] && [ "$quiesced" = 0 ] && ! _ec_battery_off; then
+            log_dryrun "Would REFUSE to continue: cannot verify the undispatched battery service is inactive and disabled or absent immediately before recording uninstall-quiesced"
+            return 0
+        fi
         # F2 Stage 2 dry parity: a fresh svc_owned==0 entry with no
         # retained quiesce evidence and no exemption never reaches
         # the entry gate above (no auth, no markers), yet the real
@@ -1388,6 +1407,7 @@ _uninstall_ec_tools_body() {
             fi
         else
             log_dryrun "Would skip EC hardware reset (no battery-full/battery-full-pending authorization recorded)"
+            if [ -n "$hook_warning" ]; then log_dryrun "$hook_warning"; fi
         fi
         if [ "$pending_retry" -eq 1 ]; then
             log_dryrun "Would retry the pending EC daemon-reload from a previous incomplete uninstall"
@@ -1452,6 +1472,11 @@ _uninstall_ec_tools_body() {
         local quiesce_probe_needed=0
         if [ "$undispatched" = 1 ]; then
             log_info "Skipping service pre-disable because activation was never dispatched."
+            # An independent start or enable can invalidate the entry probe.
+            if ! _ec_battery_off; then
+                log_error "Cannot verify the undispatched battery service is inactive and disabled or absent immediately before recording uninstall-quiesced. Check its live state before retrying. All records retained."
+                return 1
+            fi
         elif [ "$svc_owned" -eq 1 ] && [ "$reset_done" -eq 0 ] && [ "$files_done" -eq 0 ]; then
             local disable_rc=0 disable_err="" disable_detail="" disable_detail_unavailable=0
             local disable_err_file=""
@@ -1687,7 +1712,8 @@ _uninstall_ec_tools_body() {
     elif [ "$undispatched" = 1 ]; then
         log_info "Skipping EC hardware reset because battery service activation was never dispatched."
     else
-        log_info "Skipping EC hardware reset: no battery-full/battery-full-pending reset authorization pending and no battery service record (a standard install without the battery-limit opt-in never changed charging state)."
+        log_info "Skipping EC hardware reset: no battery-full/battery-full-pending reset authorization pending and no battery service record."
+        if [ -n "$hook_warning" ]; then log_warn "$hook_warning"; fi
     fi
 
     # Stage 4 (REQUIRED write): the daemon-reload retry marker,

@@ -471,8 +471,17 @@ above).` instead:
   If a fresh, disabled and inactive installation never reached activation
   and no earlier authorization or hook could have changed charging,
   uninstall rolls back the files without resetting charging or stopping
-  the service. Ambiguous attempts retain recovery evidence. Service
-  records carry an **explicit scope**: `manifest_add_service` requires
+  the service. Before writing `uninstall-quiesced`, the uninstaller checks
+  again that the service is inactive and either disabled or confirmed
+  absent. If the service has started, become enabled or cannot be checked,
+  it leaves the files and records in place. Dry runs preview the same refusal.
+  An interrupted older install may have recorded the EC resume hook
+  without a service record or reset authorization. That hook could have
+  run on resume, so uninstall reports an unknown charging state and skips
+  the reset. Check the charge mode after uninstall. If you want full
+  charging, run `scripts/c640-ec-control.sh battery-full` from a trusted
+  checkout.
+  Service records carry an **explicit scope**: `manifest_add_service` requires
   the caller to state `system`/`user` and never infers scope from a
   same-name unit in the other scope (the dedup key is
   name+component+scope, and rollback deferral is scope-specific, e.g.
