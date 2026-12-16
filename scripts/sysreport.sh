@@ -35,10 +35,15 @@
 # file descriptor is kept open: tar writes compressed output to that already
 # open descriptor and chmod operates through /proc/self/fd/<fd>, so replacing
 # the temporary path with a symlink cannot redirect truncation or chmod to
-# another file. The temporary archive's dev:inode identity is recorded
-# (cross-checked against the open descriptor) and verified before and after
-# each publish attempt, then published atomically with GNU mv -T -n -- (no
-# clobber); only a matching regular non-symlink destination is accepted. A
+# another file. tar output is explicitly bound to stdout (-f -) on that
+# descriptor and archive-affecting inherited env (TAPE/TAR_OPTIONS/TAR_ARCHIVE)
+# is unset (not emptied, since TAPE='' makes GNU tar fail) so tar cannot
+# redirect the archive elsewhere. The temporary archive's dev:inode identity
+# is recorded (cross-checked against the open descriptor), verified before
+# and after publish attempts, and the retained archive is validated as
+# readable and complete (gzip -t) before the descriptor is closed and the
+# archive is published atomically with GNU mv -T -n -- (no clobber); only a
+# matching regular non-symlink destination is accepted. A
 # collision gets a unique _N suffix; a directory at the destination
 # (including a race) aborts without touching it. The private temp directory
 # is removed recursively without following symlinks. If the destination
@@ -763,8 +768,12 @@ if [ -z "$TMP_ARCHIVE_FD_ID" ] || [ "$TMP_ARCHIVE_FD_ID" != "$TMP_ARCHIVE_ID" ];
     exit 1
 fi
 create_diagnostic_tar() {
+    # Unset (not empty-assign: TAPE='' makes GNU tar fail) archive-affecting
+    # inherited env so tar cannot redirect output; bind output explicitly to
+    # stdout (-f -) which is already duped to the open archive descriptor.
+    unset TAPE TAR_OPTIONS TAR_ARCHIVE
     umask 077
-    exec tar --owner=0 --group=0 --numeric-owner -cz -C "$REPORT_DIR" -- . >&"$TAR_FD"
+    exec tar --owner=0 --group=0 --numeric-owner -czf - -C "$REPORT_DIR" -- . >&"$TAR_FD"
 }
 if ! run_blocking create_diagnostic_tar; then
     log_error "Failed to create diagnostic archive; aborting without publishing an archive."
@@ -772,6 +781,15 @@ if ! run_blocking create_diagnostic_tar; then
 fi
 if ! chmod 600 -- "/proc/self/fd/$TAR_FD"; then
     log_error "Failed to set restrictive permissions (0600) on diagnostic archive; aborting without publishing an archive."
+    exit 1
+fi
+current_archive_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"
+if [ -z "$current_archive_id" ] || [ "$current_archive_id" != "$TMP_ARCHIVE_ID" ]; then
+    log_error "Failed to publish diagnostic archive: temporary archive identity changed or disappeared before publish; aborting without publishing an archive."
+    exit 1
+fi
+if ! run_blocking_stdout /dev/null gzip -t -- "$TMP_ARCHIVE"; then
+    log_error "Failed to create diagnostic archive: temporary archive is missing, unreadable, or incomplete; aborting without publishing an archive."
     exit 1
 fi
 current_archive_id="$(file_identity "$TMP_ARCHIVE" 2> /dev/null || true)"

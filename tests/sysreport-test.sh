@@ -159,7 +159,7 @@ export REAL_CAT REAL_SED REAL_FIND REAL_DATE REAL_MKTEMP REAL_MV REAL_TAR \
 #   mv.publish.fail / mv.race.dir
 #   mv.recreate.temp / mv.race.regular.once / mv.publish.replace.fail
 #   mv.publish.hang (publishes, writes mv.pid, then hangs)
-#   tar.fail / tar.hang (writes tar.pid then sleeps)
+#   tar.fail / tar.hang (writes tar.pid then sleeps) / tar.empty (exit 0, no output)
 #   chmod.fail (archive chmod 600) / chmod.sgid.fail (legacy g-s stub guard)
 #   chmod.oldcoreutils (chmod stub rejects -h/--no-dereference like coreutils
 #                       9.1/9.4; production must not call chmod -h at all)
@@ -484,7 +484,7 @@ for arg in "$@"; do
     esac
 done
 emit_partial() {
-    if [ -n "$archive" ]; then
+    if [ -n "$archive" ] && [ "$archive" != "-" ]; then
         printf 'partial-tar-bytes' > "$archive"
     else
         printf 'partial-tar-bytes'
@@ -500,6 +500,9 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
         emit_partial
         printf 'stub tar: forced failure\n' >&2
         exit 1
+    fi
+    if [ -f "$STUB_CASE_DIR/tar.empty" ]; then
+        exit 0
     fi
 fi
 exec "${REAL_TAR:-/usr/bin/tar}" "$@"
@@ -703,6 +706,9 @@ new_case() {
     CASE_BATTERY_DIR="$CASE_DIR/sys/class/power_supply/BAT0"
     CASE_DEV_DIR="$CASE_DIR/dev"
     CASE_HOSTNAME=""
+    CASE_TAPE=""
+    CASE_TAR_OPTIONS=""
+    CASE_TAR_ARCHIVE=""
     mkdir -p -- "$CASE_DIR/stubbin" "$CASE_DIR/bin" "$CASE_DIR/tmp" \
         "$CASE_OUT_DIR" "$CASE_BATTERY_DIR" "$CASE_DEV_DIR"
     cp "$TEMPLATE_STUB"/* "$CASE_DIR/stubbin/"
@@ -714,6 +720,16 @@ new_case() {
 
 run_sysreport() {
     local case_dir="$1"
+    local -a extra_env=()
+    if [ -n "${CASE_TAPE:-}" ]; then
+        extra_env+=("TAPE=$CASE_TAPE")
+    fi
+    if [ -n "${CASE_TAR_OPTIONS:-}" ]; then
+        extra_env+=("TAR_OPTIONS=$CASE_TAR_OPTIONS")
+    fi
+    if [ -n "${CASE_TAR_ARCHIVE:-}" ]; then
+        extra_env+=("TAR_ARCHIVE=$CASE_TAR_ARCHIVE")
+    fi
     "$REAL_ENV" \
         "PATH=$case_dir/bin:$case_dir/stubbin" \
         "TMPDIR=$case_dir/tmp" \
@@ -724,6 +740,7 @@ run_sysreport() {
         "C640_SYSREPORT_OUTPUT_DIR=$CASE_OUT_DIR" \
         "C640_SYSREPORT_BATTERY_DIR=$CASE_BATTERY_DIR" \
         "C640_SYSREPORT_DEV_DIR=$CASE_DEV_DIR" \
+        ${extra_env[@]+"${extra_env[@]}"} \
         "$REAL_BASH" "$REPO_ROOT/scripts/sysreport.sh" "$@"
 }
 
@@ -1417,6 +1434,53 @@ test_tar_failure_aborts() {
     assert_no_archive_anywhere "$CASE_DIR" "tar-fail"
     assert_no_hidden_temp_archive "$CASE_OUT_DIR" "tar-fail"
     assert_no_staging_left "$CASE_DIR" "tar-fail"
+}
+
+test_tar_nondefault_tape_config_does_not_redirect() {
+    new_case tar-tape-redirect
+    CASE_TAPE="$CASE_DIR/tape-device.tar"
+
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    CASE_TAPE=""
+
+    assert_eq "0" "$LAST_RC" "tar-tape-redirect: rc 0 with inherited TAPE set"
+    assert_contains "generated successfully" "$LAST_STDERR" "tar-tape-redirect: success logged on stderr"
+    assert_contains "community assistance:" "$LAST_STDOUT" "tar-tape-redirect: attachment line on stdout"
+    assert_not_contains "Failed to create diagnostic archive" "$LAST_OUT" "tar-tape-redirect: no archive failure"
+    assert_not_contains "temporary archive is missing, unreadable, or incomplete" "$LAST_OUT" "tar-tape-redirect: no empty/incomplete archive error"
+    assert_no_staging_left "$CASE_DIR" "tar-tape-redirect"
+
+    local archive_count=0
+    local archive=""
+    for archive in "$CASE_OUT_DIR"/c640-diagnostic-*.tar.gz; do
+        if [ -e "$archive" ]; then
+            archive_count=$((archive_count + 1))
+        fi
+    done
+    assert_eq "1" "$archive_count" "tar-tape-redirect: exactly one archive in output dir"
+    local out_archive="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    assert_valid_archive_0600 "$out_archive" "tar-tape-redirect"
+    if [ ! -e "$CASE_DIR/tape-device.tar" ]; then
+        ok
+    else
+        fail "tar-tape-redirect: TAPE target must not be created"
+    fi
+}
+
+test_tar_empty_success_aborts() {
+    new_case tar-empty
+    : > "$CASE_DIR/tar.empty"
+
+    take_archive_snapshots
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "1" "$LAST_RC" "tar-empty: rc 1 on successful-but-empty archive"
+    assert_contains "temporary archive is missing, unreadable, or incomplete" "$LAST_STDERR" "tar-empty: explicit incomplete-archive error on stderr"
+    assert_not_contains "temporary archive is missing, unreadable, or incomplete" "$LAST_STDOUT" "tar-empty: error not on stdout"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "tar-empty"
+    assert_no_archive_anywhere "$CASE_DIR" "tar-empty"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "tar-empty"
+    assert_no_staging_left "$CASE_DIR" "tar-empty"
 }
 
 # (n) chmod failure -> abort nonzero, temp archive cleaned by trap.
@@ -2698,6 +2762,8 @@ test_redaction_replace_mv_failure_aborts
 test_redaction_mktemp_failure_aborts
 test_archive_mktemp_failure_aborts
 test_tar_failure_aborts
+test_tar_nondefault_tape_config_does_not_redirect
+test_tar_empty_success_aborts
 test_chmod_failure_aborts
 test_output_dir_mkdir_failure_aborts
 test_signal_cleanup
