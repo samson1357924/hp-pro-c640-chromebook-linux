@@ -350,6 +350,7 @@ REDACT_ARGS=(
     -e 's/[Ss][Nn][[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][[:space:]]*[:=][[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][[:space:]]+[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
+    -e 's/(^|[^A-Za-z0-9_])(SERIAL_NUMBER|[A-Za-z0-9_]+_SERIAL_NUMBER)=[^[:space:]]+/\1\2=<SERIAL>/gI'
 )
 # Unconditional hostname replacement (no boundary consumption) so repeated
 # adjacent occurrences separated by punctuation/whitespace are all redacted.

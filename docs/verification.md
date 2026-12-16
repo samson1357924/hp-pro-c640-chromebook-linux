@@ -1227,8 +1227,8 @@ cat /sys/power/mem_sleep
 * **Fail-closed**: any redaction, file-listing, or archive publish failure exits
   non-zero; definite failures publish no archive, while an unverifiable
   post-rename outcome is reported honestly as unverified (an archive may exist
-  at the destination and is preserved) — unredacted diagnostic data is never
-  published.
+  at the destination and is preserved). A redaction or file-listing failure
+  never publishes unredacted diagnostic data.
 * **Permissions/location**: the archive is mode `0600`; by default it is written
   to the repo root, and `C640_SYSREPORT_OUTPUT_DIR` overrides the destination.
 * **SGID output directories (pre-coreutils-9.5)**: if the output directory is
@@ -1239,9 +1239,10 @@ cat /sys/power/mem_sleep
 * **Collector warnings are warn-only**: missing optional tools, absent sources,
   or empty/partial collector output produce per-section warnings plus a final
   warnings summary, but do not abort an otherwise fully redacted bundle.
-* **Redaction honesty**: the success message states best-effort pattern-based
-  redaction was applied and is **not guaranteed anonymization**; review the
-  bundle before sharing.
+* **Redaction honesty**: the success message states that best-effort
+  pattern-based redaction rules were applied (successful rule execution, **not
+  comprehensive anonymization**). The bundle may still contain sensitive data;
+  review before sharing.
 
 `check-s0ix.sh` exits `0` when info mode can assess S0ix (s2idle advertised and
 the PMC counter readable) or the suspend test passes; `1` fail, `2` partial,

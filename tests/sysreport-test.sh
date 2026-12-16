@@ -63,8 +63,9 @@ SECRET_EMAIL="alice.secret@example.com"
 SECRET_HOME="/home/alice.secret"
 SECRET_HOSTNAME="c640secret-host"
 SECRET_SERIAL="SECRET12345"
+SECRET_BATTERY_SERIAL="BATSN-SECRET-998877"
 FIXED_TS="20260102_030405"
-export SECRET_MAC SECRET_IP SECRET_EMAIL SECRET_HOME SECRET_HOSTNAME SECRET_SERIAL
+export SECRET_MAC SECRET_IP SECRET_EMAIL SECRET_HOME SECRET_HOSTNAME SECRET_SERIAL SECRET_BATTERY_SERIAL
 export FIXED_TS
 
 TMP_BASE="${TMPDIR:-/tmp}"
@@ -286,7 +287,7 @@ for arg in "$@"; do
             exit 0
             ;;
         *"/power_supply/BAT0/uevent")
-            printf 'POWER_SUPPLY_NAME=BAT0 mail %s\n' "${SECRET_EMAIL:-alice.secret@example.com}"
+            printf 'POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_MODEL_NAME=Primary\nPOWER_SUPPLY_MANUFACTURER=Hewlett-Packard\nPOWER_SUPPLY_SERIAL_NUMBER=%s\nmail %s\n' "${SECRET_BATTERY_SERIAL:-BATSN-SECRET-998877}" "${SECRET_EMAIL:-alice.secret@example.com}"
             exit 0
             ;;
     esac
@@ -865,7 +866,7 @@ assert_no_success_or_redaction_claim() {
 assert_secrets_redacted() {
     # $1=extracted tree $2=message prefix
     local secret=""
-    for secret in "$SECRET_MAC" "$SECRET_IP" "$SECRET_EMAIL" "$SECRET_HOME" "$SECRET_HOSTNAME" "$SECRET_SERIAL"; do
+    for secret in "$SECRET_MAC" "$SECRET_IP" "$SECRET_EMAIL" "$SECRET_HOME" "$SECRET_HOSTNAME" "$SECRET_SERIAL" "$SECRET_BATTERY_SERIAL"; do
         if grep -R -qF -- "$secret" "$1" 2> /dev/null; then
             fail "$2: secret leaked into bundle: $secret"
         else
@@ -970,6 +971,11 @@ test_success_redacts() {
     assert_expected_sections_present "$extract_dir" "success"
     assert_secrets_redacted "$extract_dir" "success"
     assert_replacements_present "$extract_dir" "success"
+    local battery_txt="$extract_dir/fingerprint_ec/battery.txt"
+    assert_not_contains "$SECRET_BATTERY_SERIAL" "$(cat "$battery_txt")" "success: battery serial redacted"
+    assert_contains "POWER_SUPPLY_SERIAL_NUMBER=<SERIAL>" "$(cat "$battery_txt")" "success: battery structured serial key redacted in place"
+    assert_contains "POWER_SUPPLY_NAME=BAT0" "$(cat "$battery_txt")" "success: battery name preserved"
+    assert_contains "POWER_SUPPLY_MODEL_NAME=Primary" "$(cat "$battery_txt")" "success: battery model preserved"
     assert_no_hidden_temp_archive "$CASE_OUT_DIR" "success"
     assert_no_staging_left "$CASE_DIR" "success"
 }
