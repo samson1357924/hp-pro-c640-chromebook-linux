@@ -97,9 +97,10 @@ Pass threshold = 70% of the configured suspend window:
 sets the threshold (the default 10s window gives `7,000,000 µs`), but the
 delta itself is measured between the immediately-before-suspend and
 immediately-after-resume samples: the pre-/post-sleep waits are excluded. A
-small sudo handoff gap remains between each sample and the suspend/resume,
-so interpret the delta as an interval bracketing the suspend rather than a
-suspend-only counter. A delta of 0 is a failure (`1`) with honest wording; a
+small sudo handoff gap remains between each sample and the suspend/resume
+(larger if sudo must prompt for credentials; use cached credentials for a
+tighter interval), so interpret the delta as an interval bracketing the
+suspend rather than a suspend-only counter. A delta of 0 is a failure (`1`) with honest wording; a
 negative delta indicates a counter reset/wrap and is an invalid measurement
 (`3`).
 

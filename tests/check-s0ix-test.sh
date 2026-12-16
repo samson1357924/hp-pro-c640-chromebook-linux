@@ -804,6 +804,35 @@ test_info_mem_sleep_directory() {
     assert_file_empty "$CASE_DIR/mount.log" "info mem_sleep directory: mount never invoked"
 }
 
+test_info_mem_sleep_fifo() {
+    new_case info-mem-sleep-fifo
+    mkfifo -- "$CASE_DIR/mem_sleep_fifo" || die "failed to create fifo mem_sleep fixture"
+    set_counter "$CASE_DIR" "12345" "9000000"
+    INVOKE_MEM_SLEEP="$CASE_DIR/mem_sleep_fifo"
+    invoke_s0ix "$CASE_DIR"
+    assert_eq "3" "$LAST_RC" "info mem_sleep fifo: rc 3 unavailable"
+    assert_contains "could not be read" "$LAST_OUT" "info mem_sleep fifo: read-failure warning"
+    assert_not_contains "firmware" "$LAST_OUT" "info mem_sleep fifo: firmware not blamed"
+    assert_contains "UNAVAILABLE" "$LAST_OUT" "info mem_sleep fifo: unavailable summary printed"
+    assert_file_empty "$CASE_DIR/rtcwake.log" "info mem_sleep fifo: rtcwake never invoked"
+    assert_file_empty "$CASE_DIR/sleep.log" "info mem_sleep fifo: sleep never invoked"
+    assert_file_empty "$CASE_DIR/mount.log" "info mem_sleep fifo: mount never invoked"
+}
+
+test_test_mem_sleep_fifo_gate() {
+    new_case test-mem-sleep-fifo
+    mkfifo -- "$CASE_DIR/mem_sleep_fifo" || die "failed to create fifo mem_sleep fixture"
+    set_counter "$CASE_DIR" "1000000" "9000000"
+    INVOKE_MEM_SLEEP="$CASE_DIR/mem_sleep_fifo"
+    invoke_s0ix "$CASE_DIR" --test-suspend
+    assert_eq "3" "$LAST_RC" "test mem_sleep fifo: rc 3 pre-suspend"
+    assert_contains "refusing to suspend" "$LAST_OUT" "test mem_sleep fifo: gate message"
+    assert_contains "UNAVAILABLE" "$LAST_OUT" "test mem_sleep fifo: unavailable summary"
+    assert_file_empty "$CASE_DIR/rtcwake.log" "test mem_sleep fifo: rtcwake never invoked"
+    assert_file_empty "$CASE_DIR/sleep.log" "test mem_sleep fifo: sleep never invoked"
+    assert_file_empty "$CASE_DIR/mount.log" "test mem_sleep fifo: mount never invoked"
+}
+
 test_info_mem_sleep_empty() {
     new_case info-mem-sleep-empty
     : > "$CASE_DIR/mem_sleep" || die "failed to truncate mem_sleep fixture"
@@ -1827,6 +1856,22 @@ test_mount_probe_default_sudo_denied() {
     assert_file_empty "$CASE_DIR/sleep.log" "default PMC dir sudo denied: sleep never invoked"
 }
 
+test_mounts_fifo_does_not_hang() {
+    new_case mounts-fifo
+    mkfifo -- "$CASE_DIR/mounts_fifo" || die "failed to create fifo mounts fixture"
+    set_counter "$CASE_DIR" "12345" "9000000"
+    # Default PMC dir so is_debugfs_mounted_at_sys_kernel_debug() actually
+    # inspects the mounts seam (custom PMC dir would skip the check entirely).
+    INVOKE_PMC_DIR="/sys/kernel/debug/pmc_core"
+    INVOKE_MOUNTS_FILE="$CASE_DIR/mounts_fifo"
+    invoke_s0ix "$CASE_DIR"
+    # Non-regular mounts input is rejected (no hang). mount_debugfs_if_needed
+    # then treats debugfs as unmounted and may attempt a harmless stubbed mount.
+    assert_eq "0" "$LAST_RC" "mounts fifo: rc 0 (non-regular mounts input rejected, no hang)"
+    assert_contains "Found PMC Core" "$LAST_OUT" "mounts fifo: info read still works"
+    assert_file_empty "$CASE_DIR/rtcwake.log" "mounts fifo: rtcwake never invoked"
+}
+
 test_priv_fixture_info_ok
 test_test_suspend_pass_default
 test_dash_t_alias
@@ -1840,11 +1885,13 @@ test_info_max_counter_ok
 test_info_no_s2idle
 test_info_mem_sleep_missing
 test_info_mem_sleep_directory
+test_info_mem_sleep_fifo
 test_info_mem_sleep_empty
 test_test_no_s2idle_gate
 test_test_mem_sleep_unreadable_gate
 test_test_mem_sleep_empty_gate
 test_test_mem_sleep_directory_gate
+test_test_mem_sleep_fifo_gate
 test_before_missing
 test_before_nonregular
 test_before_sudo_deny
@@ -1893,6 +1940,7 @@ test_mount_probe_custom_dir_skipped
 test_mount_probe_default_not_mounted
 test_mount_probe_default_already_mounted
 test_mount_probe_default_sudo_denied
+test_mounts_fifo_does_not_hang
 
 echo "check-s0ix-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

@@ -287,7 +287,9 @@ is_debugfs_mounted_at_sys_kernel_debug() {
     local mounts_file="$1"
     local mount_point=""
     local fs_type=""
-    if [ ! -r "$mounts_file" ] || [ -d "$mounts_file" ]; then
+    # Reject non-regular/unreadable inputs (e.g. FIFOs) so a malformed custom
+    # mounts seam cannot hang the diagnostic.
+    if [ ! -r "$mounts_file" ] || [ ! -f "$mounts_file" ]; then
         return 1
     fi
     while read -r _ mount_point fs_type _ || [ -n "$mount_point" ]; do
@@ -332,7 +334,9 @@ check_dmi_board || true
 #    file that simply does not advertise s2idle.
 MEM_SLEEP=""
 MEM_SLEEP_RAW=""
-if MEM_SLEEP_RAW="$(cat -- "$MEM_SLEEP_FILE" 2> /dev/null)"; then
+# Reject non-regular inputs (FIFOs/sockets/dirs) before reading so a malformed
+# custom seam cannot hang the diagnostic; bound the read as defense in depth.
+if [ -f "$MEM_SLEEP_FILE" ] && [ -r "$MEM_SLEEP_FILE" ] && MEM_SLEEP_RAW="$(head -c 4096 -- "$MEM_SLEEP_FILE" 2> /dev/null)"; then
     if [ -z "${MEM_SLEEP_RAW//[[:space:]]/}" ]; then
         log_info "[1/4] Supported ACPI Sleep Modes ($MEM_SLEEP_FILE): <empty>"
         log_warn "  [WARN] Sleep mode file '$MEM_SLEEP_FILE' is empty; S0ix support cannot be determined."
