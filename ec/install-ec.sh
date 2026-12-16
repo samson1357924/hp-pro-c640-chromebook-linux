@@ -83,13 +83,21 @@ _ec_battery_install_preflight() {
     # Deployment can turn a static, linked or alias unit into a disabled
     # one. Check the original before that happens. Only a confirmed
     # absence can substitute for a restorable enabled/disabled state.
-    case "$_EC_BATTERY_ENABLED_STATE" in enabled | disabled) return 0 ;; esac
-    local cat_rc=0
-    if [ ! -e "$unit" ] && [ ! -L "$unit" ]; then
+    if [ -f "$unit" ]; then
+        case "$_EC_BATTERY_ENABLED_STATE" in enabled | disabled) return 0 ;; esac
+    else
+        # Without a local fragment there is nothing we can back up and
+        # identify at restore. A vendor unit can be disabled and still
+        # reappear after removing our override. Only accept strict absence.
+        local cat_rc=0
         _manifest_probe_service_cat system c640-battery-limit.service || cat_rc=$?
-        if [ "$cat_rc" -eq 10 ]; then return 0; fi
+        if [ "$cat_rc" -eq 10 ] && [ "$_EC_BATTERY_ENABLED_STATE" != enabled ]; then return 0; fi
+        if [ "$cat_rc" -eq 1 ]; then
+            log_error "Cannot verify absence of the original unit; refusing to enable c640-battery-limit.service."
+            return 1
+        fi
     fi
-    log_error "Refusing to enable c640-battery-limit.service because its original state could not be verified as enabled, disabled or absent. No files were deployed by this step."
+    log_error "Refusing to enable c640-battery-limit.service because its original state cannot be safely restored. A unit outside $unit is unsupported. No files were deployed by this step."
     return 1
 }
 
@@ -333,27 +341,28 @@ _enable_battery_service_body() {
         return 1
     fi
 
-    # Deploy system-sleep hook for instant resume protection
-    if [ -f "$sleep_src" ]; then
-        backup_file_manifest_aware "$sleep_dst" "ec"
-        if [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Install -D -m 0755 $sleep_src -> $sleep_dst"
-        else
-            sudo install -D -m 0755 "$sleep_src" "$sleep_dst"
-            log_success "Installed $sleep_dst (resume hook)"
-        fi
-    else
-        log_error "Refusing to enable c640-battery-limit.service: required source $sleep_src is missing or unreadable at deploy time (charging state unchanged)."
+    # Older installs could publish the resume hook before ever recording
+    # a service or intent. Its presence (even a retained backup record)
+    # means charging may already have changed. Preserve legacy handling.
+    local hook_rc=0
+    local baseline=()
+    manifest_has_target "$sleep_dst" ec || hook_rc=$?
+    if [ "$hook_rc" -gt 1 ]; then
+        log_error "Cannot verify the previous EC resume hook record. No files were deployed by this step."
         return 1
+    fi
+    if [ "$hook_rc" -eq 1 ] && [ ! -e "$sleep_dst" ] && [ ! -L "$sleep_dst" ]; then
+        baseline=(ec-undispatched)
     fi
 
     if [ -f "$srv_src" ]; then
-        backup_file_manifest_aware "$srv_dst" "ec"
+        backup_file_manifest_aware "$srv_dst" "ec" || return 1
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Deploy and enable $srv_dst"
+            log_dryrun "Install -D -m 0755 $sleep_src -> $sleep_dst"
         else
-            sudo install -D -m 0644 "$srv_src" "$srv_dst"
-            if ! manifest_add_service "c640-battery-limit.service" "ec" "system"; then
+            sudo install -D -m 0644 "$srv_src" "$srv_dst" || return 1
+            if ! manifest_add_service "c640-battery-limit.service" "ec" "system" "${baseline[@]}"; then
                 log_error "Failed to record the c640-battery-limit.service system-scope service state; refusing to enable c640-battery-limit.service (charging state unchanged)."
                 return 1
             fi
@@ -374,24 +383,19 @@ _enable_battery_service_body() {
                 log_error "Refusing to enable c640-battery-limit.service: no system-scope service record for ec after manifest_add_service (rc=$svc_probe_rc); the deployed unit file is left in place for a retry, but no battery-full-pending intent was written and charging state is unchanged."
                 return 1
             fi
-            # R73-03 install seam (Stage 6A): record the durable
-            # battery-full-pending intent BEFORE the daemon is enabled
-            # — i.e. before anything may change charging state. If this
-            # write fails we return 1 and `enable --now` is NEVER
-            # called: without the intent a crash here would leave a
-            # running charging daemon with no reset evidence on
-            # uninstall. The standard _install_ec_tools_body path
-            # writes no action at all.
-            local pending_rc=0
-            manifest_add_action "ec" "battery-full-pending" || pending_rc=$?
-            if [ "$pending_rc" -ne 0 ]; then
-                log_error "Failed to record the battery-full-pending reset intent (rc=$pending_rc); refusing to enable c640-battery-limit.service (charging state unchanged)."
-                return 1
-            fi
             local reload_rc=0 enable_rc=0
             sudo systemctl daemon-reload || reload_rc=$?
             if [ "$reload_rc" -ne 0 ]; then
-                log_error "systemctl daemon-reload failed (rc=$reload_rc); c640-battery-limit.service not enabled. The battery-full-pending intent is retained for the uninstall reset authorization."
+                log_error "systemctl daemon-reload failed (rc=$reload_rc). No activation attempted by this run. Existing recovery records retained."
+                return 1
+            fi
+            # Publish intent immediately before activation. The same
+            # manifest transaction withdraws the fresh baseline exemption.
+            # From here even an interrupted enable may have changed charging.
+            local pending_rc=0
+            manifest_add_action "ec" "battery-full-pending" || pending_rc=$?
+            if [ "$pending_rc" -ne 0 ]; then
+                log_error "Failed to record the battery-full-pending reset intent (rc=$pending_rc); refusing to enable c640-battery-limit.service. Existing recovery records retained."
                 return 1
             fi
             # An enable failure leaves the pending intent durable on
@@ -404,13 +408,8 @@ _enable_battery_service_body() {
                 log_error "Failed to enable c640-battery-limit.service (rc=$enable_rc); the battery-full-pending intent is retained so an uninstall can still reset charging state."
                 return 1
             fi
-            # Daemon successfully enabled, so this project may actually
-            # have changed charging state: record the reset
-            # authorization. A bare binary/service record must never
-            # authorize a forced hardware reset on uninstall. If this
-            # write fails, return 1 with the pending intent retained —
-            # the running service may already have changed charging
-            # state, and the pending marker still authorizes the reset.
+            # The daemon may already have changed charging state. Retain
+            # pending intent if recording the final authorization fails.
             local auth_rc=0
             manifest_add_action "ec" "battery-full" || auth_rc=$?
             if [ "$auth_rc" -ne 0 ]; then
@@ -426,6 +425,13 @@ _enable_battery_service_body() {
             if [ "$intent_consume_rc" -ne 0 ]; then
                 log_warn "Failed to consume the battery-full-pending intent after recording battery-full (rc=$intent_consume_rc); both markers authorize the same reset and will be consumed by the uninstall."
             fi
+            # The hook can enforce the limit independently on any resume.
+            # Publish it only after successful activation and authorization.
+            if ! backup_file_manifest_aware "$sleep_dst" "ec" || ! sudo install -D -m 0755 "$sleep_src" "$sleep_dst"; then
+                log_error "Battery service enabled but resume hook deployment failed. Reset authorization retained for uninstall."
+                return 1
+            fi
+            log_success "Installed $sleep_dst (resume hook)"
             log_success "90% Battery protection service and resume hook enabled!"
         fi
     else
@@ -610,6 +616,17 @@ _ec_battery_enabled_state() {
     return 0
 }
 
+_ec_battery_off() {
+    local cat_rc=0
+    _ec_battery_daemon_state
+    _ec_battery_enabled_state
+    [ "$_EC_BATTERY_DAEMON_STATE" = inactive ] || return 1
+    if [ "$_EC_BATTERY_ENABLED_STATE" = disabled ]; then return 0; fi
+    [ "$_EC_BATTERY_ENABLED_STATE" = unknown ] || return 1
+    _manifest_probe_service_cat system c640-battery-limit.service || cat_rc=$?
+    [ "$cat_rc" -eq 10 ]
+}
+
 _ec_original_goal_matches() {
     local enabled=disabled active=inactive
     if [ "$1" = 1 ]; then enabled=enabled; fi
@@ -781,15 +798,15 @@ _uninstall_ec_tools_body() {
     # final cleanup stage, so a failure at any stage retains exactly
     # the evidence the retry needs:
     #   * "battery-full" / "battery-full-pending" (install-time):
-    #     reset authorization. A recorded battery service record ALSO
-    #     authorizes the reset — the daemon was deployed and may have
+    #     reset authorization. A service record also authorizes reset
+    #     unless proven undispatched — the daemon may have
     #     changed charging state, and its ExecStop cannot be relied on
     #     (the service may already be inactive, so ExecStop might
     #     never fire). A standard install (neither evidence) resets
     #     nothing; no install path ever changed fan state, so there
     #     is no fan reset at all.
     #   * "uninstall-quiesced": the battery daemon was stopped
-    #     (disable --now) or was never deployed, so it cannot re-apply
+    #     (disable --now) or confirmed inactive, so it cannot re-apply
     #     charge limits after the reset. Written only after that step
     #     succeeds or is exempt (unit already absent) AND, when the
     #     disable/exemption ran, a strict post-quiesce re-probe
@@ -957,14 +974,6 @@ _uninstall_ec_tools_body() {
     if [ "$reset_done_probe_rc" -eq 0 ]; then reset_done=1; fi
     if [ "$files_done_probe_rc" -eq 0 ]; then files_done=1; fi
     if [ "$restored_probe_rc" -eq 0 ]; then restored=1; fi
-    # The explicit reset is required when the install-time
-    # authorizations exist OR when the battery service was deployed
-    # by this project (svc_owned alone: the daemon may have changed
-    # charging state, and an already-inactive service's ExecStop
-    # cannot be relied on to have run).
-    local need_reset=0
-    if [ "$reset_auth" -eq 1 ] || [ "$svc_owned" -eq 1 ]; then need_reset=1; fi
-
     local ec_unit_dst="${CROS_ENABLEMENT_EC_UNIT_DST:-/etc/systemd/system/c640-battery-limit.service}"
     local ec_unit_src="${CROS_ENABLEMENT_EC_UNIT_SRC:-$SCRIPT_DIR/systemd/c640-battery-limit.service}"
     local ec_src="${CROS_ENABLEMENT_EC_CONTROL_SRC:-$ROOT_DIR/scripts/c640-ec-control.sh}"
@@ -979,15 +988,20 @@ _uninstall_ec_tools_body() {
     # (No dry user-scope read here either: the dry would-flip case
     # returned at the unverified gate above, so the only record this
     # can ever read is the system-scope one, in DRY_RUN too.)
-    local orig_enabled=0 orig_active=0 orig_state_rc=0 orig_state_out=""
+    local orig_enabled=0 orig_active=0 orig_state_rc=0 orig_state_out="" undispatched=0
     if [ "$svc_owned" -eq 1 ]; then
-        orig_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "system")" || orig_state_rc=$?
+        orig_state_out="$(manifest_service_state "c640-battery-limit.service" "ec" "system" ec-activation)" || orig_state_rc=$?
         if [ "$orig_state_rc" -ne 0 ]; then
             log_error "Manifest service record for c640-battery-limit.service could not be read as exactly one original state (rc=$orig_state_rc); refusing to uninstall EC utilities (no side effects performed)."
             return 1
         fi
-        read -r orig_enabled orig_active <<< "$orig_state_out"
+        read -r orig_enabled orig_active undispatched <<< "$orig_state_out"
     fi
+    # Legacy and ambiguous deployments may have enforced a charge limit.
+    # An explicit authorization always wins over a fresh baseline.
+    local need_reset=0
+    if [ "$reset_auth" = 1 ]; then undispatched=0; fi
+    if [ "$reset_auth" = 1 ] || { [ "$svc_owned" = 1 ] && [ "$undispatched" != 1 ]; }; then need_reset=1; fi
 
     # Stage 5 stores the identity of the file actually restored from
     # backup on the reload marker. Stage 7 copies it and both goals to
@@ -1051,7 +1065,19 @@ _uninstall_ec_tools_body() {
     local daemon_state="" daemon_refuse=""
     local restored_exempt=0
     _EC_TRUST_COMPUTED=0
-    if [ "$svc_owned" -eq 1 ] && { [ "$quiesced" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$files_done" -eq 1 ]; }; then
+    if [ "$undispatched" = 1 ]; then
+        # Do not stop a unit we never started. Even disable --now can
+        # invoke ExecStop=battery-full. A conflicting observation requires
+        # investigation, never an automatic reset or silent rollback.
+        if ! _ec_battery_off; then
+            if [ "${DRY_RUN:-0}" = 1 ]; then
+                log_dryrun "Would REFUSE to roll back an undispatched battery service without verifying it is inactive and disabled or absent"
+                return 0
+            fi
+            log_error "Cannot verify the undispatched battery service is inactive and disabled or absent. Check its live state before retrying. All records retained."
+            return 1
+        fi
+    elif [ "$svc_owned" -eq 1 ] && { [ "$quiesced" -eq 1 ] || [ "$reset_done" -eq 1 ] || [ "$files_done" -eq 1 ]; }; then
         _EC_BATTERY_DAEMON_STATE=""
         _ec_battery_daemon_state
         daemon_state="$_EC_BATTERY_DAEMON_STATE"
@@ -1234,9 +1260,8 @@ _uninstall_ec_tools_body() {
     # computed BEFORE any execution path — in particular before the
     # pre-disable below, whose ExecStop runs the installed binary as
     # root. Trust is required whenever a later stage may still
-    # execute the binary: svc_owned==1 (disable --now fires
-    # ExecStop), reset_auth==1 (explicit battery-full), or a bare
-    # svc_owned-only reset. Once uninstall-reset-done is recorded the
+    # execute the binary via ExecStop or explicit battery-full.
+    # An undispatched deployment does neither. Once uninstall-reset-done is recorded the
     # reset outcome is already recorded, so NO trust re-check runs: the
     # binary/unit may legitimately be gone or replaced by then. The
     # installed unit file is byte-compared too when svc_owned, so a
@@ -1253,7 +1278,7 @@ _uninstall_ec_tools_body() {
     # show.
     local need_trust=0 trusted=1 trust_reason=""
     local ec_eff_detail=""
-    if [ "$reset_done" -eq 0 ] && { [ "$svc_owned" -eq 1 ] || [ "$reset_auth" -eq 1 ]; }; then
+    if [ "$reset_done" -eq 0 ] && [ "$need_reset" -eq 1 ]; then
         need_trust=1
     fi
     if [ "$need_trust" -eq 1 ]; then
@@ -1346,6 +1371,8 @@ _uninstall_ec_tools_body() {
             log_dryrun "Would skip c640-battery-limit.service pre-disable (staged uninstall already past quiesce/reset; uninstall-reset-done recorded)"
         elif [ "$quiesced" -eq 1 ]; then
             log_dryrun "Would skip c640-battery-limit.service pre-disable (already quiesced by a previous uninstall attempt)"
+        elif [ "$undispatched" = 1 ]; then
+            log_dryrun "Would skip service commands because activation was never dispatched"
         elif [ "$svc_owned" -eq 1 ]; then
             log_dryrun "Would disable --now c640-battery-limit.service (project ec system-scope service record; verified binary/unit, ExecStop runs battery-full as first pass)"
         else
@@ -1423,7 +1450,9 @@ _uninstall_ec_tools_body() {
     # files have not been rolled back yet).
     if [ "$quiesced" -eq 0 ]; then
         local quiesce_probe_needed=0
-        if [ "$svc_owned" -eq 1 ] && [ "$reset_done" -eq 0 ] && [ "$files_done" -eq 0 ]; then
+        if [ "$undispatched" = 1 ]; then
+            log_info "Skipping service pre-disable because activation was never dispatched."
+        elif [ "$svc_owned" -eq 1 ] && [ "$reset_done" -eq 0 ] && [ "$files_done" -eq 0 ]; then
             local disable_rc=0 disable_err="" disable_detail="" disable_detail_unavailable=0
             local disable_err_file=""
             quiesce_probe_needed=1
@@ -1655,6 +1684,8 @@ _uninstall_ec_tools_body() {
             log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
             return 1
         fi
+    elif [ "$undispatched" = 1 ]; then
+        log_info "Skipping EC hardware reset because battery service activation was never dispatched."
     else
         log_info "Skipping EC hardware reset: no battery-full/battery-full-pending reset authorization pending and no battery service record (a standard install without the battery-limit opt-in never changed charging state)."
     fi
@@ -1846,13 +1877,7 @@ _uninstall_ec_tools_body() {
                     # unit. Require disabled or confirmed absent via
                     # the same strict cat classifier used at install.
                     # In either case the service must be inactive.
-                    local absent_cat_rc=0
-                    _ec_battery_daemon_state
-                    _ec_battery_enabled_state
-                    if [ "$_EC_BATTERY_ENABLED_STATE" = unknown ]; then
-                        _manifest_probe_service_cat system c640-battery-limit.service || absent_cat_rc=$?
-                    fi
-                    if [ "$_EC_BATTERY_DAEMON_STATE" != inactive ] || { [ "$_EC_BATTERY_ENABLED_STATE" != disabled ] && [ "$absent_cat_rc" != 10 ]; }; then
+                    if ! _ec_battery_off; then
                         log_error "Could not verify the disabled+inactive original goal for the absent c640-battery-limit.service unit (systemctl is-active verdict: $_EC_BATTERY_DAEMON_STATE, is-enabled verdict: $_EC_BATTERY_ENABLED_STATE). Expected strict inactive and either disabled or confirmed absent. Records retained for retry."
                         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
                         return 1
@@ -1860,6 +1885,13 @@ _uninstall_ec_tools_body() {
                 else
                     log_error "Original c640-battery-limit.service was enabled or active (was_enabled=$post_enabled was_active=$post_active) but its unit file $ec_unit_dst is absent after the EC file rollback; its original state cannot be restored. Recovery: redeploy the original unit file, then retry uninstall."
                     log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
+                    return 1
+                fi
+            elif [ "$undispatched" = 1 ]; then
+                # The original local fragment must be disabled and inactive
+                # without issuing any verbs, even when its bytes match ours.
+                if ! _ec_original_goal_matches "$post_enabled" "$post_active"; then
+                    log_error "Cannot verify the original disabled and inactive battery service after rollback. Records retained for retry."
                     return 1
                 fi
             else

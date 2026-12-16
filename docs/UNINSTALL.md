@@ -152,7 +152,9 @@ above).` instead:
   (`attempt_pending=true` with its `pending_pre_state`). The package phase
   journals `thermald` and `tlp` before calling `install_packages`; if a later
   begin fails, it tries to clear every journal begun by that invocation
-  because no package operation was dispatched. If cleanup succeeds, no pending
+  because no package operation was dispatched. The same rule applies to a
+  failed journal write before an individual `systemctl enable`. Cleanup
+  leaves earlier unresolved attempts alone. If cleanup succeeds, no new pending
   record remains; if interrupted or cleanup fails, the retained journal is
   intentionally not treated as proof of no change, because an external change
   may have occurred since the pre-state probe. Install
@@ -462,11 +464,14 @@ above).` instead:
 * **EC hardware resets are staged, trust-gated, and run only with
   reset evidence.** A standard install never changed charging or fan
   state, so its uninstall does **not** run `battery-full` or `fan-auto`.
-  Install writes a durable `battery-full-pending` intent *before*
-  enabling `c640-battery-limit.service` (if that write fails, the
-  service is never enabled), then records the `battery-full`
-  authorization (`actions[]`) after the service was successfully
-  enabled; either marker authorizes the uninstall reset. Service
+  After a successful daemon reload, the installer records
+  `battery-full-pending` immediately before `enable --now`. It records
+  `battery-full` after activation succeeds and installs the resume hook
+  last. Either authorization covers a possible charging change.
+  If a fresh, disabled and inactive installation never reached activation
+  and no earlier authorization or hook could have changed charging,
+  uninstall rolls back the files without resetting charging or stopping
+  the service. Ambiguous attempts retain recovery evidence. Service
   records carry an **explicit scope**: `manifest_add_service` requires
   the caller to state `system`/`user` and never infers scope from a
   same-name unit in the other scope (the dedup key is
@@ -509,9 +514,8 @@ above).` instead:
   unit before uninstalling. A successful EC
   uninstall leaves **no** EC service records in any scope and no EC
   `actions[]` markers: success is unreachable while a user-scope
-  battery record survives. A recorded
-  battery service record alone also requires the explicit
-  reset command (legacy svc_owned-only installs included): the daemon may
+  battery record survives. A legacy service record without
+  activation evidence still requires an explicit reset. The daemon may
   have changed charging state, and an already-inactive service's
   `ExecStop` cannot be relied on to have run. Installing or enabling
   EC utilities is refused while an EC uninstall is still pending (any
@@ -552,7 +556,9 @@ above).` instead:
   match the recorded identity. Battery-limit setup refuses to overwrite
   an existing `/dev/null` mask or a unit whose enablement cannot be
   restored as `enabled` or `disabled` (for example, `static` or `alias`).
-  A confirmed absent unit permits a fresh install.
+  A confirmed absent unit permits a fresh install. If a vendor unit is
+  present without a local override in `/etc/systemd/system`, setup refuses
+  the opt-in before deployment, even if the vendor unit is disabled.
   When restoring a mask from an older backup,
   the uninstaller requires a disabled, inactive goal and verifies that
   systemd reports `masked` and `inactive` before clearing the record.
@@ -967,7 +973,7 @@ enable-step check then refuses.
 > **State left behind after uninstall**: a standard install changed no
 > charging or fan state, so its uninstall does **not** restore 100% full
 > charging (`battery-full`) or automatic fan control (`fan-auto`). Only a
-> recorded battery-limit opt-in (or a recorded battery service) resets
+> recorded activation attempt (or a legacy battery service record) resets
 > charging on uninstall, via the verified project binary in the staged
 > uninstall (see the EC bullet under Rollback safety guarantees);
 > legacy svc_owned-only opt-ins get the same explicit reset command

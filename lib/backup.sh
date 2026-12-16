@@ -1028,6 +1028,12 @@ for i, svc in enumerate(data.get("services", [])):
     # record (was_present reads as present, project_mutated reads as
     # proven=true by rollback). Present non-bool = invalid manifest.
     check(svc, "was_present", "bool", where)
+    check(svc, "activation_undispatched", "bool", where)
+    if svc.get("activation_undispatched") and (
+            svc["component"] != "ec" or svc["name"] != "c640-battery-limit.service"
+            or svc.get("scope", "system") != "system"
+            or svc["was_enabled"] or svc["was_active"]):
+        invalid("%s.activation_undispatched requires an inactive, disabled EC battery service" % where)
     check(svc, "project_mutated", "bool", where)
     # attempt_pending/pending_pre_state (R74 attempt journal, opt-in
     # records only): attempt_pending is an optional bool; absent on a
@@ -4580,15 +4586,19 @@ _manifest_add_service_body() {
     # from an explicitly EMPTY $4, which must hit the rejection below.
     # The flag travels to the python writer via
     # env (below), never via a new argv entry. emit_project_mutated is
-    # set when $4 was EXPLICITLY passed (any valid value): power always
+    # set for an explicit numeric $4. The EC-only ec-undispatched mode
+    # uses a separate flag and keeps record_absent=0. Power always
     # passes 1 and is the only provenance-aware caller, so its records
     # (present or absent) carry project_mutated=false +
     # attempt_pending=false until a verified mutation promotes them.
     # Callers that pass no $4 (EC/keyboard)
     # mint legacy records with NO project_mutated field, preserving
     # their proven=true rollback semantics untouched.
-    local record_absent="${4-0}" emit_project_mutated=0
-    if [ "$#" -ge 4 ]; then
+    local record_absent="${4-0}" emit_project_mutated=0 ec_undispatched=0
+    if [ "$1:$2:$scope:$record_absent" = c640-battery-limit.service:ec:system:ec-undispatched ]; then
+        record_absent=0
+        ec_undispatched=1
+    elif [ "$#" -ge 4 ]; then
         emit_project_mutated=1
         case "$record_absent" in
             0 | 1) ;;
@@ -4730,16 +4740,16 @@ _manifest_add_service_body() {
     # The #64 provenance pair travels the same way (always passed, so a
     # stray inherited value can never bind): WAS_PRESENT is 0 only for
     # the confirmed-absent opt-in mint, and EMIT_PROJECT_MUTATED is 1
-    # exactly when the caller explicitly passed $4 (see the body head).
+    # exactly when the caller explicitly passed numeric $4 (see above).
     # Opt-in ($4) mints use the STRICT durability fragment (fsync errors
     # propagate: a durability-unknown provenance write must fail the
     # capture, never silently mint); legacy no-$4 mints keep the exact
     # best-effort fragment and byte-identical shape above.
     local atomic_py="$_MANIFEST_ATOMIC_WRITE_PY"
-    if [ "$emit_project_mutated" = "1" ]; then
+    if [ "$emit_project_mutated" = "1" ] || [ "$ec_undispatched" = "1" ]; then
         atomic_py="$_MESON_TXN_DURABILITY_PY"
     fi
-    printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_SERVICE_OWNER_UID="$owner_uid" CROS_ENABLEMENT_SERVICE_OWNER_USER="$owner_user" CROS_ENABLEMENT_SERVICE_WAS_PRESENT="$was_present" CROS_ENABLEMENT_SERVICE_EMIT_PROJECT_MUTATED="$emit_project_mutated" python3 -c "$atomic_py"'import json, sys, os
+    printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_SERVICE_OWNER_UID="$owner_uid" CROS_ENABLEMENT_SERVICE_OWNER_USER="$owner_user" CROS_ENABLEMENT_SERVICE_WAS_PRESENT="$was_present" CROS_ENABLEMENT_SERVICE_EMIT_PROJECT_MUTATED="$emit_project_mutated" CROS_ENABLEMENT_EC_UNDISPATCHED="$ec_undispatched" python3 -c "$atomic_py"'import json, sys, os
 mp, name, comp, enabled, active, scope = sys.argv[1:7]
 data = json.load(sys.stdin)
 data.setdefault("version", "2.0")
@@ -4754,6 +4764,14 @@ if not any(s.get("name") == name and s.get("component") == comp
         "was_enabled": enabled == "1", "was_active": active == "1",
         "scope": scope
     }
+    # A new disabled, inactive baseline is proof of no attempted activation
+    # only until the first pending intent. Never retrofit this onto legacy
+    # records or downgrade a previous authorization on reinstall.
+    if (os.environ["CROS_ENABLEMENT_EC_UNDISPATCHED"] == "1"
+            and not record["was_enabled"] and not record["was_active"]
+            and not any(a["component"] == "ec" and a["name"] in
+                        ("battery-full", "battery-full-pending") for a in data.get("actions", []))):
+        record["activation_undispatched"] = True
     # #64: only an explicitly $4-opt-in mint (power) carries the
     # unpromoted provenance fields; legacy callers mint no field at
     # all, so rollback keeps their proven=true verb semantics. The
@@ -4791,11 +4809,13 @@ manifest_add_service() {
     # reinstall must not overwrite the state captured at the original
     # install, or rollback would undo installer-created state, while
     # the same name in the other scope is a distinct record.
-    # $4=record_absent (#64) is OPTIONAL and ∈ {0,1} (default 0): with
+    # EC may pass $4=ec-undispatched for a fresh battery baseline before
+    # deploying any hook or attempting to enable the service.
+    # Otherwise $4=record_absent (#64) is OPTIONAL and ∈ {0,1} (default 0): with
     # 1, a CONFIRMED-absent unit mints {was_present:false,
     # was_enabled:false, was_active:false, project_mutated:false,
     # attempt_pending:false}
-    # instead of rc0/no-record; explicitly passing $4 at all (either
+    # instead of rc0/no-record; explicitly passing numeric $4 (either
     # value, present or absent unit) opts the record into the
     # project_mutated/attempt_pending provenance fields. Omitting $4 keeps the exact
     # legacy shape (was_present:true is still emitted for present
@@ -4810,7 +4830,7 @@ manifest_add_service() {
             return 1
             ;;
     esac
-    if [ "$#" -ge 4 ]; then
+    if [ "$#" -ge 4 ] && [ "$1:$2:$3:$4" != c640-battery-limit.service:ec:system:ec-undispatched ]; then
         case "${4:-}" in
             0 | 1) ;;
             *)
@@ -5688,6 +5708,10 @@ manifest_service_state() {
         return 1
     fi
     local rc=0 out=""
+    # The EC uninstall requests its dispatch bit with $4=ec-activation.
+    # Preserve the two-token output and argv of every other caller.
+    local extra=()
+    if [ "${4:-}" = ec-activation ]; then extra=("$4"); fi
     # R73-09 sentinel (see manifest_has_target): 0=one match, 10=absent, else corrupt.
     out="$(printf '%s' "$MANIFEST_JSON" | python3 -c '
 # R73_PROBE_SERVICE_STATE
@@ -5707,8 +5731,10 @@ try:
             matches.append(s)
     if len(matches) == 1:
         s = matches[0]
-        print("%d %d" % (1 if s["was_enabled"] else 0,
-                         1 if s["was_active"] else 0))
+        state = "%d %d" % (s["was_enabled"], s["was_active"])
+        if sys.argv[4:] == ["ec-activation"]:
+            state += " %d" % (s.get("activation_undispatched") is True)
+        print(state)
         sys.exit(0)
     if not matches:
         sys.exit(10)
@@ -5717,7 +5743,7 @@ except SystemExit:
     raise
 except Exception:
     sys.exit(20)
-' "$1" "$2" "${3:-}" 2> /dev/null)" || rc=$?
+' "$1" "$2" "${3:-}" "${extra[@]}" 2> /dev/null)" || rc=$?
     case "$rc" in
         0)
             printf '%s\n' "$out"
@@ -6220,6 +6246,8 @@ _manifest_add_action_body() {
     if [ "$#" -ge 3 ]; then
         evidence_args=("$3")
         action_writer="$_MESON_TXN_DURABILITY_PY"
+    elif [ "$1" = ec ] && { [ "$2" = battery-full-pending ] || [ "$2" = battery-full ]; }; then
+        action_writer="$_MESON_TXN_DURABILITY_PY"
     fi
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$action_writer"'import json, sys, os
 mp, comp, name, ts = sys.argv[1:5]
@@ -6234,13 +6262,53 @@ matches = [a for a in data["actions"] if isinstance(a, dict) and a.get("componen
 if not matches:
     matches = [{"component": comp, "name": name, "installed_at": ts}]
     data["actions"].extend(matches)
+# Publish intent and withdraw the no-dispatch proof in the same rename.
+# A crash from this point forward must be treated as a possible activation.
+if comp == "ec" and name in ("battery-full-pending", "battery-full"):
+    for svc in data["services"]:
+        if (svc["component"] == "ec" and svc["name"] == "c640-battery-limit.service"
+                and svc.get("scope", "system") == "system"):
+            svc.pop("activation_undispatched", None)
 if sys.argv[5:]:
     for action in matches:
         action["evidence"] = sys.argv[5]
 atomic_write_json(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$timestamp" "${evidence_args[@]}" || write_rc=$?
+    if [ "$write_rc" -ne 0 ] && [ "$1:$2" = ec:battery-full-pending ]; then
+        # The writer can fail after rename. No enable will be dispatched
+        # on a returned error. Undo only this exact new transition, while
+        # still holding the manifest lock. A crash leaves intent intact.
+        if ! _manifest_undo_failed_ec_intent "$timestamp"; then
+            log_warn "Could not verify cleanup of the failed battery activation intent. Check the manifest for retained reset authorization."
+        fi
+    fi
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
+}
+
+_manifest_undo_failed_ec_intent() {
+    # MANIFEST_JSON still holds the validated pre-write document. Never
+    # erase an older authorization or other concurrent change.
+    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MESON_TXN_DURABILITY_PY"'import copy, sys
+mp, ts = sys.argv[1:3]
+before = json.load(sys.stdin)
+if any(a["component"] == "ec" and a["name"] in ("battery-full", "battery-full-pending")
+       for a in before.get("actions", [])):
+    sys.exit(0)
+expected = copy.deepcopy(before)
+battery = [s for s in expected["services"] if s["component"] == "ec"
+           and s["name"] == "c640-battery-limit.service" and s.get("scope", "system") == "system"]
+if len(battery) != 1 or battery[0].pop("activation_undispatched", None) is not True:
+    sys.exit(0)
+expected["actions"].append({"component": "ec", "name": "battery-full-pending", "installed_at": ts})
+with open(mp) as f:
+    current = json.load(f)
+if current == before:
+    sys.exit(0)
+if json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True):
+    sys.exit(1)
+atomic_write_json(mp, before)
+' "$MANIFEST_FILE" "$1"
 }
 
 manifest_add_action() {

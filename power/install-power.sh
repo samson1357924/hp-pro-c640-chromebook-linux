@@ -192,6 +192,12 @@ _power_begin_service_attempt() {
     fi
     if ! manifest_mark_service_attempt_pending "$unit" "power" "system" "$live_state"; then
         log_error "Failed to record the pending $unit service attempt (pre=$live_state); refusing to mutate $unit (no operation was started for this unit)"
+        # The atomic writer may report a durability failure after rename.
+        # At this point any older pending intent was already resolved, so
+        # this is our undispatched attempt and is safe to clear.
+        if ! manifest_clear_service_attempt_pending "$unit" "power" "system"; then
+            log_error "Could not confirm cleanup of the undispatched $unit attempt; retry the install to reconcile its journal."
+        fi
         return 1
     fi
     return 0
@@ -401,12 +407,11 @@ _install_power_body() {
         fi
         # Under the operation lock every unit in this list was proven
         # clear above. Until dispatch, a pending write for one of them
-        # can only be ours. Include the failing unit in cleanup because
-        # its rename may have succeeded before a durability error.
+        # can only be ours. The failing unit performs its own guarded
+        # cleanup inside _power_begin_service_attempt.
         local -a attempted_units=()
         local attempted
         for unit in "${package_units[@]}"; do
-            attempted_units+=("$unit")
             if ! _power_begin_service_attempt "$unit"; then
                 for attempted in "${attempted_units[@]}"; do
                     if ! manifest_clear_service_attempt_pending "$attempted" "power" "system"; then
@@ -416,6 +421,7 @@ _install_power_body() {
                 log_error "Refusing to install power packages: a service attempt could not be begun (see FAIL lines above); install_packages was never called."
                 return 1
             fi
+            attempted_units+=("$unit")
         done
     fi
 

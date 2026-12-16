@@ -94,7 +94,8 @@ c640-ec-control fan-silent
 > 使 resume 不會失敗。post hook 使用 Python subprocess session 將 `battery-eval 90` 限制在
 > 2 秒內，逾時時會終止整個 process group，接著將 degraded 日誌限制在 1 秒內；若沒有
 > Python 3，則略過 evaluation 並記錄 degraded 結果。若
-> evaluation 逾時或失敗，hook 不會重試；daemon 仍按原本週期輪詢並重試。one-shot
+> 逾時或讀回失敗，先前的寫入可能已生效，充電模式仍待確認。hook 不會重試，
+> 執行中的 daemon 會在下次輪詢時重試。one-shot
 > `battery-limit 90` 指令只評估一次後結束：它不會安裝或啟動 daemon，也不保證持續執行
 > 保護。若要啟用開機／喚醒服務與 daemon 持續執行，請使用
 > `./ec/install-ec.sh --enable-battery-limit`。另行說明：若 checkout 的 unit 或

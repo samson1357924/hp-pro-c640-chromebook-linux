@@ -49,7 +49,7 @@ sys.exit(rc if rc >= 0 else 128 - rc)
                 rc=127
             fi
             if [ "$rc" -ne 0 ]; then
-                echo "c640-ec-sleep: battery-eval degraded on resume (rc=$rc); charge limit NOT re-asserted, daemon will retry" >&2
+                echo "c640-ec-sleep: battery-eval degraded on resume (rc=$rc); charge limit outcome unverified, daemon is expected to retry" >&2
                 if command -v logger > /dev/null 2>&1 && command -v timeout > /dev/null 2>&1; then
                     timeout -s KILL 1s logger -t c640-ec-sleep -p user.warning "battery-eval degraded on resume rc=$rc" 2> /dev/null || true
                 fi

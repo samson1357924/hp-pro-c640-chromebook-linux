@@ -1692,6 +1692,9 @@ EOF
     invoke_sleep_hook "$CASE_DIR" "$CASE_DIR/stub-control"
     assert_eq "0" "$LAST_RC" "sleep hook hung: deliberate rc 0"
     assert_contains "degraded" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook hung: degraded logged"
+    assert_contains "charge limit outcome unverified" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook hung: timeout does not claim a negative hardware outcome"
+    assert_contains "daemon is expected to retry" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook hung: retry expectation is explicit"
+    assert_not_contains "NOT re-asserted" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook hung: no unsupported negative claim"
     if [ "$((SECONDS - started))" -le 5 ]; then ok; else fail "sleep hook hung: exceeded deadline"; fi
     sleep 2
     if [ ! -e "$CASE_DIR/late-write" ]; then ok; else fail "sleep hook hung: descendant wrote after timeout"; fi

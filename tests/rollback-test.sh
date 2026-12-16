@@ -28077,11 +28077,14 @@ _setup_ec_enable_install_sandbox() {
     # daemon-reload/enable --now (the sudo stub logs those lines), and
     # a python3 stub that fails ONLY the writer argv selected by
     # STUB_FAIL_ACTION ("add:<name>" / "remove:<name>":
-    # manifest_add_action is argc=8 with $5=action name;
+    # manifest_add_action is argc=6 (7 with evidence) with $5=action name;
     # manifest_remove_action is argc=5 with $5=name and the
     # MANIFEST_REMOVE_ACTION marker in $2).
     local sandbox="$1"
     setup_caller_uninstall_sandbox "$sandbox" ec
+    sed -i -e "s|/etc/systemd/system/c640-battery-limit.service|$sandbox/etc/systemd/system/c640-battery-limit.service|g" \
+        -e "s|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|g" \
+        "$sandbox/install-caller-sandbox.sh"
     mkdir -p "$sandbox/ec/systemd"
     printf '[Unit]\nDescription=test battery limit\n[Service]\nExecStart=/bin/true\n' \
         > "$sandbox/ec/systemd/c640-battery-limit.service"
@@ -28091,7 +28094,11 @@ _setup_ec_enable_install_sandbox() {
 #!/usr/bin/env bash
 case "$*" in
     *"--global cat"*) exit 1 ;;
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo "No files found for c640-battery-limit.service." >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
@@ -28159,7 +28166,7 @@ _run_ec_tools_install() {
 
 test_ec_enable_battery_install_intent() {
     # Stage 6A (R73-03 install seam): the durable
-    # battery-full-pending intent is written BEFORE daemon-reload/
+    # battery-full-pending intent is written after daemon-reload and before
     # enable --now (its failure refuses the enable entirely), then
     # battery-full after a successful enable (its failure returns 1
     # with pending retained), then pending is consumed (failure is
@@ -28169,7 +28176,7 @@ test_ec_enable_battery_install_intent() {
     local mp="$sandbox/manifest/install-manifest.json"
     local enable_count reload_at enable_at
 
-    # Happy path: pending -> reload -> enable -> battery-full ->
+    # Happy path: reload -> pending -> enable -> battery-full ->
     # pending consumed.
     _setup_ec_enable_install_sandbox "$sandbox"
     _run_ec_enable_install "$sandbox" ""
@@ -28196,16 +28203,16 @@ test_ec_enable_battery_install_intent() {
         "Stage 6A EC install intent: sleep hook deployed via install -D (sudo stub logs the verb)"
 
     # Pending-intent writer failure: rc 1 and enable --now NEVER
-    # called (fail-closed before any charging-state change); not even
-    # daemon-reload runs.
+    # called (fail-closed before any charging-state change); the
+    # daemon-reload has already succeeded.
     _setup_ec_enable_install_sandbox "$sandbox"
     _run_ec_enable_install "$sandbox" "add:battery-full-pending"
     assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage 6A EC install intent: pending writer failure rc 1"
     enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "0" "$enable_count" "Stage 6A EC install intent: enable --now NEVER called without the pending intent"
-    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "Stage 6A EC install intent: daemon-reload also gated on the pending intent"
+    assert_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R74-16: reload precedes the pending intent"
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
         "Stage 6A EC install intent: no action markers after pending failure"
     assert_contains "refusing to enable c640-battery-limit.service" \
@@ -28240,6 +28247,86 @@ test_ec_enable_battery_install_intent() {
     assert_contains "90% Battery protection service and resume hook enabled!" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage 6A EC install intent: success still logged after consume failure"
+}
+
+test_ec_enable_dispatch_failures() {
+    local sandbox="/tmp/rollback-test-ec-dispatch" mp mode expected
+    mp="$sandbox/manifest/install-manifest.json"
+    for mode in reload enable; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        if [ "$mode" = reload ]; then
+            sed -i '/case "\$\*" in/a\    *daemon-reload*) exit 1 ;;' "$sandbox/stub/systemctl"
+            expected=""
+        else
+            sed -i '/case "\$\*" in/a\    *"enable --now"*) exit 1 ;;' "$sandbox/stub/systemctl"
+            expected="battery-full-pending"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$mode failure: install fails"
+        assert_eq "$expected" "$(manifest_names "$mp" actions name)" "$mode failure: reset intent reflects dispatch"
+        if [ "$mode" = reload ]; then
+            assert_eq True "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("activation_undispatched"))' "$mp")" "reload failure: undispatched evidence retained"
+            assert_not_contains 'enable --now' "$(cat "$sandbox/caller.log")" "reload failure: no activation"
+        else
+            assert_contains 'enable --now' "$(cat "$sandbox/caller.log")" "enable failure: activation attempted"
+        fi
+    done
+}
+
+test_ec_enable_prior_evidence_and_interruption() {
+    local sandbox="/tmp/rollback-test-ec-prior-evidence" mp mode field
+    mp="$sandbox/manifest/install-manifest.json"
+    for mode in hook auth interrupted; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        if [ "$mode" = hook ]; then
+            mkdir -p "$sandbox/usr/lib/systemd/system-sleep"
+            : > "$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+        elif [ "$mode" = auth ]; then
+            python3 - "$mp" << 'PYCODE'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d.setdefault('actions', []).append({'component': 'ec', 'name': 'battery-full', 'installed_at': '2026-01-01 00:00:00'})
+json.dump(d, open(p, 'w'))
+PYCODE
+        fi
+        if [ "$mode" = interrupted ]; then
+            sed -i '/case "\$\*" in/a\    *"enable --now"*) kill -TERM "$PPID"; exit 1 ;;' "$sandbox/stub/systemctl"
+        else
+            sed -i '/case "\$\*" in/a\    *daemon-reload*) exit 1 ;;' "$sandbox/stub/systemctl"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        field="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("activation_undispatched", False))' "$mp")"
+        if [ "$mode" = hook ]; then
+            assert_eq False "$field" "prior hook: no undispatched exemption"
+        else
+            assert_contains "battery-full" "$(manifest_names "$mp" actions name)" "$mode: reset authorization retained"
+            if [ "$mode" = interrupted ]; then
+                assert_eq False "$field" "interrupted enable: undispatched exemption withdrawn"
+                assert_contains 'battery-full-pending' "$(manifest_names "$mp" actions name)" "interrupted enable: pending intent retained"
+            fi
+        fi
+    done
+}
+
+test_ec_enable_intent_post_rename_failure() {
+    local sandbox="/tmp/rollback-test-ec-post-rename" mp
+    mp="$sandbox/manifest/install-manifest.json"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = -c ] && [ "${5:-}" = battery-full-pending ] && [[ "$2" != *MANIFEST_REMOVE_ACTION* ]]; then
+    /usr/bin/python3 "$@" || exit $?
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "post-rename intent failure: install fails"
+    assert_eq 0 "$(manifest_count "$mp" actions)" "post-rename intent failure: pending cleared"
+    assert_eq True "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("activation_undispatched"))' "$mp")" "post-rename intent failure: baseline retained"
+    assert_not_contains 'enable --now' "$(cat "$sandbox/caller.log")" "post-rename intent failure: no activation"
+    assert_not_contains 'c640-ec-sleep.sh' "$(cat "$sandbox/caller.log")" "post-rename intent failure: hook not deployed"
 }
 
 test_ec_enable_missing_sources_refuse() {
@@ -28361,7 +28448,12 @@ test_ec_enable_battery_install_scope_coexistence() {
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *"--global cat"*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
@@ -28576,7 +28668,11 @@ test_ec_enable_state_query_error_blocks_enable() {
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) printf 'Failed to connect to bus: No such file or directory\n' >&2; exit 1 ;;
     *) exit 0 ;;
@@ -28608,7 +28704,11 @@ EOF
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
@@ -28632,7 +28732,11 @@ EOF
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo activating; exit 3 ;;
     *) exit 0 ;;
@@ -29382,6 +29486,60 @@ EOF
         fi
         assert_not_contains "thermald" "$(cat "$sandbox/caller.log")" "R74-12 $mode: no rollback verbs for admin-owned thermald"
     done
+}
+
+test_power_single_enable_begin_post_rename_cleanup() {
+    # R74-18: a TLP enable-begin write can be visible after rename even
+    # when durability reports failure. TLP enable never dispatches; clear only
+    # this invocation's newly staged journal. A prior pending journal is
+    # covered by the negative control below.
+    local sandbox="/tmp/rollback-test-power-enable-begin-postrename"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_SERVICE_ATTEMPT_PENDING"* ]] && [ "${4:-}" = tlp ] &&
+    [ ! -e "$STUB_DIR/visible.json" ] && grep -q '^systemctl-stub enable --now thermald' "$STUB_CALL_LOG"; then
+    # Fail only after the real enable journal has become visible.
+    /usr/bin/python3 "$@" || exit 2
+    cp "$3" "$STUB_DIR/visible.json" || exit 2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    _run_power_install "$sandbox"
+    assert_contains "tlp:true:false:false:false:true:present:0:0" "$(_power_service_dump "$sandbox/stub/visible.json")" "R74-18: enable intent visible before simulated failure"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "R74-18: post-rename enable begin failure aborts install"
+    assert_not_contains "enable --now tlp" "$(cat "$sandbox/caller.log")" "R74-18: failed begin never dispatches TLP enable"
+    assert_contains "tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" "R74-18: newly staged TLP intent cleared"
+
+    # External change after the failed attempt must be re-baselined on retry.
+    _power_stub_unit "$sandbox" tlp 1 1 1
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt")" "R74-18: retry heals after external change"
+    assert_contains "tlp:true:true:true:false:false:none" "$(_power_service_dump "$mp")" "R74-18: retry preserves admin TLP state"
+
+    # Negative control: previously unresolved intent is never auto-cleared
+    # by an enable-begin failure path.
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_PROBEFAIL_UNITS=tlp
+    _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_PROBEFAIL_UNITS
+    assert_contains "tlp:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" "R74-18 negative: dispatched enable left unresolved"
+    rm -f "$sandbox/units/tlp.probefail"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "R74-18 negative: unresolved prior attempt blocks install"
+    assert_not_contains "install_packages" "$(cat "$sandbox/caller.log")" "R74-18 negative: retry blocked before package dispatch"
+    assert_contains "tlp:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" "R74-18 negative: prior pending evidence retained"
 }
 
 test_power_conflicting_service_records() {
@@ -32378,7 +32536,6 @@ test_ec_enable_original_state_preflight() {
     local mp="$sandbox/manifest/install-manifest.json"
     for state in static alias linked local absent error; do
         _setup_ec_enable_install_sandbox "$sandbox"
-        sed -i "s|/etc/systemd/system/c640-battery-limit.service|$target|g" "$sandbox/install-caller-sandbox.sh"
         printf '%s\n' "$state" > "$sandbox/state"
         if [ "$state" = local ]; then
             mkdir -p "$(dirname "$target")"
@@ -32414,6 +32571,29 @@ EOF
             assert_eq 0 "$(manifest_count "$mp" records)" "$state: no file records"
             assert_eq 0 "$(manifest_count "$mp" actions)" "$state: no reset authorization"
         fi
+    done
+}
+
+test_ec_enable_vendor_original_refuses() {
+    local sandbox="/tmp/rollback-test-ec-vendor" state mp
+    mp="$sandbox/manifest/install-manifest.json"
+    for state in enabled disabled; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        cat > "$sandbox/stub/systemctl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+    *"--global cat"*) exit 1 ;;
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo $state; [ "$state" = enabled ]; exit \$? ;;
+    *is-active*) if [ "$state" = enabled ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;
+    *) exit 0 ;;
+esac
+EOF
+        _run_ec_enable_install "$sandbox" ""
+        assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "vendor $state: install refused"
+        assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "vendor $state: no deployment"
+        assert_eq 0 "$(manifest_count "$mp" records)" "vendor $state: no file records"
+        assert_eq 0 "$(manifest_count "$mp" actions)" "vendor $state: no reset authorization"
     done
 }
 
@@ -38648,6 +38828,9 @@ test_uninstall_ownership_ec_effective_unit_mismatch_refuses
 test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
 test_ec_enable_battery_install_intent
+test_ec_enable_dispatch_failures
+test_ec_enable_prior_evidence_and_interruption
+test_ec_enable_intent_post_rename_failure
 test_ec_enable_missing_sources_refuse
 test_ec_enable_battery_install_scope_coexistence
 test_ec_enable_cat_query_error_blocks_enable
@@ -38661,6 +38844,7 @@ test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs
 test_power_pkg_failure_before_mutation_admin_state_untouched
 test_power_missing_profile_preflight
 test_power_aborted_package_preparation
+test_power_single_enable_begin_post_rename_cleanup
 test_power_conflicting_service_records
 test_power_config_deploy_failure_refuses_enables
 test_power_present_disabled_promoted_uninstall_restores
@@ -38703,6 +38887,7 @@ test_ec_unit_identity_unreadable_privilege
 test_uninstall_ownership_ec_masked_original_stage8_retry
 test_ec_enable_original_state_preflight
 test_ec_enable_masked_original_refuses
+test_ec_enable_vendor_original_refuses
 test_uninstall_ownership_ec_same_byte_original_stage8_retry
 test_uninstall_ownership_ec_same_byte_symlink_stage8_retry
 test_uninstall_ownership_ec_symlink_referent_replacement_refused

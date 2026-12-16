@@ -122,7 +122,9 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   紀錄（begin 成功後、派送操作前遭中斷，或稍後 begin 失敗後無法確認清理結果）——
   會讓紀錄維持 pending（`attempt_pending=true` 並帶其 `pending_pre_state`）。套件階段會先替
   `thermald`、`tlp` 寫入 journal，再呼叫 `install_packages`；若後續 begin 失敗，安裝器會
-  嘗試清除本次執行已寫入的所有 journal，因為尚未派送套件操作。清理成功就不會留下
+  嘗試清除本次執行已寫入的所有 journal，因為尚未派送套件操作。
+  個別服務在 `systemctl enable` 前寫入失敗時也適用同一規則，先前未解決的紀錄會保留。
+  清理成功就不會留下新的
   pending 紀錄；若遭中斷或清理失敗，保留的 journal 不會被當成「確定沒有變更」的證明，
   因為 pre-state probe 之後可能發生外部變更。此時 install 會以 rc 1 拒絕
   進一步 mutation（無法自動解決的 retry 在套件／enable 之前停止；操作後的 resolution
@@ -345,9 +347,11 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   會保留 intent／legacy 種子紀錄並保留種子。種子處理失敗會保留紀錄供重試。
 * **EC 硬體重置分階段、經信任把關，且僅在有重置證據時執行。** 標準安裝從未改變
   充電或風扇狀態，因此其 uninstall **不會**執行 `battery-full` 或 `fan-auto`。
-  安裝在啟用 `c640-battery-limit.service` *之前*先寫入 durable 的
-  `battery-full-pending` intent（寫入失敗即不啟用 service），service 已成功啟用後
-  再記錄 `battery-full` 授權（`actions[]`）；任一 marker 都授權 uninstall 重置。
+  安裝程式在 daemon-reload 成功後、執行 `enable --now` 前寫入
+  `battery-full-pending`，啟用成功後記錄 `battery-full`，最後部署喚醒掛鉤。
+  任一授權都代表充電模式可能已變更。若首次安裝的服務原本停用且未執行，
+  能確認尚未派送啟用命令，也沒有先前的授權或掛鉤可能改變充電模式，
+  解除安裝就只回復檔案，不重置充電模式或停止服務。結果不明時會保留復原證據。
   Service 紀錄帶有**明確 scope**：`manifest_add_service` 要求呼叫者明示 `system`／
   `user`，絕不由另一 scope 的同名 unit 推論而來（dedup key 為 name＋component＋scope，
   rollback deferral 亦為 scope-specific，例如
@@ -377,7 +381,7 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   unit 相符。
   EC uninstall 成功時**不會**留下任何 scope 的 EC service 紀錄，也不會留下 EC
   `actions[]` marker：只要 user-scope battery 紀錄尚存，success 即不可達。
-  僅有 battery service 紀錄亦要求明確執行重置命令（legacy svc_owned-only 安裝亦同）：
+  舊版只有服務紀錄、缺少啟用證據時仍會執行重置命令，因為
   daemon 可能已改變充電狀態，且已 inactive 的 service 不能假設其 `ExecStop` 已執行。
   EC uninstall 仍 pending（保留任一 uninstall stage marker）時，安裝或啟用 EC 工具
   會被拒——請先完成 uninstall，因為在 uninstall 進行中重新部署，會在過期的 stage
@@ -405,6 +409,8 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   啟用充電限制時，安裝程式會拒絕覆寫指向 `/dev/null` 的遮罩。
   若現有服務的啟用狀態無法以 `enabled` 或 `disabled` 還原，例如 `static`
   或 `alias`，也會拒絕覆寫。確認服務不存在時可全新安裝。
+  若只有發行版提供的 unit，且 `/etc/systemd/system` 下沒有本機覆寫檔，
+  即使服務已停用，安裝程式也會在部署前拒絕啟用充電限制。
   從舊備份還原遮罩時，原始目標必須是停用且未執行，並須確認 systemd
   回報 `masked` 和 `inactive`，才會清除紀錄。
   舊紀錄若依賴檔案內容不同來判斷，兩者都必須是可讀的一般檔案，且
@@ -700,7 +706,7 @@ binary、runtime libraries 與 udev rule 會保留，enable 步驟的此檢查�
 > [!NOTE]
 > **解除安裝後之狀態還原**：標準安裝從未改變充電或風扇狀態，因此其 uninstall
 > **不會**恢復為標準 100% 完整充電（`battery-full`）或自動風扇溫控（`fan-auto`）。
-> 只有有紀錄的 battery-limit 選用（或有紀錄的 battery service）才會在 uninstall 時
+> 只有已記錄的啟用嘗試（或舊版的服務紀錄）才會在 uninstall 時
 > 經已驗證的專案 binary 於分階段 uninstall 中重置充電（見 Rollback 安全保證的 EC
 > 項目）；legacy svc_owned-only 選用也會執行相同的重置命令，不再依賴 `ExecStop`。
 > `plugdev`

@@ -101,8 +101,9 @@ c640-ec-control fan-silent
 > uses a Python subprocess session to bound `battery-eval 90` to 2 seconds
 > and kill its process group on timeout, then bounds degraded logging to 1 second;
 > if Python 3 is unavailable, it skips the evaluation and logs a
-> degraded outcome. A timed-out or failed evaluation is not retried by
-> the hook; the daemon continues its normal polling and retries. The
+> degraded outcome. A timeout or failed read-back can occur after a
+> write. The charge mode remains unverified until the next successful
+> check. The hook does not retry. A running daemon retries on its next poll. The
 > one-shot `battery-limit 90` command evaluates once and exits: it does
 > not install or start the daemon, and does not promise ongoing
 > enforcement. Use `./ec/install-ec.sh --enable-battery-limit` for the

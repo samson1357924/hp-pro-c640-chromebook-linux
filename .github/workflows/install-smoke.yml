@@ -62,17 +62,9 @@ jobs:
         run: |
           set -euo pipefail
           # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
-          # systemctl stub modelling a fresh system with NO user unit:
-          # --global cat FAILS (no user-scope unit exists), while the
-          # plain/system cat succeeds with stub unit content below
-          # (a bare empty rc 0 is a query error since R73-03A2);
-          # is-active prints "inactive" rc 3 and is-enabled prints
-          # "disabled" rc 1, like on a fresh system (unit not yet
-          # enabled/started), so manifest service records are
-          # truthful (0/0 capture preserved: the worded forms prove
-          # disabled/inactive to the strict capture classifier) and
-          # the uninstaller's strict is-active probes classify
-          # inactive, not unknown.
+          # The service is absent until the installer creates the local
+          # unit. Afterwards the stub reports a disabled, inactive service.
+          # Removing the local unit exposes no vendor fallback.
           # The --quiet is-active form stays silent rc 3 (rc-only
           # callers are unaffected).
           # `show` for the battery unit returns the installed
@@ -81,7 +73,17 @@ jobs:
           # empty, and ExecStart/ExecStop must carry the
           # /usr/local/bin/c640-ec-control argv the installer deployed);
           # everything else (incl. daemon-reload) is a no-op success.
-          printf '%s\n' '#!/bin/bash' 'case "$*" in' \
+          printf '%s\n' '#!/bin/bash' \
+            'unit=c640-battery-limit.service' \
+            'echo "$*" >> /tmp/ec-systemctl.log' \
+            'if [[ "$1" == daemon-reload && -f /tmp/ec-fail-reload ]]; then exit 1; fi' \
+            'if [[ "$*" == *"$unit"* && ! -e "/etc/systemd/system/$unit" ]]; then' \
+            '  case "$1" in' \
+            '    cat) echo "No files found for $unit." >&2; exit 1;;' \
+            '    is-enabled) echo not-found; exit 4;;' \
+            '  esac' \
+            'fi' \
+            'case "$*" in' \
             '  *show*c640-battery-limit.service*)' \
             '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
             '  *is-active*--quiet*|*--quiet*is-active*) exit 3;;' \
@@ -94,7 +96,7 @@ jobs:
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
-          printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/ectool
+          printf '%s\n' '#!/bin/bash' 'echo "$*" >> /tmp/ec-ectool.log' > /usr/local/bin/ectool
           chmod +x /usr/local/bin/ectool
 
       - name: Dry-Run Coverage (no side effects)
@@ -102,6 +104,29 @@ jobs:
           set -euo pipefail
           ./ec/install-ec.sh --install --dry-run
           ./ec/install-ec.sh --enable-battery-limit --dry-run
+
+      - name: Uninstall after failed reload preserves independent charging choices
+        run: |
+          set -euo pipefail
+          touch /tmp/ec-fail-reload
+          if USER=root ./ec/install-ec.sh --enable-battery-limit; then
+            echo "::error::installation succeeded despite failed reload"
+            exit 1
+          fi
+          rm /tmp/ec-fail-reload
+          test ! -e /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
+          python3 -c '
+          import json
+          data = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          assert any(s.get("activation_undispatched") is True for s in data["services"])
+          assert not any(a["name"].startswith("battery-full") for a in data.get("actions", []))
+          '
+          USER=root ./ec/install-ec.sh --uninstall
+          test ! -e /etc/systemd/system/c640-battery-limit.service
+          if grep -Eq '^(enable|disable|start|stop) ' /tmp/ec-systemctl.log || test -s /tmp/ec-ectool.log; then
+            echo "::error::undispatched activation caused a service or EC mutation"
+            exit 1
+          fi
 
       - name: Install EC Tools (real root, simulates target system)
         run: |
