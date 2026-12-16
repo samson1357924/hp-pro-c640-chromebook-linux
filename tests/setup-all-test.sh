@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
 # tests/setup-all-test.sh - `--all` aggregation tests for setup.sh
 #
 # Invocation (non-root, no hardware):

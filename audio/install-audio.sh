@@ -605,6 +605,16 @@ _install_audio_body() {
             poll_interval=1
         fi
     fi
+    # Cap total verification wait to a practical bound (R77-09): avoid
+    # holding the manifest lock for excessively long stalled polls.
+    local _total_budget=0
+    _total_budget=$((poll_attempts * ${poll_interval_int:-1}))
+    if [ "$_total_budget" -gt 120 ]; then
+        log_warn "Verification total budget (${poll_attempts}x${poll_interval_int:-1}s=${_total_budget}s) exceeds 120s; capping to 10 attempts x 1s"
+        poll_attempts=10
+        poll_interval=1
+        poll_interval_int=1
+    fi
 
     # aplay: the kernel card is not asynchronous, so a single shot is
     # enough. Missing tool, failing tool, and absent card are distinct.

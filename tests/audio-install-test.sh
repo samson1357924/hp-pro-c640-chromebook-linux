@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
 # tests/audio-install-test.sh - Honest restart/verify tests for
 # audio/install-audio.sh (#67)
 #
