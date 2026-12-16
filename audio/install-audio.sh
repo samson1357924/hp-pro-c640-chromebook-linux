@@ -138,16 +138,17 @@ uninstall_audio() {
 }
 
 # Classify a show-environment probe: $1=rc $2=captured stderr.
-# Echoes reachable|absent|indeterminate. Only the connection-failure
-# message (LC_ALL=C) establishes absence; any other error (incl. sudo
-# denial, rc127) is indeterminate and must fail honestly.
+# Echoes reachable|absent|indeterminate. Only clearly "no session/no
+# socket/unbooted" diagnostics (LC_ALL=C) establish absence; permission
+# denied, timeouts, or other connection/transport errors are indeterminate
+# and must fail honestly (no restart, no deferred rc0).
 _manager_probe_state() {
     if [ "$1" -eq 0 ]; then
         printf 'reachable\n'
         return 0
     fi
     case "${2:-}" in
-        *"Failed to connect"*bus* | *DBUS_SESSION_BUS_ADDRESS*XDG_RUNTIME_DIR*not\ defined* | *"Failed to get D-Bus connection"* | *"Failed to connect to socket"* | *"System has not been booted with systemd"*)
+        *"No such file or directory"* | *"No medium found"* | *"Connection refused"* | *"Failed to connect to socket"* | *"Failed to connect to bus: No such file"* | *"DBUS_SESSION_BUS_ADDRESS"*not\ defined* | *"XDG_RUNTIME_DIR"*not\ defined* | *"System has not been booted with systemd"*)
             printf 'absent\n'
             ;;
         *) printf 'indeterminate\n' ;;
@@ -373,7 +374,6 @@ _install_audio_body() {
     #   alsactl probe failure (could not probe via sudo) -> always rc1
     #   dry-run                        -> dry-run lines only, rc0
     local result_rc=0
-    local alsactl_failed=0
 
     log_step 2 4 "Initializing ALSA controls..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -399,13 +399,15 @@ _install_audio_body() {
         case "$probe_rc:$probe_out" in
             0:FOUND)
                 # alsactl stderr stays visible; a present-but-failing alsactl
-                # init means ALSA hardware controls were not initialized.
-                # Fatality is deferred until restart_state is known (step 3).
+                # init means ALSA hardware controls were not initialized. This
+                # is a real init failure (not a missing tool): fail the install
+                # even if no user session was restarted (deferred/failed paths),
+                # otherwise we would print a FAIL line above but still succeed.
                 local alsactl_rc=0
                 sudo alsactl init || alsactl_rc=$?
                 if [ "$alsactl_rc" -ne 0 ]; then
                     log_error "alsactl init failed (rc=$alsactl_rc); ALSA hardware controls were NOT initialized (see alsactl output above)."
-                    alsactl_failed=1
+                    result_rc=1
                 else
                     log_success "ALSA controls initialized via alsactl init."
                 fi
@@ -533,17 +535,7 @@ _install_audio_body() {
         esac
     fi
 
-    # Deferred alsactl-init policy: a present-but-failing alsactl init is
-    # fatal only against a restarted session; with no restarted session
-    # there is nothing to verify it against, so it stays warn-only rc0.
-    # (An alsactl probe failure above is distinct and always fatal.)
-    if [ "$alsactl_failed" -ne 0 ]; then
-        if [ "$restart_state" = "restarted" ]; then
-            result_rc=1
-        else
-            log_warn "alsactl init failure is not separately fatal here: no restarted session to verify against (ALSA controls may initialize after the next login/boot when the session actually starts)."
-        fi
-    fi
+    # (alsactl init failures are fatal regardless of restart_state; probe/absent cases handled above.)
 
     log_step 4 4 "Verifying Audio Routing..."
     if [ "${DRY_RUN:-0}" = "1" ]; then

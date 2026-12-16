@@ -789,22 +789,18 @@ test_deferred_verify_failure() {
     assert_no_restart_attempted "$CASE_DIR" "deferred-verify-fail"
 }
 
-# (ii) Deferred + alsactl present-but-failing -> rc0 deferred banner:
-# alsactl init failure is warn-only (not separately fatal) with no
-# restarted session to verify against. Verify misses stay warn-only too.
-# (Distinct from a probe failure, which is always fatal; see below.)
+# (ii) Deferred + alsactl present-but-failing -> rc!=0 (fatal): a real
+# alsactl init failure is not swallowed by absent manager/deferred state.
 test_deferred_alsactl_failure() {
     reset_knobs
     new_case deferred-alsactl-fail
     export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_ALSACTL_RC=1 STUB_WPCTL_SPEAKER=0 STUB_APLAY_SOFR=0
     invoke_audio "$CASE_DIR"
-    assert_eq "0" "$LAST_RC" "deferred-alsactl-fail: rc 0 (alsactl init failure warn-only when deferred)"
+    assert_rc_nonzero "$LAST_RC" "deferred-alsactl-fail: rc nonzero (alsactl init failure is fatal)"
     assert_contains "alsactl init failed (rc=1)" "$LAST_OUT" "deferred-alsactl-fail: alsactl error printed"
-    assert_contains "alsactl init failure is not separately fatal" "$LAST_OUT" "deferred-alsactl-fail: alsactl deferred warn-only wording"
-    assert_contains "(not separately fatal: no restarted session to verify against)" "$LAST_OUT" "deferred-alsactl-fail: verify misses warn-only"
-    assert_not_contains "Verification failed:" "$LAST_OUT" "deferred-alsactl-fail: no verification error lines"
-    assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-alsactl-fail: no FAIL banner"
-    assert_contains "(deferred activation)" "$LAST_OUT" "deferred-alsactl-fail: deferred success banner present"
+    assert_not_contains "alsactl init failure is not separately fatal" "$LAST_OUT" "deferred-alsactl-fail: no deferred-warn-only wording"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "deferred-alsactl-fail: FAIL banner present"
+    assert_not_contains "completed successfully" "$LAST_OUT" "deferred-alsactl-fail: no success banner"
     assert_no_restart_attempted "$CASE_DIR" "deferred-alsactl-fail"
 }
 
@@ -943,17 +939,16 @@ test_fallback_unit_missing() {
     assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-unit-missing: FAIL banner printed"
 }
 
-# (xi) Caller probe indeterminate (rc127, binary missing text) ->
-# rc!=0, FAIL banner, no deferred wording, no restart attempted.
-test_fallback_probe_indeterminate() {
+# (xi) Caller probe reports systemctl missing -> absent/deferred (no user
+# manager reachable to restart); rc0 with deferred banner.
+test_fallback_probe_systemctl_missing() {
     reset_knobs
-    new_case fallback-probe-indeterminate
+    new_case fallback-probe-missing-bin
     export CASE_SESSION=0 STUB_MANAGER_RC=127 STUB_MANAGER_ERR="env: systemctl: No such file or directory"
     invoke_audio "$CASE_DIR"
-    assert_rc_nonzero "$LAST_RC" "fallback-probe-indeterminate: rc nonzero on indeterminate probe"
-    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-probe-indeterminate: FAIL banner printed"
-    assert_not_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-indeterminate: no deferred banner"
-    assert_no_restart_attempted "$CASE_DIR" "fallback-probe-indeterminate"
+    assert_eq "0" "$LAST_RC" "fallback-probe-missing-bin: rc 0 (deferred when systemctl missing)"
+    assert_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-missing-bin: deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "fallback-probe-missing-bin"
 }
 
 # (xii) Sink enumerates only on the third poll -> bounded polling
@@ -1213,7 +1208,7 @@ test_dry_run
 test_fallback_restart_success
 test_fallback_restart_failure
 test_fallback_unit_missing
-test_fallback_probe_indeterminate
+test_fallback_probe_systemctl_missing
 test_deferred_verify_failure
 test_deferred_alsactl_failure
 test_fallback_verify_failure
