@@ -108,7 +108,7 @@ make_executable() {
 }
 
 run_keyboard() {
-    make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh"
+    make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh" || return $?
     if [ "${WITH_KEYD:-0}" = "1" ]; then
         # Forward --backspace-delete only when explicitly given, so the
         # default command line stays byte-identical to earlier releases.
@@ -123,7 +123,7 @@ run_keyboard() {
 }
 
 run_fingerprint() {
-    make_executable "$SCRIPT_DIR/fingerprint/install-fingerprint.sh"
+    make_executable "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" || return $?
     local -a fp_args=()
     if [ "${FP_FORCE_SOURCE:-0}" = "1" ]; then
         fp_args+=(--source)
@@ -139,27 +139,27 @@ run_fingerprint() {
 }
 
 run_audio() {
-    make_executable "$SCRIPT_DIR/audio/install-audio.sh"
+    make_executable "$SCRIPT_DIR/audio/install-audio.sh" || return $?
     "$SCRIPT_DIR/audio/install-audio.sh" --install
 }
 
 run_power() {
-    make_executable "$SCRIPT_DIR/power/install-power.sh"
+    make_executable "$SCRIPT_DIR/power/install-power.sh" || return $?
     "$SCRIPT_DIR/power/install-power.sh" --install
 }
 
 run_ec() {
-    make_executable "$SCRIPT_DIR/ec/install-ec.sh"
+    make_executable "$SCRIPT_DIR/ec/install-ec.sh" || return $?
     "$SCRIPT_DIR/ec/install-ec.sh" --install
 }
 
 run_check() {
-    make_executable "$SCRIPT_DIR/scripts/detect-hardware.sh"
+    make_executable "$SCRIPT_DIR/scripts/detect-hardware.sh" || return $?
     "$SCRIPT_DIR/scripts/detect-hardware.sh"
 }
 
 run_sysreport() {
-    make_executable "$SCRIPT_DIR/scripts/sysreport.sh"
+    make_executable "$SCRIPT_DIR/scripts/sysreport.sh" || return $?
     "$SCRIPT_DIR/scripts/sysreport.sh"
 }
 
@@ -169,7 +169,10 @@ run_uninstall() {
         "$SCRIPT_DIR/audio/install-audio.sh" \
         "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" \
         "$SCRIPT_DIR/power/install-power.sh" \
-        "$SCRIPT_DIR/ec/install-ec.sh" || true
+        "$SCRIPT_DIR/ec/install-ec.sh" || {
+        log_error "Failed to make uninstall scripts executable"
+        return 1
+    }
 
     local failed=0
     "$SCRIPT_DIR/keyboard/install-keyboard.sh" --uninstall || failed=1
