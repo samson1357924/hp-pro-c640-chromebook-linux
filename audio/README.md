@@ -91,7 +91,10 @@ Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
   `wpctl inspect` identity for the selected Speaker sink
   (`alsa.card_name` containing `sof-rt5682`), not just a matching display
   name.
-* **Restarted but target Speaker identity-verified and present while not the current default → exit 0 (qualified)**: warning that the `sof-rt5682` Speaker sink is present/verified but not the default (current routing unchanged); routing is not forced.
+* **Restarted but target Speaker identity-verified and present while not the
+  current default → exit 0 (qualified)**: warning that the `sof-rt5682`
+  Speaker sink is present/verified but not the default (current routing
+  unchanged); routing is not forced.
 * **Deferred (no reachable user manager: no active session / unreachable)
   → exit 0**: qualified success banner (`… completed successfully
   (deferred activation): profiles installed; PipeWire/WirePlumber will
