@@ -193,6 +193,20 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
         exit 0
     fi
 fi
+case "${1:-}" in
+    -d|--domain)
+        printf '%s\n' "${SECRET_HOSTNAME_DOMAIN:-}"
+        exit 0
+        ;;
+    -s|--short)
+        printf '%s\n' "${SECRET_HOSTNAME_SHORT:-${SECRET_HOSTNAME:-c640secret-host}}"
+        exit 0
+        ;;
+    -f|--fqdn|--long)
+        printf '%s\n' "${SECRET_HOSTNAME_FQDN:-${SECRET_HOSTNAME:-c640secret-host}}"
+        exit 0
+        ;;
+esac
 printf '%s\n' "${SECRET_HOSTNAME:-c640secret-host}"
 EOF
 
@@ -231,6 +245,9 @@ if [ -n "${STUB_CASE_DIR:-}" ] && [ -f "$STUB_CASE_DIR/lspci.adjacent" ]; then
     exit 0
 fi
 printf 'Ethernet %s addr %s mail %s home %s host=%s Serial Number: %s\n' "${SECRET_MAC:-00:1a:2b:3c:4d:5e}" "${SECRET_IP:-203.0.113.77}" "${SECRET_EMAIL:-alice.secret@example.com}" "${SECRET_HOME:-/home/alice.secret}" "${SECRET_HOSTNAME:-c640secret-host}" "${SECRET_SERIAL:-SECRET12345}"
+if [ -n "${SECRET_HOSTNAME_ALT:-}" ]; then
+    printf 'alt-host=%s fqdn=%s\n' "${SECRET_HOSTNAME_ALT}" "${SECRET_HOSTNAME_ALT}"
+fi
 EOF
 
 cat > "$TEMPLATE_STUB/lsusb" << 'EOF'
@@ -721,6 +738,8 @@ new_case() {
     CASE_TAPE=""
     CASE_TAR_OPTIONS=""
     CASE_TAR_ARCHIVE=""
+    CASE_HOSTNAME_DOMAIN=""
+    CASE_HOSTNAME_ALT=""
     mkdir -p -- "$CASE_DIR/stubbin" "$CASE_DIR/bin" "$CASE_DIR/tmp" \
         "$CASE_OUT_DIR" "$CASE_BATTERY_DIR" "$CASE_DEV_DIR"
     cp "$TEMPLATE_STUB"/* "$CASE_DIR/stubbin/"
@@ -749,6 +768,8 @@ run_sysreport() {
         "STUB_CASE_DIR=$case_dir" \
         "STUB_FIXED_TIMESTAMP=$FIXED_TS" \
         "SECRET_HOSTNAME=${CASE_HOSTNAME:-$SECRET_HOSTNAME}" \
+        "SECRET_HOSTNAME_DOMAIN=${CASE_HOSTNAME_DOMAIN:-}" \
+        "SECRET_HOSTNAME_ALT=${CASE_HOSTNAME_ALT:-}" \
         "C640_SYSREPORT_OUTPUT_DIR=$CASE_OUT_DIR" \
         "C640_SYSREPORT_BATTERY_DIR=$CASE_BATTERY_DIR" \
         "C640_SYSREPORT_DEV_DIR=$CASE_DEV_DIR" \
@@ -1831,6 +1852,104 @@ test_hostname_metachar_redaction() {
 
 # (t) Staging subdirectory mkdir failure -> explicit contextual log_error,
 # rc1, no archive, output fixture untouched, staging cleaned.
+test_hostname_short_fqdn_forms_redacted() {
+    # R75-13: cover ordinary short/FQDN hostname counterparts with bounded
+    # matching; do not over-redact very short derived names.
+    local expected_archive extract_dir lspci_file lspci_content
+
+    # Case A: FQDN primary -> derived short form is also redacted.
+    new_case hostname-fqdn-primary
+    CASE_HOSTNAME="myhost.example.test"
+    CASE_HOSTNAME_ALT="myhost"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "hostname-fqdn-primary: rc 0"
+    expected_archive="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    if [ ! -f "$expected_archive" ]; then
+        fail "hostname-fqdn-primary: archive published"
+    else
+        ok
+        extract_dir="$CASE_DIR/extract"
+        mkdir -p -- "$extract_dir"
+        if tar -xzf "$expected_archive" -C "$extract_dir" 2> /dev/null; then
+            ok
+            lspci_file="$extract_dir/hardware/lspci.txt"
+            lspci_content="$(cat "$lspci_file" 2> /dev/null || true)"
+            assert_not_contains "myhost.example.test" "$lspci_content" "hostname-fqdn-primary: fqdn redacted"
+            assert_not_contains "alt-host=myhost" "$lspci_content" "hostname-fqdn-primary: short alt redacted"
+            assert_contains "host=<HOSTNAME>" "$lspci_content" "hostname-fqdn-primary: primary marker present"
+            assert_contains "alt-host=<HOSTNAME>" "$lspci_content" "hostname-fqdn-primary: short alt marker present"
+            if grep -R -qF -- "myhost.example.test" "$extract_dir" 2> /dev/null; then
+                fail "hostname-fqdn-primary: fqdn leaked elsewhere"
+            else
+                ok
+            fi
+            if grep -R -qF -- "myhost" "$extract_dir" 2> /dev/null; then
+                fail "hostname-fqdn-primary: short hostname leaked elsewhere"
+            else
+                ok
+            fi
+        else
+            fail "hostname-fqdn-primary: archive extracts"
+        fi
+    fi
+
+    # Case B: short primary -> hostname -d composes FQDN that is redacted.
+    new_case hostname-short-primary
+    CASE_HOSTNAME="myhost"
+    CASE_HOSTNAME_DOMAIN="example.test"
+    CASE_HOSTNAME_ALT="myhost.example.test"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "hostname-short-primary: rc 0"
+    expected_archive="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    if [ ! -f "$expected_archive" ]; then
+        fail "hostname-short-primary: archive published"
+    else
+        ok
+        extract_dir="$CASE_DIR/extract"
+        mkdir -p -- "$extract_dir"
+        if tar -xzf "$expected_archive" -C "$extract_dir" 2> /dev/null; then
+            ok
+            lspci_file="$extract_dir/hardware/lspci.txt"
+            lspci_content="$(cat "$lspci_file" 2> /dev/null || true)"
+            assert_not_contains "myhost.example.test" "$lspci_content" "hostname-short-primary: fqdn alt redacted"
+            assert_not_contains "host=myhost" "$lspci_content" "hostname-short-primary: short primary redacted"
+            assert_contains "alt-host=<HOSTNAME>" "$lspci_content" "hostname-short-primary: fqdn alt marker present"
+            if grep -R -qF -- "myhost.example.test" "$extract_dir" 2> /dev/null; then
+                fail "hostname-short-primary: fqdn leaked elsewhere"
+            else
+                ok
+            fi
+        else
+            fail "hostname-short-primary: archive extracts"
+        fi
+    fi
+
+    # Case C: derived short name is too short/common (<6) -> do not over-redact.
+    new_case hostname-short-guard
+    CASE_HOSTNAME="c640.local"
+    CASE_HOSTNAME_ALT="c640"
+    invoke_sysreport "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "hostname-short-guard: rc 0"
+    expected_archive="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    if [ ! -f "$expected_archive" ]; then
+        fail "hostname-short-guard: archive published"
+    else
+        ok
+        extract_dir="$CASE_DIR/extract"
+        mkdir -p -- "$extract_dir"
+        if tar -xzf "$expected_archive" -C "$extract_dir" 2> /dev/null; then
+            ok
+            lspci_content="$(cat "$extract_dir/hardware/lspci.txt" 2> /dev/null || true)"
+            assert_not_contains "c640.local" "$lspci_content" "hostname-short-guard: primary fqdn redacted"
+            local dmi_content=""
+            dmi_content="$(cat "$extract_dir/hardware/dmi_product" 2> /dev/null || true)"
+            assert_contains "HP Pro c640" "$dmi_content" "hostname-short-guard: product token preserved (no over-redaction)"
+        else
+            fail "hostname-short-guard: archive extracts"
+        fi
+    fi
+}
+
 test_staging_mkdir_failure_aborts() {
     new_case staging-mkdir-fail
     printf 'output-fixture\n' > "$CASE_OUT_DIR/fixture.txt"
@@ -2895,6 +3014,7 @@ test_signal_after_publish_is_honest
 test_signal_after_publish_uninspectable_dest_is_honest
 test_hostname_adjacent_redaction
 test_hostname_metachar_redaction
+test_hostname_short_fqdn_forms_redacted
 test_staging_mkdir_failure_aborts
 test_staging_mktemp_failure_aborts
 test_file_list_mktemp_failure_aborts

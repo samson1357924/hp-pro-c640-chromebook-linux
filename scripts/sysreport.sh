@@ -8,8 +8,10 @@
 # file must all succeed. Any such failure aborts before an archive is
 # created, exits non-zero, and never publishes or describes an unredacted
 # bundle as redacted. Redaction is best-effort pattern-based (MAC/IP/email/
-# hostname/home/serial), not guaranteed anonymization; review the bundle
-# before sharing.
+# hostname/home/serial, including the discovered hostname and, when safely
+# derivable, its ordinary short/FQDN form; very short derived names may be
+# skipped to avoid over-redaction), not guaranteed anonymization; review the
+# bundle before sharing.
 #
 # Blocking operations (collectors, redaction sed, tar, publish mv) run in
 # the background and are awaited interruptibly so TERM/INT/HUP terminate the
@@ -329,6 +331,27 @@ if [ -z "$REDACT_HOSTNAME" ] || [ -z "${REDACT_HOSTNAME//[[:space:]]/}" ]; then
     exit 1
 fi
 
+# Best-effort extra hostname forms (short <-> FQDN). Never fail closed.
+REDACT_HOSTNAME_EXTRA_RAW=()
+case "$REDACT_HOSTNAME_RAW" in
+    *.*)
+        _c640_hn_short="${REDACT_HOSTNAME_RAW%%.*}"
+        # Avoid over-redaction for very short/common derived names.
+        if [ "${#_c640_hn_short}" -ge 6 ] && [ "${_c640_hn_short,,}" != "${REDACT_HOSTNAME_RAW,,}" ]; then
+            REDACT_HOSTNAME_EXTRA_RAW+=("$_c640_hn_short")
+        fi
+        ;;
+    *)
+        _c640_hn_domain="$(hostname -d 2> /dev/null | tr -d '\r\n' || true)"
+        if [ -n "$_c640_hn_domain" ] && [ "$_c640_hn_domain" != "(none)" ] && [[ $_c640_hn_domain != *[[:cntrl:][:space:]]* ]]; then
+            _c640_hn_fqdn="${REDACT_HOSTNAME_RAW}.${_c640_hn_domain}"
+            if [ "${_c640_hn_fqdn,,}" != "${REDACT_HOSTNAME_RAW,,}" ] && [[ ${_c640_hn_fqdn,,} == "${REDACT_HOSTNAME_RAW,,}."* ]]; then
+                REDACT_HOSTNAME_EXTRA_RAW+=("$_c640_hn_fqdn")
+            fi
+        fi
+        ;;
+esac
+
 REDACT_ARGS=(
     -E
     -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<MAC>/g'
@@ -357,6 +380,22 @@ REDACT_ARGS=(
 REDACT_ARGS+=(
     -e "s#${REDACT_HOSTNAME}#<HOSTNAME>#gI"
 )
+if [ "${#REDACT_HOSTNAME_EXTRA_RAW[@]}" -gt 0 ]; then
+    for _c640_hn_extra in "${REDACT_HOSTNAME_EXTRA_RAW[@]}"; do
+        [ -n "$_c640_hn_extra" ] || continue
+        _c640_hn_extra_escaped="$(printf '%s' "$_c640_hn_extra" | sed 's/[][\\.^$*+?(){}|#]/\\&/g')"
+        [ -n "$_c640_hn_extra_escaped" ] || continue
+        case "$_c640_hn_extra_escaped" in
+            *[[:cntrl:]]*) continue ;;
+        esac
+        # Skip duplicates (case-insensitive) of the primary pattern.
+        if [ "${_c640_hn_extra_escaped,,}" = "${REDACT_HOSTNAME,,}" ]; then
+            continue
+        fi
+        REDACT_ARGS+=(-e "s#${_c640_hn_extra_escaped}#<HOSTNAME>#gI")
+    done
+fi
+unset _c640_hn_extra _c640_hn_extra_escaped _c640_hn_short _c640_hn_domain _c640_hn_fqdn _c640_hn_extra_raw 2> /dev/null || true
 
 wait_active_child() {
     local rc=0
@@ -866,5 +905,5 @@ done
 
 log_success "Diagnostic report generated successfully: $FINAL_ARCHIVE"
 echo "You can attach this file when opening issues or seeking community assistance: $FINAL_ARCHIVE"
-echo "NOTE: Best-effort pattern-based redaction rules were applied, but this is not guaranteed anonymization. Review the bundle before sharing."
+echo "NOTE: Best-effort pattern-based redaction rules were applied (including the discovered hostname and, when safely derivable, its ordinary short/FQDN form; very short derived names may be skipped to avoid over-redaction), but this is not guaranteed anonymization. Review the bundle before sharing."
 exit 0

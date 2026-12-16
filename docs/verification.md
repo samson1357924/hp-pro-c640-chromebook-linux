@@ -1241,8 +1241,11 @@ cat /sys/power/mem_sleep
   warnings summary, but do not abort an otherwise fully redacted bundle.
 * **Redaction honesty**: the success message states that best-effort
   pattern-based redaction rules were applied (successful rule execution, **not
-  comprehensive anonymization**). The bundle may still contain sensitive data;
-  review before sharing.
+  comprehensive anonymization**). Hostname redaction covers the discovered
+  hostname case-insensitively and, when safely derivable, its ordinary
+  short/FQDN counterpart; very short derived names (< 6 chars) are skipped to
+  avoid over-redaction, and other host aliases may remain. The bundle may still
+  contain sensitive data; review before sharing.
 
 `check-s0ix.sh` exits `0` when info mode can assess S0ix (s2idle advertised and
 the PMC counter readable) or the suspend test passes; `1` fail, `2` partial,
