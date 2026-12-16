@@ -377,32 +377,39 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   unit 相符。
   EC uninstall 成功時**不會**留下任何 scope 的 EC service 紀錄，也不會留下 EC
   `actions[]` marker：只要 user-scope battery 紀錄尚存，success 即不可達。
-  僅有 battery service 紀錄亦要求顯性已驗證重置（legacy svc_owned-only 安裝亦同）：
+  僅有 battery service 紀錄亦要求明確執行重置命令（legacy svc_owned-only 安裝亦同）：
   daemon 可能已改變充電狀態，且已 inactive 的 service 不能假設其 `ExecStop` 已執行。
   EC uninstall 仍 pending（保留任一 uninstall stage marker）時，安裝或啟用 EC 工具
   會被拒——請先完成 uninstall，因為在 uninstall 進行中重新部署，會在過期的 stage
   marker 下復活 daemon／檔案；安裝期的 `battery-full`／`battery-full-pending` 授權
   本身**不會**觸發此 gate，故 crashed-install 的重試仍可進行。
-  Uninstall 分階段執行——quiesce（disable）→已驗證重置→artifact rollback（battery
+  Uninstall 分階段執行——quiesce（disable）→執行重置命令→artifact rollback（battery
   service 遞延）→daemon-reload→在 rollback 後的 unit 上還原原 enabled／active
   狀態——部分失敗時保留 stage markers，重試只執行尚未完成的階段，包括 binary／unit
-  已經消耗之後（已驗證的重置絕不重跑，原 active service 僅在 rollback 與 reload
+  已經消耗之後（若仍有重置完成紀錄，就跳過該命令，原 active service 僅在 rollback 與 reload
   完成後於還原的 unit 上重啟）。重試時也會驗證**即時** quiescence（`systemctl
   is-active`），因為保留下來的 stage marker 只證明 daemon 在寫入當下已被 quiesce，
   不證明它現在仍是：在 files-done 階段若 daemon 已重新 active，會以停用 service 的
   指引拒絕（markers／紀錄保留——受信任的 binary／unit 已 rollback，本次執行既無法
-  重新 disable 也無法重新 reset）。若 active 的 service 是已還原的原始
-  service——`uninstall-service-restored` marker 存在，或其即時 enabled／active
-  狀態在檔案 rollback 後經驗證與原始目標相符——retry 便會消耗該 service
-  紀錄，且不會停止已還原的原始 service。該豁免的 record-consumed 版本涵蓋 Stage 7 已
-  還原原始 service 並消耗其紀錄後的每一個 Stage 8 cleanup retry：下述 auth-only gate
-  會被跳過——不 probe、也不 stop／disable 已還原的原始 service——但僅限證據束完整時：
-  `svc_owned=0`（無 service 紀錄）、`uninstall-service-restored` marker 保留（Stage 8
-  最後才消耗它，任何 consume 失敗都會保留該證據）、無殘留的
-  `battery-full`／`battery-full-pending` 授權、ec binary 紀錄恰為 absent（已由 Stage 5
-  rollback 消耗——probe rc 1，而非 corrupt／不可讀）、磁碟上的 unit 為可讀的普通檔案
-  且已不再與專案 unit 位元組相同，並確認 unit 來源本身為可讀的普通檔案、得以比較。
-  僅有 marker 絕不豁免。缺少該證據時，**沒有 service 紀錄**的 retry（`svc_owned=0`——有
+  重新 disable 也無法重新 reset）。Stage 7 會以 `systemctl is-enabled` 和
+  `systemctl is-active` 核對安裝前的兩個狀態，兩者相符才會移除服務紀錄。
+  即使命令成功，若查詢結果不符或不明，仍會保留原始目標供重試。
+  若確認 unit 不存在，只有原始目標為停用且未執行、並且查詢明確回報
+  `inactive` 時才算還原完成。
+  Stage 8 最後才移除 `uninstall-service-restored`。服務紀錄移除後若清理失敗，
+  重試時須有原始 unit 的證據、沒有殘留的重置授權，且確認 EC 執行檔紀錄
+  已移除，才能讓已還原的服務繼續執行。原始 unit 可能與專案版本內容相同，
+  因此還原檔案時會一併記錄裝置編號、inode、狀態變更時間、SHA-256 摘要及兩個服務目標。
+  清理完成前，還原完成標記會保留這些證據。即使換成內容相同的另一份檔案，驗證也會失敗。
+  若原本是符號連結，連結和它指向的一般檔案都必須符合紀錄。
+  啟用充電限制時，安裝程式會拒絕覆寫指向 `/dev/null` 的遮罩。
+  若現有服務的啟用狀態無法以 `enabled` 或 `disabled` 還原，例如 `static`
+  或 `alias`，也會拒絕覆寫。確認服務不存在時可全新安裝。
+  從舊備份還原遮罩時，原始目標必須是停用且未執行，並須確認 systemd
+  回報 `masked` 和 `inactive`，才會清除紀錄。
+  舊紀錄若依賴檔案內容不同來判斷，兩者都必須是可讀的一般檔案，且
+  `cmp` 必須回傳 1。比對出錯時不能推定內容不同。
+  缺少該證據時，**沒有 service 紀錄**的 retry（`svc_owned=0`——有
   reset 授權或保留的 quiesce／reset stage marker，但沒有紀錄擁有該 daemon）會要求 daemon
   在任何 reset 之前先經驗證為 inactive：daemon active 或 probe 不明時皆以 rc 1 拒絕，
   所有 marker／紀錄保留並給出手動停止的復原指引（`sudo systemctl stop
@@ -415,8 +422,8 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   會讓 tools uninstall 繼續，但 **不會**被 uninstaller 重啟（沒有 service 紀錄擁有它——
   如需恢復請手動重啟），其 enabled 狀態亦不更動。在 files 階段之前，daemon 若重新 active，僅在
   完整的 trust preflight 通過**之後**才會重新 disable 並重新 reset，若檢查失敗，
-  保留下來的 reset 證據會完整保留（請手動停止 service，之後重試會經已驗證的 reset
-  bypass 排空）。probe 結果不明時同樣拒絕，所有證據保留。只要後續階段仍會執行已安裝 binary 或其 unit 的
+  保留下來的 reset 證據會完整保留（請手動停止 service，之後重試會依重置完成紀錄
+  跳過該命令）。probe 結果不明時同樣拒絕，所有證據保留。只要後續階段仍會執行已安裝 binary 或其 unit 的
   `ExecStop`，信任即在 pre-disable 之前證明：已安裝 `c640-ec-control` 必須有其 ec
   紀錄且與 uninstall 所用 checkout 位元組一致（binary 與 runtime libs 都比對），且已安裝的
   binary 與釘住的 runtime libraries 必須是**普通非 symlink 檔案**——指向位元組相同副本的
@@ -426,7 +433,7 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `/usr/local/lib` 的同名檔案）；service 為本專案所有時，另以 `systemctl show` 驗證
   effective unit（`FragmentPath`、`DropInPaths`、`ExecStart`、`ExecStop`），且保留
   磁碟上 unit 的 byte-compare。Drop-in override 會拒絕並給出復原指引（移除 drop-ins、
-  還原／重新部署相符的 artifact 後再重試）。重置驗證前任何重置或信任失敗都會保留
+  還原／重新部署相符的 artifact 後再重試）。記錄重置結果前任何重置或信任失敗都會保留
   binary 與紀錄供重試；要完成 uninstall 仍須部署相符的 binary，讓 retry 時的檢查能
   通過——尚無任何 stage marker 保留時可經該 checkout 的 EC 安裝步驟重新部署；
   EC uninstall 已 pending 時則須手動還原相符的 binary／unit 檔案（上方安裝的
@@ -452,10 +459,10 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   `charge_behaviour` 適用時，充電狀態只有在 `ectool` 呼叫之後的最終
   唯讀 read-back（final read-back）才算已驗證（sysfs 絕不在 `ectool`
   之後重寫，故 `ectool`／韌體的 clobber 會在此被抓到）。僅有 `ectool`
-  的 rc 0 因此是 **accepted（hardware state unverified）**，不是
-  read-back verified——該 binary 自身的成功措辭會明示這點，不宣稱已
-  驗證的重置（分階段 uninstall 本身會丟棄成功重置所擷取的 stderr，
-  不為其記錄任何成功行）。安裝端方面，EC tools 的 udev 設定亦有資格措辭、而非默默宣稱成功，
+  的 rc 0 代表 **EC 已接受命令，硬體狀態未驗證**。此結果允許繼續解除安裝。
+  `uninstall-reset-done` 會記錄結果，重試時可跳過命令，並保留原本的驗證程度。
+  未記錄結果的舊 marker 無法證明曾經讀回驗證。
+  安裝端方面，EC tools 的 udev 設定亦有資格措辭、而非默默宣稱成功，
   結果取決於是否嘗試變更成員資格：若 `groupadd plugdev` 失敗、該 group 仍缺席，且所解析的
   使用者存在（非 root）而需嘗試將其加入 `plugdev`，該成員資格設定會失敗，安裝隨即回 rc 1——
   不會抵達任何成功 banner（qualified 或一般成功訊息皆然）。僅當不嘗試成員資格變更時——解析出的
@@ -695,7 +702,7 @@ binary、runtime libraries 與 udev rule 會保留，enable 步驟的此檢查�
 > **不會**恢復為標準 100% 完整充電（`battery-full`）或自動風扇溫控（`fan-auto`）。
 > 只有有紀錄的 battery-limit 選用（或有紀錄的 battery service）才會在 uninstall 時
 > 經已驗證的專案 binary 於分階段 uninstall 中重置充電（見 Rollback 安全保證的 EC
-> 項目）；legacy svc_owned-only 選用亦取得相同顯性已驗證重置，不再依賴 `ExecStop`。
+> 項目）；legacy svc_owned-only 選用也會執行相同的重置命令，不再依賴 `ExecStop`。
 > `plugdev`
 > 群組本身不會被移除（其他元件或系統套件可能仍依賴它），只會移除安裝器
 > 新增的成員資格。`/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。

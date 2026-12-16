@@ -18612,8 +18612,17 @@ case "$*" in
         printf 'inactive\n'
         exit 3
         ;;
+    *is-enabled*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-enabled-state-on" ]; then
+            printf 'enabled\n'; exit 0
+        fi
+        printf 'disabled\n'; exit 1
+        ;;
     *disable*c640-battery-limit.service*|*stop*c640-battery-limit.service*)
-        rm -f "$_CROS_SANDBOX/daemon-active-on" "$_CROS_SANDBOX/daemon-started-on"
+        rm -f "$_CROS_SANDBOX/daemon-active-on" "$_CROS_SANDBOX/daemon-started-on" "$_CROS_SANDBOX/daemon-enabled-state-on"
+        ;;
+    *enable*c640-battery-limit.service*)
+        : > "$_CROS_SANDBOX/daemon-enabled-state-on"
         ;;
     *show*c640-battery-limit.service*)
         _bin="$_CROS_SANDBOX/ec/c640-ec-control"
@@ -25038,6 +25047,18 @@ case "$*" in
         exit 3
         ;;
     *is-enabled*c640-battery-limit.service*)
+        if [ -L "$_CROS_SANDBOX/etc/systemd/system/c640-battery-limit.service" ] && [ "$(readlink "$_CROS_SANDBOX/etc/systemd/system/c640-battery-limit.service")" = /dev/null ]; then
+            if [ -e "$_CROS_SANDBOX/mask-wrong-on" ]; then printf 'enabled\n'; exit 0; fi
+            printf 'masked\n'; exit 1
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-enabled-unknown-on" ]; then
+            printf 'stub: is-enabled probe failed unexpectedly\n' >&2
+            exit 1
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-enabled-wrong-on" ]; then
+            printf 'disabled\n'
+            exit 1
+        fi
         if [ -e "$_CROS_SANDBOX/daemon-notfound-on" ]; then
             printf 'not-found\n'
             exit 4
@@ -25149,6 +25170,12 @@ case "$*" in
     *enable*c640-battery-limit.service*)
         if [ "$_disable_mode" = "staged-toggle" ]; then
             : > "$_CROS_SANDBOX/daemon-enabled-state-on"
+            if [ -e "$_CROS_SANDBOX/force-enabled-wrong-after-verb-on" ]; then
+                : > "$_CROS_SANDBOX/daemon-enabled-wrong-on"
+            fi
+            if [ -e "$_CROS_SANDBOX/force-enabled-unknown-after-verb-on" ]; then
+                : > "$_CROS_SANDBOX/daemon-enabled-unknown-on"
+            fi
         fi
         ;;
     *start*c640-battery-limit.service*)
@@ -25427,7 +25454,7 @@ test_backup_restore_entrypoint_ec_reset_done_routes_staged() {
         "R73-03B entrypoint ec (reset-done): rc 0 via staged subprocess"
     assert_contains "EC utilities removed." "$out" \
         "R73-03B entrypoint ec (reset-done): staged success line present"
-    assert_contains "already verified the battery reset (uninstall-reset-done)" "$out" \
+    assert_contains "already recorded the battery reset outcome (uninstall-reset-done)" "$out" \
         "R73-03B entrypoint ec (reset-done): staged reset-done entry taken (reset not re-run)"
     if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03B entrypoint ec (reset-done): ZERO additional ec-control executions"; fi
     assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
@@ -25629,7 +25656,7 @@ test_backup_restore_entrypoint_ec_dry_run_previews_only() {
 
     assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-03B entrypoint ec dry-run: rc 0"
-    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+    assert_contains "Would skip EC hardware reset (reset outcome already recorded as uninstall-reset-done)" "$out" \
         "R73-03B entrypoint ec dry-run: staged dry-run preview present"
     assert_not_contains "EC utilities removed." "$out" \
         "R73-03B entrypoint ec dry-run: no success claim for a preview"
@@ -25805,6 +25832,10 @@ case "$*" in
         fi
         printf 'inactive\n'
         exit 3
+        ;;
+    *is-enabled*c640-battery-limit.service*)
+        printf 'disabled\n'
+        exit 1
         ;;
     *show*c640-battery-limit.service*)
         _bin="$_CROS_SANDBOX/ec/c640-ec-control"
@@ -26143,7 +26174,7 @@ test_backup_restore_entrypoint_keyboard_dry_run_previews_only() {
 
     assert_eq "0" "$(cat "$sandbox2/entry-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage 7 entrypoint all dry-run: rc 0"
-    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+    assert_contains "Would skip EC hardware reset (reset outcome already recorded as uninstall-reset-done)" "$out" \
         "Stage 7 entrypoint all dry-run: EC staged preview present"
     assert_contains "Would persist the kbd-backlight-cleanup marker" "$out" \
         "Stage 7 entrypoint all dry-run: keyboard staged preview present"
@@ -26192,7 +26223,7 @@ PY
         "Stage 7 entrypoint all dry-run pending: rc 0 (no false refusal at the generic pass)"
     assert_contains "Would use the pending kbd-backlight-cleanup marker" "$out" \
         "Stage 7 entrypoint all dry-run pending: keyboard pending-evidence preview present"
-    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+    assert_contains "Would skip EC hardware reset (reset outcome already recorded as uninstall-reset-done)" "$out" \
         "Stage 7 entrypoint all dry-run pending: EC staged preview present"
     assert_not_contains "Refusing generic rollback for all" "$out" \
         "Stage 7 entrypoint all dry-run pending: no guard false-refusal diagnostic"
@@ -26783,6 +26814,38 @@ test_uninstall_ownership_ec_real_binary_happy_path_order() {
     assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
         "R74-06 real-ec happy: markers drained"
     _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_outcome_retry() {
+    local kind sandbox evidence
+    for kind in verified accepted legacy; do
+        sandbox="/tmp/rollback-test-own-ec-outcome-$kind"
+        _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+        _real_ec_set_ectool_rc "$sandbox" 0
+        if [ "$kind" != accepted ]; then
+            _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+        else
+            rm -f "$sandbox/bat0/charge_behaviour"
+        fi
+        _setup_ec_remove_action_fail_stub "$sandbox" battery-full
+        : > "$sandbox/remove-action-fail-on"
+        _run_real_ec_uninstall "$sandbox" ectool
+        evidence="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(a.get("evidence", "") for a in d["actions"] if a.get("name")=="uninstall-reset-done"))' "$sandbox/manifest/install-manifest.json")"
+        if [ "$kind" = legacy ]; then
+            assert_eq verified "$evidence" "real reset initially verified"
+            python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); [a.pop("evidence", None) for a in d["actions"] if a.get("name")=="uninstall-reset-done"]; open(p,"w").write(json.dumps(d))' "$sandbox/manifest/install-manifest.json"
+            kind=unknown
+        else
+            assert_eq "$kind" "$evidence" "real reset persists $kind outcome"
+        fi
+        rm -f "$sandbox/remove-action-fail-on"
+        : > "$sandbox/ectool.log"
+        _run_real_ec_uninstall "$sandbox" ectool
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt")" "real $kind retry succeeds"
+        assert_contains "outcome: $kind" "$(cat "$sandbox/log.txt")" "real retry reports $kind outcome"
+        assert_not_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log")" "real retry skips reset"
+        _ec_trust_seams_clear
+    done
 }
 
 test_uninstall_ownership_ec_real_rc2_retained_then_healed() {
@@ -28014,7 +28077,7 @@ _setup_ec_enable_install_sandbox() {
     # daemon-reload/enable --now (the sudo stub logs those lines), and
     # a python3 stub that fails ONLY the writer argv selected by
     # STUB_FAIL_ACTION ("add:<name>" / "remove:<name>":
-    # manifest_add_action is argc=6 with $5=action name;
+    # manifest_add_action is argc=8 with $5=action name;
     # manifest_remove_action is argc=5 with $5=name and the
     # MANIFEST_REMOVE_ACTION marker in $2).
     local sandbox="$1"
@@ -28593,8 +28656,8 @@ EOF
 test_ec_enable_enabled_runtime_blocks_enable() {
     # R73-03 residual: is-enabled "enabled-runtime" rc 0 (unit exists,
     # is-active active) is runtime-only enablement, NOT a persistent
-    # enabled baseline — the writer refuses rc 1, so the enable body
-    # must stop BEFORE battery-full-pending, daemon-reload, or
+    # enabled baseline. Preflight must stop before deployment,
+    # battery-full-pending, daemon-reload, or
     # enable --now, with no service record and no actions. (Making
     # enablement persistent or fully disabling, then retrying, is the
     # operator recovery; the canonical disabled/inactive positive
@@ -28625,12 +28688,9 @@ EOF
         "R73-03 EC enable enabled-runtime: zero actions (no battery-full-pending intent)"
     assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "R73-03 EC enable enabled-runtime: no service record written"
-    assert_contains "Failed to query system-scope unit c640-battery-limit.service via systemctl is-enabled (rc=0)" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03 EC enable enabled-runtime: query refusal logged"
-    assert_contains "refusing to enable c640-battery-limit.service" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03 EC enable enabled-runtime: enable refusal logged"
+    assert_contains "Refusing to enable c640-battery-limit.service because its original state" \
+        "$(cat "$sandbox/log.txt")" "R73-03 EC enable enabled-runtime: preflight refusal logged"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log")" "R73-03 EC enable enabled-runtime: no deployment"
 }
 
 _power_stub_unit() {
@@ -30552,7 +30612,7 @@ test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce() {
     if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P2-1 EC retained-stage inactive: reset must NOT re-execute (reset-done already verified)"; fi
     assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
         "P2-1 EC retained-stage inactive: no battery-full re-execution"
-    assert_contains "already verified the battery reset (uninstall-reset-done)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+    assert_contains "already recorded the battery reset outcome (uninstall-reset-done)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "P2-1 EC retained-stage inactive: reset-done skip logged"
     assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "P2-1 EC retained-stage inactive: success line"
@@ -30837,7 +30897,7 @@ test_uninstall_ownership_ec_restored_evidence_negative_controls() {
     # active daemon. Pre-fixer (files_done && restored predicate)
     # BOTH shapes exempted and drained under the active daemon.
     local variant sandbox mp before expect_records
-    for variant in project-unit binary-present project-unit-src-missing; do
+    for variant in project-unit binary-present project-unit-src-missing cmp-error; do
         sandbox="/tmp/rollback-test-own-ec-restored-neg-$variant"
         mp="$sandbox/manifest/install-manifest.json"
         setup_caller_uninstall_sandbox "$sandbox" ec
@@ -30861,6 +30921,14 @@ test_uninstall_ownership_ec_restored_evidence_negative_controls() {
             expect_records="1"
         fi
         _ec_trust_seams "$sandbox"
+        local saved_path="$PATH"
+        if [ "$variant" = cmp-error ]; then
+            printf 'FOREIGN-ORIGINAL-UNIT\n' > "$sandbox/etc/systemd/system/c640-battery-limit.service"
+            mkdir -p "$sandbox/cmp-stub"
+            printf '#!/bin/sh\nexit 2\n' > "$sandbox/cmp-stub/cmp"
+            chmod +x "$sandbox/cmp-stub/cmp"
+            export PATH="$sandbox/cmp-stub:$PATH"
+        fi
         export STUB_EC_BATTERY_RC=0
         : > "$sandbox/daemon-active-on"
         rm -f "$sandbox/ec-marker"
@@ -30905,6 +30973,7 @@ test_uninstall_ownership_ec_restored_evidence_negative_controls() {
         assert_eq "$before" "$(file_hex "$mp")" \
             "Stage C restored-neg($variant) dry: manifest byte-identical"
         if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-neg($variant) dry: ec binary must NEVER execute"; fi
+        export PATH="$saved_path"
         _ec_trust_seams_clear
     done
 }
@@ -32236,6 +32305,409 @@ test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains() {
     _ec_trust_seams_clear
 }
 
+test_ec_unit_identity_unreadable_privilege() {
+    local sandbox="/tmp/rollback-test-ec-identity-0600" result
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/stub"
+    printf 'private unit\n' > "$sandbox/unit"
+    chmod 600 "$sandbox/unit"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/bin/sh
+printf 'called\n' >> "$IDENTITY_TEST_LOG"
+printf 'privileged-proof\n'
+EOF
+    chmod 755 "$sandbox/stub/sudo"
+    result="$(env PATH="$sandbox/stub:$PATH" IDENTITY_TEST_LOG="$sandbox/sudo.log" bash -c 'source "$1/lib/backup.sh"; function [ { if builtin [ "$1" = ! ] && builtin [ "$2" = -r ]; then return 0; fi; builtin [ "$@"; }; DRY_RUN=0; manifest_unit_identity "$2/unit"' _ "$REPO_ROOT" "$sandbox")"
+    assert_eq privileged-proof "$result" "0600 identity: actual run uses privileged probe"
+    assert_eq 1 "$(wc -l < "$sandbox/sudo.log")" "0600 identity: sudo invoked once"
+    result="$(env PATH="$sandbox/stub:$PATH" IDENTITY_TEST_LOG="$sandbox/sudo.log" bash -c 'source "$1/lib/backup.sh"; function [ { if builtin [ "$1" = ! ] && builtin [ "$2" = -r ]; then return 0; fi; builtin [ "$@"; }; DRY_RUN=1; manifest_unit_identity "$2/unit"' _ "$REPO_ROOT" "$sandbox")"
+    assert_not_contains privileged-proof "$result" "0600 identity: dry run uses unprivileged probe"
+    assert_eq 1 "$(wc -l < "$sandbox/sudo.log")" "0600 identity: dry run does not invoke sudo"
+}
+
+test_uninstall_ownership_ec_masked_original_stage8_retry() {
+    local sandbox="/tmp/rollback-test-own-ec-masked-retry"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$(dirname "$target")" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    ln -s /dev/null "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 0 0
+    python3 - "$mp" "$target" "$backup" << 'PY2'
+import json,sys
+p,t,b=sys.argv[1:]; d=json.load(open(p)); d['records'].append({'target':t,'component':'ec','was_existing':True,'backup':b}); json.dump(d,open(p,'w'))
+PY2
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "masked original: Stage 8 failure retained"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = /dev/null ]; then ok; else fail "masked original: mask restored"; fi
+    assert_eq 0 "$(manifest_count "$mp" services)" "masked original: service goal recorded durably"
+    assert_eq 0 "$(grep -c '^disable c640-battery-limit.service$\|^stop c640-battery-limit.service$' "$sandbox/caller.log" || true)" "masked original: no post-restore disable or stop"
+    local evidence
+    evidence="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a.get("evidence", "") for a in d["actions"] if a.get("name")=="uninstall-service-restored"),""))' "$mp")"
+    assert_contains 'v1:0:0:mask:' "$evidence" "masked original: durable mask evidence"
+    rm -f "$sandbox/remove-action-fail-on"
+    : > "$sandbox/mask-wrong-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "masked original: wrong enabled observation refused"
+    assert_eq 5 "$(manifest_count "$mp" actions)" "masked original: refusal retains markers"
+    rm -f "$sandbox/mask-wrong-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "masked original: healed retry succeeds"
+    assert_eq 0 "$(manifest_count "$mp" actions)" "masked original: markers drained"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = /dev/null ]; then ok; else fail "masked original: mask remains"; fi
+    _ec_trust_seams_clear
+}
+
+test_ec_enable_original_state_preflight() {
+    local sandbox="/tmp/rollback-test-ec-enable-preflight" state
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local mp="$sandbox/manifest/install-manifest.json"
+    for state in static alias linked local absent error; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        sed -i "s|/etc/systemd/system/c640-battery-limit.service|$target|g" "$sandbox/install-caller-sandbox.sh"
+        printf '%s\n' "$state" > "$sandbox/state"
+        if [ "$state" = local ]; then
+            mkdir -p "$(dirname "$target")"
+            printf '[Unit]\n' > "$target"
+        fi
+        # Once deployment starts, the state probes see the new disabled
+        # unit. Only a pre-deployment check can detect the original state.
+        cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+state="$(cat "$STUB_DIR/../state")"
+if grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+    state=deployed
+fi
+case "$1:$state" in
+    is-enabled:static|is-enabled:alias) echo "$state"; exit 0 ;;
+    is-enabled:linked) echo linked; exit 1 ;;
+    is-enabled:deployed) echo disabled; exit 1 ;;
+    is-enabled:*) echo not-found; exit 4 ;;
+    cat:absent|cat:local) echo "No files found for $2." >&2; exit 1 ;;
+    cat:error) echo "Connection timed out" >&2; exit 1 ;;
+    cat:*) echo '[Unit]'; exit 0 ;;
+    is-active:*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+        _run_ec_enable_install "$sandbox" ""
+        if [ "$state" = absent ]; then
+            assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "confirmed absent: fresh deployment succeeds"
+            assert_contains "enable --now c640-battery-limit.service" "$(cat "$sandbox/caller.log")" "confirmed absent: service enabled"
+        else
+            assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$state: original state refused"
+            assert_not_contains "install -D" "$(cat "$sandbox/caller.log")" "$state: neither hook nor unit deployed"
+            assert_eq 0 "$(manifest_count "$mp" records)" "$state: no file records"
+            assert_eq 0 "$(manifest_count "$mp" actions)" "$state: no reset authorization"
+        fi
+    done
+}
+
+test_ec_enable_masked_original_refuses() {
+    local sandbox="/tmp/rollback-test-ec-enable-masked"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    sed -i 's/echo disabled; exit 1/echo masked; exit 1/' "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "masked install: refuses before deployment"
+    assert_not_contains 'enable --now c640-battery-limit.service' "$(cat "$sandbox/caller.log")" "masked install: no enable dispatched"
+    assert_eq 0 "$(manifest_count "$sandbox/manifest/install-manifest.json" actions)" "masked install: no reset authorization"
+}
+
+test_uninstall_ownership_ec_same_byte_original_stage8_retry() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-samebyte-retry"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: cleanup retry converges with original active"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R74-13 same-byte run2: original is not stopped"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: all markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: service record drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_same_byte_symlink_stage8_retry() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-symlink-retry"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$(dirname "$target")/original.service"
+    ln -s original.service "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = original.service ]; then ok; else fail "R74-13 original relative symlink restored"; fi
+    rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: cleanup retry converges with original active"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R74-13 same-byte run2: original is not stopped"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: all markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: service record drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_symlink_referent_replacement_refused() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-symlink-replaced"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$(dirname "$target")/original.service"
+    ln -s original.service "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = original.service ]; then ok; else fail "R74-13 original relative symlink restored"; fi
+    rm -f "$sandbox/remove-action-fail-on" "$(dirname "$target")/original.service"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$(dirname "$target")/original.service"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "R74-13 replaced symlink referent refused"
+    assert_eq "5" "$(manifest_count "$mp" actions)" "R74-13 replaced referent retains markers"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" || true)" "R74-13 replaced referent not stopped"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_same_byte_redeployment_refused() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-samebyte-redeploy"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    rm -f "$sandbox/remove-action-fail-on"
+    rm -f "$target"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "R74-13 redeployed same-byte unit refused"
+    assert_eq "5" "$(manifest_count "$mp" actions)" "R74-13 redeployed unit retains markers"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" || true)" "R74-13 redeployed unit not stopped"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_stage7_enable_goal_verified() {
+    # R74-14: successful enable/start verbs are not proof of the
+    # original goal. Incorrect and unknown is-enabled outcomes must
+    # retain the service record and markers; a healed retry restores it.
+    local variant sandbox mp target backup
+    for variant in wrong unknown; do
+        sandbox="/tmp/rollback-test-own-ec-enabled-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+        backup="$sandbox/backups/20260101_000000000000$target"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$(dirname "$target")" "$(dirname "$backup")"
+        _setup_ec_control_stub "$sandbox"
+        cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+        cp "$target" "$backup"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+        python3 - "$mp" "$target" "$backup" << 'PY'
+import json,sys
+mp,target,backup=sys.argv[1:4]; d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/daemon-active-on"
+        : > "$sandbox/daemon-enabled-on"
+        : > "$sandbox/force-enabled-$variant-after-verb-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: restore goal rejected despite successful verbs"
+        assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: original service goal retained"
+        assert_contains "is-enabled verdict:" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R74-14 $variant: enabled mismatch/unknown reported"
+        assert_eq "0" "$(manifest_names "$mp" actions name 2> /dev/null | grep -c uninstall-service-restored || true)" \
+            "R74-14 $variant: no terminal restore marker written"
+        rm -f "$sandbox/force-enabled-$variant-after-verb-on" "$sandbox/daemon-enabled-wrong-on" "$sandbox/daemon-enabled-unknown-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: healed retry restores and converges"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: service record consumed only after verified retry"
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_restored_consume_fail_retry_converges() {
     # R73-03B terminal stage: a REAL Stage 7 success (foreign-unit
     # fixture, orig 1/1, staged-toggle) followed by a forced
@@ -32602,7 +33074,7 @@ test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains() {
 
         assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
             "Stage C P1 stage8-fail($combo) run2: rc 0 (cleanup retry drains via evidence exemption)"
-        assert_contains "the binary record is consumed and the on-disk unit is not the project copy: the Stage 7-verified restore and the Stage 5 rollback already completed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        assert_contains "the Stage 7-verified restore and the Stage 5 rollback already completed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
             "Stage C P1 stage8-fail($combo) run2: evidence exemption logged on the retry"
         assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
             "Stage C P1 stage8-fail($combo) run2: ZERO stop verbs (restored original never stopped)"
@@ -33171,6 +33643,27 @@ test_ec_systemd259_absent_unit_probes() {
     _run_ec_absent259_probes "$sandbox"
     assert_eq "0" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
         "259 EC probes trust control: show-ok => trusted rc 0"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_absent_259_enabled_refuses() {
+    local sandbox="/tmp/rollback-test-own-ec-absent259-enabled"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-absent-259
+    rm -f "$sandbox/etc/systemd/system/c640-battery-limit.service" "$sandbox"/daemon-*-on
+    : > "$sandbox/daemon-absent259-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "259 absent enabled: refuses incorrect enabled goal"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services)" "259 absent enabled: original service goal retained"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt")" "259 absent enabled: no success claim"
     _ec_trust_seams_clear
 }
 
@@ -38134,6 +38627,7 @@ test_ec_control_symlink_lib_resolution
 test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds
 test_uninstall_ownership_ec_real_binary_happy_path_order
+test_uninstall_ownership_ec_real_outcome_retry
 test_uninstall_ownership_ec_real_rc2_retained_then_healed
 test_uninstall_ownership_ec_real_rc1_retained_then_healed
 test_uninstall_ownership_ec_real_tools_only_never_executes
@@ -38205,6 +38699,15 @@ test_uninstall_ownership_ec_reactivation_quiesced_only
 test_uninstall_ownership_ec_unknown_quiescence_refuses
 test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains
 test_uninstall_ownership_ec_restored_consume_fail_retry_converges
+test_ec_unit_identity_unreadable_privilege
+test_uninstall_ownership_ec_masked_original_stage8_retry
+test_ec_enable_original_state_preflight
+test_ec_enable_masked_original_refuses
+test_uninstall_ownership_ec_same_byte_original_stage8_retry
+test_uninstall_ownership_ec_same_byte_symlink_stage8_retry
+test_uninstall_ownership_ec_symlink_referent_replacement_refused
+test_uninstall_ownership_ec_same_byte_redeployment_refused
+test_uninstall_ownership_ec_stage7_enable_goal_verified
 test_uninstall_ownership_ec_restored_src_missing_not_exempt
 test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains
 test_uninstall_ownership_ec_stage8_battery_remnant_consume_fail_retry_drains
@@ -38213,6 +38716,7 @@ test_uninstall_ownership_ec_transitional_quiescence_refuses
 test_uninstall_ownership_ec_unit_absent_exemption_reverify_refuses
 test_ec_systemd259_absent_unit_probes
 test_uninstall_ownership_ec_absent_259_uninstall_completes
+test_uninstall_ownership_ec_absent_259_enabled_refuses
 test_backup_restore_entrypoint_ec_reset_done_routes_staged
 test_backup_restore_entrypoint_ec_reload_failure_refuses_generic
 test_backup_restore_entrypoint_all_default_routes_then_generic

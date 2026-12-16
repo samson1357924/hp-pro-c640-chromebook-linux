@@ -876,8 +876,10 @@ set_battery_full() {
         return "$rc"
     fi
     if [ "$_APPLY_FINAL_VERIFIED" -eq 1 ]; then
+        [ "${C640_EC_REPORT_OUTCOME:-}" != 1 ] || printf '%s\n' 'C640_RESET_OUTCOME=verified' >&2
         log_success "Battery charge control restored to 100% standard mode."
     else
+        [ "${C640_EC_REPORT_OUTCOME:-}" != 1 ] || printf '%s\n' 'C640_RESET_OUTCOME=accepted' >&2
         log_success "Battery charge control via ectool accepted (hardware state unverified) for 100% standard mode; not verified restored."
     fi
     return 0

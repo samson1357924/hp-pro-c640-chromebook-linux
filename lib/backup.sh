@@ -6185,7 +6185,7 @@ systemctl_stderr_unit_absent() {
 }
 
 # --- actions[]: explicit action evidence / retry markers (R73-03) -------
-# manifest_add_action <component> <name> records that THIS project
+# manifest_add_action <component> <name> [evidence] records that THIS project
 # performed (or, at uninstall time, still owes) the named action for
 # <component> (first-wins per component+name, mirroring
 # manifest_add_package). Only such an entry may authorize the matching
@@ -6198,8 +6198,8 @@ systemctl_stderr_unit_absent() {
 # manifest_remove_action consumes the entry and MUST only be called
 # after the action it guards has been verified successful (reset rc 0,
 # daemon-reload rc 0); on failure the entry is retained for retry.
-# rollback_component preserves actions[] untouched (it rewrites only
-# records/services), so a retained entry survives a partial rollback.
+# rollback_component retains actions, including on partial failure. EC
+# can attach original-unit evidence to the daemon-reload action.
 _manifest_add_action_body() {
     # $1=component $2=name — called with the manifest lock held.
     if ! manifest_load; then
@@ -6213,10 +6213,15 @@ _manifest_add_action_body() {
     local timestamp
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
     local write_rc=0
-    # argv is UNCHANGED in shape from manifest_add_package's original
-    # 4-arg form (argc=6: mp comp name ts): writer-class for the test
-    # stubs (argc>=6), never probe-class.
-    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MANIFEST_ATOMIC_WRITE_PY"'import json, sys, os
+    # Preserve argc=6 for ordinary actions and keep any existing
+    # evidence. Explicit evidence must be durable before consumption.
+    local action_writer="$_MANIFEST_ATOMIC_WRITE_PY"
+    local evidence_args=()
+    if [ "$#" -ge 3 ]; then
+        evidence_args=("$3")
+        action_writer="$_MESON_TXN_DURABILITY_PY"
+    fi
+    printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$action_writer"'import json, sys, os
 mp, comp, name, ts = sys.argv[1:5]
 data = json.load(sys.stdin)
 data.setdefault("version", "2.0")
@@ -6225,11 +6230,15 @@ data.setdefault("services", [])
 data.setdefault("groups", [])
 data.setdefault("packages", [])
 data.setdefault("actions", [])
-if not any(isinstance(a, dict) and a.get("component") == comp and a.get("name") == name
-           for a in data["actions"]):
-    data["actions"].append({"component": comp, "name": name, "installed_at": ts})
+matches = [a for a in data["actions"] if isinstance(a, dict) and a.get("component") == comp and a.get("name") == name]
+if not matches:
+    matches = [{"component": comp, "name": name, "installed_at": ts}]
+    data["actions"].extend(matches)
+if sys.argv[5:]:
+    for action in matches:
+        action["evidence"] = sys.argv[5]
 atomic_write_json(mp, data)
-' "$MANIFEST_FILE" "$1" "$2" "$timestamp" || write_rc=$?
+' "$MANIFEST_FILE" "$1" "$2" "$timestamp" "${evidence_args[@]}" || write_rc=$?
     [ "$write_rc" -le 1 ] || write_rc=1
     return "$write_rc"
 }
@@ -6247,9 +6256,28 @@ manifest_add_action() {
     fi
     manifest_lock || return 1
     local rc=0
-    _manifest_add_action_body "$component" "$name" || rc=$?
+    _manifest_add_action_body "$@" || rc=$?
     manifest_unlock
     return "$rc"
+}
+
+manifest_action_evidence() {
+    manifest_load || return 1
+    [ "$MANIFEST_CREATED" != 1 ] || return 1
+    printf '%s' "$MANIFEST_JSON" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    matches = [a for a in data.get("actions", []) if isinstance(a, dict) and a.get("component") == sys.argv[1] and a.get("name") == sys.argv[2]]
+    if len(matches) != 1 or not isinstance(matches[0].get("evidence", ""), str):
+        sys.exit(1)
+    evidence = matches[0].get("evidence", "")
+    if ("evidence" in matches[0] and not evidence) or any(c in evidence for c in "\x00\r\n"):
+        sys.exit(1)
+    print(evidence, end="")
+except Exception:
+    sys.exit(1)
+' "$1" "$2"
 }
 
 manifest_has_action() {
@@ -7055,6 +7083,56 @@ manifest_clear_service_attempt_pending() {
     return "$rc"
 }
 
+# A byte comparison alone cannot distinguish a restored original from a
+# later deployment of the same unit. Pin the opened file throughout the
+# digest and verify that its path still names that exact file afterwards.
+_MANIFEST_UNIT_IDENTITY_PY='
+import hashlib, os, stat
+
+def unit_identity(path):
+    def key(st):
+        return (st.st_dev, st.st_ino, st.st_ctime_ns)
+    entry = os.lstat(path)
+    link = ""
+    if stat.S_ISLNK(entry.st_mode):
+        literal = os.fsencode(os.readlink(path))
+        link_key = key(entry) + (hashlib.sha256(literal).hexdigest(),)
+        # A persistent systemd mask is the link itself. Never open a
+        # device or treat any other special-file referent as a unit.
+        if literal == b"/dev/null":
+            if key(entry) != key(os.lstat(path)):
+                raise OSError("mask changed during verification")
+            return "mask:%d:%d:%d:%s" % link_key
+        link = "link:%d:%d:%d:%s:" % link_key
+    target = os.stat(path)
+    if not stat.S_ISREG(target.st_mode):
+        raise OSError("not a regular unit file")
+    digest = hashlib.sha256()
+    fd = os.open(os.path.realpath(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if key(target) != key(os.fstat(fd)):
+            raise OSError("unit changed before verification")
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+        if key(target) != key(os.stat(path)) or key(entry) != key(os.lstat(path)):
+            raise OSError("unit changed during verification")
+    return link + "%d:%d:%d:%s" % (key(target) + (digest.hexdigest(),))
+'
+
+manifest_unit_identity() {
+    # Rollback preserves original permissions, including root-only
+    # unit files. Dry runs never elevate to inspect those files.
+    local reader=()
+    if [ ! -r "$1" ] && [ "${DRY_RUN:-0}" != 1 ]; then reader=(sudo); fi
+    "${reader[@]}" python3 -c "$_MANIFEST_UNIT_IDENTITY_PY"'
+import sys
+try:
+    print(unit_identity(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+' "$1"
+}
+
 rollback_component() {
     # $1=component $2=optional comma-separated service names to SKIP in
     # this rollback (their records are retained untouched and no
@@ -7207,7 +7285,9 @@ rollback_component() {
         return 0
     fi
     local rc=0
-    _rollback_component_body "$target_comp" "$skip_services" "$skip_components" || rc=$?
+    # Optional $4 binds the staged EC unit to the daemon-reload
+    # marker in the file-consumption transaction.
+    _rollback_component_body "$target_comp" "$skip_services" "$skip_components" "${4:-}" || rc=$?
     manifest_unlock # even when python returns non-zero
     [ "$rc" -eq 0 ] && log_success "Rollback for component [$target_comp] finished!"
     return "$rc"
@@ -7217,6 +7297,11 @@ _rollback_component_body() {
     local target_comp="$1"
     local skip_services="${2:-}"
     local skip_components="${3:-}"
+    local ec_unit="${4:-}"
+    local rollback_writer="$_MANIFEST_ATOMIC_WRITE_PY"
+    if [ -n "$ec_unit" ]; then
+        rollback_writer="$_MESON_TXN_DURABILITY_PY"
+    fi
     # Re-read INSIDE the lock: this is the authoritative snapshot the python
     # below consumes, so a concurrent install's record can never be dropped.
     if ! manifest_load; then
@@ -7245,7 +7330,7 @@ _rollback_component_body() {
         # CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS=…` (the env
         # assignments must sit past sudo to survive its env_reset), NOT
         # via a new argv entry.
-        if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS="$skip_components" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
+        if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS="$skip_components" CROS_ENABLEMENT_ROLLBACK_EC_UNIT="$ec_unit" python3 -c "$rollback_writer""$_MANIFEST_UNIT_IDENTITY_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
 from collections import Counter
 
 manifest_path = sys.argv[1]
@@ -7421,6 +7506,19 @@ data.setdefault("packages", [])   # preserved untouched (#55): package ownership
 services = data["services"]
 remaining_services = []
 consumed_service_ids = set()   # id(), not dict equality: duplicate records must not be co-consumed
+
+# EC Stage 5 must retain proof even if another file fails, or the
+# process exits before the separate files-rolled-back marker is written.
+ec_unit = os.environ.get("CROS_ENABLEMENT_ROLLBACK_EC_UNIT", "")
+if ec_unit:
+    reload_actions = [a for a in data.get("actions", [])
+                      if a.get("component") == "ec" and a.get("name") == "uninstall-daemon-reload"]
+    battery = [s for s in services if s.get("name") == "c640-battery-limit.service"
+               and s.get("component") == "ec" and s.get("scope", "system") == "system"]
+    if target_comp != "ec" or len(reload_actions) != 1 or len(battery) != 1 or \
+            ("c640-battery-limit.service", "system") not in SKIP_SERVICES:
+        sys.exit("Cannot identify the deferred EC service and reload marker")
+    goal = "v1:%d:%d:" % (battery[0]["was_enabled"], battery[0]["was_active"])
 
 # Detect conflicts before the first verb, independent of record order.
 # A pending sibling must not be bypassed by a promoted duplicate.
@@ -7698,6 +7796,24 @@ def restore_original(target, backup):
         # file / symlink stays a single atomic replace with NO unlink window.
         stage_is_dir = os.path.isdir(stage) and not os.path.islink(stage)
         target_is_dir = os.path.isdir(target) and not os.path.islink(target)
+        bind_unit = target == ec_unit
+        if bind_unit:
+            staged_unit = os.lstat(stage)
+            if stat.S_ISLNK(staged_unit.st_mode):
+                # The backup may point nowhere in its backup tree. Read
+                # the literal link there, then resolve the staged link in
+                # the original parent. Pin the referent across the rename.
+                if os.readlink(stage) != os.readlink(backup):
+                    raise OSError("EC unit symlink changed during restore")
+                staged_identity = unit_identity(stage)
+                # A mask has no referent identity. Compare only its
+                # literal digest since renaming changes the link ctime.
+                if staged_identity.startswith("mask:"):
+                    original = staged_identity.split(":")[-1:]
+                else:
+                    original = staged_identity.split(":")[-4:]
+            else:
+                original = unit_identity(backup).split(":")[-1:]
         if (stage_is_dir or target_is_dir) and os.path.lexists(target):
             old = target + ".cros-rollback-old-" + secrets.token_hex(8)
             if os.path.lexists(old):
@@ -7710,6 +7826,16 @@ def restore_original(target, backup):
                 os.rename(old, target)   # put the installed entry back
                 old = None
             raise
+        if bind_unit:
+            identity = unit_identity(target)
+            if not os.path.samestat(staged_unit, os.lstat(target)) or \
+                    identity.split(":")[-len(original):] != original:
+                raise OSError("restored EC unit does not match the staged original")
+            if stat.S_ISLNK(staged_unit.st_mode):
+                fsync_dir_chain(parent)
+            else:
+                fsync_file_and_dir_chain(target)
+            reload_actions[0]["evidence"] = goal + identity
         if old is not None:
             remove_path(old)             # best effort; handles file/link/dir alike
         return None

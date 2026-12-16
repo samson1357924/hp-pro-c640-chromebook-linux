@@ -510,8 +510,8 @@ above).` instead:
   uninstall leaves **no** EC service records in any scope and no EC
   `actions[]` markers: success is unreachable while a user-scope
   battery record survives. A recorded
-  battery service record alone also requires the explicit verified
-  reset (legacy svc_owned-only installs included): the daemon may
+  battery service record alone also requires the explicit
+  reset command (legacy svc_owned-only installs included): the daemon may
   have changed charging state, and an already-inactive service's
   `ExecStop` cannot be relied on to have run. Installing or enabling
   EC utilities is refused while an EC uninstall is still pending (any
@@ -520,12 +520,12 @@ above).` instead:
   gate, so a crashed-install retry stays possible) — finish the
   uninstall first, since redeploying mid-uninstall would resurrect the
   daemon/files under stale stage markers. Uninstall is staged —
-  quiesce (disable) → verified reset → artifact rollback (with the
+  quiesce (disable) → reset command → artifact rollback (with the
   battery service deferred) → daemon-reload → original enabled/active
   state restored on the rolled-back unit — and a partial failure
   retains the stage markers so a retry runs only the remaining
   stages, including after the binary/unit have already been consumed
-  (an already-verified reset is never re-executed, and the original
+  (a retained reset milestone skips the command, and the original
   active service is restarted only after the rollback and reload, on
   the restored unit). Retries also verify **live** quiescence
   (`systemctl is-active`), because retained stage markers prove the
@@ -533,24 +533,33 @@ above).` instead:
   files-done stage an active daemon refuses with stop-the-service
   guidance (markers/records retained — the trusted binary/unit are
   already rolled back, so this run can neither re-disable nor
-  re-reset). If the active service is the already-restored original —
-  the `uninstall-service-restored` marker is present, or its live
-  enabled/active state verifies against the original goal after file
-  rollback — the retry consumes the service record without stopping
-  the restored original. The record-consumed sibling of that exemption
-  covers every Stage 8 cleanup retry after Stage 7 has already restored
-  the original service and consumed its record: the auth-only gate below
-  is skipped — with no probe and no stop/disable of the restored original —
-  only on the full evidence bundle of `svc_owned=0` (no service record),
-  a retained `uninstall-service-restored` marker (Stage 8 consumes it
-  last, so any consume failure retains it), no remaining `battery-full` /
-  `battery-full-pending` authorization, the ec binary record exactly
-  absent (already consumed by the Stage 5 rollback — probe rc 1, not a
-  corrupt/unreadable record), and an on-disk unit that is a readable
-  regular file no longer byte-identical to the project unit, with the
-  unit source itself a readable regular file so the comparison can be
-  made. Markers alone
-  never exempt. Without that evidence, a retry with **no service record**
+  re-reset). Stage 7 checks both `systemctl is-enabled` and
+  `systemctl is-active` against the original values before consuming the
+  service record. A successful command alone cannot establish either
+  value. A confirmed absent unit satisfies only a disabled, inactive
+  goal with a strictly inactive probe. A mismatch or unknown state
+  retains the goal for retry.
+  Stage 8 removes `uninstall-service-restored` last. If cleanup fails
+  after the service record is consumed, a retry can leave the restored
+  service running only with evidence of the original unit, no remaining
+  reset authorization and a confirmed absent EC binary record. An original
+  unit can have the same contents as the project copy. In that case the
+  file rollback records the restored unit’s device, inode, change time
+  and SHA-256 digest together with both service goals. The terminal
+  marker carries this evidence through cleanup. Replacing the restored
+  file, even with another identical copy, invalidates the evidence.
+  For a symbolic link, both the link and its regular-file target must
+  match the recorded identity. Battery-limit setup refuses to overwrite
+  an existing `/dev/null` mask or a unit whose enablement cannot be
+  restored as `enabled` or `disabled` (for example, `static` or `alias`).
+  A confirmed absent unit permits a fresh install.
+  When restoring a mask from an older backup,
+  the uninstaller requires a disabled, inactive goal and verifies that
+  systemd reports `masked` and `inactive` before clearing the record.
+  For older records relying on different
+  contents, both files must be readable regular files and
+  `cmp` must return 1. A comparison error proves nothing.
+  Without that evidence, a retry with **no service record**
   (`svc_owned=0` — reset authorization or retained quiesce/reset stage
   markers, but no record owning the daemon) requires the daemon to be
   verified inactive before any reset: an active or unprobeable daemon
@@ -570,7 +579,7 @@ above).` instead:
   re-disabled and re-reset **only after** the full trust preflight
   passes, and if that check fails the retained reset evidence is kept
   intact (stop the service manually, then the retry drains via the
-  verified-reset bypass). An inconclusive probe likewise refuses with
+  recorded reset milestone). An inconclusive probe likewise refuses with
   all evidence retained. Whenever a later stage would still execute the
   installed binary or its unit's `ExecStop`, trust is proven first,
   before the pre-disable: the installed `c640-ec-control` must be
@@ -588,7 +597,7 @@ above).` instead:
   with the on-disk unit byte-compare retained. Drop-in overrides
   refuse with recovery guidance (remove the drop-ins and
   restore/redeploy the matching artifacts, then retry). Any reset or
-  trust failure before the reset is verified
+  trust failure before reset completion is recorded
   retains the binary and its records for retry; finishing the
   uninstall then still requires redeploying the matching binary
   so the checks pass on retry — via this checkout's EC install step
@@ -627,10 +636,11 @@ above).` instead:
   verified only by the final read-only read-back after any `ectool`
   call (sysfs is never rewritten after `ectool`, so an `ectool`/
   firmware clobber is caught there). An ectool-only rc 0 is therefore
-  **accepted (hardware state unverified)**, not read-back verified —
-  the binary's own success wording says so explicitly instead of
-  claiming a verified reset (the staged uninstall itself discards a
-  successful reset's captured stderr and logs no success line for it).
+  **accepted (hardware state unverified)**. This is sufficient to
+  continue teardown. The `uninstall-reset-done` marker records the
+  outcome so a retry can skip the command without claiming hardware
+  verification. Older markers without an explicit outcome provide no
+  evidence of read-back.
   On the install side, EC-tools udev setup is likewise qualified rather
   than silently successful, with the outcome depending on whether a
   membership change is attempted. If `groupadd plugdev` fails, the group
@@ -960,7 +970,7 @@ enable-step check then refuses.
 > recorded battery-limit opt-in (or a recorded battery service) resets
 > charging on uninstall, via the verified project binary in the staged
 > uninstall (see the EC bullet under Rollback safety guarantees);
-> legacy svc_owned-only opt-ins get the same explicit verified reset
+> legacy svc_owned-only opt-ins get the same explicit reset command
 > rather than relying on `ExecStop`. The `plugdev` group itself is not
 > removed (other
 > components or system packages may rely on it), only installer-created
