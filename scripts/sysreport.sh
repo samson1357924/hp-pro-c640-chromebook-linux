@@ -88,14 +88,25 @@ PUBLISH_UNVERIFIED=""
 
 file_identity_status() {
     # $1=path; print dev:inode for a regular non-symlink file and return:
-    #   0 ok, 1 missing, 2 symlink/non-regular, 3 stat failed/no identity.
+    #   0 ok, 1 missing (confirmed absent), 2 symlink/non-regular,
+    #   3 identity or absence could not be established (unverified).
     local path="$1"
     local id=""
+    local stat_err=""
+    local stat_rc=0
     if [ -L "$path" ]; then
         return 2
     fi
     if [ ! -e "$path" ]; then
-        return 1
+        stat_err="$(LC_ALL=C stat -c '%d:%i' -- "$path" 2>&1 > /dev/null)" || stat_rc=$?
+        if [ "$stat_rc" -ne 0 ]; then
+            case "$stat_err" in
+                *"No such file or directory"*) return 1 ;;
+                *) return 3 ;;
+            esac
+        fi
+        # TOCTOU: -e was false but stat succeeded; do not guess.
+        return 3
     fi
     if [ ! -f "$path" ]; then
         return 2

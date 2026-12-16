@@ -457,8 +457,19 @@ if [ -n "${STUB_CASE_DIR:-}" ]; then
                 rc=0
                 "${REAL_MV:-/usr/bin/mv}" "$@" || rc=$?
                 if [ "$rc" -eq 0 ]; then
+                    if [ -f "$STUB_CASE_DIR/mv.publish.uninspectable_dest" ]; then
+                        chmod 000 -- "$(dirname -- "$dst")"
+                    fi
                     printf '%s\n' "$$" > "$STUB_CASE_DIR/mv.pid"
                     exec "${REAL_SLEEP:-/usr/bin/sleep}" 30
+                fi
+                exit "$rc"
+            fi
+            if [ -f "$STUB_CASE_DIR/mv.publish.uninspectable_dest" ]; then
+                rc=0
+                "${REAL_MV:-/usr/bin/mv}" "$@" || rc=$?
+                if [ "$rc" -eq 0 ]; then
+                    chmod 000 -- "$(dirname -- "$dst")"
                 fi
                 exit "$rc"
             fi
@@ -1672,6 +1683,77 @@ $LAST_STDERR"
     assert_no_staging_left "$CASE_DIR" "signal-after-publish"
 }
 
+# (q2) Signal after publish when the destination becomes uninspectable after
+# rename -> warn with honest unverified wording (not "no archive", not
+# "archive already published"), keep the archive, clean staging, exit 143.
+test_signal_after_publish_uninspectable_dest_is_honest() {
+    new_case signal-after-publish-uninspectable
+    : > "$CASE_DIR/mv.publish.hang"
+    : > "$CASE_DIR/mv.publish.uninspectable_dest"
+    take_archive_snapshots
+
+    (
+        trap - INT
+        exec "$REAL_ENV" \
+            "PATH=$CASE_DIR/bin:$CASE_DIR/stubbin" \
+            "TMPDIR=$CASE_DIR/tmp" \
+            "LOG_FILE=$CASE_DIR/sysreport.log" \
+            "STUB_CASE_DIR=$CASE_DIR" \
+            "STUB_FIXED_TIMESTAMP=$FIXED_TS" \
+            "SECRET_HOSTNAME=$SECRET_HOSTNAME" \
+            "C640_SYSREPORT_OUTPUT_DIR=$CASE_OUT_DIR" \
+            "C640_SYSREPORT_BATTERY_DIR=$CASE_BATTERY_DIR" \
+            "C640_SYSREPORT_DEV_DIR=$CASE_DEV_DIR" \
+            "$REAL_BASH" "$REPO_ROOT/scripts/sysreport.sh"
+    ) > "$CASE_DIR/out.txt" 2> "$CASE_DIR/err.txt" &
+    local script_pid=$!
+
+    if ! wait_for_nonempty_file "$CASE_DIR/mv.pid"; then
+        chmod 700 -- "$CASE_OUT_DIR" 2> /dev/null || true
+        find "$CASE_OUT_DIR" -mindepth 1 -maxdepth 1 -type d -name '.c640-diagnostic-*' -exec chmod 700 {} \; -exec rm -rf -- {} + 2> /dev/null || true
+        kill -KILL "$script_pid" 2> /dev/null || true
+        wait "$script_pid" 2> /dev/null || true
+        fail "signal-after-publish-uninspectable: sysreport published and reached hanging mv stub before timeout"
+        return
+    fi
+    local stub_pid=""
+    stub_pid="$(cat "$CASE_DIR/mv.pid" 2> /dev/null || true)"
+    kill -TERM "$script_pid" 2> /dev/null || true
+    if ! wait_for_pid_exit "$script_pid"; then
+        chmod 700 -- "$CASE_OUT_DIR" 2> /dev/null || true
+        find "$CASE_OUT_DIR" -mindepth 1 -maxdepth 1 -type d -name '.c640-diagnostic-*' -exec chmod 700 {} \; -exec rm -rf -- {} + 2> /dev/null || true
+        kill -KILL "$script_pid" 2> /dev/null || true
+        wait "$script_pid" 2> /dev/null || true
+        fail "signal-after-publish-uninspectable: sysreport exited within timeout after SIGTERM"
+        return
+    fi
+    LAST_RC=0
+    wait "$script_pid" || LAST_RC=$?
+    chmod 700 -- "$CASE_OUT_DIR" 2> /dev/null || true
+    find "$CASE_OUT_DIR" -mindepth 1 -maxdepth 1 -type d -name '.c640-diagnostic-*' -exec chmod 700 {} \; -exec rm -rf -- {} + 2> /dev/null || true
+    if [ -n "$stub_pid" ] && kill -0 "$stub_pid" 2> /dev/null; then
+        fail "signal-after-publish-uninspectable: hung mv stub child left alive"
+    else
+        ok
+    fi
+    LAST_STDOUT="$(cat "$CASE_DIR/out.txt" 2> /dev/null || true)"
+    LAST_STDERR="$(cat "$CASE_DIR/err.txt" 2> /dev/null || true)"
+    LAST_OUT="$LAST_STDOUT
+$LAST_STDERR"
+    local expected_archive="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    assert_eq "143" "$LAST_RC" "signal-after-publish-uninspectable: conventional 143 exit code"
+    assert_contains "interrupted by SIGTERM" "$LAST_STDERR" "signal-after-publish-uninspectable: interruption warning on stderr"
+    assert_contains "publish outcome for $expected_archive is unverified" "$LAST_STDERR" "signal-after-publish-uninspectable: warning reports unverified publish outcome"
+    assert_contains "may exist at the destination" "$LAST_STDERR" "signal-after-publish-uninspectable: warning notes destination may contain archive"
+    assert_not_contains "no archive published" "$LAST_STDERR" "signal-after-publish-uninspectable: does not misreport no archive published"
+    assert_not_contains "archive already published" "$LAST_STDERR" "signal-after-publish-uninspectable: does not claim verified publication"
+    assert_not_contains "no archive" "$LAST_STDERR" "signal-after-publish-uninspectable: does not claim no archive"
+    assert_not_contains "interrupted by SIGTERM" "$LAST_STDOUT" "signal-after-publish-uninspectable: warning not on stdout"
+    assert_valid_archive_0600 "$expected_archive" "signal-after-publish-uninspectable"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "signal-after-publish-uninspectable"
+    assert_no_staging_left "$CASE_DIR" "signal-after-publish-uninspectable"
+}
+
 # (r) Adjacent repeated hostnames on one line separated by comma, '=', and
 # spaces (plus back-to-back) are all redacted without boundary consumption.
 test_hostname_adjacent_redaction() {
@@ -2278,6 +2360,42 @@ test_publish_after_rename_stat_failure_honest() {
     assert_no_staging_left "$CASE_DIR" "publish-stat-fail"
 }
 
+# (ai2) Destination becomes uninspectable after a successful rename (e.g.
+# OUTPUT_DIR perms deny traversal) -> exit nonzero with honest unverified
+# wording (not claiming no archive), preserve the archive at the destination,
+# and clean staging. Restores perms after invoke so assertions can inspect.
+test_publish_uninspectable_dest_after_rename_honest() {
+    new_case publish-uninspectable-dest
+    : > "$CASE_DIR/mv.publish.uninspectable_dest"
+
+    invoke_sysreport "$CASE_DIR"
+    chmod 700 -- "$CASE_OUT_DIR" 2> /dev/null || true
+    find "$CASE_OUT_DIR" -mindepth 1 -maxdepth 1 -type d -name '.c640-diagnostic-*' -exec chmod 700 {} \; -exec rm -rf -- {} + 2> /dev/null || true
+
+    local archive_path="$CASE_OUT_DIR/c640-diagnostic-$FIXED_TS.tar.gz"
+    assert_eq "1" "$LAST_RC" "publish-uninspectable-dest: rc 1 when published destination becomes uninspectable"
+    assert_contains "Failed to verify published archive at $archive_path" "$LAST_STDERR" \
+        "publish-uninspectable-dest: verification failure names destination on stderr"
+    assert_contains "unverified" "$LAST_STDERR" \
+        "publish-uninspectable-dest: reports publish outcome as unverified"
+    assert_contains "may exist at the destination" "$LAST_STDERR" \
+        "publish-uninspectable-dest: notes archive may exist at destination"
+    assert_not_contains "Failed to verify published archive" "$LAST_STDOUT" \
+        "publish-uninspectable-dest: verification error not on stdout"
+    assert_not_contains "without publishing an archive" "$LAST_STDERR" \
+        "publish-uninspectable-dest: does not claim no archive after successful rename"
+    assert_not_contains "no archive was published" "$LAST_STDERR" \
+        "publish-uninspectable-dest: does not falsely claim no archive published"
+    assert_not_contains "no archive published" "$LAST_STDERR" \
+        "publish-uninspectable-dest: does not claim no archive published"
+    assert_not_contains "temporary archive was replaced or disappeared" "$LAST_STDERR" \
+        "publish-uninspectable-dest: not misreported as temp replacement failure"
+    assert_no_success_or_redaction_claim "$LAST_OUT" "publish-uninspectable-dest"
+    assert_valid_archive_0600 "$archive_path" "publish-uninspectable-dest"
+    assert_no_hidden_temp_archive "$CASE_OUT_DIR" "publish-uninspectable-dest"
+    assert_no_staging_left "$CASE_DIR" "publish-uninspectable-dest"
+}
+
 # (aj) Setgid OUTPUT_DIR makes mktemp -d inherit SGID (mode 2700); the
 # script clears the inherited SGID via its O_NOFOLLOW backend and publishes
 # a regular 0600 archive while cleaning the private subdirectory.
@@ -2768,6 +2886,7 @@ test_chmod_failure_aborts
 test_output_dir_mkdir_failure_aborts
 test_signal_cleanup
 test_signal_after_publish_is_honest
+test_signal_after_publish_uninspectable_dest_is_honest
 test_hostname_adjacent_redaction
 test_hostname_metachar_redaction
 test_staging_mkdir_failure_aborts
@@ -2786,6 +2905,7 @@ test_redaction_replace_mv_signal_cleanup
 test_archive_identity_stat_failure_aborts
 test_archive_temp_symlink_race_untouched
 test_publish_after_rename_stat_failure_honest
+test_publish_uninspectable_dest_after_rename_honest
 test_sgid_output_dir_succeeds
 test_archive_sgid_clear_failure_aborts
 test_sgid_swap_symlink_victim_untouched
