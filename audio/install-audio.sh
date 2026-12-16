@@ -71,8 +71,26 @@ check_audio_status() {
             log_warn "  wpctl status failed (rc=$wpctl_rc); cannot check PipeWire sinks."
         else
             _parse_wpctl_status "$wpctl_out"
-            if [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "present-not-default" ]; then
-                log_success "  PipeWire Speaker sink is active!"
+            local _chk_identified=0
+            if [ -n "$WPCTL_SINK_ID" ]; then
+                WPCTL_RC=0
+                WPCTL_OUT=""
+                WPCTL_ERR_TEXT=""
+                WPCTL_ERR_FILE=""
+                WPCTL_CTX_MODE="caller"
+                _run_wpctl inspect "$WPCTL_SINK_ID"
+                case "$WPCTL_OUT" in
+                    *rt5682*)
+                        _chk_identified=1
+                        ;;
+                esac
+            fi
+            if [ "$_chk_identified" -eq 1 ] && { [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "default-unassociated" ]; }; then
+                log_success "  PipeWire Speaker sink is active (default, identity verified via inspect)!"
+            elif [ "$_chk_identified" -eq 1 ] && [ "$WPCTL_SINK_STATE" = "present-not-default" ]; then
+                log_warn "  PipeWire target Speaker sink detected (identity verified) but it is NOT the current default sink (routing unchanged)."
+            elif { [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "default-unassociated" ] || [ "$WPCTL_SINK_STATE" = "present-not-default" ]; }; then
+                log_warn "  PipeWire Speaker sink candidate found but target identity not confirmed by inspect (heuristic)."
             else
                 log_warn "  Speaker sink not found in wpctl status."
             fi
@@ -271,7 +289,6 @@ _parse_wpctl_status() {
         _line_assoc=0
         case "$_desc" in
             *cAVS* | *"Comet Lake"* | *"400 Series"* | *"On-Package"*) _line_assoc=1 ;;
-            Speaker | Speakers) _line_assoc=1 ;;
         esac
         _tier=0
         if [ "$_line_assoc" -eq 1 ]; then
@@ -675,6 +692,8 @@ _install_audio_body() {
     elif [ "$wpctl_mode" = "caller" ] && ! command -v wpctl > /dev/null 2>&1; then
         wpctl_outcome="missing"
     else
+        wpctl_attempt=1
+        local found_nondefault_id="" found_nondefault_line=""
         while [ "$wpctl_attempt" -le "$wpctl_bound" ]; do
             _run_wpctl_status
             if [ "$WPCTL_RC" -eq 127 ]; then
@@ -698,66 +717,78 @@ _install_audio_body() {
                 continue
             fi
             _parse_wpctl_status "$WPCTL_OUT"
-            if [ "$WPCTL_SINK_STATE" = "verified-default" ]; then
-                wpctl_matched_line="$WPCTL_SINK_LINE"
-                _run_wpctl_inspect "$WPCTL_SINK_ID"
-                if [ "$WPCTL_RC" -eq 0 ]; then
-                    _has_rt=0
-                    _has_card=0
-                    case "$WPCTL_OUT" in
-                        *rt5682*) _has_rt=1 ;;
-                    esac
-                    case "$WPCTL_OUT" in
-                        *alsa.card_name*) _has_card=1 ;;
-                    esac
-                    if [ "$_has_card" -eq 1 ] && [ "$_has_rt" -eq 0 ]; then
-                        wpctl_last_state="unassociated"
-                        if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
-                            sleep "$poll_interval" || true
-                        fi
-                        wpctl_attempt=$((wpctl_attempt + 1))
-                        continue
-                    fi
-                    wpctl_outcome="verified"
-                    break
-                fi
-                if [ "$WPCTL_RC" -eq 127 ]; then
-                    wpctl_outcome="missing"
-                    break
-                fi
-                case "$WPCTL_ERR_TEXT" in
-                    *"command not found"*) wpctl_outcome="missing" ;;
-                esac
-                if [ "$wpctl_outcome" = "missing" ]; then
-                    break
-                fi
-                case "$WPCTL_ERR_TEXT" in
-                    *"Could not connect"*)
-                        wpctl_last_state="tool-failed"
-                        wpctl_last_rc="$WPCTL_RC"
-                        wpctl_last_err="$WPCTL_ERR_TEXT"
-                        if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
-                            sleep "$poll_interval" || true
-                        fi
-                        wpctl_attempt=$((wpctl_attempt + 1))
-                        continue
-                        ;;
-                esac
-                wpctl_outcome="verified"
-                break
-            fi
-            wpctl_last_state="$WPCTL_SINK_STATE"
             wpctl_matched_line="$WPCTL_SINK_LINE"
-            case "$wpctl_last_state" in
-                default-unassociated) wpctl_last_state="unassociated" ;;
-            esac
+            if [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "default-unassociated" ]; then
+                if [ -n "$WPCTL_SINK_ID" ]; then
+                    _run_wpctl_inspect "$WPCTL_SINK_ID"
+                    if [ "$WPCTL_RC" -eq 0 ]; then
+                        case "$WPCTL_OUT" in
+                            *rt5682*)
+                                wpctl_outcome="verified"
+                                break
+                                ;;
+                            *)
+                                wpctl_last_state="unassociated"
+                                ;;
+                        esac
+                    else
+                        if [ "$WPCTL_RC" -eq 127 ]; then
+                            wpctl_outcome="missing"
+                            break
+                        fi
+                        case "$WPCTL_ERR_TEXT" in
+                            *"command not found"*)
+                                wpctl_outcome="missing"
+                                break
+                                ;;
+                        esac
+                        case "$WPCTL_ERR_TEXT" in
+                            *"Could not connect"*)
+                                wpctl_last_state="tool-failed"
+                                wpctl_last_rc="$WPCTL_RC"
+                                wpctl_last_err="$WPCTL_ERR_TEXT"
+                                ;;
+                            *)
+                                wpctl_last_state="tool-failed"
+                                wpctl_last_rc="$WPCTL_RC"
+                                wpctl_last_err="${WPCTL_ERR_TEXT:-wpctl inspect failed (rc=$WPCTL_RC)}"
+                                ;;
+                        esac
+                    fi
+                else
+                    wpctl_last_state="absent"
+                fi
+            elif [ "$WPCTL_SINK_STATE" = "present-not-default" ]; then
+                if [ -n "$WPCTL_SINK_ID" ] && [ -z "$found_nondefault_id" ]; then
+                    _run_wpctl_inspect "$WPCTL_SINK_ID"
+                    if [ "$WPCTL_RC" -eq 0 ]; then
+                        case "$WPCTL_OUT" in
+                            *rt5682*)
+                                found_nondefault_id="$WPCTL_SINK_ID"
+                                found_nondefault_line="$WPCTL_SINK_LINE"
+                                ;;
+                        esac
+                    fi
+                fi
+                wpctl_last_state="present-not-default"
+            else
+                wpctl_last_state="$WPCTL_SINK_STATE"
+            fi
             if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
                 sleep "$poll_interval" || true
             fi
             wpctl_attempt=$((wpctl_attempt + 1))
         done
         if [ "$wpctl_outcome" = "" ]; then
-            wpctl_outcome="$wpctl_last_state"
+            if [ -n "$found_nondefault_id" ]; then
+                wpctl_outcome="verified-nondefault"
+                wpctl_matched_line="$found_nondefault_line"
+            else
+                wpctl_outcome="$wpctl_last_state"
+                if [ "$wpctl_outcome" = "default-unassociated" ]; then
+                    wpctl_outcome="unassociated"
+                fi
+            fi
         fi
     fi
     if [ -n "$verify_err_file" ]; then
@@ -766,7 +797,10 @@ _install_audio_body() {
     case "$wpctl_outcome" in
         verified)
             log_success "PipeWire Speaker sink verified!"
-            log_info "Verified sink: $WPCTL_SINK_LINE"
+            log_info "Verified sink: $WPCTL_SINK_LINE (identity confirmed via inspect)"
+            ;;
+        verified-nondefault)
+            log_warn "PipeWire target Speaker sink (sof-rt5682) is present and identity-verified but is NOT the current default sink (matched: $wpctl_matched_line). Current default routing unchanged; set the Speaker as default in your audio settings if you want it used by default."
             ;;
         skipped)
             verify_failed=1

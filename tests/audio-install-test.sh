@@ -1006,17 +1006,17 @@ test_speaker_outside_sinks() {
     assert_not_contains "PipeWire Speaker sink verified!" "$LAST_OUT" "speaker-outside-sinks: no verified line"
 }
 
-# (xvi) Associated Speaker sink present but not the default ->
-# distinct not-default error, rc!=0.
+# (xvi) Associated target Speaker present but not the default -> qualified
+# warning, rc0 (R77-07).
 test_not_default() {
     reset_knobs
     new_case not-default
     export CASE_SESSION=1 STUB_WPCTL_FIXTURE=not-default
     export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=2 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0
     invoke_audio "$CASE_DIR"
-    assert_rc_nonzero "$LAST_RC" "not-default: rc nonzero when Speaker is not the default sink"
-    assert_contains "not the default sink" "$LAST_OUT" "not-default: not-default wording"
-    assert_not_contains "PipeWire Speaker sink verified!" "$LAST_OUT" "not-default: no verified line"
+    assert_eq "0" "$LAST_RC" "not-default: rc 0 when target Speaker verified but not default"
+    assert_contains "NOT the current default sink" "$LAST_OUT" "not-default: qualified non-default wording"
+    assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "not-default: no FAIL banner"
 }
 
 # (xvii) Default sink is a Speaker but line-unassociated (USB) ->
@@ -1048,7 +1048,7 @@ test_inspect_unassociated_overrides() {
 }
 
 # (xix) wpctl inspect fails generically (not connect/missing) ->
-# falls back to the verified line tier, rc0.
+# must not verify without positive identity (R77-02).
 test_inspect_failure_line_fallback() {
     reset_knobs
     new_case inspect-failure-fallback
@@ -1056,8 +1056,8 @@ test_inspect_failure_line_fallback() {
     export STUB_WPCTL_INSPECT_ERR="inspect failed"
     export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=2 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0
     invoke_audio "$CASE_DIR"
-    assert_eq "0" "$LAST_RC" "inspect-failure-fallback: rc 0 via line-tier fallback"
-    assert_contains "PipeWire Speaker sink verified!" "$LAST_OUT" "inspect-failure-fallback: verified via line tier"
+    assert_rc_nonzero "$LAST_RC" "inspect-failure-fallback: rc nonzero without positive identity"
+    assert_not_contains "PipeWire Speaker sink verified" "$LAST_OUT" "inspect-failure-fallback: not verified"
 }
 
 # (xx) wpctl status prints a good fixture but exits rc1 -> output is

@@ -87,7 +87,10 @@ Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
 * **Restarted + routing verified → exit 0**: success banner
   (`Audio UCM configuration completed successfully! … routing verified.`;
   caller-fallback variant: `… installed and WirePlumber restarted
-  (caller session); routing verified.`).
+  (caller session); routing verified.`). Verification requires a positive
+  `wpctl inspect` identity for the selected Speaker sink (`alsa.card_name`
+  containing `sof-rt5682`), not just a matching display name.
+* **Restarted but target Speaker identity-verified and present while not the current default → exit 0 (qualified)**: warning that the `sof-rt5682` Speaker sink is present/verified but not the default (current routing unchanged); routing is not forced.
 * **Deferred (no reachable user manager: no active session / unreachable)
   → exit 0**: qualified success banner (`… completed successfully
   (deferred activation): profiles installed; PipeWire/WirePlumber will
@@ -103,9 +106,9 @@ Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
   `systemctl` itself is missing); no restart is attempted when the probe
   is indeterminate.
 * **Restarted but verification fails → exit 1**: FAIL banner; the sink/card
-  is absent, not the default, or not associated with `sofrt5682`, or a
-  verification tool is missing/failed (`aplay` comes from `alsa-utils`;
-  `wpctl` ships with `wireplumber`).
+  is absent, unassociated with `sofrt5682`, identity cannot be confirmed
+  by inspect, or a verification tool is missing/failed (`aplay` comes from
+  `alsa-utils`; `wpctl` ships with `wireplumber`).
 * **Present-but-failing `alsactl init` → exit 1** (always): a real
   `alsactl init` failure is not treated as deferred/warn-only even if no
   user session was restarted; install fails with a clear error.
