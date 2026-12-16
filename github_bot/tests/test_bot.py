@@ -62,7 +62,8 @@ class TestLLMClientConfig(unittest.TestCase):
             "model-a": {"id": "model-a", "_provider": "opencode"},
             "model-b": {"id": "model-b", "_provider": "opencode"},
         }
-        chain = client.get_dynamic_fallback_chain(["model-a", "model-b", "model-a"])
+        with mock.patch.object(client, "discover_models", return_value={}):
+            chain = client.get_dynamic_fallback_chain(["model-a", "model-b", "model-a"])
         self.assertEqual(chain[:2], ["model-a", "model-b"])
 
     def test_version_parsing_and_sorting(self) -> None:
@@ -3528,6 +3529,85 @@ class TestPinnedRefValidation(unittest.TestCase):
 class TestReviewVerdictFailClosed(unittest.TestCase):
     """#62: approval requires an explicit anchored APPROVE from every mandatory role."""
 
+    def test_hidden_html_review_cannot_approve(self) -> None:
+        hidden = "<!--\n" + _approve_reply_for("hardware_driver") + "\n-->"
+        self.assertEqual(parse_review_verdict("**Verdict**: APPROVE\n<!--\n```\n-->\n**Verdict**: NEEDS_CHANGES"), "NEEDS_CHANGES")
+        self.assertEqual(parse_review_verdict("**Verdict**: APPROVE\n``` <!--\nexample\n```\n**Verdict**: NEEDS_CHANGES"), "NEEDS_CHANGES")
+        self.assertEqual(parse_review_verdict("**Verdict**: APPROVE\n`<!--`\n**Verdict**: NEEDS_CHANGES"), "NEEDS_CHANGES")
+        self.assertEqual(parse_review_verdict("**Verdict**: APPROVE\n    <!--\n**Verdict**: NEEDS_CHANGES"), "NEEDS_CHANGES")
+        self.assertEqual(parse_review_verdict("**Verdict**: APPROVE\n<!-- unclosed"), "COMMENT")
+        self.assertIsNone(parse_review_verdict(hidden))
+        self.assertTrue(validate_review_report(hidden, "hardware_driver"))
+        orch, _ = _make_stub_orchestrator([hidden, *_approve_replies_for_pipeline(("script_safety", "docs_public"))])
+        self.assertIn("**INCOMPLETE", orch.run_pr_review(_review_context()))
+
+    def test_chinese_analysis_and_action_are_substantive(self) -> None:
+        reply = ("### Review\n- **Verdict**: APPROVE\n- **Risk Level**: LOW\n"
+                 "- **Key Findings**: 檢查完成\n- **Required Action Items**: 無\n")
+        self.assertEqual(validate_review_report(reply, "hardware_driver"), [])
+        self.assertIn("Key Findings", validate_review_report(reply.replace("檢查完成", "[佔位文字]"), "hardware_driver"))
+
+    def test_negative_survives_real_client_gate_and_fallback(self) -> None:
+        from llm_client import LLMClient
+        client = LLMClient()
+        client.providers = {"test": {"name": "test", "baseUrl": "https://example.invalid/v1", "apikey": "test"}}
+        client.default_provider = "test"
+        client.models = {}
+        client.same_model_retry_on_length = 0
+        negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
+        replies = {
+            "primary-hardware_driver": negative,
+            "primary-script_safety": _approve_reply_for("script_safety"),
+            "primary-docs_public": _approve_reply_for("docs_public"),
+            "fallback-model": _approve_reply_for("hardware_driver"),
+        }
+        requested_models = []
+
+        def provider_response(request, **_kwargs):
+            model = json.loads(request.data)["model"]
+            requested_models.append(model)
+            response = mock.MagicMock()
+            response.headers = {"Content-Type": "application/json"}
+            response.read.return_value = json.dumps({"choices": [{"message": {"content": replies[model]}, "finish_reason": "stop"}]}).encode()
+            response.__enter__.return_value = response
+            return response
+
+        orch = AgentOrchestrator(Path(__file__).resolve().parents[1], client)
+        orch.config["llmResponseGate"] = {"minResponseChars": 0}
+        for role in orch.config["reviewPipeline"]:
+            orch.config["roles"][role]["model"] = f"primary-{role}"
+            orch.config["roles"][role]["fallbackModels"] = ["fallback-model"]
+        with mock.patch.object(client, "discover_models", return_value={}), \
+             mock.patch("urllib.request.urlopen", side_effect=provider_response):
+            self.assertIn("fallback-model", orch._resolve_role_fallbacks(orch.config["roles"]["hardware_driver"]))
+            report = orch.run_pr_review(_review_context())
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("A serious issue requires correction.", report)
+        self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+        self.assertIn("script_safety: APPROVE", report)
+        self.assertIn("docs_public: APPROVE", report)
+        self.assertEqual(requested_models, ["primary-hardware_driver", "primary-script_safety", "primary-docs_public"])
+
+        # Positive control: a rejected primary must really reach the configured fallback.
+        replies["primary-hardware_driver"] = ""
+        replies["fallback-model"] = negative
+        requested_models.clear()
+        with mock.patch.object(client, "discover_models", return_value={}), \
+             mock.patch("urllib.request.urlopen", side_effect=provider_response):
+            fallback_report = orch.run_pr_review(_review_context())
+        self.assertEqual(requested_models, ["primary-hardware_driver", "fallback-model", "primary-script_safety", "primary-docs_public"])
+        self.assertIn("hardware_driver: NEEDS_CHANGES", fallback_report)
+        self.assertIn("A serious issue requires correction.", fallback_report)
+        self.assertIn("❌ **NEEDS CHANGES**", fallback_report)
+
+    def test_pr_body_truncation_is_disclosed(self) -> None:
+        orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
+        orch.config["maxIssueBodyChars"] = 4
+        report = orch.run_pr_review(_review_context(body="123456"))
+        self.assertIn("PR description: TRUNCATED (4/6 chars shown)", report)
+        payload = stub.call_model.call_args_list[0].args[1][-1]["content"]
+        self.assertIn("[TRUNCATED: showing first 4 of 6 PR description chars; remainder not reviewed]", payload)
+
     def test_parse_review_verdict_anchored_only_most_conservative_wins(self) -> None:
         self.assertEqual(parse_review_verdict("text\n- **Verdict**: `APPROVE`\n"), "APPROVE")
         self.assertEqual(parse_review_verdict("**Verdict**: NEEDS_CHANGES\n"), "NEEDS_CHANGES")
@@ -3574,7 +3654,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertEqual(len(stub.call_model.call_args_list), 3)
         for call in stub.call_model.call_args_list:
             self.assertEqual(
-                call.kwargs.get("required_markers"), ["**Verdict**", "**Risk Level**", "**Required Action Items**"]
+                call.kwargs.get("required_markers"), ["**Verdict**"]
             )
 
     def test_all_llm_failures_are_incomplete_not_approved(self) -> None:
@@ -3840,7 +3920,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertIn("❌ **NEEDS CHANGES**", report)
         self.assertIn("- coverage: INCOMPLETE (some mandatory roles did not approve)", report)
 
-    def test_llm_gate_min_chars_wired_only_when_positive(self) -> None:
+    def test_llm_gate_min_chars_wired_when_configured(self) -> None:
         orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
         orch.config["llmResponseGate"] = {"minResponseChars": 250}
         orch.run_pr_review(_review_context())
@@ -3850,6 +3930,7 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             self.assertEqual(call.kwargs.get("min_chars"), 250)
 
         orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())
+        orch.config.pop("llmResponseGate", None)
         orch.run_pr_review(_review_context())
 
         self.assertEqual(len(stub.call_model.call_args_list), 3)
@@ -4520,7 +4601,6 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
 
     def test_llm_gate_config_variants_min_chars_absent(self) -> None:
         gate_variants = [
-            {"minResponseChars": 0},
             {"minResponseChars": -3},
             {"minResponseChars": "abc"},
             "junk",

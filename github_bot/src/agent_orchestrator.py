@@ -108,23 +108,55 @@ def _strip_fenced_blocks(text: str) -> str:
     kept: list[str] = []
     fence_char: str | None = None
     fence_len = 0
+    in_comment = False
     for line in text.splitlines():
-        if fence_char is None:
+        if fence_char is not None:
+            closer = _FENCE_CLOSE_RE.match(line)
+            if closer:
+                run = closer.group(1)
+                if run[0] == fence_char and len(run) >= fence_len:
+                    fence_char = None
+            continue
+        if not in_comment and (line.startswith("    ") or line.startswith("\t")):
+            kept.append(line)
+            continue
+        # A fence starts before any comment-like text in its info string.
+        if not in_comment:
             opener = _FENCE_OPEN_RE.match(line)
             if opener:
                 run = opener.group(1)
                 fence_char = run[0]
                 fence_len = len(run)
                 continue
-            kept.append(line)
-        else:
-            closer = _FENCE_CLOSE_RE.match(line)
-            if closer:
-                run = closer.group(1)
-                if run[0] == fence_char and len(run) >= fence_len:
-                    fence_char = None
-                    fence_len = 0
+        # Remove HTML comments before recognizing fences: a fence inside a
+        # hidden comment must not swallow subsequent visible review lines.
+        visible = ""
+        rest = line
+        while rest:
+            if in_comment:
+                end = rest.find("-->")
+                if end < 0:
+                    break
+                rest = rest[end + 3 :]
+                in_comment = False
+            else:
+                masked = re.sub(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", lambda m: " " * len(m.group()), rest)
+                start = masked.find("<!--")
+                if start < 0:
+                    visible += rest
+                    break
+                visible += rest[:start]
+                rest = rest[start + 4 :]
+                in_comment = True
+        opener = _FENCE_OPEN_RE.match(visible)
+        if opener:
+            run = opener.group(1)
+            fence_char = run[0]
+            fence_len = len(run)
             continue
+        kept.append(visible)
+    if in_comment:
+        kept.append("**Verdict**: COMMENT")
     return "\n".join(kept)
 
 
@@ -158,7 +190,7 @@ def _is_substantive_content(cleaned: str) -> bool:
     """
     if not cleaned:
         return False
-    if not re.search(r"[A-Za-z0-9]", cleaned):
+    if not any(char.isalnum() for char in cleaned):
         return False
     if _BRACKET_SPAN_RE.fullmatch(cleaned):
         return False
@@ -431,6 +463,11 @@ class AgentOrchestrator:
 
         max_diff_chars = _parse_positive_cap(self.config.get("maxDiffChars", 120000), 120000)
         max_body_chars = _parse_positive_cap(self.config.get("maxIssueBodyChars", 40000), 40000)
+        body_total_chars = len(context.body or "")
+        body_notice = (
+            f"[TRUNCATED: showing first {max_body_chars} of {body_total_chars} PR description chars; remainder not reviewed]"
+            if body_total_chars > max_body_chars else None
+        )
         diff_total_chars = len(context.diff_text or "")
         diff_truncated = diff_total_chars > max_diff_chars
         diff_notice = (
@@ -441,9 +478,9 @@ class AgentOrchestrator:
 
         gate_cfg = self.config.get("llmResponseGate", {}) or {}
         try:
-            gate_min = int(gate_cfg.get("minResponseChars", 0) or 0) if isinstance(gate_cfg, dict) else 0
+            gate_min = int(gate_cfg["minResponseChars"]) if isinstance(gate_cfg, dict) and "minResponseChars" in gate_cfg else -1
         except (TypeError, ValueError):
-            gate_min = 0
+            gate_min = -1
 
         for role_name in pipeline_roles:
             role_def = self.config.get("roles", {}).get(role_name)
@@ -471,7 +508,7 @@ class AgentOrchestrator:
                 f"- **Base SHA**: {context.base_sha or 'unknown'}\n"
                 f"- **Head SHA**: {context.head_sha or 'unknown'}\n"
                 f"- **Changed Files**: {', '.join(context.changed_files)}\n\n"
-                f"{self._untrusted_section('PR Description', context.body, max_body_chars)}"
+                f"{self._untrusted_section('PR Description', context.body, max_body_chars, notice=body_notice)}"
                 f"{self._untrusted_section('Git Diff', context.diff_text, max_diff_chars, notice=diff_notice)}"
             )
 
@@ -482,18 +519,15 @@ class AgentOrchestrator:
 
             fallbacks = self._resolve_role_fallbacks(role_def)
             try:
-                # Defence in depth: the llm_client gate is a fence-blind
-                # substring check for the prompts' field markers; the
-                # anchored validator below stays authoritative. The gate
-                # preempts missing-section replies (even NEEDS_CHANGES ones)
-                # to ERROR in production -- still never APPROVE.
+                # Preserve valid negative verdicts even when auxiliary fields are missing.
+                # Approval still requires the full structural validation below.
                 call_kwargs: dict[str, Any] = {
                     "temperature": temperature,
                     "max_tokens": max_tokens,
-                    "required_markers": ["**Verdict**", "**Risk Level**", "**Required Action Items**"],
+                    "required_markers": ["**Verdict**"],
                     "fallback_models": fallbacks,
                 }
-                if gate_min > 0:
+                if gate_min >= 0:
                     call_kwargs["min_chars"] = gate_min
                 report = self.llm_client.call_model(model_id, messages, **call_kwargs)
                 role_reports.append(report.strip())
@@ -545,6 +579,8 @@ class AgentOrchestrator:
         coverage_list = [f"- {role_name}: {outcome}" for role_name, outcome in role_outcomes]
         if not pipeline_roles:
             coverage_list.append("- pipeline: EMPTY (no mandatory roles configured)")
+        if body_notice:
+            coverage_list.append(f"- PR description: TRUNCATED ({max_body_chars}/{body_total_chars} chars shown)")
         if diff_is_empty:
             coverage_list.append("- diff: EMPTY (cannot approve an empty diff)")
         if diff_truncated:
