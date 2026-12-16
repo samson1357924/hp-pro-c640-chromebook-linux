@@ -1713,7 +1713,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         ctx = orch_instance.run_pr_review.call_args.args[0] if orch_instance.run_pr_review.call_args else None
         return {"rc": rc, "exc": exc, "orch": orch_instance, "ctx": ctx, "git_calls": git_calls}
 
-    def _attempt_pinned_explain(self, moving=False):
+    def _attempt_pinned_explain(self, moving=False, metadata_body="meta body"):
         """Run explain main() on the pinned-git path with a fake git; capture outcome."""
         from contextlib import ExitStack
 
@@ -1753,7 +1753,7 @@ class TestPinnedReviewPaths(unittest.TestCase):
         stack.enter_context(mock.patch("github_runner.subprocess.check_output", side_effect=fake_git))
         api_instance = mock_api_cls.return_value
         api_instance.get_pr.return_value = self._meta(
-            base_sha, head_sha, title="meta title", body="meta body"
+            base_sha, head_sha, title="meta title", body=metadata_body
         )
         orch_instance = mock_orch.return_value
         orch_instance.run_explanation.return_value = "SUMMARY"
@@ -2513,6 +2513,120 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(result["rc"], 0)
         result["api"].publish_sticky_comment.assert_called_once()
 
+    def test_api_body_empty_or_status_inconsistent_metadata_aborts(self) -> None:
+        for status, body in (
+            ("modified", ""),
+            ("modified", "index 1111111..2222222 100644\n"),
+            ("modified", "new file mode 100644\n"),
+            ("modified", "old mode 100644\n"),
+            ("modified", "old mode 100644\nnew mode 100644\n"),
+            ("modified", "old mode 100644\nnew mode 123456\n"),
+            ("modified", "@@ -1 +1 @@\n context\n"),
+            ("added", "deleted file mode 100644\n"),
+            ("removed", "new file mode 100755\n"),
+            ("added", "old mode 100644\nnew mode 100755\n"),
+            ("modified", "Binary files a/other and b/x differ\n"),
+            ("modified", "GIT binary patch\n"),
+            ("modified", "GIT binary patch\nliteral 4\n"),
+        ):
+            with self.subTest(status=status, body=body):
+                entry = _entry("x", status, 0, 0, None)
+                self._assert_api_body_aborts(self._attempt_api_body(entry, "diff --git a/x b/x\n" + body))
+
+    def test_api_body_empty_files_and_binary_forms_pass(self) -> None:
+        for status, body in (
+            ("added", "new file mode 100644\nindex 0000000..e69de29\n"),
+            ("removed", "deleted file mode 100755\nindex e69de29..0000000\n"),
+            ("added", "new file mode 100644\nBinary files /dev/null and b/x differ\n"),
+            ("removed", "deleted file mode 100644\nBinary files a/x and /dev/null differ\n"),
+            ("modified", "GIT binary patch\nliteral 4\nLcmZR`ODzWg0*?Vp\n\nliteral 4\nLcmZR`&q)CQ0*wJc\n\n"),
+        ):
+            with self.subTest(status=status, body=body):
+                entry = _entry("x", status, 0, 0, None)
+                self._assert_api_body_passes(self._attempt_api_body(entry, "diff --git a/x b/x\n" + body))
+
+    def test_api_binary_marker_with_ambiguous_and_separator_passes(self) -> None:
+        entry = _entry("x and", "modified", 0, 0, None)
+        diff = "diff --git a/x and b/x and\nBinary files a/x and and b/x and differ\n"
+        self._assert_api_body_passes(self._attempt_api_body(entry, diff))
+
+    def test_api_body_hunkless_moves_require_both_matching_paths(self) -> None:
+        header = 'diff --git "a/old\\tname" b/new name \n'
+        for status, op in (("renamed", "rename"), ("copied", "copy")):
+            entry = _entry("new name ", status, 0, 0, None, previous_filename="old\tname")
+            source = f'{op} from "old\\tname"\n'
+            target = f"{op} to new name \n"
+            self._assert_api_body_passes(self._attempt_api_body(entry, header + source + target))
+            for body in (
+                "", source, target, source + target.rstrip(), f"{op} from other\n" + target,
+                source + target + target, "copy from old\nrename to new\n", "similarity index 90%\n" + source + target,
+            ):
+                with self.subTest(status=status, body=body):
+                    self._assert_api_body_aborts(self._attempt_api_body(entry, header + body))
+
+    def test_api_body_equal_patch_counts_but_different_edits_abort(self) -> None:
+        diff = "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        for patch in (
+            "@@ -1 +1 @@\n-other\n+new\n",
+            "@@ -1 +1 @@\n-old\n+new \n",
+            "@@ -2 +2 @@\n-old\n+new\n",
+            "@@ -1 +2 @@\n-old\n+new\n",
+        ):
+            with self.subTest(patch=patch):
+                result = self._attempt_api_body(_entry("x", "modified", 1, 1, patch), diff)
+                self._assert_api_body_aborts(result, "edit content or position")
+
+    def test_api_body_eof_newline_state_must_match_each_signed_edit(self) -> None:
+        marker = "\\ No newline at end of file\n"
+        header = "@@ -1 +1 @@\n"
+        variants = (
+            header + "-same\n+same\n",
+            header + "-same\n" + marker + "+same\n",
+            header + "-same\n+same\n" + marker,
+        )
+        for main in variants:
+            for patch in variants:
+                with self.subTest(main=main, patch=patch):
+                    entry = _entry("x", "modified", 1, 1, patch.rstrip("\n"))
+                    result = self._attempt_api_body(entry, "diff --git a/x b/x\n" + main)
+                    if main == patch:
+                        self._assert_api_body_passes(result)
+                    else:
+                        self._assert_api_body_aborts(result, "edit content or position")
+
+    def test_api_body_overlapping_context_must_match_text_and_eof_marker(self) -> None:
+        diff = ("diff --git a/x b/x\n@@ -1,3 +1,4 @@\n outside\n \n+insert\n last\n"
+                "\\ No newline at end of file\n")
+        narrow = "@@ -2,2 +2,3 @@\n\n+insert\n last\n"
+        marker = "\\ No newline at end of file\n"
+        for patch in (narrow, narrow.replace(" last", " other") + marker, narrow.replace(" last", " last ") + marker):
+            with self.subTest(patch=patch):
+                result = self._attempt_api_body(_entry("x", "modified", 1, 0, patch), diff)
+                self._assert_api_body_aborts(result, "shared context")
+        # The first context line is omitted, the blank context has no prefix,
+        # and the trailing context maps to (old line 3, new line 4).
+        result = self._attempt_api_body(_entry("x", "modified", 1, 0, narrow + marker), diff)
+        self._assert_api_body_passes(result)
+
+    def test_api_body_patch_comparison_allows_different_context_widths_and_hunk_format(self) -> None:
+        diff = ("diff --git a/x b/x\n@@ -1,4 +1,4 @@ function\n first\n+insert\n second\n-remove\n last\n")
+        # Same edits without context, split across two hunks. Empty ranges
+        # name the preceding line. A final transport newline may be absent.
+        patch = "@@ -1,0 +2 @@\r\n+insert\r\n@@ -3,1 +3,0 @@\r\n-remove"
+        self._assert_api_body_passes(self._attempt_api_body(_entry("x", "modified", 1, 1, patch), diff))
+
+    def test_api_and_git_review_context_use_decoded_paths(self) -> None:
+        import github_runner
+
+        name = "café\nfile "
+        quoted = r"caf\303\251\nfile "
+        diff = f'diff --git "a/{quoted}" "b/{quoted}"\n@@ -0,0 +1 @@\n+hi\n'
+        result = self._attempt_api_body(_entry(name, "modified", 1, 0, None), diff)
+        self._assert_api_body_passes(result)
+        self.assertEqual(result["ctx"].changed_files, [name])
+        with mock.patch("github_runner.subprocess.check_output", side_effect=[diff, f'"{quoted}"\n']):
+            self.assertEqual(github_runner._git_diff_between_shas("a" * 40, "b" * 40), (diff, [name]))
+
     def test_api_body_lying_hunk_header_aborts(self) -> None:
         # Hunk header claims 5 new lines, body has 1, metadata agrees with the
         # body (1 addition): the truncated-hunk state machine must still abort.
@@ -2675,6 +2789,38 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self._assert_api_body_passes(result)
 
     # --- Snapshot wins (R76-04) ---
+
+    def test_api_snapshot_must_match_sha_only_pins_for_both_commands(self) -> None:
+        import github_runner
+
+        os.environ.update(GITHUB_TOKEN="fake-token", REVIEW_BASE_SHA="a" * 40, REVIEW_HEAD_SHA="b" * 40)
+        for command in ("review", "explain"):
+            self._write_event({"comment": {"body": "/" + command}, "issue": {"number": 42, "pull_request": {"url": "x"}}})
+            for base, head in (("c", "b"), ("a", "d")):
+                with self.subTest(command=command, base=base, head=head), mock.patch(
+                    "github_runner.GitHubAPIClient"
+                ) as api_cls, mock.patch("github_runner.LLMClient"), mock.patch("github_runner.AgentOrchestrator") as orch:
+                    api = api_cls.return_value
+                    api.get_pr.return_value = self._meta(base * 40, head * 40)
+                    with self.assertRaisesRegex(RuntimeError, "does not match pinned"):
+                        github_runner.main(["--mode=comment"])
+                    api.get_pr_file_entries.assert_not_called()
+                    api.get_pr_diff.assert_not_called()
+                    orch.return_value.run_pr_review.assert_not_called()
+                    orch.return_value.run_explanation.assert_not_called()
+                    api.publish_sticky_comment.assert_not_called()
+        self._assert_api_body_passes(self._attempt_api_body(_entry("docs/x.md", "modified", 1, 0, None), _BENIGN_DIFF))
+
+    def test_pinned_metadata_cleared_description_overrides_event_for_both_commands(self) -> None:
+        for body in (None, ""):
+            with self.subTest(body=body):
+                metadata = self._meta("a" * 40, "b" * 40, body=body)
+                review = self._attempt_pinned_review(metadata, "a" * 40, "b" * 40)
+                self.assertIsNone(review["exc"])
+                self.assertEqual(review["ctx"].body, "")
+                explain = self._attempt_pinned_explain(metadata_body=body)
+                self.assertIsNone(explain["exc"])
+                self.assertEqual(explain["orch"].run_explanation.call_args.args[1], "")
 
     def test_api_snapshot_mismatch_with_event_aborts_before_orchestrator(self) -> None:
         meta = self._meta("a" * 40, "c" * 40, title="new title", body="new body")

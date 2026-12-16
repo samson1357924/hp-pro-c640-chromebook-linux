@@ -355,7 +355,7 @@ def _parse_positive_cap(value: Any, default: int) -> int:
 _decode_c_quoted_path = decode_c_quoted_token
 
 
-def _diff_header_b_path(header_line: str) -> str:
+def _diff_header_b_path(header_line: str, changed_files: list[str] | set[str] | None = None) -> str:
     """Extract the repo-relative b-side path from a ``diff --git`` header for the scanner.
 
     Delegates to the shared decoder (``git_diff_paths.header_b_path``); accepts
@@ -365,7 +365,12 @@ def _diff_header_b_path(header_line: str) -> str:
     paths decode to their real repo-relative form (no ``a/``/``b/`` prefix)
     rather than falling back to "unknown".
     """
-    return header_b_path(header_line)
+    return header_b_path(header_line, changed_files)
+
+
+def _prompt_file_names(paths: list[str]) -> str:
+    """Render filenames safely on one prompt line while preserving their identity."""
+    return ", ".join(path.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n") for path in paths)
 
 
 @dataclass
@@ -434,16 +439,26 @@ class AgentOrchestrator:
         """Execute the multi-agent PR review pipeline."""
         # 1. Deterministic Pre-Scanner
         all_findings: list[ScanFinding] = []
-        for line in context.diff_text.split("\ndiff --git "):
-            if not line.strip():
-                continue
-            header = line.splitlines()[0]
+        known_files = set(context.changed_files)
+        opaque_files: list[str] = []
+        diff_sections: list[tuple[str, list[str]]] = []
+        for line in (context.diff_text or "").split("\n"):
+            if line.startswith("diff --git "):
+                diff_sections.append((line, [line]))
+            elif diff_sections:
+                diff_sections[-1][1].append(line)
+        for header, section_lines in diff_sections:
             # Exact filenames (incl. trailing spaces) are preserved by the
             # runner's reconciliation; for scanner matching only, rstrip so
             # extension-gated rules (.sh/.hwdb/.rules) cannot be evaded by
             # trailing whitespace in the filename.
-            fname = _diff_header_b_path(header).rstrip()
-            findings = self.scanner.scan_diff_file(fname, line)
+            fname = _diff_header_b_path(header, known_files)
+            if any(
+                line.startswith("GIT binary patch") or line.startswith("Binary files ")
+                for line in section_lines[1:]
+            ) and fname not in opaque_files:
+                opaque_files.append(fname)
+            findings = self.scanner.scan_diff_file(fname.rstrip(), "\n".join(section_lines))
             all_findings.extend(findings)
 
         scanner_markdown = self.scanner.format_findings_markdown(all_findings)
@@ -507,7 +522,7 @@ class AgentOrchestrator:
                 f"- **Head Ref**: {context.head_ref}\n"
                 f"- **Base SHA**: {context.base_sha or 'unknown'}\n"
                 f"- **Head SHA**: {context.head_sha or 'unknown'}\n"
-                f"- **Changed Files**: {', '.join(context.changed_files)}\n\n"
+                f"- **Changed Files**: {_prompt_file_names(context.changed_files)}\n\n"
                 f"{self._untrusted_section('PR Description', context.body, max_body_chars, notice=body_notice)}"
                 f"{self._untrusted_section('Git Diff', context.diff_text, max_diff_chars, notice=diff_notice)}"
             )
@@ -557,6 +572,7 @@ class AgentOrchestrator:
         provenance_missing = not ((context.base_sha or "").strip() and (context.head_sha or "").strip())
         all_approved = (
             positional_all_approved and not diff_is_empty and not diff_truncated and not provenance_missing
+            and not opaque_files
         )
         if has_blocker or has_needs_changes:
             overall_verdict = "NEEDS_CHANGES"
@@ -589,6 +605,10 @@ class AgentOrchestrator:
             )
         if provenance_missing:
             coverage_list.append("- provenance: MISSING base/head SHA (cannot approve)")
+        if opaque_files:
+            coverage_list.append(
+                f"- diff content: OPAQUE / UNREVIEWED ({_prompt_file_names(opaque_files)}; cannot approve)"
+            )
         if overall_verdict == "NEEDS_CHANGES" and not positional_all_approved:
             coverage_list.append("- coverage: INCOMPLETE (some mandatory roles did not approve)")
         coverage_lines = "\n".join(coverage_list)

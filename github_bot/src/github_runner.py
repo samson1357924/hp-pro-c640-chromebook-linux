@@ -646,6 +646,13 @@ def _verify_pinned_ref(ref: str, expected_sha: str, label: str) -> str:
     return _resolve_pinned_sha(ref, expected_sha, label)
 
 
+def _git_path_token(token: str) -> str:
+    """Decode a complete Git path, preserving significant whitespace."""
+    if len(token) >= 2 and token[0] == token[-1] == '"':
+        return decode_c_quoted_token(token[1:-1])
+    return token
+
+
 def _git_diff_between_shas(base_sha: str, head_sha: str) -> tuple[str, list[str]]:
     """Local git diff between two already-resolved, validated SHAs.
 
@@ -663,11 +670,10 @@ def _git_diff_between_shas(base_sha: str, head_sha: str) -> tuple[str, list[str]
     try:
         diff_range = f"{base_sha}...{head_sha}"
         diff_text = subprocess.check_output(["git", "diff", "--no-ext-diff", diff_range], text=True, errors="replace")
-        changed_files = _flatten_file_names(
-            subprocess.check_output(
-                ["git", "diff", "--no-ext-diff", "--name-only", diff_range], text=True, errors="replace"
-            ).splitlines()
+        names = subprocess.check_output(
+            ["git", "diff", "--no-ext-diff", "--name-only", diff_range], text=True, errors="replace"
         )
+        changed_files = [_git_path_token(name) for name in names.split("\n") if name]
     except Exception as exc:
         raise RuntimeError(
             f"Unable to obtain the PR diff for review (base={base_sha}, head={head_sha}). "
@@ -739,6 +745,7 @@ _DIFF_EXTENDED_HEADER_PREFIXES = (
     "--- ",
     "+++ ",
 )
+_NO_NEWLINE = r"\ No newline at end of file"
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -756,8 +763,18 @@ def _split_diff_lines(text: str) -> list[str]:
     return lines
 
 
-def _parse_diff_hunks(lines: list[str], label: str) -> tuple[int, int, int]:
-    """Parse diff hunk lines; return (additions, deletions, hunk_count).
+_DiffEdit = tuple[int, int, str, bool]  # old cursor, new cursor, signed line, missing LF
+_ContextLines = dict[tuple[int, int], tuple[str, bool]]  # (old, new) -> (text, missing LF)
+
+
+def _parse_diff_hunks(lines: list[str], label: str) -> tuple[int, int, list[_DiffEdit], _ContextLines]:
+    """Return counts, ordered edits and context keyed by both line positions.
+
+    Compare actual edits, independent of context width, hunk grouping,
+    function names, omitted unit counts or the patch's transport newline.
+    A Git missing-newline annotation changes the preceding line itself.
+    A zero-length range names the preceding line, so its cursor starts
+    one line later than its header position.
 
     Outside a hunk: extended/file headers, blank lines and ``\\ No newline``
     lines are allowed, and ``@@`` starts a hunk. Inside an incomplete hunk
@@ -768,28 +785,43 @@ def _parse_diff_hunks(lines: list[str], label: str) -> tuple[int, int, int]:
     """
     additions = 0
     deletions = 0
-    hunks = 0
+    edits: list[_DiffEdit] = []
+    context: _ContextLines = {}
+    old_pos = new_pos = 0
     old_rem = 0
     new_rem = 0
     in_hunk = False
-    for line in lines:
+    for i, line in enumerate(lines):
         if in_hunk:
+            missing_lf = i + 1 < len(lines) and lines[i + 1] == _NO_NEWLINE
+            if line.startswith(("+", "-")):
+                edits.append((old_pos, new_pos, line, missing_lf))
             if line == "" or line.startswith(" "):
                 if old_rem <= 0 or new_rem <= 0:
                     raise RuntimeError(f"Diff body for {label} overruns hunk header at context line {line!r}")
+                # Both bare and space-prefixed blank context normalize to "".
+                position = (old_pos, new_pos)
+                value = (line[1:], missing_lf)
+                if position in context and context[position] != value:
+                    raise RuntimeError(f"Diff body for {label} has conflicting context at {position}")
+                context[position] = value
                 old_rem -= 1
                 new_rem -= 1
+                old_pos += 1
+                new_pos += 1
             elif line.startswith("+"):
                 if new_rem <= 0:
                     raise RuntimeError(f"Diff body for {label} overruns hunk header at added line {line!r}")
+                new_pos += 1
                 new_rem -= 1
                 additions += 1
             elif line.startswith("-"):
                 if old_rem <= 0:
                     raise RuntimeError(f"Diff body for {label} overruns hunk header at deleted line {line!r}")
+                old_pos += 1
                 old_rem -= 1
                 deletions += 1
-            elif line.startswith("\\"):
+            elif line == _NO_NEWLINE:
                 pass
             else:
                 raise RuntimeError(f"Diff body for {label} has invalid line inside hunk {line!r}")
@@ -798,17 +830,105 @@ def _parse_diff_hunks(lines: list[str], label: str) -> tuple[int, int, int]:
             continue
         match = _HUNK_HEADER_RE.match(line)
         if match:
-            hunks += 1
             old_rem = int(match.group(2)) if match.group(2) is not None else 1
             new_rem = int(match.group(4)) if match.group(4) is not None else 1
+            old_pos = int(match.group(1)) + (old_rem == 0)
+            new_pos = int(match.group(3)) + (new_rem == 0)
             in_hunk = not (old_rem == 0 and new_rem == 0)
             continue
-        if line == "" or line.startswith("\\") or line.startswith(_DIFF_EXTENDED_HEADER_PREFIXES):
+        if line in ("", _NO_NEWLINE) or line.startswith(_DIFF_EXTENDED_HEADER_PREFIXES):
             continue
         raise RuntimeError(f"Diff body for {label} has unexpected line outside hunk {line!r}")
     if in_hunk:
         raise RuntimeError(f"Diff body for {label} ends mid-hunk (truncated hunk: {old_rem} old / {new_rem} new lines missing)")
-    return additions, deletions, hunks
+    return additions, deletions, edits, context
+
+
+_MODE_HEADER_RE = re.compile(r"(old mode|new mode|new file mode|deleted file mode) (100644|100755|120000|160000)")
+_PATH_HEADER_RE = re.compile(r"(rename from|rename to|copy from|copy to) (.+)")
+
+
+def _binary_paths_match(line: str, old: str, new: str) -> bool:
+    """A filename may itself contain ' and ', so try each separator."""
+    if not line.startswith("Binary files ") or not line.endswith(" differ"):
+        return False
+    paths = line[len("Binary files ") : -len(" differ")]
+    return any(
+        _git_path_token(paths[:sep.start(1)]) == old and _git_path_token(paths[sep.end(1):]) == new
+        for sep in re.finditer(r"(?=( and ))", paths)
+    )
+
+
+def _validate_binary_payload(lines: list[str], label: str) -> None:
+    """Check Git's literal/delta record framing only. The payload remains opaque."""
+    blocks = "\n".join(lines).rstrip("\n").split("\n\n")
+    if len(blocks) > 2:
+        raise RuntimeError(f"Binary diff for {label} has extra records")
+    for block in blocks:
+        header, *data = block.split("\n")
+        if not re.fullmatch(r"(literal|delta) [0-9]+", header) or not data:
+            raise RuntimeError(f"Binary diff for {label} has an incomplete record")
+        for line in data:
+            # The first letter encodes 1..52 bytes. Each four bytes (or
+            # partial group) are represented by five base85 characters.
+            count = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".find(line[:1]) + 1
+            if not count or len(line) != 1 + 5 * ((count + 3) // 4) or not re.fullmatch(r"[A-Za-z0-9!#$%&()*+;<=>?@^_`{|}~-]+", line):
+                raise RuntimeError(f"Binary diff for {label} has an invalid payload line")
+
+
+def _validate_hunkless_change(lines: list[str], entry: dict[str, Any]) -> None:
+    """Require status-specific evidence even when the API reports zero edits."""
+    filename = entry["filename"]
+    status = entry["status"]
+    source = entry["previous_filename"] if status in ("renamed", "copied") else filename
+    modes: dict[str, str] = {}
+    paths: dict[str, str] = {}
+    binary = False
+    similarity = None
+    for i, line in enumerate(lines):
+        if not line or re.fullmatch(r"index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?", line):
+            continue
+        if status in ("renamed", "copied") and similarity is None and re.fullmatch(r"similarity index (?:100|[0-9]{1,2})%", line):
+            similarity = line
+            continue
+        if line == "GIT binary patch":
+            _validate_binary_payload(lines[i + 1 :], repr(filename))
+            binary = True
+            break
+        if line.startswith("Binary files "):
+            old = "/dev/null" if status == "added" else f"a/{source}"
+            new = "/dev/null" if status == "removed" else f"b/{filename}"
+            if not _binary_paths_match(line, old, new) or any(lines[i + 1 :]):
+                raise RuntimeError(f"Binary diff for {filename!r} does not match file metadata")
+            binary = True
+            break
+        mode = _MODE_HEADER_RE.fullmatch(line)
+        if mode and mode[1] not in modes:
+            modes[mode[1]] = mode[2]
+            continue
+        path = _PATH_HEADER_RE.fullmatch(line)
+        if path and path[1] not in paths:
+            paths[path[1]] = _git_path_token(path[2])
+            continue
+        raise RuntimeError(f"Hunk-less diff section for {filename!r} has unexpected line {line!r}")
+
+    if not binary and similarity not in (None, "similarity index 100%"):
+        raise RuntimeError(f"Hunk-less diff for {filename!r} reports a content change with no edits")
+    if binary and entry["patch"] not in (None, ""):
+        raise RuntimeError(f"Binary diff section for {filename!r} but entry carries a patch")
+    mode_change = modes.keys() == {"old mode", "new mode"} and modes["old mode"] != modes["new mode"]
+    if status in ("renamed", "copied"):
+        operation = "rename" if status == "renamed" else "copy"
+        if paths == {f"{operation} from": source, f"{operation} to": filename} and (not modes or mode_change):
+            return
+    elif not paths:
+        if status in ("added", "removed"):
+            expected = "new file mode" if status == "added" else "deleted file mode"
+            if modes.keys() == {expected} or (binary and not modes):
+                return
+        elif status in ("modified", "changed") and (mode_change or (binary and not modes)):
+            return
+    raise RuntimeError(f"Hunk-less diff for {filename!r} lacks consistent {status} metadata")
 
 
 def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None:
@@ -818,17 +938,18 @@ def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None
     chosen b-path with the entry filenames as ground truth (the caller has
     already proven header/entry multisets equal, so this is a bijection;
     anything else raises). Binary sections and no-hunk sections require
-    0/0 counts; hunk sections are parsed by ``_parse_diff_hunks`` and their
-    (+,-) totals must equal the entry's additions/deletions. The entry
-    ``patch`` (when present, including ``""``) is parsed the same way and
-    must total the same. When ``patch`` is absent (``None``) the patch
-    cross-check is skipped entirely: GitHub omits the per-file ``patch``
+    0/0 counts and structural evidence matching the status and paths.
+    Hunk sections are parsed by ``_parse_diff_hunks`` and their (+,-) totals
+    must equal the entry's additions/deletions. The entry ``patch`` (when
+    present, including ``""``) must describe the same edits at the same
+    positions and agree on any shared context. When ``patch`` is absent (``None``) the cross-check is
+    skipped entirely: GitHub omits the per-file ``patch``
     field for large files even when additions/deletions are nonzero, while
     the main diff body here is complete and already hunk/count-verified
     against the entry totals above (and hunk-less sections with nonzero
     counts still raise via those main-body rules), so that verification is
-    sufficient. Renamed/copied entries require ``previous_filename`` among
-    the chosen header's a-candidates. Any failure raises RuntimeError.
+    sufficient. Both paths must match the same header candidate. Any
+    failure raises RuntimeError.
     """
     normalized = [_normalize_pr_file_entry(entry) for entry in entries]
     entry_by_name: dict[str, dict[str, Any]] = {}
@@ -868,38 +989,22 @@ def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None
         label = repr(filename)
 
         if entry["status"] in ("renamed", "copied"):
-            a_candidates = {a_path for a_path, _b in candidates if a_path is not None}
-            if entry.get("previous_filename") not in a_candidates:
-                raise RuntimeError(
-                    f"Renamed/copied entry {label} previous_filename {entry.get('previous_filename')!r} "
-                    f"not among header a-candidates {sorted(a_candidates, key=repr)}"
-                )
+            if chosen[0] != entry["previous_filename"]:
+                raise RuntimeError(f"Diff section for {label} does not match previous_filename {entry['previous_filename']!r}")
+        elif chosen[0] != filename:
+            raise RuntimeError(f"Diff section for {label} has unexpected source {chosen[0]!r}")
 
-        is_binary = any(
-            (line.startswith("Binary files ") and " differ" in line) or line == "GIT binary patch" or line.startswith("GIT binary patch")
-            for line in body_lines
-        )
-        if is_binary:
-            if entry["additions"] != 0 or entry["deletions"] != 0:
-                raise RuntimeError(
-                    f"Binary diff section for {label} but entry counts additions={entry['additions']} deletions={entry['deletions']}"
-                )
-            if any(_HUNK_HEADER_RE.match(line) for line in body_lines):
-                raise RuntimeError(f"Binary diff section for {label} contains hunks")
-            if entry.get("patch") not in (None, ""):
-                raise RuntimeError(f"Binary diff section for {label} but entry carries a patch")
-            continue
-
+        edits = []
+        context: _ContextLines = {}
         if not any(_HUNK_HEADER_RE.match(line) for line in body_lines):
-            for line in body_lines:
-                if line != "" and not line.startswith(_DIFF_EXTENDED_HEADER_PREFIXES):
-                    raise RuntimeError(f"Hunk-less diff section for {label} has unexpected line {line!r}")
-            if entry["additions"] != 0 or entry["deletions"] != 0:
-                raise RuntimeError(
-                    f"Hunk-less diff section for {label} but entry counts additions={entry['additions']} deletions={entry['deletions']}"
-                )
+            if entry["changes"]:
+                kind = "Binary" if any(line.startswith(("Binary files ", "GIT binary patch")) for line in body_lines) else "Hunk-less"
+                raise RuntimeError(f"{kind} diff section for {label} but entry reports {entry['changes']} changes")
+            _validate_hunkless_change(body_lines, entry)
         else:
-            add_total, del_total, _hunks = _parse_diff_hunks(body_lines, label)
+            add_total, del_total, edits, context = _parse_diff_hunks(body_lines, label)
+            if not edits:
+                raise RuntimeError(f"Diff body for {label} contains no actual edits")
             if (add_total, del_total) != (entry["additions"], entry["deletions"]):
                 raise RuntimeError(
                     f"Diff body for {label} totals +{add_total}/-{del_total} do not match "
@@ -913,12 +1018,19 @@ def _validate_diff_bodies(diff_text: str, entries: list[dict[str, Any]]) -> None
         # "") is still strictly parsed and must match the entry totals.
         patch = entry.get("patch")
         if patch is not None:
-            patch_add, patch_del, _patch_hunks = _parse_diff_hunks(_split_diff_lines(patch), f"patch for {label}")
+            patch_add, patch_del, patch_edits, patch_context = _parse_diff_hunks(_split_diff_lines(patch), f"patch for {label}")
             if (patch_add, patch_del) != (entry["additions"], entry["deletions"]):
                 raise RuntimeError(
                     f"Patch for {label} totals +{patch_add}/-{patch_del} do not match "
                     f"entry additions={entry['additions']} deletions={entry['deletions']}"
                 )
+            if edits != patch_edits:
+                raise RuntimeError(f"Patch for {label} differs from the main diff in edit content or position")
+            # GitHub may vary context widths or split hunks differently.
+            # Compare only lines that both representations actually expose.
+            for position, value in patch_context.items():
+                if position in context and context[position] != value:
+                    raise RuntimeError(f"Patch for {label} differs from the main diff in shared context at {position}")
     if seen_names != known_files:
         raise RuntimeError(f"Diff sections {sorted(seen_names, key=repr)} do not cover file entries {sorted(known_files, key=repr)}")
 
@@ -928,6 +1040,8 @@ def _fetch_pinned_pr_diff(
     pr_number: int,
     *,
     include_files: bool = True,
+    expected_base_sha: str = "",
+    expected_head_sha: str = "",
 ) -> dict[str, Any]:
     """Fetch a PR diff bracketed by one stable base/head SHA pair (fork API fallback).
 
@@ -958,6 +1072,8 @@ def _fetch_pinned_pr_diff(
         raise RuntimeError(f"Cannot pin PR #{pr_number} review: missing base/head SHA in API metadata; refusing mutable review")
     _validate_pinned_sha(base_sha, "base")
     _validate_pinned_sha(head_sha, "head")
+    if (expected_base_sha or expected_head_sha) and (base_sha, head_sha) != (expected_base_sha, expected_head_sha):
+        raise RuntimeError(f"PR #{pr_number} API snapshot does not match pinned base/head SHAs; aborting without publish")
     entries: list[dict[str, Any]] = []
     changed_files: list[str] = []
     if include_files:
@@ -1033,11 +1149,6 @@ def _env_int(name: str, default: int = 0) -> int:
         return int(os.environ.get(name, "") or default)
     except ValueError:
         return default
-
-
-def _flatten_file_names(files: list[str]) -> list[str]:
-    """Make filenames safe to embed in a single-line prompt (no newline injection)."""
-    return [f.replace("\r", "\\r").replace("\n", "\\n") for f in files]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1122,8 +1233,8 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(metadata, dict):
                     meta_base_sha, meta_head_sha, meta_base_ref, meta_head_ref = _pr_shas(metadata)
                     if meta_base_sha == pinned_base_sha and meta_head_sha == pinned_head_sha:
-                        title = str(metadata.get("title") or title)
-                        body = str(metadata.get("body") or body)
+                        title = str(metadata.get("title") or "")
+                        body = str(metadata.get("body") or "")
                         base_ref = meta_base_ref or base_ref
                         head_ref = meta_head_ref or head_ref
         elif api_client and pr_number:
@@ -1131,12 +1242,14 @@ def main(argv: list[str] | None = None) -> int:
             # snapshot and abort if base/head moves before the re-fetch.
             # The snapshot wins for title/body/refs; event SHAs that disagree
             # with the pinned pair abort before anything is adopted.
-            pinned = _fetch_pinned_pr_diff(api_client, pr_number)
+            pinned = _fetch_pinned_pr_diff(
+                api_client, pr_number, expected_base_sha=expected_base_sha, expected_head_sha=expected_head_sha
+            )
             pinned_base_sha = str(pinned["base_sha"])
             pinned_head_sha = str(pinned["head_sha"])
             _assert_event_matches_pinned(event_base_sha, event_head_sha, pinned_base_sha, pinned_head_sha)
             diff_text = pinned["diff_text"]
-            changed_files = _flatten_file_names(pinned["changed_files"])
+            changed_files = pinned["changed_files"]
             metadata = pinned["metadata"] if isinstance(pinned["metadata"], dict) else {}
             title = str(metadata.get("title") or "")
             body = str(metadata.get("body") or "")
@@ -1285,13 +1398,16 @@ def main(argv: list[str] | None = None) -> int:
                     if isinstance(metadata, dict):
                         meta_base_sha, meta_head_sha, _, _ = _pr_shas(metadata)
                         if meta_base_sha == explained_base_sha and meta_head_sha == explained_head_sha:
-                            title = str(metadata.get("title") or title)
-                            body = str(metadata.get("body") or body)
+                            title = str(metadata.get("title") or "")
+                            body = str(metadata.get("body") or "")
             elif api_client and issue_number and is_pr:
                 # No pinned refs (fork): pin via one metadata fetch + re-check,
                 # then include the pinned SHAs in the explanation report.
                 # The pinned snapshot wins for title/body.
-                pinned = _fetch_pinned_pr_diff(api_client, int(issue_number), include_files=False)
+                pinned = _fetch_pinned_pr_diff(
+                    api_client, int(issue_number), include_files=False,
+                    expected_base_sha=expected_base_sha, expected_head_sha=expected_head_sha,
+                )
                 diff_or_context = pinned["diff_text"]
                 explained_base_sha = str(pinned["base_sha"])
                 explained_head_sha = str(pinned["head_sha"])

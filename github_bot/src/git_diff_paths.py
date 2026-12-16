@@ -174,7 +174,7 @@ def b_paths(diff_text: str, changed_files: list[str] | None = None) -> list[str]
     """
     known_files = set(changed_files) if changed_files is not None else None
     paths: list[str] = []
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         if not line.startswith("diff --git "):
             continue
         chosen = _choose(parse_diff_header_candidates(line), known_files)
@@ -183,11 +183,15 @@ def b_paths(diff_text: str, changed_files: list[str] | None = None) -> list[str]
     return paths
 
 
-def header_b_path(header_line: str) -> str:
+def header_b_path(header_line: str, changed_files: list[str] | set[str] | None = None) -> str:
     """Chosen b-side path for one header (full line or prefix-consumed chunk).
 
     Falls back to ``"unknown"`` when the header yields no candidate (the
     scanner only needs a string to match on).
     """
-    chosen = _choose(parse_diff_header_candidates(header_line), None)
+    chosen = _choose(
+        parse_diff_header_candidates(header_line),
+        (changed_files if isinstance(changed_files, set) else set(changed_files))
+        if changed_files is not None else None,
+    )
     return chosen[1] if chosen is not None else "unknown"

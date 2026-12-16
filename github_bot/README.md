@@ -42,6 +42,14 @@ Production multi-agent GitHub review and issue triage bot for
    - `script_safety`: ShellCheck, root/user separation (`get_real_user`), backup manifest tracking.
    - `docs_public`: Bilingual sync between `README.md` and `README.zh-TW.md`, REUSE/SPDX licensing, MarkdownLint.
    - `explainer_agent`: Plain-language maintainer summary.
+   - Approval requires a complete report from every mandatory reviewer and a nonempty,
+     untruncated diff with both commit IDs. Binary content remains unreviewed and prevents
+     approval. A scanner blocker or an explicit `NEEDS_CHANGES` takes precedence over
+     incomplete coverage, even when the negative report lacks approval fields.
+   - For API reviews, the runner checks the base and head before and after fetching the
+     files and diff. It reconciles paths, change counts, available patch edits and metadata
+     for changes without hunks. These checks cannot detect a ref that moves away and back
+     between requests. The runner checks both commit IDs again before publishing.
 
 5. **🎯 Decision-First Issue Triage (0–100 Quality Scoring)**:
    - Structured checklist with required sections (`CLASSIFICATION`, `ACTIONABILITY`, `ROOT_CAUSE_HYPOTHESES`,
@@ -115,7 +123,7 @@ secrets or target selectors):
 | `GITHUB_EVENT_PATH` | JSON event payload from the Actions trigger | in CI |
 | `PR_NUMBER` / `ISSUE_NUMBER` | Target selector for slash-command dispatches | in CI |
 | `REVIEW_BASE_REF` / `REVIEW_HEAD_REF` | Pinned refs for the local git diff range in same-repo reviews; both-or-neither (without refs the runner uses the API snapshot, or the local fallback without a token) | in CI (same-repo); local |
-| `REVIEW_BASE_SHA` / `REVIEW_HEAD_SHA` | Workflow-verified SHAs the pinned refs must resolve to (without refs, on the local fallback the locally resolved SHAs must match them); both-or-neither. The pinned/resolved pair is recorded in the report and, on the pinned/API publish path, passed as the publish pair-check (`expected_base_sha`/`expected_head_sha`) | in CI (same-repo); local |
+| `REVIEW_BASE_SHA` / `REVIEW_HEAD_SHA` | Workflow-verified SHAs the pinned refs must resolve to (without refs, the API snapshot or locally resolved commits must match them); both-or-neither. The pinned/resolved pair is recorded in the report and, on the pinned/API publish path, passed as the publish pair-check (`expected_base_sha`/`expected_head_sha`) | in CI (same-repo); local |
 | `CPA_BASE_URL`, `CPA_API_KEY` | CPA LLM provider (secrets) | for CPA |
 | `OPENCODE2API_BASE_URL1`, `OPENCODE2API_BASE_URL`, `OPENCODE2API_BASE_URL2`, `OPENCODE2API_API_KEY` | opencode2api proxy LLM provider (secrets, BASE_URL1 primary) | for opencode |
 | `.env` | Any of the above; auto-loaded from the repo root or `github_bot/` | optional |
