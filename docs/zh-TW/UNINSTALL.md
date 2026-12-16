@@ -119,9 +119,12 @@ rollback 只有在某筆紀錄的整個動作都確認成功後才會消耗它�
   則以**零** `systemctl` 動詞消耗，外部設定的狀態原樣保留；不一致的紀錄則予以保留。
   **未解決的 attempt**——操作已執行但結果從未被證明（probe 失敗、promotion／clear
   寫入失敗、或在 journal 寫入與其 resolution 之間被中斷），或 pending-without-operation
-  紀錄（begin 已寫入 journal，之後另一次 begin／probe 失敗，在任何操作執行之前）——
-  會讓紀錄維持 pending
-  （`attempt_pending=true` 並帶其 `pending_pre_state`）。此時 install 會以 rc 1 拒絕
+  紀錄（begin 成功後、派送操作前遭中斷，或稍後 begin 失敗後無法確認清理結果）——
+  會讓紀錄維持 pending（`attempt_pending=true` 並帶其 `pending_pre_state`）。套件階段會先替
+  `thermald`、`tlp` 寫入 journal，再呼叫 `install_packages`；若後續 begin 失敗，安裝器會
+  嘗試清除本次執行已寫入的所有 journal，因為尚未派送套件操作。清理成功就不會留下
+  pending 紀錄；若遭中斷或清理失敗，保留的 journal 不會被當成「確定沒有變更」的證明，
+  因為 pre-state probe 之後可能發生外部變更。此時 install 會以 rc 1 拒絕
   進一步 mutation（無法自動解決的 retry 在套件／enable 之前停止；操作後的 resolution
   失敗會在設定檔部署／後續 enable 之前停止），uninstall 則**保留**該紀錄、對該 unit 執行
   **零** `systemctl` 動詞，並以 `SERVICE_STATE_UNKNOWN` 回 rc 1——絕不會謊報未執行

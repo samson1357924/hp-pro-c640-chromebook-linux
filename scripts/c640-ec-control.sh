@@ -119,7 +119,7 @@ show_help() {
     echo ""
     echo "Commands:"
     echo "  status               Show comprehensive EC dashboard (Battery, Fan, Thermal, Backlight)"
-    echo "  battery-limit [PCT]  Set and evaluate battery charge limit (default: 90, range: 20-95)"
+    echo "  battery-limit [PCT]  One-shot charge evaluation (default: 90, range: 20-95)"
     echo "  battery-eval [PCT]   One-shot evaluation of charge limit (used by sleep hooks)"
     echo "  battery-daemon [PCT] Run charge limit protection daemon loop (used by systemd)"
     echo "  battery-full         Restore 100% full charging mode"
@@ -861,9 +861,9 @@ set_battery_limit() {
         return "$rc"
     fi
     if [ "$_APPLY_FINAL_VERIFIED" -eq 1 ]; then
-        log_success "Battery limit set to $pct%. AC Bypass active when capacity >= $pct%."
+        log_success "One-shot evaluation at $pct% completed; current charge mode verified. Run battery-daemon for ongoing enforcement."
     else
-        log_success "Battery limit set to $pct% via ectool accepted (hardware state unverified); bypass applies only if AC is present and the EC accepted the mode."
+        log_success "One-shot evaluation at $pct%: ectool accepted (hardware state unverified). Run battery-daemon for ongoing enforcement."
     fi
     return 0
 }

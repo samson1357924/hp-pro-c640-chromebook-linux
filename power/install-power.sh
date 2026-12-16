@@ -274,6 +274,29 @@ _power_verify_service_enabled_active() {
     return 0
 }
 
+_power_deploy_config() {
+    local src="$1" dst="$2" deploy_rc=0
+    # Recheck after package installation before recording a destination.
+    if [ ! -f "$src" ] || [ ! -r "$src" ]; then
+        log_error "Missing or unreadable power configuration: $src"
+        return 1
+    fi
+    if ! backup_file_manifest_aware "$dst" "power"; then
+        log_error "Failed to back up $dst for power rollback; power configuration deployment is incomplete."
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Install -D -m 0644 $src -> $dst"
+        return 0
+    fi
+    sudo install -D -m 0644 "$src" "$dst" || deploy_rc=$?
+    if [ "$deploy_rc" -ne 0 ]; then
+        log_error "Failed to deploy $dst (rc=$deploy_rc); power configuration deployment is incomplete."
+        return 1
+    fi
+    log_success "Deployed $dst"
+}
+
 _install_power_body() {
     log_section "Installing Power & S0ix Optimizations for HP Pro c640 ($DISTRO_NAME)"
 
@@ -294,7 +317,19 @@ _install_power_body() {
             ;;
     esac
 
-    # Preflight check
+    # All four profiles are required. Reject an incomplete checkout before
+    # capturing service records or dispatching the package manager.
+    local tlp_src="$SCRIPT_DIR/tlp/99-hp-c640.conf"
+    local modprobe_src="$SCRIPT_DIR/modprobe.d/99-hp-c640-power.conf"
+    local logind_src="$SCRIPT_DIR/systemd/logind.conf.d/99-hp-c640-lid.conf"
+    local wp_src="$SCRIPT_DIR/wireplumber/50-disable-suspend.conf"
+    local src
+    for src in "$tlp_src" "$modprobe_src" "$logind_src" "$wp_src"; do
+        if [ ! -f "$src" ] || [ ! -r "$src" ]; then
+            log_error "Missing or unreadable power configuration: $src"
+            return 1
+        fi
+    done
     check_dmi_board || true
 
     # Capture the PRE-install service baseline for BOTH units BEFORE
@@ -337,6 +372,7 @@ _install_power_body() {
     # probe may run, so the journal steps are skipped entirely.
     if [ "${DRY_RUN:-0}" != "1" ]; then
         local attempt_info="" attempt_state="" attempt_baseline="" attempt_pre=""
+        local -a package_units=()
         for unit in thermald tlp; do
             unit_capture_rc=0
             attempt_info="$(_power_service_attempt_info "$unit")" || unit_capture_rc=$?
@@ -350,30 +386,37 @@ _install_power_body() {
                 pending)
                     _power_auto_resolve_pending_service "$unit" "$attempt_pre" || capture_rc=1
                     ;;
-                never | mutated | legacy) ;;
+                never) ;;
+                mutated | legacy) continue ;;
                 *)
                     log_error "The $unit service record has an unknown attempt state ('$attempt_state', baseline=$attempt_baseline); refusing to install power packages."
                     capture_rc=1
                     ;;
             esac
+            package_units+=("$unit")
         done
         if [ "$capture_rc" -ne 0 ]; then
             log_error "Refusing to install power packages: a pending/unreadable service attempt could not be resolved (see FAIL lines above); no packages or enables were attempted."
             return 1
         fi
-        # Begin the package attempts (fresh-probe baseline refresh +
-        # pending journal, one atomic write per NEVER_MUTATED unit)
-        # BEFORE install_packages runs any postinst.
-        for unit in thermald tlp; do
+        # Under the operation lock every unit in this list was proven
+        # clear above. Until dispatch, a pending write for one of them
+        # can only be ours. Include the failing unit in cleanup because
+        # its rename may have succeeded before a durability error.
+        local -a attempted_units=()
+        local attempted
+        for unit in "${package_units[@]}"; do
+            attempted_units+=("$unit")
             if ! _power_begin_service_attempt "$unit"; then
-                capture_rc=1
-                break
+                for attempted in "${attempted_units[@]}"; do
+                    if ! manifest_clear_service_attempt_pending "$attempted" "power" "system"; then
+                        log_error "Could not confirm cleanup of the undispatched $attempted attempt; retry the install to reconcile its journal."
+                    fi
+                done
+                log_error "Refusing to install power packages: a service attempt could not be begun (see FAIL lines above); install_packages was never called."
+                return 1
             fi
         done
-        if [ "$capture_rc" -ne 0 ]; then
-            log_error "Refusing to install power packages: a service attempt could not be begun (see FAIL lines above); install_packages was never called."
-            return 1
-        fi
     fi
 
     # 1. Install thermald & TLP. The rc is captured explicitly (this
@@ -406,119 +449,17 @@ _install_power_body() {
         return 1
     fi
 
-    # 2. Deploy TLP configuration. Every backup/deploy call below is
-    # rc-captured into cfg_rc: under an errexit-suppressed dispatch a
-    # bare call would fall through to the next step (and the success
-    # banner) on failure. A config failure aborts before the enables
-    # (after the package resolve above, which has already promoted
-    # any partial package-time unit mutation — correct, because the
-    # project did mutate the unit through its packages).
+    # Explicitly collect failures even under an errexit-suppressed dispatch.
     local cfg_rc=0
     log_step 2 4 "Deploying Comet Lake TLP profile..."
-    local tlp_dst="/etc/tlp.d/99-hp-c640.conf"
-    local tlp_src="$SCRIPT_DIR/tlp/99-hp-c640.conf"
-    if [ -f "$tlp_src" ]; then
-        local backup_rc=0
-        backup_file_manifest_aware "$tlp_dst" "power" || backup_rc=$?
-        if [ "$backup_rc" -ne 0 ]; then
-            log_error "Failed to back up $tlp_dst for power rollback; power configuration deployment is incomplete."
-            cfg_rc=1
-        elif [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Install -D -m 0644 $tlp_src -> $tlp_dst"
-        else
-            local deploy_rc=0
-            sudo mkdir -p /etc/tlp.d || deploy_rc=$?
-            if [ "$deploy_rc" -eq 0 ]; then
-                sudo install -D -m 0644 "$tlp_src" "$tlp_dst" || deploy_rc=$?
-            fi
-            if [ "$deploy_rc" -ne 0 ]; then
-                log_error "Failed to deploy $tlp_dst (rc=$deploy_rc); power configuration deployment is incomplete."
-                cfg_rc=1
-            else
-                log_success "Deployed $tlp_dst"
-            fi
-        fi
-    fi
+    _power_deploy_config "$tlp_src" "/etc/tlp.d/99-hp-c640.conf" || cfg_rc=1
 
-    # 3. Deploy i915 / iwlwifi modprobe quirks (anti-blackscreen & ASPM)
     log_step 3 4 "Deploying GPU & Wi-Fi power quirks (anti-blackscreen & ASPM)..."
-    local modprobe_dst="/etc/modprobe.d/99-hp-c640-power.conf"
-    local modprobe_src="$SCRIPT_DIR/modprobe.d/99-hp-c640-power.conf"
-    if [ -f "$modprobe_src" ]; then
-        local backup_rc=0
-        backup_file_manifest_aware "$modprobe_dst" "power" || backup_rc=$?
-        if [ "$backup_rc" -ne 0 ]; then
-            log_error "Failed to back up $modprobe_dst for power rollback; power configuration deployment is incomplete."
-            cfg_rc=1
-        elif [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Install -D -m 0644 $modprobe_src -> $modprobe_dst"
-        else
-            # NOTE: the shipped config no longer contains the iwlwifi
-            # "d0i3_disable" parameter (removed upstream in kernel 7.0), so
-            # it is safe to deploy as-is on every kernel version.
-            local deploy_rc=0
-            sudo install -D -m 0644 "$modprobe_src" "$modprobe_dst" || deploy_rc=$?
-            if [ "$deploy_rc" -ne 0 ]; then
-                log_error "Failed to deploy $modprobe_dst (rc=$deploy_rc); power configuration deployment is incomplete."
-                cfg_rc=1
-            else
-                log_success "Deployed $modprobe_dst"
-            fi
-        fi
-    fi
+    _power_deploy_config "$modprobe_src" "/etc/modprobe.d/99-hp-c640-power.conf" || cfg_rc=1
+    _power_deploy_config "$logind_src" "/etc/systemd/logind.conf.d/99-hp-c640-lid.conf" || cfg_rc=1
 
-    # Deploy logind lid switch rule
-    local logind_dst="/etc/systemd/logind.conf.d/99-hp-c640-lid.conf"
-    local logind_src="$SCRIPT_DIR/systemd/logind.conf.d/99-hp-c640-lid.conf"
-    if [ -f "$logind_src" ]; then
-        local backup_rc=0
-        backup_file_manifest_aware "$logind_dst" "power" || backup_rc=$?
-        if [ "$backup_rc" -ne 0 ]; then
-            log_error "Failed to back up $logind_dst for power rollback; power configuration deployment is incomplete."
-            cfg_rc=1
-        elif [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Install -D -m 0644 $logind_src -> $logind_dst"
-        else
-            local deploy_rc=0
-            sudo mkdir -p /etc/systemd/logind.conf.d || deploy_rc=$?
-            if [ "$deploy_rc" -eq 0 ]; then
-                sudo install -D -m 0644 "$logind_src" "$logind_dst" || deploy_rc=$?
-            fi
-            if [ "$deploy_rc" -ne 0 ]; then
-                log_error "Failed to deploy $logind_dst (rc=$deploy_rc); power configuration deployment is incomplete."
-                cfg_rc=1
-            else
-                log_success "Deployed $logind_dst"
-            fi
-        fi
-    fi
-
-    # 4. Deploy WirePlumber anti-pop configuration
     log_step 4 4 "Deploying WirePlumber anti-pop rule..."
-    local wp_dst="/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
-    local wp_src="$SCRIPT_DIR/wireplumber/50-disable-suspend.conf"
-    if [ -f "$wp_src" ]; then
-        local backup_rc=0
-        backup_file_manifest_aware "$wp_dst" "power" || backup_rc=$?
-        if [ "$backup_rc" -ne 0 ]; then
-            log_error "Failed to back up $wp_dst for power rollback; power configuration deployment is incomplete."
-            cfg_rc=1
-        elif [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Install -D -m 0644 $wp_src -> $wp_dst"
-        else
-            local deploy_rc=0
-            sudo mkdir -p /etc/wireplumber/wireplumber.conf.d || deploy_rc=$?
-            if [ "$deploy_rc" -eq 0 ]; then
-                sudo install -D -m 0644 "$wp_src" "$wp_dst" || deploy_rc=$?
-            fi
-            if [ "$deploy_rc" -ne 0 ]; then
-                log_error "Failed to deploy $wp_dst (rc=$deploy_rc); power configuration deployment is incomplete."
-                cfg_rc=1
-            else
-                log_success "Deployed $wp_dst"
-            fi
-        fi
-    fi
+    _power_deploy_config "$wp_src" "/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" || cfg_rc=1
 
     # Config failure aborts before any enable (the package resolve
     # above has already promoted any partial package-time mutation,

@@ -97,8 +97,16 @@ c640-ec-control fan-silent
 > exits `0`; the system-sleep hook wrapper (`c640-ec-sleep.sh post`)
 > always exits `0`, logging a degraded line only when the resume
 > `battery-eval` fails or the control binary is missing/not executable
-> and staying silent on success, so resume never fails. The one-shot
-> `battery-*` contract above is unchanged. Separately, the enable step
+> and staying silent on success, so resume never fails. The post hook
+> uses a Python subprocess session to bound `battery-eval 90` to 2 seconds
+> and kill its process group on timeout, then bounds degraded logging to 1 second;
+> if Python 3 is unavailable, it skips the evaluation and logs a
+> degraded outcome. A timed-out or failed evaluation is not retried by
+> the hook; the daemon continues its normal polling and retries. The
+> one-shot `battery-limit 90` command evaluates once and exits: it does
+> not install or start the daemon, and does not promise ongoing
+> enforcement. Use `./ec/install-ec.sh --enable-battery-limit` for the
+> boot/resume service and ongoing daemon enforcement. Separately, the enable step
 > of `./ec/install-ec.sh --enable-battery-limit` refuses rc 1 before
 > any write *within that step* if the checkout's unit or sleep-hook
 > source is missing or unreadable — but a combined invocation installs

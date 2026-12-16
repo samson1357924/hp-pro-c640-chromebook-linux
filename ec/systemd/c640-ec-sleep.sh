@@ -28,17 +28,36 @@ case "$1" in
     post)
         if [ -x "$control_bin" ]; then
             rc=0
-            "$control_bin" battery-eval 90 || rc=$?
+            # A separate session allows the deadline to kill the entire
+            # process group, including children that ignore TERM. Do not
+            # wait again after KILL: a kernel-blocked task may not exit yet.
+            if command -v python3 > /dev/null 2>&1; then
+                python3 -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True)
+try:
+    rc = p.wait(timeout=2)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    sys.exit(124)
+sys.exit(rc if rc >= 0 else 128 - rc)
+' "$control_bin" battery-eval 90 || rc=$?
+            else
+                rc=127
+            fi
             if [ "$rc" -ne 0 ]; then
                 echo "c640-ec-sleep: battery-eval degraded on resume (rc=$rc); charge limit NOT re-asserted, daemon will retry" >&2
-                if command -v logger > /dev/null 2>&1; then
-                    logger -t c640-ec-sleep -p user.warning "battery-eval degraded on resume rc=$rc" 2> /dev/null || true
+                if command -v logger > /dev/null 2>&1 && command -v timeout > /dev/null 2>&1; then
+                    timeout -s KILL 1s logger -t c640-ec-sleep -p user.warning "battery-eval degraded on resume rc=$rc" 2> /dev/null || true
                 fi
             fi
         else
             echo "c640-ec-sleep: $control_bin not executable; battery-eval skipped on resume (degraded)" >&2
-            if command -v logger > /dev/null 2>&1; then
-                logger -t c640-ec-sleep -p user.warning "c640-ec-control missing; battery-eval skipped rc=unavailable" 2> /dev/null || true
+            if command -v logger > /dev/null 2>&1 && command -v timeout > /dev/null 2>&1; then
+                timeout -s KILL 1s logger -t c640-ec-sleep -p user.warning "c640-ec-control missing; battery-eval skipped rc=unavailable" 2> /dev/null || true
             fi
         fi
         ;;

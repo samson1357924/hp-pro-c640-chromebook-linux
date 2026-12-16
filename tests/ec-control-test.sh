@@ -270,7 +270,7 @@ test_no_channel_unavailable() {
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "2" "$LAST_RC" "no-channel battery-limit: rc 2 unsupported"
     assert_contains "RESULT: unsupported action=battery-limit" "$LAST_OUT" "no-channel battery-limit: RESULT line"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "no-channel battery-limit: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "no-channel battery-limit: no success line"
 
     run_control "$CASE_DIR" battery-eval 90
     assert_eq "2" "$LAST_RC" "no-channel battery-eval: rc 2 unsupported"
@@ -297,7 +297,7 @@ test_write_failures_are_failed() {
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "1" "$LAST_RC" "write-fail+ectool-fail: rc 1 failed"
     assert_contains "RESULT: failed action=battery-limit" "$LAST_OUT" "write-fail+ectool-fail: RESULT line"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "write-fail+ectool-fail: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "write-fail+ectool-fail: no success line"
     assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "write-fail: sysfs unchanged"
     assert_contains "chargecontrol idle" "$(file_content "$CASE_DIR/ectool.log")" "write-fail: ectool channel still attempted"
 
@@ -308,7 +308,7 @@ test_write_failures_are_failed() {
     assert_eq "1" "$LAST_RC" "sysfs-ok+ectool-fail: rc 1 (all attempted channels must verify)"
     assert_contains "detail=ectool-failed" "$LAST_OUT" "sysfs-ok+ectool-fail: RESULT detail"
     assert_not_contains "final-readback-mismatch" "$LAST_OUT" "sysfs-ok+ectool-fail: final sysfs probe itself matched"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "sysfs-ok+ectool-fail: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "sysfs-ok+ectool-fail: no success line"
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "sysfs-ok+ectool-fail: sysfs write did land"
 }
 
@@ -321,7 +321,7 @@ test_readback_mismatch() {
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "1" "$LAST_RC" "readback mismatch: rc 1 failed"
     assert_contains "detail=sysfs-failed" "$LAST_OUT" "readback mismatch: RESULT detail"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "readback mismatch: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "readback mismatch: no success line"
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "readback mismatch: the write itself landed (verification, not the write, failed)"
 }
 
@@ -336,7 +336,7 @@ test_final_readback_mismatch() {
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "1" "$LAST_RC" "final-readback mismatch: rc 1 failed"
     assert_contains "detail=final-readback-mismatch" "$LAST_OUT" "final-readback mismatch: RESULT detail names final read-back"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "final-readback mismatch: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "final-readback mismatch: no success line"
     assert_contains "chargecontrol idle" "$(file_content "$CASE_DIR/ectool.log")" "final-readback mismatch: ectool was attempted"
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "final-readback mismatch: sysfs not rewritten after ectool"
 }
@@ -354,7 +354,7 @@ test_bracketed_charge_behaviour() {
 
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "0" "$LAST_RC" "bracket already-auto: rc 0 verified without writing"
-    assert_contains "Battery limit set to 90%." "$LAST_OUT" "bracket already-auto: success line"
+    assert_contains "One-shot evaluation at 90% completed" "$LAST_OUT" "bracket already-auto: success line"
     if cmp -s "$CASE_DIR/bat0/charge_behaviour.expected" "$CASE_DIR/bat0/charge_behaviour"; then
         ok
     else
@@ -370,7 +370,7 @@ test_bracketed_charge_behaviour() {
 
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "1" "$LAST_RC" "bracket readback mismatch: rc 1 failed"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "bracket readback mismatch: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "bracket readback mismatch: no success line"
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "bracket readback mismatch: write landed, verification failed"
 }
 
@@ -721,7 +721,7 @@ test_capacity_strict() {
         run_control "$CASE_DIR" battery-limit 90
         assert_eq "2" "$LAST_RC" "capacity '$content': rc 2 unsupported"
         assert_contains "detail=capacity-unknown" "$LAST_OUT" "capacity '$content': RESULT detail"
-        assert_not_contains "Battery limit set to" "$LAST_OUT" "capacity '$content': no success line"
+        assert_not_contains "One-shot evaluation at" "$LAST_OUT" "capacity '$content': no success line"
         assert_eq "auto" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "capacity '$content': sysfs untouched"
         assert_eq "" "$(file_content "$CASE_DIR/ectool.log")" "capacity '$content': ectool never invoked"
     done
@@ -1027,12 +1027,12 @@ test_fail_then_recover() {
 
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "1" "$LAST_RC" "recover phase 1: rc 1 while both channels fail"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "recover phase 1: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "recover phase 1: no success line"
 
     rm -f "$CASE_DIR/tee.fail" "$CASE_DIR/ectool.rc"
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "0" "$LAST_RC" "recover phase 2: rc 0 after recovery"
-    assert_contains "Battery limit set to 90%." "$LAST_OUT" "recover phase 2: verified success line"
+    assert_contains "One-shot evaluation at 90% completed" "$LAST_OUT" "recover phase 2: verified success line"
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "recover phase 2: sysfs inhibit-charge"
     assert_contains "chargecontrol idle" "$(file_content "$CASE_DIR/ectool.log")" "recover phase 2: ectool idle"
 }
@@ -1046,7 +1046,7 @@ test_single_channel_successes() {
 
     run_control "$CASE_DIR" battery-limit 90
     assert_eq "0" "$LAST_RC" "sysfs-only: rc 0"
-    assert_contains "Battery limit set to 90%." "$LAST_OUT" "sysfs-only: success line"
+    assert_contains "One-shot evaluation at 90% completed" "$LAST_OUT" "sysfs-only: success line"
     assert_eq "inhibit-charge" "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "sysfs-only: inhibit-charge written"
 
     new_case ectool-only-limit
@@ -1057,7 +1057,7 @@ test_single_channel_successes() {
     assert_eq "0" "$LAST_RC" "ectool-only below limit: rc 0"
     assert_contains "chargecontrol normal" "$(file_content "$CASE_DIR/ectool.log")" "ectool-only limit: chargecontrol normal"
     assert_contains "ectool accepted (hardware state unverified)" "$LAST_OUT" "ectool-only limit: unverified wording"
-    assert_not_contains "Battery limit set to 90%. AC Bypass" "$LAST_OUT" "ectool-only limit: no unqualified bypass claim"
+    assert_not_contains "current charge mode verified" "$LAST_OUT" "ectool-only limit: no unqualified bypass claim"
 }
 
 # Ectool-only successes must say "accepted" — never an unqualified
@@ -1116,7 +1116,7 @@ test_invalid_arguments() {
     run_control "$CASE_DIR" battery-limit 10
     assert_eq "1" "$LAST_RC" "battery-limit 10: rc 1"
     assert_contains "RESULT: failed action=battery-limit" "$LAST_OUT" "battery-limit 10: RESULT line"
-    assert_not_contains "Battery limit set to" "$LAST_OUT" "battery-limit 10: no success line"
+    assert_not_contains "One-shot evaluation at" "$LAST_OUT" "battery-limit 10: no success line"
 
     new_case invalid-limit-huge
     run_control "$CASE_DIR" battery-limit 9999999999999999999999999
@@ -1675,6 +1675,26 @@ test_sleep_hook() {
     invoke_sleep_hook "$CASE_DIR" "$CASE_DIR/stub-control"
     assert_eq "0" "$LAST_RC" "sleep hook succeeding control: rc 0"
     assert_not_contains "degraded" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook succeeding control: no degraded line"
+
+    # A TERM-resistant descendant must not survive the deadline and write later.
+    new_case sleep-hook-hung
+    cat > "$CASE_DIR/stub-control" << 'EOF'
+#!/bin/sh
+(
+    trap '' TERM
+    sleep 4
+    echo late > "$STUB_CASE_DIR/late-write"
+) &
+wait
+EOF
+    chmod +x "$CASE_DIR/stub-control"
+    local started=$SECONDS
+    invoke_sleep_hook "$CASE_DIR" "$CASE_DIR/stub-control"
+    assert_eq "0" "$LAST_RC" "sleep hook hung: deliberate rc 0"
+    assert_contains "degraded" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook hung: degraded logged"
+    if [ "$((SECONDS - started))" -le 5 ]; then ok; else fail "sleep hook hung: exceeded deadline"; fi
+    sleep 2
+    if [ ! -e "$CASE_DIR/late-write" ]; then ok; else fail "sleep hook hung: descendant wrote after timeout"; fi
 
     # REAL script, AC unknown (online missing): exit 0 + degraded, and
     # neither channel is written (ectool stub present but never called).

@@ -147,9 +147,15 @@ above).` instead:
   its outcome was never proven (probe failure, promotion/clear write
   failure, or interruption between the journal write and its resolution),
   or a pending-without-operation record (journaled by a successful begin,
-  then a later begin/probe fails before any operation runs) — leaves
-  the record
-  pending (`attempt_pending=true` with its `pending_pre_state`). Install
+  then interrupted before dispatch, or left behind when cleanup after a
+  later begin failure cannot be confirmed) — leaves the record pending
+  (`attempt_pending=true` with its `pending_pre_state`). The package phase
+  journals `thermald` and `tlp` before calling `install_packages`; if a later
+  begin fails, it tries to clear every journal begun by that invocation
+  because no package operation was dispatched. If cleanup succeeds, no pending
+  record remains; if interrupted or cleanup fails, the retained journal is
+  intentionally not treated as proof of no change, because an external change
+  may have occurred since the pre-state probe. Install
   then refuses further mutations with rc 1 (a retry that cannot auto-resolve
   stops before packages/enables; a failed post-operation resolution stops
   before configs/further enables), and uninstall **retains** the record,

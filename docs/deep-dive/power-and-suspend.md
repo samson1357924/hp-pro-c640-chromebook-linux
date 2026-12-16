@@ -136,8 +136,12 @@ A common issue with battery threshold scripts is overcharging during system boot
 
 * **Early Boot Service**: `c640-battery-limit.service` is configured with `After=sysinit.target`,
   starting within ~1.5 seconds of boot.
-* **Resume Hook**: `/usr/lib/systemd/system-sleep/c640-ec-sleep.sh` immediately re-evaluates battery capacity
-  upon S3/S0ix resume (`post` hook), asserting `inhibit-charge` / `idle` in <0.05 seconds.
+* **Resume Hook**: `/usr/lib/systemd/system-sleep/c640-ec-sleep.sh` re-evaluates the battery limit
+  during the S3/S0ix `post` hook. A Python subprocess session limits evaluation to 2 seconds and
+  kills its process group on timeout; degraded logging is separately limited to 1 second. If Python
+  3 is unavailable, the hook skips evaluation and logs a degraded outcome. If evaluation fails or
+  times out, the hook also logs degradation and exits successfully so resume processing can continue;
+  the active daemon retries on its next poll.
 * **Hardware S3 Persistence**: Measured in hardware verification tests: an EC placed in `idle` (0 mA)
   maintains 0 mA AC bypass throughout S3 deep sleep without dropping state.
 
@@ -170,7 +174,7 @@ sudo install -D -m 0755 src/ectool /usr/local/bin/ectool
 # View complete EC status (Battery, Fan RPM, 3x Board Thermals, Keyboard Backlight)
 c640-ec-control status
 
-# Set battery limit to 90%
+# Apply a one-shot 90% evaluation (ongoing enforcement requires the service)
 c640-ec-control battery-limit 90
 
 # Inhibit battery charging (charging inhibited; on AC only if AC is

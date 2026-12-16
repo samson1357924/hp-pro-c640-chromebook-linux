@@ -5639,6 +5639,16 @@ import json, sys
 try:
     data = json.load(sys.stdin)
     name, comp, scope = sys.argv[1:4]
+    # Avoid minting a second record for a power unit already tracked
+    # under another spelling. The journal writers use the exact name.
+    if comp == "power" and scope:
+        unit = name if "." in name else name + ".service"
+        for s in data.get("services", []):
+            if s.get("component") != comp or s.get("scope", "system") != scope:
+                continue
+            other = s["name"]
+            if other != name and (other if "." in other else other + ".service") == unit:
+                sys.exit(20)
     if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
            and isinstance(s.get("was_enabled"), bool)
            and isinstance(s.get("was_active"), bool)
@@ -7014,9 +7024,10 @@ atomic_write_json(mp, d)
 
 manifest_clear_service_attempt_pending() {
     # $1=unit $2=component $3=scope — resolve a pending attempt as
-    # proven no-mutation (R74): callers probe the live state first and
-    # call this only when it equals pending_pre_state. DRY_RUN is
-    # log-only rc0 (no probe/write/lock), like the promoted writer.
+    # proven no-mutation. Automatic cleanup requires a live state equal
+    # to pending_pre_state, or proof under the operation lock that this
+    # invocation never dispatched the journaled operation. DRY_RUN
+    # logs only (no probe/write/lock), like the promoted writer.
     local unit="${1:-}" component="${2:-}" scope="${3:-}"
     if [ -z "$unit" ] || [ -z "$component" ]; then
         log_error "manifest_clear_service_attempt_pending requires a non-empty unit and component"
@@ -7235,6 +7246,7 @@ _rollback_component_body() {
         # assignments must sit past sudo to survive its env_reset), NOT
         # via a new argv entry.
         if ! printf '%s' "$MANIFEST_JSON" | sudo env CROS_ENABLEMENT_ROLLBACK_SKIP_SERVICES="$skip_services" CROS_ENABLEMENT_ROLLBACK_SKIP_COMPONENTS="$skip_components" python3 -c "$_MANIFEST_ATOMIC_WRITE_PY""$_BACKUP_RESOLVER_PY"'import json, os, re, stat, sys, shutil, glob, fnmatch, subprocess, secrets
+from collections import Counter
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -7410,6 +7422,14 @@ services = data["services"]
 remaining_services = []
 consumed_service_ids = set()   # id(), not dict equality: duplicate records must not be co-consumed
 
+# Detect conflicts before the first verb, independent of record order.
+# A pending sibling must not be bypassed by a promoted duplicate.
+def power_target(s):
+    unit = s.get("name", "")
+    return (unit if "." in unit else unit + ".service", s.get("scope", "system"))
+
+power_targets = Counter(power_target(s) for s in services if s.get("component") == "power")
+
 for svc in services:
     if target_comp != "all" and svc.get("component") != target_comp:
         remaining_services.append(svc)
@@ -7457,6 +7477,23 @@ for svc in services:
         remaining_services.append(svc)
         continue
 
+    if svc.get("component") == "power" and power_targets[power_target(svc)] != 1:
+        problem("SERVICE_STATE_UNKNOWN",
+                "UNKNOWN ORIGINAL STATE name=%s scope=%s duplicate power service records; "
+                "skipping ALL state changes, records kept" % (name, scope))
+        remaining_services.append(svc)
+        continue
+
+    # Proven ownership cannot make a contradictory baseline restorable.
+    if svc.get("was_present") is False and (svc.get("was_enabled") or svc.get("was_active")):
+        problem("SERVICE_STATE_UNKNOWN",
+                "UNKNOWN ORIGINAL STATE name=%s attempt_pending=%s pending_pre_state=%s "
+                "baseline=inconsistent:present:%d:%d; skipping ALL state changes, record kept" %
+                (name, repr(svc.get("attempt_pending"))[:200],
+                 repr(svc.get("pending_pre_state"))[:200], svc["was_enabled"], svc["was_active"]))
+        remaining_services.append(svc)
+        continue
+
     # #64 unpromoted provenance + R74 attempt journal: a record minted
     # by the power pre-install capture (project_mutated=false) whose
     # install never verifiably mutated the unit is consumed with NO
@@ -7484,37 +7521,22 @@ for svc in services:
     # alongside attempt_pending=false, or a was_present=false claim
     # inconsistent with a true was_enabled/was_active, is UNKNOWN to
     # the reader (rc1 forever) and must therefore be retained here
-    # too — never silently discarded rc0. was_enabled/was_active are
-    # re-checked as bools (the validator already guarantees them).
+    # too — never silently discarded rc0. The validator guarantees
+    # was_enabled/was_active are bools.
     # A promoted record carrying a stray pending journal (tamper)
     # keeps the verb path below unchanged — INTENTIONAL asymmetry:
     # ownership is already proven (project_mutated=true), so
     # restoring was_* is correct, unlike the unproven false case
     # above; the promote writer heals such a journal on retry.
     if svc.get("project_mutated") is False:
-        _was_bools = isinstance(svc.get("was_enabled"), bool) \
-            and isinstance(svc.get("was_active"), bool)
-        _was_consistent = _was_bools and (
-            svc.get("was_present") is not False
-            or (svc.get("was_enabled") is False
-                and svc.get("was_active") is False))
-        if svc.get("attempt_pending") is False \
-                and "pending_pre_state" not in svc \
-                and _was_consistent:
+        if svc.get("attempt_pending") is False and "pending_pre_state" not in svc:
             print("Consuming service record without systemctl verbs (project_mutated=false; this project never mutated %s): %s" % (name, name))
             consumed_service_ids.add(id(svc))
             continue
-        if svc.get("was_present") is False and _was_consistent:
+        if svc.get("was_present") is False:
             _baseline = "absent"
-        elif _was_bools and svc.get("was_present") is not False:
-            _baseline = "present:%d:%d" % (1 if svc.get("was_enabled") else 0,
-                                            1 if svc.get("was_active") else 0)
-        elif _was_bools:
-            _baseline = "inconsistent:present:%d:%d" % (
-                1 if svc.get("was_enabled") else 0,
-                1 if svc.get("was_active") else 0)
         else:
-            _baseline = "unknown"
+            _baseline = "present:%d:%d" % (svc["was_enabled"], svc["was_active"])
         problem("SERVICE_STATE_UNKNOWN",
                 "UNKNOWN ORIGINAL STATE name=%s attempt_pending=%s "
                 "pending_pre_state=%s baseline=%s; mutation outcome "

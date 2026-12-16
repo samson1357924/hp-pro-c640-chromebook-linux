@@ -18630,6 +18630,12 @@ EOF
     chmod +x "$sandbox/stub/"*
 
     prepare_caller_sandbox_script "$sandbox" "$comp"
+    if [ "$comp" = power ]; then
+        # Use all shipped profiles. Confine both backup and rollback
+        # to the sandbox even when a test stubs install as a no-op.
+        cp -r "$REPO_ROOT/power" "$sandbox/power"
+        sed -i "s|\"/etc/|\"$sandbox/etc/|g" "$sandbox/install-caller-sandbox.sh"
+    fi
 
     python3 - "$sandbox/manifest/install-manifest.json" "$comp" << 'PY'
 import json, sys
@@ -28825,9 +28831,8 @@ _run_power_install() {
     # $1=sandbox [$2=DISTRO_FAMILY override, default debian]. Runs
     # the REAL install_power wrapper under the sandbox copy
     # (setup_caller_uninstall_sandbox power) with the package/DMI
-    # seams stubbed; config sources are absent under the sandbox
-    # SCRIPT_DIR (unless a test plants them), so those deploy
-    # branches skip. If $sandbox/pkg-stub.sh exists it is sourced
+    # seams stubbed and config paths sandboxed.
+    # If $sandbox/pkg-stub.sh exists it is sourced
     # after the default install_packages definition (see
     # _write_power_pkg_stub). STUB_POWER_* knob variables exported
     # by the caller are inherited by the sandbox shell and by the
@@ -29243,6 +29248,103 @@ test_power_pkg_failure_before_mutation_admin_state_untouched() {
     fi
 }
 
+test_power_missing_profile_preflight() {
+    local sandbox="/tmp/rollback-test-power-missing-profile"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local profile
+    for profile in tlp/99-hp-c640.conf modprobe.d/99-hp-c640-power.conf \
+        systemd/logind.conf.d/99-hp-c640-lid.conf wireplumber/50-disable-suspend.conf; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_pkg_stub "$sandbox"
+        _write_power_stateful_systemctl_stub "$sandbox"
+        rm "$sandbox/power/$profile"
+        _run_power_install "$sandbox"
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "Missing power profile $profile refuses install"
+        assert_contains "Missing or unreadable power configuration: $sandbox/power/$profile" "$(cat "$sandbox/install.stdout")" "Missing power profile names $profile"
+        assert_not_contains "install_packages" "$(cat "$sandbox/caller.log")" "Missing $profile skips packages"
+        assert_not_contains "systemctl-stub" "$(cat "$sandbox/caller.log")" "Missing $profile skips systemctl"
+        assert_eq "0" "$(manifest_count "$mp" services)" "Missing $profile skips capture"
+    done
+}
+
+test_power_aborted_package_preparation() {
+    # R74-12: fail the second begin either before its write or after
+    # rename. Nothing was dispatched; a later admin change must survive
+    # both direct uninstall and a successful re-baselining retry.
+    local sandbox="/tmp/rollback-test-power-aborted-package"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local mode
+    for mode in before after cleanup; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_stateful_systemctl_stub "$sandbox"
+        _write_power_pkg_stub "$sandbox"
+        _power_stub_unit "$sandbox" thermald 1 0 0
+        _power_stub_unit "$sandbox" tlp 1 0 0
+        cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ -n "${STUB_POWER_BEGIN_FAILURE:-}" ]; then
+    if [[ "$2" == *"MANIFEST_SERVICE_ATTEMPT_PENDING"* ]] && [ "${4:-}" = tlp ]; then
+        if [ "$STUB_POWER_BEGIN_FAILURE" = after ]; then
+            /usr/bin/python3 "$@" || exit 2
+        fi
+        exit 1
+    fi
+    if [[ "$2" == *"MANIFEST_SERVICE_ATTEMPT_CLEAR"* ]] && [ "${4:-}" = thermald ] && [ "$STUB_POWER_BEGIN_FAILURE" = cleanup ]; then
+        exit 1
+    fi
+fi
+exec /usr/bin/python3 "$@"
+EOF
+        chmod +x "$sandbox/stub/python3"
+        export STUB_POWER_BEGIN_FAILURE="$mode"
+        _run_power_install "$sandbox"
+        unset STUB_POWER_BEGIN_FAILURE
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "R74-12 $mode: second begin failed"
+        assert_contains "Failed to record the pending tlp" "$(cat "$sandbox/install.stdout")" "R74-12 $mode: tlp journal write reached"
+        assert_not_contains "install_packages thermald tlp" "$(cat "$sandbox/caller.log")" "R74-12 $mode: packages never dispatched"
+        assert_not_contains "enable --now" "$(cat "$sandbox/caller.log")" "R74-12 $mode: no enables"
+        _power_stub_unit "$sandbox" thermald 1 1 1
+        if [ "$mode" = cleanup ]; then
+            assert_contains "Could not confirm cleanup" "$(cat "$sandbox/install.stdout")" "R74-12: cleanup failure reported"
+            _run_power_uninstall "$sandbox"
+            assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "R74-12: unconfirmed cleanup blocks rollback"
+            assert_eq "thermald:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" "R74-12: failed cleanup keeps original pending evidence"
+        else
+            assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" "R74-12 $mode: undispatched journals cleared"
+            if [ "$mode" = after ]; then
+                _run_power_install "$sandbox"
+                assert_eq "0" "$(cat "$sandbox/install-rc.txt")" "R74-12: retry re-baselines admin state"
+                assert_contains "thermald:true:true:true:false:false:none" "$(_power_service_dump "$mp")" "R74-12: retry does not claim admin service"
+            fi
+            _run_power_uninstall "$sandbox"
+            assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt")" "R74-12 $mode: uninstall succeeds"
+            assert_eq "0" "$(manifest_count "$mp" services)" "R74-12 $mode: no stranded journals"
+        fi
+        assert_not_contains "thermald" "$(cat "$sandbox/caller.log")" "R74-12 $mode: no rollback verbs for admin-owned thermald"
+    done
+}
+
+test_power_conflicting_service_records() {
+    local sandbox="/tmp/rollback-test-power-conflicting-records"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target
+    for target in thermald thermald.service; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_stateful_systemctl_stub "$sandbox"
+        write_demo_services_manifest "$sandbox" '[
+            {"component":"power","name":"thermald","was_enabled":false,"was_active":false,"project_mutated":true},
+            {"component":"power","name":"'"$target"'","scope":"system","was_enabled":false,"was_active":false,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:0:0"},
+            {"component":"power","name":"tlp","was_present":false,"was_enabled":true,"was_active":true,"project_mutated":true}
+        ]'
+        _run_power_uninstall "$sandbox"
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "Conflicting power records ($target) fail rollback"
+        assert_contains "duplicate power service records" "$(cat "$sandbox/uninstall.stdout")" "Duplicate $target rejected before any verb"
+        assert_contains "baseline=inconsistent:present:1:1" "$(cat "$sandbox/uninstall.stdout")" "Inconsistent promoted baseline rejected"
+        assert_eq "3" "$(manifest_count "$mp" services)" "All conflicting power records retained"
+        assert_not_contains "systemctl-stub" "$(cat "$sandbox/caller.log")" "No systemctl actions on contradictory records"
+    done
+}
+
 test_power_config_deploy_failure_refuses_enables() {
     # Config-deploy failure AFTER packages succeed: the tlp config
     # `install -D` is forced to fail (stub install binary exits 1).
@@ -29281,7 +29383,7 @@ EOF
     assert_not_contains "Power optimizations installed successfully!" \
         "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "#64 cfg-fail: no success banner"
-    assert_contains "Failed to deploy /etc/tlp.d/99-hp-c640.conf (rc=1)" \
+    assert_contains "Failed to deploy $sandbox/etc/tlp.d/99-hp-c640.conf (rc=1)" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#64 cfg-fail: config deploy failure logged"
     assert_contains "Power configuration deployment failed; refusing to enable thermald/tlp" \
@@ -38063,6 +38165,9 @@ test_power_install_enable_failure_no_success_banner
 test_power_postinst_flip_absent_baseline_promotes_and_uninstall_disables
 test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs
 test_power_pkg_failure_before_mutation_admin_state_untouched
+test_power_missing_profile_preflight
+test_power_aborted_package_preparation
+test_power_conflicting_service_records
 test_power_config_deploy_failure_refuses_enables
 test_power_present_disabled_promoted_uninstall_restores
 test_power_enable_failure_no_diff_unpromoted_then_heal_promotes
