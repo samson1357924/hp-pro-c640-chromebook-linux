@@ -173,6 +173,18 @@ def parse_review_verdict(report_text: str) -> str | None:
     return max(verdicts, key=_VERDICT_PRIORITY.__getitem__)
 
 
+def _has_preserved_negative_verdict(text: str) -> bool:
+    """True iff ``text`` carries an anchored NEEDS_CHANGES/COMMENT verdict.
+
+    Used as the review gate's ``preserve_if`` so a valid negative verdict is
+    never discarded (and replaced by a fallback APPROVE) merely for being
+    short/truncated. Note an unclosed HTML comment synthesizes a COMMENT
+    verdict in ``_strip_fenced_blocks``; preserving that is still fail-closed
+    (COMMENT can never aggregate to approval).
+    """
+    return parse_review_verdict(text) in {"NEEDS_CHANGES", "COMMENT"}
+
+
 # Content that is solely a bracketed span (e.g. a verbatim prompt template
 # placeholder like ``[Bullet points referencing specific files...]``) is an
 # echo of the prompt, not substantive review content. Legit content that
@@ -540,6 +552,7 @@ class AgentOrchestrator:
                     "temperature": temperature,
                     "max_tokens": max_tokens,
                     "required_markers": ["**Verdict**"],
+                    "preserve_if": _has_preserved_negative_verdict,
                     "fallback_models": fallbacks,
                 }
                 if gate_min >= 0:

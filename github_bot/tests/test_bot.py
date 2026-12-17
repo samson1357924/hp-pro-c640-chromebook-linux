@@ -21,6 +21,7 @@ from agent_orchestrator import (  # noqa: E402
     AgentOrchestrator,
     ReviewContext,
     _diff_header_b_path,
+    _has_preserved_negative_verdict,
     _neutralize_role_report,
     extract_suggested_labels,
     parse_review_verdict,
@@ -288,6 +289,131 @@ class TestLLMResponseGating(unittest.TestCase):
 
         complete = "**Verdict**\n**Risk Level**\n**Required Action Items**\n" + padding * 3
         self.assertIsNone(unusable_completion_reason(complete, "stop", min_chars=20, required_markers=markers))
+
+    def test_preserve_if_saves_anchored_negative_from_ellipsis_and_min_chars(self) -> None:
+        markers = ["**Verdict**"]
+        for ending in ("...", "…"):
+            content = f"### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction{ending}"
+            with self.subTest(ending=ending):
+                rejected = unusable_completion_reason(content, "stop", min_chars=0, required_markers=markers)
+                self.assertIsNotNone(rejected)
+                self.assertIn("appears truncated", rejected)
+                self.assertIsNone(
+                    unusable_completion_reason(
+                        content, "stop", min_chars=0, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+                    )
+                )
+
+        short_negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nFix it."
+        self.assertLess(len(short_negative), 400)
+        rejected = unusable_completion_reason(short_negative, "stop", min_chars=400, required_markers=markers)
+        self.assertIsNotNone(rejected)
+        self.assertIn("too short", rejected)
+        self.assertIsNone(
+            unusable_completion_reason(
+                short_negative, "stop", min_chars=400, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+            )
+        )
+
+    def test_preserve_if_saves_anchored_negative_from_rejected_finish_reasons(self) -> None:
+        markers = ["**Verdict**"]
+        content = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
+        for finish_reason in ("length", "LENGTH", "max_tokens", "content_filter"):
+            with self.subTest(finish_reason=finish_reason):
+                rejected = unusable_completion_reason(content, finish_reason, min_chars=0, required_markers=markers)
+                self.assertIsNotNone(rejected)
+                self.assertIn(f"finish_reason={finish_reason.lower()}", rejected)
+                self.assertIsNone(
+                    unusable_completion_reason(
+                        content, finish_reason, min_chars=0, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+                    )
+                )
+
+    def test_preserve_if_does_not_save_approve_or_fenced_verdicts(self) -> None:
+        markers = ["**Verdict**"]
+        approve_short = "### Review\n- **Verdict**: APPROVE\nLooks fine."
+        self.assertIsNotNone(
+            unusable_completion_reason(
+                approve_short, "stop", min_chars=400, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+            )
+        )
+        self.assertIsNotNone(
+            unusable_completion_reason(
+                approve_short, "length", min_chars=0, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+            )
+        )
+        self.assertIsNotNone(
+            unusable_completion_reason(
+                approve_short + "...", "stop", min_chars=0, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+            )
+        )
+
+        fenced_only = "```\n- **Verdict**: NEEDS_CHANGES\n```\nThis template echo is not a real verdict..."
+        self.assertIn("**Verdict**", fenced_only)
+        self.assertIsNotNone(
+            unusable_completion_reason(
+                fenced_only, "stop", min_chars=0, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+            )
+        )
+        self.assertIsNotNone(
+            unusable_completion_reason(
+                fenced_only, "length", min_chars=0, required_markers=markers, preserve_if=_has_preserved_negative_verdict
+            )
+        )
+
+    def test_preserve_if_never_saves_empty_missing_marker_or_raising_predicate(self) -> None:
+        markers = ["**Verdict**"]
+        empty_reason = unusable_completion_reason(
+            "", "stop", min_chars=0, required_markers=markers, preserve_if=lambda _text: True
+        )
+        self.assertEqual(empty_reason, "LLM returned empty content")
+
+        long_missing_marker = "A serious issue requires correction. " * 5
+        missing_reason = unusable_completion_reason(
+            long_missing_marker, "stop", min_chars=0, required_markers=markers, preserve_if=lambda _text: True
+        )
+        self.assertIsNotNone(missing_reason)
+        self.assertIn("missing required marker: **Verdict**", missing_reason)
+        finish_missing_reason = unusable_completion_reason(
+            long_missing_marker, "length", min_chars=0, required_markers=markers, preserve_if=lambda _text: True
+        )
+        self.assertIsNotNone(finish_missing_reason)
+        self.assertIn("finish_reason=length", finish_missing_reason)
+
+        def raising_predicate(_text: str) -> bool:
+            raise RuntimeError("predicate failure")
+
+        short_negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nFix it."
+        self.assertIsNotNone(
+            unusable_completion_reason(
+                short_negative, "stop", min_chars=400, required_markers=markers, preserve_if=raising_predicate
+            )
+        )
+
+    def test_has_preserved_negative_verdict_semantics(self) -> None:
+        true_cases = {
+            "bare_needs_changes": "**Verdict**: NEEDS_CHANGES",
+            "backticked_needs_changes": "- **Verdict**: `NEEDS_CHANGES`",
+            "approve_and_needs_changes": "**Verdict**: APPROVE\n**Verdict**: NEEDS_CHANGES",
+            "comment": "**Verdict**: COMMENT",
+            "unclosed_html_synthetic_comment": "**Verdict**: APPROVE\n<!-- unclosed",
+        }
+        for label, text in true_cases.items():
+            with self.subTest(case=label):
+                self.assertTrue(_has_preserved_negative_verdict(text))
+
+        false_cases = {
+            "approve_only": "**Verdict**: APPROVE",
+            "fenced": "```\n**Verdict**: NEEDS_CHANGES\n```",
+            "html_hidden": "<!--\n**Verdict**: NEEDS_CHANGES\n-->",
+            "asymmetric_open_backtick": "**Verdict**: `NEEDS_CHANGES",
+            "asymmetric_close_backtick": "**Verdict**: NEEDS_CHANGES`",
+            "pipe_template": "**Verdict**: `APPROVE` | `NEEDS_CHANGES` | `COMMENT`",
+            "prose_mention": "The **Verdict**: NEEDS_CHANGES was mentioned in prose.",
+        }
+        for label, text in false_cases.items():
+            with self.subTest(case=label):
+                self.assertFalse(_has_preserved_negative_verdict(text))
 
 
 class TestMediaOcr(unittest.TestCase):
@@ -3693,20 +3819,37 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertEqual(validate_review_report(reply, "hardware_driver"), [])
         self.assertIn("Key Findings", validate_review_report(reply.replace("檢查完成", "[佔位文字]"), "hardware_driver"))
 
-    def test_negative_survives_real_client_gate_and_fallback(self) -> None:
+    def _run_real_client_review(
+        self,
+        primary_reply,
+        *,
+        primary_finish_reason="stop",
+        gate_min=0,
+        gate_absent=False,
+        fallback_reply=None,
+    ):
+        """Run a real-client review with a mocked provider; return (report, requested_models)."""
         from llm_client import LLMClient
+
+        def padded_approve(role_name):
+            # Pad past a positive gate (e.g. 400) so the other roles / fallback
+            # APPROVE replies themselves pass the gate under test.
+            return _approve_reply_for(role_name) + ("Supporting evidence was reviewed in detail across the changed files.\n" * 4)
+
+        if fallback_reply is None:
+            fallback_reply = padded_approve("hardware_driver")
         client = LLMClient()
         client.providers = {"test": {"name": "test", "baseUrl": "https://example.invalid/v1", "apikey": "test"}}
         client.default_provider = "test"
         client.models = {}
         client.same_model_retry_on_length = 0
-        negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
         replies = {
-            "primary-hardware_driver": negative,
-            "primary-script_safety": _approve_reply_for("script_safety"),
-            "primary-docs_public": _approve_reply_for("docs_public"),
-            "fallback-model": _approve_reply_for("hardware_driver"),
+            "primary-hardware_driver": primary_reply,
+            "primary-script_safety": padded_approve("script_safety"),
+            "primary-docs_public": padded_approve("docs_public"),
+            "fallback-model": fallback_reply,
         }
+        finish_reasons = {"primary-hardware_driver": primary_finish_reason}
         requested_models = []
 
         def provider_response(request, **_kwargs):
@@ -3714,12 +3857,16 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             requested_models.append(model)
             response = mock.MagicMock()
             response.headers = {"Content-Type": "application/json"}
-            response.read.return_value = json.dumps({"choices": [{"message": {"content": replies[model]}, "finish_reason": "stop"}]}).encode()
+            payload = {"choices": [{"message": {"content": replies[model]}, "finish_reason": finish_reasons.get(model, "stop")}]}
+            response.read.return_value = json.dumps(payload).encode()
             response.__enter__.return_value = response
             return response
 
         orch = AgentOrchestrator(Path(__file__).resolve().parents[1], client)
-        orch.config["llmResponseGate"] = {"minResponseChars": 0}
+        if gate_absent:
+            orch.config.pop("llmResponseGate", None)
+        else:
+            orch.config["llmResponseGate"] = {"minResponseChars": gate_min}
         for role in orch.config["reviewPipeline"]:
             orch.config["roles"][role]["model"] = f"primary-{role}"
             orch.config["roles"][role]["fallbackModels"] = ["fallback-model"]
@@ -3727,6 +3874,11 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
              mock.patch("urllib.request.urlopen", side_effect=provider_response):
             self.assertIn("fallback-model", orch._resolve_role_fallbacks(orch.config["roles"]["hardware_driver"]))
             report = orch.run_pr_review(_review_context())
+        return report, requested_models
+
+    def test_negative_survives_real_client_gate_and_fallback(self) -> None:
+        negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
+        report, requested_models = self._run_real_client_review(negative, gate_min=0)
         self.assertIn("❌ **NEEDS CHANGES**", report)
         self.assertIn("A serious issue requires correction.", report)
         self.assertIn("hardware_driver: NEEDS_CHANGES", report)
@@ -3735,16 +3887,83 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         self.assertEqual(requested_models, ["primary-hardware_driver", "primary-script_safety", "primary-docs_public"])
 
         # Positive control: a rejected primary must really reach the configured fallback.
-        replies["primary-hardware_driver"] = ""
-        replies["fallback-model"] = negative
-        requested_models.clear()
-        with mock.patch.object(client, "discover_models", return_value={}), \
-             mock.patch("urllib.request.urlopen", side_effect=provider_response):
-            fallback_report = orch.run_pr_review(_review_context())
+        fallback_report, requested_models = self._run_real_client_review("", gate_min=0, fallback_reply=negative)
         self.assertEqual(requested_models, ["primary-hardware_driver", "fallback-model", "primary-script_safety", "primary-docs_public"])
         self.assertIn("hardware_driver: NEEDS_CHANGES", fallback_report)
         self.assertIn("A serious issue requires correction.", fallback_report)
         self.assertIn("❌ **NEEDS CHANGES**", fallback_report)
+
+    def test_real_client_ellipsis_needs_changes_survives_gate0_no_fallback(self) -> None:
+        negative_ellipsis = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction..."
+        report, requested_models = self._run_real_client_review(negative_ellipsis, gate_min=0)
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("A serious issue requires correction", report)
+        self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+        self.assertNotIn("fallback-model", requested_models)
+        self.assertEqual(requested_models, ["primary-hardware_driver", "primary-script_safety", "primary-docs_public"])
+
+    def test_real_client_short_needs_changes_survives_positive_min400_no_fallback(self) -> None:
+        negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
+        self.assertLess(len(negative), 400)
+        report, requested_models = self._run_real_client_review(negative, gate_min=400)
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+        self.assertNotIn("fallback-model", requested_models)
+        self.assertEqual(requested_models, ["primary-hardware_driver", "primary-script_safety", "primary-docs_public"])
+
+    def test_real_client_short_needs_changes_survives_absent_gate_no_fallback(self) -> None:
+        negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
+        self.assertLess(len(negative), 100)
+        report, requested_models = self._run_real_client_review(negative, gate_absent=True)
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+        self.assertNotIn("fallback-model", requested_models)
+        self.assertEqual(requested_models, ["primary-hardware_driver", "primary-script_safety", "primary-docs_public"])
+
+    def test_real_client_needs_changes_survives_finish_length_gate0_no_fallback(self) -> None:
+        negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."
+        report, requested_models = self._run_real_client_review(negative, primary_finish_reason="length", gate_min=0)
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+        self.assertNotIn("fallback-model", requested_models)
+        self.assertEqual(requested_models, ["primary-hardware_driver", "primary-script_safety", "primary-docs_public"])
+
+    def test_real_client_comment_survives_gate_no_fallback_incomplete(self) -> None:
+        comment = "### Review\n- **Verdict**: COMMENT\nA serious issue requires correction."
+        for gate_min, finish_reason in ((400, "stop"), (0, "length")):
+            with self.subTest(gate_min=gate_min, finish_reason=finish_reason):
+                report, requested_models = self._run_real_client_review(
+                    comment, primary_finish_reason=finish_reason, gate_min=gate_min
+                )
+                self.assertIn("**INCOMPLETE", report)
+                self.assertNotIn("✅ **APPROVED**", report)
+                self.assertIn("hardware_driver: COMMENT", report)
+                self.assertNotIn("fallback-model", requested_models)
+
+    def test_real_client_short_approve_falls_back_to_full_approve(self) -> None:
+        approve_short = "### Review\n- **Verdict**: APPROVE\nLooks fine."
+        variants = ((approve_short, 400), (approve_short + "...", 0))
+        for primary_reply, gate_min in variants:
+            with self.subTest(gate_min=gate_min, primary_reply=primary_reply):
+                report, requested_models = self._run_real_client_review(primary_reply, gate_min=gate_min)
+                self.assertIn("✅ **APPROVED**", report)
+                self.assertIn("hardware_driver: APPROVE", report)
+                self.assertEqual(
+                    requested_models,
+                    ["primary-hardware_driver", "fallback-model", "primary-script_safety", "primary-docs_public"],
+                )
+
+    def test_real_client_fenced_needs_changes_falls_back_to_full_approve(self) -> None:
+        fenced_only = "```\n- **Verdict**: NEEDS_CHANGES\n```\nThis template echo is not a real verdict."
+        self.assertIn("**Verdict**", fenced_only)
+        report, requested_models = self._run_real_client_review(fenced_only, primary_finish_reason="length", gate_min=0)
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertIn("hardware_driver: APPROVE", report)
+        self.assertNotIn("hardware_driver: NEEDS_CHANGES", report)
+        self.assertEqual(
+            requested_models,
+            ["primary-hardware_driver", "fallback-model", "primary-script_safety", "primary-docs_public"],
+        )
 
     def test_pr_body_truncation_is_disclosed(self) -> None:
         orch, stub = _make_stub_orchestrator(_approve_replies_for_pipeline())

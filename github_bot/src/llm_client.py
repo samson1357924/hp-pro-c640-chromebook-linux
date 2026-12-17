@@ -580,6 +580,7 @@ class LLMClient:
         timeout_seconds: int | None = None,
         min_chars: int = DEFAULT_MIN_RESPONSE_CHARS,
         required_markers: list[str] | None = None,
+        preserve_if: Callable[[str], bool] | None = None,
         fallback_models: list[str] | None = None,
     ) -> str:
         """Call an LLM model with automatic retry on truncation and fallback model support."""
@@ -621,6 +622,7 @@ class LLMClient:
                         timeout_seconds=timeout_seconds,
                         min_chars=min_chars,
                         required_markers=required_markers,
+                        preserve_if=preserve_if,
                     )
                 except LLMClientError as exc:
                     last_error = exc
@@ -644,6 +646,7 @@ class LLMClient:
         timeout_seconds: int | None,
         min_chars: int,
         required_markers: list[str] | None,
+        preserve_if: Callable[[str], bool] | None,
     ) -> str:
         provider = self.get_provider_for_model(model_id)
         pname = provider.get("name", self.default_provider)
@@ -680,6 +683,7 @@ class LLMClient:
                     timeout=timeout,
                     min_chars=min_chars,
                     required_markers=required_markers,
+                    preserve_if=preserve_if,
                 )
             except LLMClientError as exc:
                 last_error = exc
@@ -708,6 +712,7 @@ class LLMClient:
         timeout: int,
         min_chars: int,
         required_markers: list[str] | None,
+        preserve_if: Callable[[str], bool] | None,
     ) -> str:
         provider = self.providers.get(pname, {})
         use_streaming = bool(self.enable_streaming and provider.get("enableStreaming", True))
@@ -768,7 +773,16 @@ class LLMClient:
             # If responses endpoint failed with 404, attempt fallback to chat/completions
             if exc.code == 404 and "responses" in endpoint:
                 return self._fallback_openai_call(
-                    base_url, api_key, model_id, prepared_messages, temperature, max_tokens, timeout, min_chars, required_markers
+                    base_url,
+                    api_key,
+                    model_id,
+                    prepared_messages,
+                    temperature,
+                    max_tokens,
+                    timeout,
+                    min_chars,
+                    required_markers,
+                    preserve_if,
                 )
             raise LLMClientError(f"HTTP {exc.code} from {_redact_url(endpoint)}: {detail[:500]}") from exc
         except Exception as exc:
@@ -781,6 +795,7 @@ class LLMClient:
             min_chars=min_chars,
             required_markers=required_markers,
             reject_finish_reasons=self.reject_finish_reasons,
+            preserve_if=preserve_if,
         )
         if rejection:
             raise LLMClientError(rejection)
@@ -797,6 +812,7 @@ class LLMClient:
         timeout: int,
         min_chars: int,
         required_markers: list[str] | None,
+        preserve_if: Callable[[str], bool] | None,
     ) -> str:
         endpoint = f"{base_url.rstrip('/')}/chat/completions"
         body = {
@@ -832,7 +848,12 @@ class LLMClient:
             raise LLMClientError(f"LLM fallback request to {_redact_url(endpoint)} failed: {type(exc).__name__}: {safe_exc}") from exc
 
         rejection = unusable_completion_reason(
-            content, finish_reason, min_chars=min_chars, required_markers=required_markers, reject_finish_reasons=self.reject_finish_reasons
+            content,
+            finish_reason,
+            min_chars=min_chars,
+            required_markers=required_markers,
+            reject_finish_reasons=self.reject_finish_reasons,
+            preserve_if=preserve_if,
         )
         if rejection:
             raise LLMClientError(rejection)
@@ -986,22 +1007,35 @@ def unusable_completion_reason(
     min_chars: int = DEFAULT_MIN_RESPONSE_CHARS,
     required_markers: list[str] | None = None,
     reject_finish_reasons: set[str] | None = None,
+    preserve_if: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Validate that the completion is complete, not truncated, and meets markers."""
     reject_reasons = reject_finish_reasons or set(DEFAULT_REJECT_FINISH_REASONS)
     reason = (finish_reason or "").lower()
-    if reason in reject_reasons:
-        return f"unusable completion (finish_reason={reason})"
-
     content = (text or "").strip()
-    if not content:
-        return "LLM returned empty content"
-    if len(content) < int(min_chars):
-        return f"unusable completion (too short: {len(content)} < {min_chars} chars)"
-    if content.endswith(("...", "…")) and len(content) < max(min_chars * 2, 600):
-        return "unusable completion (appears truncated)"
-
+    missing_marker: str | None = None
     for marker in required_markers or []:
         if marker and marker.lower() not in content.lower():
-            return f"unusable completion (missing required marker: {marker})"
-    return None
+            missing_marker = marker
+            break
+
+    if reason in reject_reasons:
+        rejection: str | None = f"unusable completion (finish_reason={reason})"
+    elif not content:
+        rejection = "LLM returned empty content"
+    elif len(content) < int(min_chars):
+        rejection = f"unusable completion (too short: {len(content)} < {min_chars} chars)"
+    elif content.endswith(("...", "…")) and len(content) < max(min_chars * 2, 600):
+        rejection = "unusable completion (appears truncated)"
+    elif missing_marker is not None:
+        rejection = f"unusable completion (missing required marker: {missing_marker})"
+    else:
+        return None
+
+    if preserve_if is not None and content and missing_marker is None:
+        try:
+            if preserve_if(content):
+                return None
+        except Exception:
+            pass
+    return rejection
