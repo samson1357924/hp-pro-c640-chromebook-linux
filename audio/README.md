@@ -98,9 +98,10 @@ Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
 * **Deferred (no reachable user manager: no active session / unreachable)
   → exit 0**: qualified success banner (`… completed successfully
   (deferred activation): profiles installed; PipeWire/WirePlumber will
-  activate on next login or reboot.`); `alsactl init` and verification
-  misses are warn-only in this state. Exception: an `alsactl` sudo probe
-  failure (`Could not probe alsactl via sudo …`) exits 1 (FAIL banner).
+  activate on next login or reboot.`); routing/verification misses are
+  warn-only in this state (no restarted session to verify against).
+  A missing `alsactl` binary alone is warn-only. A present-but-failing
+  `alsactl init` and an `alsactl` sudo probe failure both exit 1 (FAIL).
 * **Restart failed, or manager probe indeterminate → exit 1**: FAIL
   banner (`Audio UCM configuration FAILED; profiles may be installed but
   audio is NOT fully active …`); profiles installed but audio not active,
