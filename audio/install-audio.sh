@@ -78,12 +78,12 @@ check_audio_status() {
                 WPCTL_ERR_TEXT=""
                 WPCTL_ERR_FILE=""
                 WPCTL_CTX_MODE="caller"
-                _run_wpctl inspect "$WPCTL_SINK_ID"
-                case "$WPCTL_OUT" in
-                    *rt5682*)
-                        _chk_identified=1
-                        ;;
-                esac
+                WPCTL_CTX_USER=""
+                WPCTL_CTX_UID=""
+                _run_wpctl_inspect "$WPCTL_SINK_ID"
+                if _wpctl_inspect_confirms_sofrt5682 "$WPCTL_RC" "$WPCTL_OUT"; then
+                    _chk_identified=1
+                fi
             fi
             if [ "$_chk_identified" -eq 1 ] && { [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "default-unassociated" ]; }; then
                 log_success "  PipeWire Speaker sink is active (default, identity verified via inspect)!"
@@ -166,7 +166,10 @@ _manager_probe_state() {
         return 0
     fi
     case "${2:-}" in
-        *"No such file or directory"* | *"No medium found"* | *"Connection refused"* | *"Failed to connect to socket"* | *"Failed to connect to bus: No such file"* | *"DBUS_SESSION_BUS_ADDRESS"*not\ defined* | *"XDG_RUNTIME_DIR"*not\ defined* | *"System has not been booted with systemd"*)
+        # Explicit "no session / no socket / unbooted" evidence only.
+        # Do NOT classify generic socket/bus connect errors as absent:
+        # "Permission denied" or ambiguous transport failures must be indeterminate.
+        *"No such file or directory"* | *"Connection refused"* | *"No medium found"* | *"DBUS_SESSION_BUS_ADDRESS"*not\ defined* | *"XDG_RUNTIME_DIR"*not\ defined* | *"System has not been booted with systemd"*)
             printf 'absent\n'
             ;;
         *) printf 'indeterminate\n' ;;
@@ -349,6 +352,14 @@ _run_wpctl_inspect() {
     _run_wpctl inspect "${1:-}"
 }
 
+# Structured identity check (R77-12): require inspect success AND an
+# alsa.card_name property value containing sof-rt5682. Do not match arbitrary
+# rt5682 substrings elsewhere in inspect output.
+_wpctl_inspect_confirms_sofrt5682() {
+    [ "${1:-1}" -eq 0 ] || return 1
+    printf '%s\n' "${2:-}" | grep -Eq '^[[:space:]]*alsa\.card_name[[:space:]]*=[[:space:]]*"[^"]*sof-rt5682[^"]*"'
+}
+
 _install_audio_body() {
     log_section "Installing ALSA UCM2 Profiles for HP Pro c640 (Dratini)"
 
@@ -382,12 +393,12 @@ _install_audio_body() {
     # each rc, report success only on rc0, propagate at the end. Matrix:
     #   restarted + routing verified  -> success banner, rc0
     #   user manager absent (deferred) -> qualified success banner, rc0
-    #     (probe state absent only; alsactl-init-fail deferred is warn-only
-    #     rc0; see below)
+    #     (probe state absent only; verification misses are warn-only when
+    #     no restarted session exists)
     #   user-manager probe indeterminate -> FAIL banner, rc1, no restart
-    #     attempted (any probe error other than the connection-failure
-    #     message that establishes absence)
-    #   restart / alsactl-init (restarted) / verify fail -> FAIL banner, rc1
+    #     attempted (absence only on explicit no-session/no-socket evidence)
+    #   restart / verify fail (restarted) -> FAIL banner, rc1
+    #   alsactl init failure (present-but-failing) -> FAIL banner, rc1
     #   alsactl probe failure (could not probe via sudo) -> always rc1
     #   dry-run                        -> dry-run lines only, rc0
     local result_rc=0
@@ -605,12 +616,20 @@ _install_audio_body() {
             poll_interval=1
         fi
     fi
-    # Cap total verification wait to a practical bound (R77-09): avoid
-    # holding the manifest lock for excessively long stalled polls.
+    # Cap total verification wait to a practical bound (R77-09/R77-14): avoid
+    # holding the manifest lock for excessively long stalled polls. Use a
+    # ceiling for fractional intervals so 0.9s cannot bypass the cap.
     local _total_budget=0
-    _total_budget=$((poll_attempts * ${poll_interval_int:-1}))
+    local _budget_interval_int="${poll_interval_int:-1}"
+    case "$poll_interval" in
+        *.*) _budget_interval_int=$((10#${poll_interval_int:-0} + 1)) ;;
+    esac
+    if [ "$_budget_interval_int" -lt 1 ]; then
+        _budget_interval_int=1
+    fi
+    _total_budget=$((poll_attempts * _budget_interval_int))
     if [ "$_total_budget" -gt 120 ]; then
-        log_warn "Verification total budget (${poll_attempts}x${poll_interval_int:-1}s=${_total_budget}s) exceeds 120s; capping to 10 attempts x 1s"
+        log_warn "Verification total budget (${poll_attempts}x${poll_interval}s, budgeted ${_total_budget}s) exceeds 120s; capping to 10 attempts x 1s"
         poll_attempts=10
         poll_interval=1
         poll_interval_int=1
@@ -729,18 +748,17 @@ _install_audio_body() {
             _parse_wpctl_status "$WPCTL_OUT"
             wpctl_matched_line="$WPCTL_SINK_LINE"
             if [ "$WPCTL_SINK_STATE" = "verified-default" ] || [ "$WPCTL_SINK_STATE" = "default-unassociated" ]; then
+                # A default candidate changed the state; stale nondefault evidence is not fresh.
+                found_nondefault_id=""
+                found_nondefault_line=""
                 if [ -n "$WPCTL_SINK_ID" ]; then
                     _run_wpctl_inspect "$WPCTL_SINK_ID"
+                    if _wpctl_inspect_confirms_sofrt5682 "$WPCTL_RC" "$WPCTL_OUT"; then
+                        wpctl_outcome="verified"
+                        break
+                    fi
                     if [ "$WPCTL_RC" -eq 0 ]; then
-                        case "$WPCTL_OUT" in
-                            *rt5682*)
-                                wpctl_outcome="verified"
-                                break
-                                ;;
-                            *)
-                                wpctl_last_state="unassociated"
-                                ;;
-                        esac
+                        wpctl_last_state="unassociated"
                     else
                         if [ "$WPCTL_RC" -eq 127 ]; then
                             wpctl_outcome="missing"
@@ -769,19 +787,24 @@ _install_audio_body() {
                     wpctl_last_state="absent"
                 fi
             elif [ "$WPCTL_SINK_STATE" = "present-not-default" ]; then
-                if [ -n "$WPCTL_SINK_ID" ] && [ -z "$found_nondefault_id" ]; then
+                local _nondefault_confirmed=0
+                if [ -n "$WPCTL_SINK_ID" ]; then
                     _run_wpctl_inspect "$WPCTL_SINK_ID"
-                    if [ "$WPCTL_RC" -eq 0 ]; then
-                        case "$WPCTL_OUT" in
-                            *rt5682*)
-                                found_nondefault_id="$WPCTL_SINK_ID"
-                                found_nondefault_line="$WPCTL_SINK_LINE"
-                                ;;
-                        esac
+                    if _wpctl_inspect_confirms_sofrt5682 "$WPCTL_RC" "$WPCTL_OUT"; then
+                        found_nondefault_id="$WPCTL_SINK_ID"
+                        found_nondefault_line="$WPCTL_SINK_LINE"
+                        _nondefault_confirmed=1
                     fi
+                fi
+                if [ "$_nondefault_confirmed" -ne 1 ]; then
+                    # Not confirmed on this poll: clear stale evidence.
+                    found_nondefault_id=""
+                    found_nondefault_line=""
                 fi
                 wpctl_last_state="present-not-default"
             else
+                found_nondefault_id=""
+                found_nondefault_line=""
                 wpctl_last_state="$WPCTL_SINK_STATE"
             fi
             if [ "$wpctl_attempt" -lt "$wpctl_bound" ]; then
@@ -875,6 +898,10 @@ _install_audio_body() {
     fi
     if [ "$restart_state" = "deferred" ]; then
         log_success "Audio UCM configuration completed successfully (deferred activation): profiles installed; PipeWire/WirePlumber will activate on next login or reboot."
+    elif [ "${wpctl_outcome:-}" = "verified-nondefault" ] && [ "$restart_scope" = "wireplumber-only" ]; then
+        log_success "Audio UCM configuration completed successfully! 🔊 Audio profiles installed and WirePlumber restarted (caller session); target sof-rt5682 Speaker sink is present and identity-verified but NOT the default (routing unchanged)."
+    elif [ "${wpctl_outcome:-}" = "verified-nondefault" ]; then
+        log_success "Audio UCM configuration completed successfully! 🔊 Audio profiles installed and restarted; target sof-rt5682 Speaker sink is present and identity-verified but NOT the default (routing unchanged)."
     elif [ "$restart_scope" = "wireplumber-only" ]; then
         log_success "Audio UCM configuration completed successfully! 🔊 Audio profiles installed and WirePlumber restarted (caller session); routing verified."
     else

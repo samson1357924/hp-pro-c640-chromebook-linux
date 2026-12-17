@@ -404,8 +404,15 @@ if [ -z "$_fixture" ]; then
 fi
 if [ "${1:-status}" = "inspect" ]; then
     if [ "${STUB_WPCTL_INSPECT_RC:-0}" != "0" ]; then
+        if [ -n "${STUB_WPCTL_INSPECT_OUTPUT:-}" ]; then
+            printf '%s\n' "${STUB_WPCTL_INSPECT_OUTPUT}"
+        fi
         printf '%s\n' "${STUB_WPCTL_INSPECT_ERR:-Could not connect to PipeWire}" >&2
         exit "${STUB_WPCTL_INSPECT_RC:-0}"
+    fi
+    if [ -n "${STUB_WPCTL_INSPECT_OUTPUT:-}" ]; then
+        printf '%s\n' "${STUB_WPCTL_INSPECT_OUTPUT}"
+        exit 0
     fi
     if [ "${STUB_WPCTL_ASSOC:-}" = "1" ]; then
         _assoc=1
@@ -456,6 +463,13 @@ esac
 case "$_delay" in
     "" | *[!0-9]*) _delay=0 ;;
 esac
+if [ -n "${STUB_WPCTL_FIXTURE_SEQUENCE:-}" ]; then
+    IFS=',' read -r -a _seq <<< "${STUB_WPCTL_FIXTURE_SEQUENCE}"
+    _idx=$((_count - 1))
+    if [ "$_idx" -lt 0 ]; then _idx=0; fi
+    if [ "$_idx" -ge "${#_seq[@]}" ]; then _idx=$((${#_seq[@]} - 1)); fi
+    _fixture="${_seq[$_idx]}"
+fi
 if [ "$_count" -le "$_fail" ]; then
     printf '%s\n' "${STUB_WPCTL_FAIL_ERR:-Could not connect to PipeWire}" >&2
     exit "${STUB_WPCTL_FAIL_RC:-2}"
@@ -581,12 +595,14 @@ invoke_audio() {
         STUB_WPCTL_SPEAKER="${STUB_WPCTL_SPEAKER:-1}" \
         STUB_WPCTL_RC="${STUB_WPCTL_RC:-}" \
         STUB_WPCTL_FIXTURE="${STUB_WPCTL_FIXTURE:-}" \
+        STUB_WPCTL_FIXTURE_SEQUENCE="${STUB_WPCTL_FIXTURE_SEQUENCE:-}" \
         STUB_WPCTL_DELAY_ATTEMPTS="${STUB_WPCTL_DELAY_ATTEMPTS:-0}" \
         STUB_WPCTL_FAIL_ATTEMPTS="${STUB_WPCTL_FAIL_ATTEMPTS:-0}" \
         STUB_WPCTL_FAIL_RC="${STUB_WPCTL_FAIL_RC:-}" \
         STUB_WPCTL_FAIL_ERR="${STUB_WPCTL_FAIL_ERR:-}" \
         STUB_WPCTL_INSPECT_RC="${STUB_WPCTL_INSPECT_RC:-}" \
         STUB_WPCTL_INSPECT_ERR="${STUB_WPCTL_INSPECT_ERR:-}" \
+        STUB_WPCTL_INSPECT_OUTPUT="${STUB_WPCTL_INSPECT_OUTPUT:-}" \
         STUB_WPCTL_ASSOC="${STUB_WPCTL_ASSOC:-}" \
         CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS="${CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS:-3}" \
         CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL="${CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL:-0}" \
@@ -609,12 +625,14 @@ reset_knobs() {
     STUB_WPCTL_SPEAKER=1
     STUB_WPCTL_RC=""
     STUB_WPCTL_FIXTURE=""
+    STUB_WPCTL_FIXTURE_SEQUENCE=""
     STUB_WPCTL_DELAY_ATTEMPTS=""
     STUB_WPCTL_FAIL_ATTEMPTS=""
     STUB_WPCTL_FAIL_RC=""
     STUB_WPCTL_FAIL_ERR=""
     STUB_WPCTL_INSPECT_RC=""
     STUB_WPCTL_INSPECT_ERR=""
+    STUB_WPCTL_INSPECT_OUTPUT=""
     STUB_WPCTL_ASSOC=""
     CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=""
     CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=""
@@ -914,6 +932,19 @@ test_primary_probe_indeterminate() {
     assert_no_restart_attempted "$CASE_DIR" "primary-probe-indeterminate"
 }
 
+# (viii-b) Primary probe: socket Permission denied is NOT absence -> rc!=0.
+test_primary_probe_socket_permission_denied() {
+    reset_knobs
+    new_case primary-probe-socket-perm
+    export CASE_SESSION=1 STUB_MANAGER_RC=1 STUB_MANAGER_ERR="Failed to connect to socket /run/user/1000/systemd/private: Permission denied"
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "primary-probe-socket-perm: rc nonzero (permission denied is not absence)"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "primary-probe-socket-perm: FAIL banner"
+    assert_contains "Permission denied" "$LAST_OUT" "primary-probe-socket-perm: probe error surfaced"
+    assert_not_contains "(deferred activation)" "$LAST_OUT" "primary-probe-socket-perm: no deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "primary-probe-socket-perm"
+}
+
 # (ix) Caller manager reachable but WirePlumber restart rc1 -> rc!=0,
 # NOT-restarted error with wireplumber-only remediation.
 test_fallback_restart_failure() {
@@ -950,6 +981,18 @@ test_fallback_probe_systemctl_missing() {
     assert_eq "0" "$LAST_RC" "fallback-probe-missing-bin: rc 0 (deferred when systemctl missing)"
     assert_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-missing-bin: deferred banner"
     assert_no_restart_attempted "$CASE_DIR" "fallback-probe-missing-bin"
+}
+
+# (xi-b) Fallback probe: socket Permission denied is NOT absence -> rc!=0.
+test_fallback_probe_socket_permission_denied() {
+    reset_knobs
+    new_case fallback-probe-socket-perm
+    export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_MANAGER_ERR="Failed to connect to socket /run/user/1000/systemd/private: Permission denied"
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "fallback-probe-socket-perm: rc nonzero (permission denied is not absence)"
+    assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-probe-socket-perm: FAIL banner"
+    assert_not_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-socket-perm: no deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "fallback-probe-socket-perm"
 }
 
 # (xii) Sink enumerates only on the third poll -> bounded polling
@@ -1008,7 +1051,7 @@ test_speaker_outside_sinks() {
 }
 
 # (xvi) Associated target Speaker present but not the default -> qualified
-# warning, rc0 (R77-07).
+# warning, rc0 (R77-07). Banner must not claim routing verified.
 test_not_default() {
     reset_knobs
     new_case not-default
@@ -1017,6 +1060,8 @@ test_not_default() {
     invoke_audio "$CASE_DIR"
     assert_eq "0" "$LAST_RC" "not-default: rc 0 when target Speaker verified but not default"
     assert_contains "NOT the current default sink" "$LAST_OUT" "not-default: qualified non-default wording"
+    assert_contains "routing unchanged" "$LAST_OUT" "not-default: banner states routing unchanged"
+    assert_not_contains "routing verified" "$LAST_OUT" "not-default: no generic routing-verified banner"
     assert_not_contains "Audio UCM configuration FAILED" "$LAST_OUT" "not-default: no FAIL banner"
 }
 
@@ -1196,9 +1241,79 @@ test_poll_env_overflow() {
     assert_not_contains "integer expected" "$LAST_OUT" "poll-env-overflow: no arithmetic overflow noise"
 }
 
+# (xxx) Fractional interval must not bypass total-budget cap (R77-14).
+test_poll_env_fractional_budget_capped() {
+    reset_knobs
+    new_case poll-env-fractional-cap
+    export CASE_SESSION=1
+    export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=200 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0.9
+    invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "poll-env-fractional-cap: rc 0 (capped budget still verifies)"
+    assert_contains "exceeds 120s; capping to 10 attempts x 1s" "$LAST_OUT" "poll-env-fractional-cap: budget cap warning"
+    assert_contains "PipeWire Speaker sink verified!" "$LAST_OUT" "poll-env-fractional-cap: still verified after cap"
+}
+
+# (xxxi) Inspect output mentions rt5682 in an unrelated property but
+# alsa.card_name is not sof-rt5682 -> must NOT verify (R77-12).
+test_inspect_unrelated_rt5682_property_not_verified() {
+    reset_knobs
+    new_case inspect-unrelated-rt5682
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE=good
+    export STUB_WPCTL_INSPECT_OUTPUT='id 118, type PipeWire:Interface:Node
+    alsa.card_name = "USB-Audio"
+    node.nick = "rt5682-mic"
+    media.class = "Audio/Sink"'
+    export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=2 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "inspect-unrelated-rt5682: rc nonzero (card_name not sof-rt5682)"
+    assert_not_contains "PipeWire Speaker sink verified" "$LAST_OUT" "inspect-unrelated-rt5682: no verified line"
+}
+
+# (xxxii) Nondefault identity verified on poll 1 but sink disappears by poll 2
+# -> must NOT succeed as verified-nondefault (R77-13 fresh evidence).
+test_nondefault_disappears_during_poll() {
+    reset_knobs
+    new_case nondefault-disappears
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE_SEQUENCE='not-default,empty'
+    export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=2 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "nondefault-disappears: rc nonzero when nondefault sink disappears"
+    assert_not_contains "routing unchanged" "$LAST_OUT" "nondefault-disappears: no nondefault success banner"
+    assert_not_contains "completed successfully" "$LAST_OUT" "nondefault-disappears: no success banner"
+}
+
+# (xxxiii) Nondefault identity-verified sink remains present across polls ->
+# qualified success, banner must not claim routing verified (R77-13).
+test_nondefault_stable_across_polls() {
+    reset_knobs
+    new_case nondefault-stable
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE_SEQUENCE='empty,not-default,not-default'
+    export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=3 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0
+    invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "nondefault-stable: rc 0 when nondefault target stays verified"
+    assert_contains "NOT the current default sink" "$LAST_OUT" "nondefault-stable: qualified warning"
+    assert_contains "routing unchanged" "$LAST_OUT" "nondefault-stable: banner says routing unchanged"
+    assert_not_contains "routing verified" "$LAST_OUT" "nondefault-stable: no generic routing-verified banner"
+}
+
+# (xxxiv) Failed inspect whose output mentions rt5682 must NOT verify (R77-12).
+test_inspect_failure_output_mentions_rt5682() {
+    reset_knobs
+    new_case inspect-fail-mentions-rt5682
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE=good
+    export STUB_WPCTL_INSPECT_RC=1
+    export STUB_WPCTL_INSPECT_OUTPUT='alsa.card_name = "sof-rt5682"'
+    export STUB_WPCTL_INSPECT_ERR="inspect failed"
+    export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=2 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=0
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "inspect-fail-mentions-rt5682: rc nonzero (inspect failed)"
+    assert_not_contains "PipeWire Speaker sink verified" "$LAST_OUT" "inspect-fail-mentions-rt5682: no verified line"
+}
+
 test_restart_failure
 test_primary_stale_dir
 test_primary_probe_indeterminate
+test_primary_probe_socket_permission_denied
 test_no_session_deferred
 test_restart_success
 test_verify_wpctl_failure
@@ -1210,6 +1325,7 @@ test_fallback_restart_success
 test_fallback_restart_failure
 test_fallback_unit_missing
 test_fallback_probe_systemctl_missing
+test_fallback_probe_socket_permission_denied
 test_deferred_verify_failure
 test_deferred_alsactl_failure
 test_fallback_verify_failure
@@ -1235,6 +1351,11 @@ test_deferred_does_not_poll
 test_invalid_poll_env
 test_fallback_no_systemd_deferred
 test_poll_env_overflow
+test_poll_env_fractional_budget_capped
+test_inspect_unrelated_rt5682_property_not_verified
+test_nondefault_disappears_during_poll
+test_nondefault_stable_across_polls
+test_inspect_failure_output_mentions_rt5682
 
 echo "audio-install-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then
