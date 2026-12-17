@@ -1876,10 +1876,16 @@ test_hostname_short_fqdn_forms_redacted() {
             lspci_content="$(cat "$lspci_file" 2> /dev/null || true)"
             assert_not_contains "myhost.example.test" "$lspci_content" "hostname-fqdn-primary: fqdn redacted"
             assert_not_contains "alt-host=myhost" "$lspci_content" "hostname-fqdn-primary: short alt redacted"
+            assert_not_contains "example.test" "$lspci_content" "hostname-fqdn-primary: no residual domain suffix"
             assert_contains "host=<HOSTNAME>" "$lspci_content" "hostname-fqdn-primary: primary marker present"
             assert_contains "alt-host=<HOSTNAME>" "$lspci_content" "hostname-fqdn-primary: short alt marker present"
             if grep -R -qF -- "myhost.example.test" "$extract_dir" 2> /dev/null; then
                 fail "hostname-fqdn-primary: fqdn leaked elsewhere"
+            else
+                ok
+            fi
+            if grep -R -qF -- "example.test" "$extract_dir" 2> /dev/null; then
+                fail "hostname-fqdn-primary: residual domain suffix leaked elsewhere"
             else
                 ok
             fi
@@ -1913,9 +1919,16 @@ test_hostname_short_fqdn_forms_redacted() {
             lspci_content="$(cat "$lspci_file" 2> /dev/null || true)"
             assert_not_contains "myhost.example.test" "$lspci_content" "hostname-short-primary: fqdn alt redacted"
             assert_not_contains "host=myhost" "$lspci_content" "hostname-short-primary: short primary redacted"
-            assert_contains "alt-host=<HOSTNAME>" "$lspci_content" "hostname-short-primary: fqdn alt marker present"
+            assert_not_contains "example.test" "$lspci_content" "hostname-short-primary: no residual domain suffix (partial-replacement guard)"
+            assert_contains "host=<HOSTNAME>" "$lspci_content" "hostname-short-primary: short primary replaced"
+            assert_contains "alt-host=<HOSTNAME>" "$lspci_content" "hostname-short-primary: fqdn alt fully replaced"
             if grep -R -qF -- "myhost.example.test" "$extract_dir" 2> /dev/null; then
                 fail "hostname-short-primary: fqdn leaked elsewhere"
+            else
+                ok
+            fi
+            if grep -R -qF -- "example.test" "$extract_dir" 2> /dev/null; then
+                fail "hostname-short-primary: residual domain suffix leaked elsewhere (partial replacement)"
             else
                 ok
             fi

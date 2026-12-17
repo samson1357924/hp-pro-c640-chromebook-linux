@@ -342,7 +342,9 @@ case "$REDACT_HOSTNAME_RAW" in
         fi
         ;;
     *)
-        _c640_hn_domain="$(hostname -d 2> /dev/null | tr -d '\r\n' || true)"
+        _c640_hn_domain="$(hostname -d 2> /dev/null || true)"
+        _c640_hn_domain="${_c640_hn_domain%$'\n'}"
+        _c640_hn_domain="${_c640_hn_domain%$'\r'}"
         if [ -n "$_c640_hn_domain" ] && [ "$_c640_hn_domain" != "(none)" ] && [[ $_c640_hn_domain != *[[:cntrl:][:space:]]* ]]; then
             _c640_hn_fqdn="${REDACT_HOSTNAME_RAW}.${_c640_hn_domain}"
             if [ "${_c640_hn_fqdn,,}" != "${REDACT_HOSTNAME_RAW,,}" ] && [[ ${_c640_hn_fqdn,,} == "${REDACT_HOSTNAME_RAW,,}."* ]]; then
@@ -377,25 +379,54 @@ REDACT_ARGS=(
 )
 # Unconditional hostname replacement (no boundary consumption) so repeated
 # adjacent occurrences separated by punctuation/whitespace are all redacted.
-REDACT_ARGS+=(
-    -e "s#${REDACT_HOSTNAME}#<HOSTNAME>#gI"
-)
+# Longer forms must be redacted before shorter overlapping forms (R75-13):
+# otherwise a short primary can partially replace an FQDN and leave a residual
+# domain suffix.
+_c640_hn_all_raw=("$REDACT_HOSTNAME_RAW")
 if [ "${#REDACT_HOSTNAME_EXTRA_RAW[@]}" -gt 0 ]; then
     for _c640_hn_extra in "${REDACT_HOSTNAME_EXTRA_RAW[@]}"; do
-        [ -n "$_c640_hn_extra" ] || continue
+        [ -n "$_c640_hn_extra" ] && _c640_hn_all_raw+=("$_c640_hn_extra")
+    done
+fi
+# Sort by length descending so longer overlapping forms are redacted first.
+_c640_hn_sorted_raw=()
+for _c640_hn_extra in "${_c640_hn_all_raw[@]}"; do
+    [ -n "$_c640_hn_extra" ] || continue
+    _c640_hn_inserted=0
+    _c640_hn_new_sorted=()
+    for _c640_hn_existing in "${_c640_hn_sorted_raw[@]+"${_c640_hn_sorted_raw[@]}"}"; do
+        if [ "$_c640_hn_inserted" -eq 0 ] && [ "${#_c640_hn_extra}" -gt "${#_c640_hn_existing}" ]; then
+            _c640_hn_new_sorted+=("$_c640_hn_extra")
+            _c640_hn_inserted=1
+        fi
+        _c640_hn_new_sorted+=("$_c640_hn_existing")
+    done
+    if [ "$_c640_hn_inserted" -eq 0 ]; then
+        _c640_hn_new_sorted+=("$_c640_hn_extra")
+    fi
+    _c640_hn_sorted_raw=("${_c640_hn_new_sorted[@]+"${_c640_hn_new_sorted[@]}"}")
+done
+_c640_hn_seen_lower=" "
+for _c640_hn_extra in "${_c640_hn_sorted_raw[@]+"${_c640_hn_sorted_raw[@]}"}"; do
+    [ -n "$_c640_hn_extra" ] || continue
+    _c640_hn_lower="${_c640_hn_extra,,}"
+    case "$_c640_hn_seen_lower" in
+        *" $_c640_hn_lower "*) continue ;;
+    esac
+    _c640_hn_seen_lower="${_c640_hn_seen_lower}${_c640_hn_lower} "
+    # Primary was already validated/escaped; escape extras with same rules.
+    if [ "$_c640_hn_extra" = "$REDACT_HOSTNAME_RAW" ]; then
+        _c640_hn_extra_escaped="$REDACT_HOSTNAME"
+    else
         _c640_hn_extra_escaped="$(printf '%s' "$_c640_hn_extra" | sed 's/[][\\.^$*+?(){}|#]/\\&/g')"
         [ -n "$_c640_hn_extra_escaped" ] || continue
         case "$_c640_hn_extra_escaped" in
             *[[:cntrl:]]*) continue ;;
         esac
-        # Skip duplicates (case-insensitive) of the primary pattern.
-        if [ "${_c640_hn_extra_escaped,,}" = "${REDACT_HOSTNAME,,}" ]; then
-            continue
-        fi
-        REDACT_ARGS+=(-e "s#${_c640_hn_extra_escaped}#<HOSTNAME>#gI")
-    done
-fi
-unset _c640_hn_extra _c640_hn_extra_escaped _c640_hn_short _c640_hn_domain _c640_hn_fqdn _c640_hn_extra_raw 2> /dev/null || true
+    fi
+    REDACT_ARGS+=(-e "s#${_c640_hn_extra_escaped}#<HOSTNAME>#gI")
+done
+unset _c640_hn_extra _c640_hn_extra_escaped _c640_hn_short _c640_hn_domain _c640_hn_fqdn _c640_hn_extra_raw _c640_hn_all_raw _c640_hn_seen_lower _c640_hn_sorted_raw _c640_hn_lower _c640_hn_inserted _c640_hn_new_sorted _c640_hn_existing 2> /dev/null || true
 
 wait_active_child() {
     local rc=0
