@@ -794,14 +794,46 @@ _install_audio_body() {
                         found_nondefault_id="$WPCTL_SINK_ID"
                         found_nondefault_line="$WPCTL_SINK_LINE"
                         _nondefault_confirmed=1
+                    elif [ "$WPCTL_RC" -ne 0 ]; then
+                        # Not confirmed: clear stale evidence, classify tool failures symmetrically.
+                        found_nondefault_id=""
+                        found_nondefault_line=""
+                        if [ "$WPCTL_RC" -eq 127 ]; then
+                            wpctl_outcome="missing"
+                            break
+                        fi
+                        case "$WPCTL_ERR_TEXT" in
+                            *"command not found"*)
+                                wpctl_outcome="missing"
+                                break
+                                ;;
+                        esac
+                        case "$WPCTL_ERR_TEXT" in
+                            *"Could not connect"*)
+                                wpctl_last_state="tool-failed"
+                                wpctl_last_rc="$WPCTL_RC"
+                                wpctl_last_err="$WPCTL_ERR_TEXT"
+                                ;;
+                            *)
+                                wpctl_last_state="tool-failed"
+                                wpctl_last_rc="$WPCTL_RC"
+                                wpctl_last_err="${WPCTL_ERR_TEXT:-wpctl inspect failed (rc=$WPCTL_RC)}"
+                                ;;
+                        esac
+                    else
+                        # inspect rc==0 but identity not confirmed
+                        found_nondefault_id=""
+                        found_nondefault_line=""
+                        wpctl_last_state="present-not-default"
                     fi
-                fi
-                if [ "$_nondefault_confirmed" -ne 1 ]; then
-                    # Not confirmed on this poll: clear stale evidence.
+                else
                     found_nondefault_id=""
                     found_nondefault_line=""
+                    wpctl_last_state="present-not-default"
                 fi
-                wpctl_last_state="present-not-default"
+                if [ "$_nondefault_confirmed" -ne 1 ] && [ "$wpctl_last_state" != "tool-failed" ] && [ "$wpctl_outcome" != "missing" ]; then
+                    wpctl_last_state="present-not-default"
+                fi
             else
                 found_nondefault_id=""
                 found_nondefault_line=""

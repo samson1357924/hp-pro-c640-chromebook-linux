@@ -945,6 +945,17 @@ test_primary_probe_socket_permission_denied() {
     assert_no_restart_attempted "$CASE_DIR" "primary-probe-socket-perm"
 }
 
+# (viii-c) Primary probe: socket no-such-file is genuine absence -> deferred rc0.
+test_primary_probe_socket_no_such_file_deferred() {
+    reset_knobs
+    new_case primary-probe-socket-nosuch
+    export CASE_SESSION=1 STUB_MANAGER_RC=1 STUB_MANAGER_ERR="Failed to connect to socket /run/user/1000/bus: No such file or directory"
+    invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "primary-probe-socket-nosuch: rc 0 (deferred on genuine no-socket)"
+    assert_contains "(deferred activation)" "$LAST_OUT" "primary-probe-socket-nosuch: deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "primary-probe-socket-nosuch"
+}
+
 # (ix) Caller manager reachable but WirePlumber restart rc1 -> rc!=0,
 # NOT-restarted error with wireplumber-only remediation.
 test_fallback_restart_failure() {
@@ -993,6 +1004,17 @@ test_fallback_probe_socket_permission_denied() {
     assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-probe-socket-perm: FAIL banner"
     assert_not_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-socket-perm: no deferred banner"
     assert_no_restart_attempted "$CASE_DIR" "fallback-probe-socket-perm"
+}
+
+# (xi-c) Fallback probe: socket no-such-file is genuine absence -> deferred rc0.
+test_fallback_probe_socket_no_such_file_deferred() {
+    reset_knobs
+    new_case fallback-probe-socket-nosuch
+    export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_MANAGER_ERR="Failed to connect to socket /run/user/1000/bus: No such file or directory"
+    invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "fallback-probe-socket-nosuch: rc 0 (deferred on genuine no-socket)"
+    assert_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-socket-nosuch: deferred banner"
+    assert_no_restart_attempted "$CASE_DIR" "fallback-probe-socket-nosuch"
 }
 
 # (xii) Sink enumerates only on the third poll -> bounded polling
@@ -1314,6 +1336,7 @@ test_restart_failure
 test_primary_stale_dir
 test_primary_probe_indeterminate
 test_primary_probe_socket_permission_denied
+test_primary_probe_socket_no_such_file_deferred
 test_no_session_deferred
 test_restart_success
 test_verify_wpctl_failure
@@ -1326,6 +1349,7 @@ test_fallback_restart_failure
 test_fallback_unit_missing
 test_fallback_probe_systemctl_missing
 test_fallback_probe_socket_permission_denied
+test_fallback_probe_socket_no_such_file_deferred
 test_deferred_verify_failure
 test_deferred_alsactl_failure
 test_fallback_verify_failure
