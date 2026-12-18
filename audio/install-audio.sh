@@ -397,7 +397,11 @@ _identify_speakers() {
                 failed_rc="$WPCTL_RC"
                 failed_err="${WPCTL_ERR_TEXT:-wpctl inspect failed (rc=$WPCTL_RC)}"
                 case "$WPCTL_RC" in
-                    124 | 127) break 2 ;;
+                    124)
+                        # An individual inspect may time out before the shared deadline.
+                        if ((SECONDS + 1 >= audio_deadline)); then break 2; fi
+                        ;;
+                    127) break 2 ;;
                 esac
             elif [[ "${WPCTL_LINES[i]}" != *Speaker* ]]; then
                 continue
@@ -598,6 +602,10 @@ _install_audio_body() {
                 log_error "Could not probe user manager for session user '$real_user' (systemctl rc=$probe_rc: $probe_err); PipeWire/WirePlumber NOT restarted (restart not attempted). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
                 ;;
         esac
+    elif [ "$real_uid" != "$EUID" ]; then
+        restart_state="deferred"
+        wpctl_context_unavailable=1
+        log_warn "No runtime directory for '$real_user' (UID $real_uid). Skipping unrelated caller session (UID $EUID). Changes will take effect after next login or reboot."
     else
         local caller_user=""
         caller_user="$EUID"

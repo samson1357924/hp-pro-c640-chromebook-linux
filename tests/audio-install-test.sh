@@ -255,7 +255,7 @@ EOF
 
 cat > "$TEMPLATE_STUB/id" << 'EOF'
 #!/bin/bash
-echo 1000
+echo "${STUB_TARGET_UID:-$EUID}"
 exit "${STUB_ID_RC:-0}"
 EOF
 cat > "$TEMPLATE_STUB/aplay" << 'EOF'
@@ -588,12 +588,12 @@ invoke_audio() {
     # CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS / _INTERVAL (harness-fast
     # defaults 3 / 0 here; the production installer defaults to 10 / 1
     # when the env vars are unset)
-    # CASE_DRY_RUN (1 -> DRY_RUN=1) CASE_SESSION (1 -> run-user/1000 exists)
+    # CASE_DRY_RUN (1 -> DRY_RUN=1) CASE_SESSION (1 -> run-user/$EUID exists)
     # CASE_STUBBIN (stubbin dir; default $1/stubbin)
     local case_dir="$1"
     if [ "${CASE_SESSION:-0}" = "1" ]; then
-        mkdir -p "$case_dir/run-user/1000"
-        printf '%s' "$case_dir/run-user/1000" > "$case_dir/expected-xdg"
+        mkdir -p "$case_dir/run-user/$EUID"
+        printf '%s' "$case_dir/run-user/$EUID" > "$case_dir/expected-xdg"
     else
         : > "$case_dir/expected-xdg"
     fi
@@ -1443,6 +1443,20 @@ test_endpoint_and_probe_errors() {
 device.profile.name = "HiFi: Headphones: sink"'
     invoke_audio "$CASE_DIR"
     assert_rc_nonzero "$LAST_RC" "same-card headphones mislabeled Speaker"
+
+    reset_knobs
+    new_case unrelated-caller
+    CASE_SESSION=0 STUB_TARGET_UID=$((EUID + 1)) invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "different caller defers activation"
+    assert_contains "deferred activation" "$LAST_OUT" "different caller banner"
+    assert_eq "" "$(cat "$CASE_DIR/systemctl.log" "$CASE_DIR/wpctl.log")" "no unrelated session contacted"
+
+    reset_knobs
+    new_case stalled-default
+    sed -i '/case "\$_fixture:\$2" in/a\        mixed:51) exit 124 ;;' "$CASE_DIR/stubbin/wpctl" "$CASE_DIR/securebin/wpctl"
+    CASE_SESSION=1 STUB_WPCTL_FIXTURE=mixed invoke_audio "$CASE_DIR"
+    assert_eq "0" "$LAST_RC" "inspect remaining sinks after timeout"
+    assert_contains "routing unchanged" "$LAST_OUT" "confirmed nondefault after timeout"
 
     reset_knobs
     new_case lookup
