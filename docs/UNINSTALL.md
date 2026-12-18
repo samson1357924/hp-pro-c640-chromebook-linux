@@ -475,6 +475,17 @@ above).` instead:
   again that the service is inactive and either disabled or confirmed
   absent. If the service has started, become enabled or cannot be checked,
   it leaves the files and records in place. Dry runs preview the same refusal.
+  Repeating `--enable-battery-limit` keeps a matching executable project
+  hook in place. To upgrade an older recorded hook, complete EC uninstall
+  before reinstalling with `--enable-battery-limit`.
+  If a reset is required and the installed resume hook cannot lock its original inode,
+  uninstall disables the hook and saves the boot ID in its
+  `user.c640_ec_disabled_boot` extended attribute. Reboot and rerun
+  uninstall so previously dispatched hooks cannot undo the reset.
+  If extended attributes are unavailable, verify that the project hook
+  at `/usr/lib/systemd/system-sleep/c640-ec-sleep.sh` has no execute bits,
+  reboot, then move that disabled file outside the hook directory and
+  retry uninstall. Keep the manifest and backups intact.
   An interrupted older install may have recorded the EC resume hook
   without a service record or reset authorization. That hook could have
   run on resume, so uninstall reports an unknown charging state and skips

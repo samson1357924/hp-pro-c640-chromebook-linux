@@ -247,7 +247,7 @@ invoke_sleep_hook() {
         C640_EC_EVAL_QUIET="" \
         C640_CONTROL_BIN="$control_bin" C640_EC_CONTROL_BIN="$control_bin" \
         REAL_TEE="$REAL_TEE" REAL_CAT="$REAL_CAT" \
-        sh "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" post \
+        "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" post \
         > "$case_dir/hook-out.txt" 2> "$case_dir/hook-err.txt" || LAST_RC=$?
     LAST_OUT="$(cat "$case_dir/hook-out.txt" "$case_dir/hook-err.txt" 2> /dev/null || true)"
 }
@@ -1712,6 +1712,26 @@ test_sleep_hook() {
     invoke_sleep_hook "$CASE_DIR" "$CASE_DIR/stub-control"
     assert_eq "0" "$LAST_RC" "sleep hook succeeding control: rc 0"
     assert_not_contains "degraded" "$(file_content "$CASE_DIR/hook-err.txt")" "sleep hook succeeding control: no degraded line"
+
+    # Delay the supervisor until rollback has replaced the hook with an
+    # executable original. A pathname-only lock would invoke the control.
+    cp "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" "$CASE_DIR/hook"
+    cat > "$CASE_DIR/stubbin/python3" << 'EOF'
+#!/bin/bash
+chmod -x "$hook"
+mv "$original" "$hook"
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$CASE_DIR/stubbin/python3"
+    cp "$CASE_DIR/stub-control" "$CASE_DIR/original"
+    printf '#!/bin/bash\necho called > "$marker"\n' > "$CASE_DIR/stub-control"
+    PATH="$CASE_DIR/stubbin:$PATH" hook="$CASE_DIR/hook" original="$CASE_DIR/original" \
+        marker="$CASE_DIR/called" C640_CONTROL_BIN="$CASE_DIR/stub-control" "$CASE_DIR/hook" post
+    if [ ! -e "$CASE_DIR/original" ] && [ -x "$CASE_DIR/hook" ] && [ ! -e "$CASE_DIR/called" ]; then
+        ok
+    else
+        fail "delayed hook dispatched after restoration"
+    fi
 
     # A TERM-resistant descendant must not survive the deadline and write later.
     new_case sleep-hook-hung

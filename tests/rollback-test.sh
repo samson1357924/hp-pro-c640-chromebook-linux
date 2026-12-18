@@ -28256,8 +28256,16 @@ case "$*" in
         echo "ExecStop={ argv[]=$root/ec/c640-ec-control battery-full ; }"
         exit 0 ;;
     *DropInPaths*) if [ -e "$STUB_DIR/dropin" ]; then echo /override.conf; fi; exit 0 ;;
-    *MainPID*) echo 42; exit 0 ;;
+    *MainPID*)
+        if [ -e "$STUB_DIR/delayed" ] && [ ! -e "$STUB_DIR/queried" ]; then
+            touch "$STUB_DIR/queried"
+            echo 0
+        else
+            echo 42
+        fi
+        exit 0 ;;
     *InvocationID*)
+        if [ -e "$STUB_DIR/replaced" ] && [ -e "$STUB_DIR/queried" ]; then printf '%032d\n' 3; exit 0; fi
         if grep -q 'systemctl restart' "$STUB_CALL_LOG" && [ ! -e "$STUB_DIR/stale" ]; then
             printf '%032d\n' 2
         else
@@ -28424,12 +28432,47 @@ test_ec_restored_script_inode() {
     wait "$pid" 2> /dev/null || true
 }
 
+test_ec_enable_hook_retry() {
+    local sandbox=/tmp/rollback-test-ec-hook-enable target inode mode
+    target="$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    sed -i '2i case "$1" in cp|mkdir|install) echo "$*" >> "$STUB_CALL_LOG"; exec "$@" ;; esac' "$sandbox/stub/sudo"
+    mkdir -p "$(dirname "$target")"
+    echo original > "$target"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "first enable backs up foreign hook"
+    if grep -rlx original "$sandbox/backups" > /dev/null; then ok; else fail "foreign hook backup missing"; fi
+    inode="$(stat -c %i "$target")"
+    (
+        flock -s 9
+        _run_ec_enable_install "$sandbox" ""
+    ) 9< "$target"
+    assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "matching owned hook retry"
+    assert_eq "$inode" "$(stat -c %i "$target")" "running hook inode retained"
+    assert_not_contains 'install -D -m 0755' "$(cat "$sandbox/caller.log")" "hook not republished"
+    for mode in disabled legacy; do
+        if [ "$mode" = disabled ]; then chmod 600 "$target"; else
+            echo legacy > "$target"
+            chmod 755 "$target"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$mode owned hook refused"
+        assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "$mode refusal before deployment"
+        assert_contains 'retry uninstall' "$(cat "$sandbox/log.txt")" "$mode recovery guidance"
+        ENABLE_BATTERY=1 _run_ec_tools_install "$sandbox"
+        assert_eq 1 "$(cat "$sandbox/tools-install-rc.txt")" "$mode blocked before tools install"
+        assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "$mode no tools deployed"
+        assert_contains 'retry uninstall' "$(cat "$sandbox/log.txt")" "$mode tools recovery guidance"
+    done
+}
+
 test_ec_enable_process_checks() {
     local sandbox=/tmp/rollback-test-ec-process mode
-    for mode in active correct stale dropin wrong-process no-daemon late-dropin; do
+    for mode in active correct stale dropin wrong-process no-daemon late-dropin delayed replaced; do
         _setup_ec_enable_install_sandbox "$sandbox"
         touch "$sandbox/stub/$mode"
-        if [ "$mode" != no-daemon ] && [ "$mode" != late-dropin ]; then
+        if [ "$mode" = replaced ]; then touch "$sandbox/stub/delayed"; fi
+        if [[ "$mode" != no-daemon && "$mode" != late-dropin && "$mode" != delayed && "$mode" != replaced ]]; then
             touch "$sandbox/stub/active"
             ln -s /usr/bin/cp "$sandbox/stub/cp"
             ln -s /usr/bin/mkdir "$sandbox/stub/mkdir"
@@ -28438,6 +28481,14 @@ test_ec_enable_process_checks() {
         fi
         _run_ec_enable_install "$sandbox" ""
         case "$mode" in
+            delayed)
+                assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "delayed daemon verified on retry"
+                [ -e "$sandbox/stub/queried" ] || fail "startup delay was not exercised"
+                ;;
+            replaced)
+                assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "replacement invocation refused during startup"
+                assert_eq battery-full-pending "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name)" "replacement retains intent"
+                ;;
             active)
                 assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "active service restarted"
                 assert_contains "systemctl restart" "$(cat "$sandbox/caller.log")" "explicit restart"
@@ -31256,6 +31307,53 @@ test_uninstall_ownership_ec_restored_without_files_done_not_exempt() {
     _ec_trust_seams_clear
 }
 
+test_ec_legacy_restored_activity() {
+    local sandbox=/tmp/rollback-test-legacy-activity mp state before rc
+    mp="$sandbox/manifest/install-manifest.json"
+    for state in unknown activating absent259-empty after-reload inactive active; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        echo EC_CONF > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 0 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+        echo ORIGINAL > "$sandbox/etc/systemd/system/c640-battery-limit.service"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        before="$(file_hex "$mp")"
+        rc=1
+        case "$state" in
+            after-reload)
+                # shellcheck disable=SC2016 # The systemctl stub expands its own sandbox path.
+                sed -i '/^    daemon-reload)/a\        touch "$_CROS_SANDBOX/daemon-unknown-on"' "$sandbox/stub/systemctl"
+                ;;
+            inactive) rc=0 ;;
+            active)
+                rc=0
+                touch "$sandbox/daemon-active-on"
+                ;;
+            *)
+                touch "$sandbox/daemon-$state-on"
+                _run_ec_ownership_uninstall_dryrun "$sandbox"
+                assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "legacy $state preview"
+                assert_contains "Would REFUSE" "$(cat "$sandbox/log.txt")" "legacy $state preview refusal"
+                assert_eq "$before" "$(file_hex "$mp")" "legacy $state dry retained"
+                ;;
+        esac
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "$rc" "$(cat "$sandbox/uninstall-rc.txt")" "legacy $state result"
+        assert_eq 0 "$(grep -Ec '^(start|stop|enable|disable|restart) ' "$sandbox/caller.log" || true)" "legacy $state no service verbs"
+        if [ "$rc" = 0 ]; then
+            assert_eq 0 "$(manifest_count "$mp" actions)" "legacy $state drained"
+        else
+            assert_eq "$before" "$(file_hex "$mp")" "legacy $state retained"
+        fi
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_restored_evidence_negative_controls() {
     # F1 evidence negatives: the restored marker plus files_done
     # alone must NOT exempt. (a) binary record ABSENT and auth
@@ -32050,6 +32148,22 @@ test_ec_tools_udev_links() {
         if [ "$mode" = regular ]; then
             assert_eq original "$(cat "$sandbox/admin")" "admin bytes preserved"
         elif [ -e "$sandbox/admin" ]; then fail "created dangling referent"; else ok; fi
+    done
+    for mode in hardlink linked-directory; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/admin"
+        echo original > "$sandbox/admin/rule"
+        if [ "$mode" = hardlink ]; then
+            mkdir "$sandbox/rules"
+            ln "$sandbox/admin/rule" "$sandbox/rules/rule"
+        else
+            ln -s "$sandbox/admin" "$sandbox/rules"
+        fi
+        sed -i "s|/etc/udev/rules.d/60-cros-ec.rules|$sandbox/rules/rule|g" "$sandbox/install-caller-sandbox.sh"
+        _run_ec_tools_install "$sandbox"
+        assert_eq 1 "$(cat "$sandbox/tools-install-rc.txt")" "$mode refused"
+        assert_not_contains "tee $sandbox/rules/rule" "$(cat "$sandbox/caller.log")" "$mode never written"
+        assert_eq original "$(cat "$sandbox/admin/rule")" "$mode leaves administrator file unchanged"
     done
 }
 
@@ -38925,7 +39039,7 @@ test_ec_hook_interrupted_reset() {
     assert_eq 644 "$(stat -c %a "$target")" "installed hook quiesced"
     # Even a shell that started before chmod must recheck before dispatch.
     C640_CONTROL_BIN="$sandbox/bin/c640-ec-control" C640_BAT0_DIR="$sandbox/bat0" \
-        C640_AC_DIR="$sandbox/ac" C640_ECTOOL=none sh "$target" post
+        C640_AC_DIR="$sandbox/ac" C640_ECTOOL=none bash "$target" post
     assert_eq auto "$(cat "$mode")" "resume leaves reset intact"
     sed -i 's/false || marker_rc=/manifest_add_action "ec" "uninstall-daemon-reload" || marker_rc=/' "$sandbox/install-caller-sandbox.sh"
     _run_real_ec_uninstall "$sandbox" ectool
@@ -38974,24 +39088,47 @@ json.dump(d, open(p, 'w'))
 PYCODE
         _ec_trust_seams "$sandbox"
         if [ "$mode" = legacy ]; then
-            # Substitute a known fixture digest and interrupt the drain twice.
-            # The second attempt starts with the durable non-executable mode.
-            echo legacy > "$target"
-            local digest
-            digest="$(sha256sum "$target")"
-            sed -i -e "s/^    local legacy_hook_sha=.*/    local legacy_hook_sha=${digest%% *}/" \
-                -e 's/time.sleep(3)/sys.exit(1)/' "$sandbox/install-caller-sandbox.sh"
+            # Exact origin/main hook (unbounded battery-eval).
+            cat > "$target" << 'MAINHOOK'
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
+# /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
+#
+# HP Pro c640 (Google Dratini) — Instant battery charge control re-evaluation on resume.
+#
+# Why: During S3 deep sleep, userspace polling is frozen. While the ChromeOS EC keeps
+# its hardware state across S3, re-evaluating immediately upon resume ensures zero-window
+# protection if the AC state changed or if charge control requires re-assertion.
+
+case "$1" in
+    post)
+        if [ -x "/usr/local/bin/c640-ec-control" ]; then
+            /usr/local/bin/c640-ec-control battery-eval 90 > /dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0
+MAINHOOK
+            _run_ec_ownership_uninstall_dryrun "$sandbox" > "$sandbox/preview" 2>&1
+            if grep -q 'requires a reboot' "$sandbox/preview" && ! grep -q 'Would record the staged' "$sandbox/preview"; then ok; else fail "legacy preview must defer reset"; fi
+            assert_eq 700 "$(stat -c %a "$target")" "legacy preview preserves mode"
             run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
-            assert_eq 600 "$(stat -c %a "$target")" "legacy drain interrupted after chmod"
+            assert_eq 600 "$(stat -c %a "$target")" "legacy disabled before reboot"
             run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
             if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "legacy retry skipped drain"; fi
-            sed -i 's/sys.exit(1)  # Let a previously/time.sleep(3)  # Let a previously/' "$sandbox/install-caller-sandbox.sh"
+            assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "legacy retry requires reboot"
+            sed -i 's/boot = uuid.UUID(f.read().strip()).bytes/boot = uuid.uuid4().bytes/' "$sandbox/install-caller-sandbox.sh"
+            _run_ec_ownership_uninstall_dryrun "$sandbox" > "$sandbox/preview" 2>&1
+            if ! grep -q 'requires a reboot' "$sandbox/preview" && grep -q 'Would record the staged' "$sandbox/preview"; then ok; else fail "legacy preview after reboot"; fi
             run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
-            assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "legacy retry after completed drain"
+            assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "legacy retry after simulated reboot"
             if [ -e "$sandbox/ec-marker" ]; then ok; else fail "legacy retry missing reset"; fi
             _ec_trust_seams_clear
             continue
         fi
+        if [ "$mode" = owned ]; then sudo chown 0:0 "$target"; fi
         export STUB_EC_BATTERY_RC=1
         run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
         assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "EC hook $mode abort"
@@ -39264,6 +39401,7 @@ test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
 test_ec_enable_battery_install_intent
 test_ec_restored_script_inode
+test_ec_enable_hook_retry
 test_ec_enable_process_checks
 test_ec_enable_dispatch_failures
 test_ec_enable_prior_evidence_and_interruption
@@ -39301,6 +39439,7 @@ test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce
 test_uninstall_ownership_ec_authonly_toctou_reprobe_refuses
 test_uninstall_ownership_ec_tools_only_active_daemon_refuses_quiesce
 test_uninstall_ownership_ec_restored_without_files_done_not_exempt
+test_ec_legacy_restored_activity
 test_uninstall_ownership_ec_restored_evidence_negative_controls
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering

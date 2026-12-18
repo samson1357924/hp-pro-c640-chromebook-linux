@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
 # /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
@@ -32,16 +32,20 @@ case "$1" in
             # process group, including children that ignore TERM. Do not
             # wait again after KILL: a kernel-blocked task may not exit yet.
             if command -v python3 > /dev/null 2>&1; then
+                # Bash keeps its script on fd 255. Pin that inode even if
+                # rollback has already restored another executable at $0.
                 python3 -c '
 import fcntl, os, signal, subprocess, sys
 # Stage 2 takes the exclusive lock before removing execute permission.
 # Recheck after locking in case this process started before uninstall.
-hook = open(sys.argv.pop(1), "rb")
+path = sys.argv.pop(1)
+hook = os.fdopen(8, "rb")
 try:
     fcntl.flock(hook.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit(0)
-if not os.fstat(hook.fileno()).st_mode & 0o111:
+st = os.fstat(hook.fileno())
+if not st.st_mode & 0o111 or not os.path.samestat(st, os.lstat(path)):
     sys.exit(0)
 # Keep the lock through control execution even if the supervisor dies.
 p = subprocess.Popen(sys.argv[1:], start_new_session=True, pass_fds=(hook.fileno(),))
@@ -54,7 +58,7 @@ except subprocess.TimeoutExpired:
         pass
     sys.exit(124)
 sys.exit(rc if rc >= 0 else 128 - rc)
-' "$0" "$control_bin" battery-eval 90 || rc=$?
+' "$0" "$control_bin" battery-eval 90 8< "/proc/$$/fd/255" || rc=$?
             else
                 rc=127
             fi

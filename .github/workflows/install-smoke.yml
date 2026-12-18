@@ -88,9 +88,10 @@ jobs:
             'if [[ "$global" == 1 && "$1" == cat ]]; then exit 1; fi' \
             'case "$*" in' \
             '  *DropInPaths*"--value"*) exit 0;;' \
-            '  *InvocationID*) printf "%032d\n" "$((1 + $(grep -c "^restart " /tmp/ec-systemctl.log)))";;' \
+            '  *InvocationID*) printf "%032d\n" "$(cat /tmp/ec-active)";;' \
             '  *MainPID*) cat /tmp/ec-active;;' \
             '  enable*"--now"*"$unit") if [[ ! -e /tmp/ec-active ]]; then /usr/local/bin/c640-ec-control battery-daemon 90 </dev/null >/tmp/daemon.log 2>&1 & echo $! >/tmp/ec-active; fi;;' \
+            '  restart*"$unit") kill "$(cat /tmp/ec-active)" || exit 1; /usr/local/bin/c640-ec-control battery-daemon 90 </dev/null >/tmp/daemon.log 2>&1 & echo $! >/tmp/ec-active;;' \
             '  disable*"--now"*"$unit") kill "$(cat /tmp/ec-active)" && rm -f /tmp/ec-active;;' \
             '  is-active*"$unit") if [[ -e /tmp/ec-active ]]; then echo active; else echo inactive; exit 3; fi;;' \
             '  is-enabled*"$unit") if [[ -e /tmp/ec-active ]]; then echo enabled; else echo disabled; exit 1; fi;;' \
@@ -157,6 +158,12 @@ jobs:
           USER=smoketest ./ec/install-ec.sh --enable-battery-limit
           test "$original_pid" = "$(cat /tmp/ec-active)"
           if grep -q '^restart ' /tmp/ec-systemctl.log; then exit 1; fi
+          # Simulate an old daemon still executing an unlinked script.
+          cp -p /usr/local/bin/c640-ec-control /usr/local/bin/ec-next
+          mv /usr/local/bin/ec-next /usr/local/bin/c640-ec-control
+          USER=smoketest ./ec/install-ec.sh --enable-battery-limit
+          test "$original_pid" != "$(cat /tmp/ec-active)"
+          test "$(grep -c '^restart ' /tmp/ec-systemctl.log)" = 1
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |

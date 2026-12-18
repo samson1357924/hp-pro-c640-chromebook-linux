@@ -187,7 +187,7 @@ _power_begin_service_attempt() {
     probe_rc=0
     live_state="$(_power_live_service_state "$unit")" || probe_rc=$?
     if [ "$probe_rc" -ne 0 ] || [ -z "$live_state" ]; then
-        log_error "Failed to query the current state of $unit before its mutation attempt; refusing to begin the attempt (retry the install to reconcile)"
+        log_error "Failed to query the current state of $unit before its mutation attempt. Inspect systemctl status $unit. If failed, resolve the cause, run sudo systemctl reset-failed $unit and retry the install"
         return 1
     fi
     if ! manifest_mark_service_attempt_pending "$unit" "power" "system" "$live_state"; then
