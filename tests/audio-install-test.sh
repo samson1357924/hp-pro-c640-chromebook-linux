@@ -17,7 +17,7 @@
 # passthrough stub (strips -u, rejects ALL bare VAR=val assignments for
 # lack of the sudoers SETENV tag -- production routes them through env(1);
 # exports the secure PATH securebin:farm before exec; escapes to host
-# paths exit 99). manifest_lock/manifest_unlock are depth-counter no-ops in the
+# paths exit 99). manifest_lock/manifest_unlock are depth counters (with a real flock for the stalled probe) in the
 # runner (non-root CI cannot satisfy lib/backup.sh's root-owned lock);
 # all manifest WRITES still run for real against the sandbox manifest.
 set -u
@@ -124,7 +124,7 @@ export REAL_CP
 FARM="$SANDBOX/realbin"
 mkdir -p "$FARM"
 for _t in bash env sh cat date dirname basename grep head tail ls mkdir rmdir \
-    mktemp python3 realpath readlink rm stat tee install chmod chown sleep \
+    mktemp python3 realpath readlink rm stat tee install chmod chown timeout sleep \
     sort uniq tr wc sed awk id getent ps flock touch ln seq uname; do
     _p="$(command -v "$_t" 2> /dev/null || true)"
     if [ -n "$_p" ]; then
@@ -306,6 +306,11 @@ WPCTL_FIXTURE_EOF
           70. Camera [vol: 1.00]
 WPCTL_FIXTURE_EOF
             ;;
+        mixed)
+            printf '%s\n' Audio Sinks: '* 51. cAVS Speaker' ' 52. Speaker'
+            ;;
+        stalled) sleep 90 ;;
+        failed) exit 2 ;;
         not-default)
             cat <<'WPCTL_FIXTURE_EOF'
  PipeWire
@@ -420,6 +425,7 @@ if [ "${1:-status}" = "inspect" ]; then
         _assoc=0
     else
         case "$_fixture" in
+            mixed) if [ "$2" = 52 ]; then _assoc=1; else _assoc=0; fi ;;
             unassociated-default) _assoc=0 ;;
             *) _assoc=1 ;;
         esac
@@ -516,6 +522,10 @@ source "${AUDIO_INSTALL_COPY:?}"
 get_real_user() { printf '%s\n' "${STUB_REAL_USER:-testuser}"; }
 get_real_user_uid() { printf '%s\n' "${STUB_REAL_UID:-1000}"; }
 manifest_lock() {
+    if [ "$MANIFEST_LOCK_DEPTH" = 0 ] && [ "${STUB_WPCTL_FIXTURE:-}" = stalled ]; then
+        exec 9> "$STUB_CASE_DIR/manifest/.install-manifest.lock"
+        flock -n 9 || return 1
+    fi
     MANIFEST_LOCK_DEPTH=$((MANIFEST_LOCK_DEPTH + 1))
     return 0
 }
@@ -523,9 +533,16 @@ manifest_unlock() {
     if [ "$MANIFEST_LOCK_DEPTH" -gt 0 ]; then
         MANIFEST_LOCK_DEPTH=$((MANIFEST_LOCK_DEPTH - 1))
     fi
+    if [ "$MANIFEST_LOCK_DEPTH" = 0 ] && [ "${STUB_WPCTL_FIXTURE:-}" = stalled ]; then
+        exec 9>&-
+    fi
     return 0
 }
-install_audio
+if [ "${STUB_CHECK:-0}" = 1 ]; then
+    check_audio_status
+else
+    install_audio
+fi
 EOF
 
 CASE_DIR=""
@@ -982,16 +999,17 @@ test_fallback_unit_missing() {
     assert_contains "Audio UCM configuration FAILED" "$LAST_OUT" "fallback-unit-missing: FAIL banner printed"
 }
 
-# (xi) Caller probe reports systemctl missing -> absent/deferred (no user
-# manager reachable to restart); rc0 with deferred banner.
 test_fallback_probe_systemctl_missing() {
-    reset_knobs
-    new_case fallback-probe-missing-bin
-    export CASE_SESSION=0 STUB_MANAGER_RC=127 STUB_MANAGER_ERR="env: systemctl: No such file or directory"
-    invoke_audio "$CASE_DIR"
-    assert_eq "0" "$LAST_RC" "fallback-probe-missing-bin: rc 0 (deferred when systemctl missing)"
-    assert_contains "(deferred activation)" "$LAST_OUT" "fallback-probe-missing-bin: deferred banner"
-    assert_no_restart_attempted "$CASE_DIR" "fallback-probe-missing-bin"
+    local mode
+    for mode in 0 1; do
+        reset_knobs
+        new_case "probe-missing-bin-$mode"
+        export CASE_SESSION="$mode" STUB_MANAGER_RC=127 STUB_MANAGER_ERR="env: systemctl: No such file or directory"
+        invoke_audio "$CASE_DIR"
+        assert_rc_nonzero "$LAST_RC" "missing systemctl fails"
+        assert_not_contains "(deferred activation)" "$LAST_OUT" "no false deferred banner"
+        assert_no_restart_attempted "$CASE_DIR" "probe-missing-bin"
+    done
 }
 
 # (xi-b) Fallback probe: socket Permission denied is NOT absence -> rc!=0.
@@ -1291,6 +1309,71 @@ test_inspect_unrelated_rt5682_property_not_verified() {
     assert_not_contains "PipeWire Speaker sink verified" "$LAST_OUT" "inspect-unrelated-rt5682: no verified line"
 }
 
+test_poll_wait_failure() {
+    local rc reason
+    for rc in 7 124; do
+        reset_knobs
+        new_case "wait-failed-$rc"
+        export CASE_SESSION=1 STUB_WPCTL_FIXTURE=not-default
+        printf '#!/bin/sh\nexit %s\n' "$rc" > "$CASE_DIR/stubbin/sleep"
+        chmod +x "$CASE_DIR/stubbin/sleep"
+        invoke_audio "$CASE_DIR"
+        reason=failed
+        if [ "$rc" = 124 ]; then reason="timed out"; fi
+        assert_rc_nonzero "$LAST_RC" "failed wait stops verification"
+        assert_contains "polling wait $reason after attempt 1 (rc=$rc)" "$LAST_OUT" "wait diagnostic preserves rc"
+        assert_not_contains "PipeWire probe timed out" "$LAST_OUT" "wait failure is separate from probe timeout"
+    done
+}
+
+test_deadline_and_candidates() {
+    reset_knobs
+    new_case mixed
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE=mixed
+    export CROS_ENABLEMENT_WPCTL_VERIFY_ATTEMPTS=14 CROS_ENABLEMENT_WPCTL_VERIFY_INTERVAL=010
+    invoke_audio "$CASE_DIR"
+    assert_contains "budgeted 140s" "$LAST_OUT" "decimal interval"
+    assert_contains "routing unchanged" "$LAST_OUT" "second Speaker confirmed"
+
+    reset_knobs
+    new_case unrelated-mixed
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE=mixed STUB_WPCTL_ASSOC=0
+    invoke_audio "$CASE_DIR"
+    assert_contains "matched: * 51. cAVS Speaker" "$LAST_OUT" "unassociated default line retained"
+
+    reset_knobs
+    new_case deferred-timeout
+    export CASE_SESSION=0 STUB_MANAGER_RC=1 STUB_APLAY_RC=124 STUB_WPCTL_RC=124
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "deferred timeouts fail"
+    assert_contains "Verification failed: aplay timed out" "$LAST_OUT" "fatal aplay timeout"
+    assert_contains "Verification failed: PipeWire probe timed out" "$LAST_OUT" "fatal wpctl timeout"
+
+    reset_knobs
+    new_case status-mixed
+    export STUB_WPCTL_FIXTURE=mixed
+    STUB_CHECK=1 invoke_audio "$CASE_DIR"
+    assert_contains "routing unchanged" "$LAST_OUT" "status finds second Speaker"
+
+    reset_knobs
+    new_case stale-status
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE_SEQUENCE='not-default,failed'
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "failed status invalidates prior match"
+    assert_not_contains "routing unchanged" "$LAST_OUT" "no stale success"
+
+    reset_knobs
+    new_case stalled
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE=stalled
+    local start=$SECONDS
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "stalled command fails"
+    assert_contains "timed out on attempt 1" "$LAST_OUT" "timeout diagnostic"
+    assert_eq 1 "$((SECONDS - start < 35))" "bounded stall"
+    local lock="$CASE_DIR/manifest/.install-manifest.lock"
+    [ -f "$lock" ] && flock -n "$lock" true || fail "stalled probe did not release manifest lock"
+}
+
 # (xxxii) Nondefault identity verified on poll 1 but sink disappears by poll 2
 # -> must NOT succeed as verified-nondefault (R77-13 fresh evidence).
 test_nondefault_disappears_during_poll() {
@@ -1377,6 +1460,8 @@ test_fallback_no_systemd_deferred
 test_poll_env_overflow
 test_poll_env_fractional_budget_capped
 test_inspect_unrelated_rt5682_property_not_verified
+test_poll_wait_failure
+test_deadline_and_candidates
 test_nondefault_disappears_during_poll
 test_nondefault_stable_across_polls
 test_inspect_failure_output_mentions_rt5682

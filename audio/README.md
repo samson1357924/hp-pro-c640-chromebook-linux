@@ -84,6 +84,13 @@ chmod +x audio/install-audio.sh
 Verification checks enumeration of the default `sofrt5682`-associated
 Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
 
+Installation requires GNU `timeout` (coreutils). ALSA initialization,
+manager probes, restarts and routing checks share a 120-second budget.
+Each external probe or restart has a 15-second limit, with one extra second
+for forced termination. Each poll checks the default Speaker first, then
+other Speaker candidates until it confirms the card identity. A failed
+status query invalidates evidence from earlier polls.
+
 * **Restarted + routing verified → exit 0**: success banner
   (`Audio UCM configuration completed successfully! … routing verified.`;
   caller-fallback variant: `… installed and WirePlumber restarted
@@ -99,7 +106,7 @@ Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
   → exit 0**: qualified success banner (`… completed successfully
   (deferred activation): profiles installed; PipeWire/WirePlumber will
   activate on next login or reboot.`); routing/verification misses are
-  warn-only in this state (no restarted session to verify against).
+  warn-only in this state, except that a timed-out probe fails installation.
   A missing `alsactl` binary alone is warn-only. A present-but-failing
   `alsactl init` and an `alsactl` sudo probe failure both exit 1 (FAIL).
 * **Restart failed, or manager probe indeterminate → exit 1**: FAIL
