@@ -190,6 +190,27 @@ test_all_pass() {
     assert_not_contains "WITH FAILURES" "$LAST_OUT" "all-pass: no WITH FAILURES summary"
 }
 
+test_install_prep_failure_continues() {
+    # Leave the installer executable. Ignoring the preparation error would
+    # otherwise run it successfully and hide the failure.
+    mkdir -p "$SANDBOX/fail-chmod"
+    cat > "$SANDBOX/fail-chmod/chmod" << 'STUB'
+#!/usr/bin/env bash
+case "$2" in
+    */audio/install-audio.sh) exit 7 ;;
+esac
+exec "$REAL_CHMOD" "$@"
+STUB
+    chmod +x "$SANDBOX/fail-chmod/chmod"
+    REAL_CHMOD="$(command -v chmod)" PATH="$SANDBOX/fail-chmod:$PATH" new_case install-prep-failure
+    assert_rc_nonzero "$LAST_RC" "audio preparation failure propagates"
+    if [ -e "$CASE_DIR/audio.log" ]; then fail "audio ran after chmod failed"; fi
+    assert_file_exists "$CASE_DIR/fingerprint.log" "fingerprint ran after audio preparation failure"
+    assert_file_exists "$CASE_DIR/check.log" "check ran after audio preparation failure"
+    assert_contains "WITH FAILURES" "$LAST_OUT" "audio preparation failure reported"
+    assert_not_contains "$SUCCESS_BANNER" "$LAST_OUT" "no success banner after preparation failure"
+}
+
 test_audio_failure_continues() {
     new_case "audio-failure" "audio"
     assert_rc_nonzero "$LAST_RC" "audio-failure: rc nonzero when audio fails"
@@ -227,6 +248,7 @@ test_check_failure_fails_all() {
 
 test_all_pass
 test_audio_failure_continues
+test_install_prep_failure_continues
 test_keyboard_failure_continues
 test_check_failure_fails_all
 test_uninstall_prep_failure_continues

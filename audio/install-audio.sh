@@ -49,8 +49,19 @@ check_audio_status() {
     check_sof_firmware_files || true
 
     log_info "ALSA Sound Cards:"
-    if command -v aplay > /dev/null 2>&1; then
-        LC_ALL=C _audio_command aplay -l 2> /dev/null | grep -E "^card [0-9]+:" || log_warn "No sound cards detected."
+    local cards="" cards_rc=0 have_timeout=1
+    if ! command -v timeout > /dev/null 2>&1; then
+        have_timeout=0
+        log_warn "GNU timeout unavailable. Skipping ALSA and PipeWire probes."
+    elif ! command -v aplay > /dev/null 2>&1; then
+        log_warn "aplay is not available."
+    else
+        cards="$(LC_ALL=C _audio_command aplay -l 2> /dev/null)" || cards_rc=$?
+        case "$cards_rc" in
+            0) grep -E "^card [0-9]+:" <<< "$cards" || log_warn "No sound cards detected." ;;
+            124) log_warn "aplay timed out." ;;
+            *) log_warn "aplay failed (rc=$cards_rc)." ;;
+        esac
     fi
 
     log_info "Installed UCM2 Profiles in $UCM_DST:"
@@ -64,11 +75,14 @@ check_audio_status() {
         fi
     done
 
+    [ "$have_timeout" = 1 ] || return "$missing"
     if command -v wpctl > /dev/null 2>&1; then
         log_info "PipeWire Audio Sinks & Sources:"
         local wpctl_rc=0 wpctl_out=""
         wpctl_out="$(LC_ALL=C _audio_command wpctl status 2> /dev/null)" || wpctl_rc=$?
-        if [ "$wpctl_rc" -ne 0 ]; then
+        if [ "$wpctl_rc" = 124 ]; then
+            log_warn "wpctl status timed out."
+        elif [ "$wpctl_rc" -ne 0 ]; then
             log_warn "  wpctl status failed (rc=$wpctl_rc); cannot check PipeWire sinks."
         else
             _parse_wpctl_status "$wpctl_out"
@@ -79,6 +93,12 @@ check_audio_status() {
                 log_success "  PipeWire Speaker sink is active (default, identity verified via inspect)!"
             elif [ "$WPCTL_MATCH" = verified-nondefault ]; then
                 log_warn "  PipeWire target Speaker sink detected (identity verified) but it is NOT the current default sink (routing unchanged)."
+            elif [ "$WPCTL_MATCH" = tool-failed ]; then
+                if [ "$WPCTL_RC" = 124 ]; then
+                    log_warn "wpctl inspect timed out."
+                else
+                    log_warn "wpctl inspect failed (rc=$WPCTL_RC)."
+                fi
             elif [ "$WPCTL_MATCH" != absent ]; then
                 log_warn "  PipeWire Speaker sink candidate found but target identity not confirmed by inspect (heuristic)."
             else
@@ -188,7 +208,7 @@ _audio_command() {
     return "$rc"
 }
 
-# Collect every Speaker in Audio/Sinks. Identity comes from inspect.
+# Collect all sinks in Audio/Sinks. Identity comes from inspect.
 # Leading box-drawing glyphs are stripped byte/char-wise until the
 # first [A-Za-z0-9*] character, so section lines become `Audio` /
 # `Sinks:` etc. and entries become an optional `*` then digits.
@@ -288,13 +308,9 @@ _parse_wpctl_status() {
             esac
             continue
         fi
-        case "$_desc" in
-            *Speaker*)
-                WPCTL_IDS+=("$_id")
-                WPCTL_LINES+=("$_line")
-                WPCTL_DEFAULTS+=("$_is_default")
-                ;;
-        esac
+        WPCTL_IDS+=("$_id")
+        WPCTL_LINES+=("$_line")
+        WPCTL_DEFAULTS+=("$_is_default")
     done <<< "${1:-}"
     return 0
 }
@@ -332,24 +348,44 @@ _run_wpctl_inspect() {
     _run_wpctl inspect "${1:-}"
 }
 
-# Structured identity check (R77-12): require inspect success AND an
-# alsa.card_name property value containing sof-rt5682. Do not match arbitrary
-# rt5682 substrings elsewhere in inspect output.
+# UCM endpoint properties survive display name changes. Only fall back
+# to the status label when neither endpoint property is available.
 _wpctl_inspect_confirms_sofrt5682() {
     [ "${1:-1}" -eq 0 ] || return 1
-    printf '%s\n' "${2:-}" | grep -Eq '^[[:space:]]*alsa\.card_name[[:space:]]*=[[:space:]]*"[^"]*sof-rt5682[^"]*"'
+    local label=0
+    [[ "$3" == *Speaker* ]] && label=1
+    awk -F '"' -v label="$label" '
+        { sub(/^[[:space:]*]+/, "") }
+        /^alsa\.card_name[[:space:]]*=/ { card = ($2 == "sof-rt5682") }
+        /^media\.class[[:space:]]*=/ && $2 != "Audio/Sink" { bad=1 }
+        /^device\.profile\.name[[:space:]]*=/ {
+            endpoint=1
+            if ($2 !~ /: Speaker: sink$/) bad=1
+        }
+        /^node\.name[[:space:]]*=/ && $2 ~ /__.*__sink$/ {
+            endpoint=1
+            if ($2 !~ /__Speaker__sink$/) bad=1
+        }
+        END { exit !(card && !bad && (endpoint || label)) }
+    ' <<< "$2"
 }
 
 # Prefer a confirmed default, then any confirmed nondefault.
 _identify_speakers() {
-    local pass i failed_rc=0 failed_err=""
+    local pass i inspected=0 failed_rc=0 failed_err=""
     WPCTL_MATCH=absent
     WPCTL_SINK_LINE=""
     for pass in 1 0; do
         for i in "${!WPCTL_IDS[@]}"; do
             [ "${WPCTL_DEFAULTS[i]}" = "$pass" ] || continue
+            if [ "$inspected" -ge 16 ]; then
+                failed_rc=1
+                failed_err="sink inspection limit reached"
+                break 2
+            fi
+            inspected=$((inspected + 1))
             _run_wpctl_inspect "${WPCTL_IDS[i]}"
-            if _wpctl_inspect_confirms_sofrt5682 "$WPCTL_RC" "$WPCTL_OUT"; then
+            if _wpctl_inspect_confirms_sofrt5682 "$WPCTL_RC" "$WPCTL_OUT" "${WPCTL_LINES[i]}"; then
                 WPCTL_SINK_LINE="${WPCTL_LINES[i]}"
                 WPCTL_MATCH=verified
                 if [ "$pass" = 0 ]; then
@@ -363,6 +399,8 @@ _identify_speakers() {
                 case "$WPCTL_RC" in
                     124 | 127) break 2 ;;
                 esac
+            elif [[ "${WPCTL_LINES[i]}" != *Speaker* ]]; then
+                continue
             elif [ "$pass" = 1 ]; then
                 WPCTL_SINK_LINE="${WPCTL_LINES[i]}"
                 WPCTL_MATCH=unassociated
@@ -492,8 +530,10 @@ _install_audio_body() {
 
     log_step 3 4 "Restarting PipeWire and WirePlumber user session..."
     local real_user real_uid
-    real_user="$(get_real_user)"
-    real_uid="$(get_real_user_uid)"
+    real_user="${SUDO_USER:-}"
+    if [ -z "$real_user" ] || [ "$real_user" = root ]; then
+        real_user="${USER:-$EUID}"
+    fi
 
     # restart_state: restarted | deferred | failed | dry-run
     # restart_scope: pipewire+wireplumber (primary session-user restart) |
@@ -515,7 +555,12 @@ _install_audio_body() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         restart_state="dry-run"
         log_dryrun "Would restart PipeWire & WirePlumber for user '$real_user' (or WirePlumber in the caller's session; deferred to next login if no user manager is reachable)"
-    elif [ -n "$real_user" ] && [ -n "$real_uid" ] && [ -d "$RUN_USER_DIR/$real_uid" ]; then
+    elif ! real_uid="$(_audio_command id -u -- "$real_user")" || [[ ! "$real_uid" =~ ^[0-9]+$ ]]; then
+        log_error "Could not resolve UID for '$real_user'. No restart attempted."
+        restart_state="failed"
+        result_rc=1
+        wpctl_context_unavailable=1
+    elif [ -d "$RUN_USER_DIR/$real_uid" ]; then
         # Probe stderr only (stdout env dump discarded): 2>&1 before
         # >/dev/null inside $() captures stderr into probe_err.
         local probe_rc=0 probe_err=""
@@ -534,7 +579,11 @@ _install_audio_body() {
                 else
                     restart_state="failed"
                     result_rc=1
-                    log_error "Audio UCM profiles installed but PipeWire/WirePlumber NOT restarted for session user '$real_user' (systemctl rc=$restart_rc). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
+                    if [ "$restart_rc" = 124 ]; then
+                        log_error "systemctl restart timed out. The submitted job may still complete."
+                    else
+                        log_error "Audio UCM profiles installed but PipeWire/WirePlumber NOT restarted for session user '$real_user' (systemctl rc=$restart_rc). Log out/reboot, or re-run: systemctl --user restart pipewire wireplumber"
+                    fi
                 fi
                 ;;
             absent)
@@ -551,7 +600,7 @@ _install_audio_body() {
         esac
     else
         local caller_user=""
-        caller_user="$(id -un 2> /dev/null || true)"
+        caller_user="$EUID"
         # Caller-context probe (stderr only; see primary branch above).
         local probe_rc=0 probe_err=""
         probe_err="$(_audio_command env LC_ALL=C systemctl --user show-environment 2>&1 > /dev/null)" || probe_rc=$?
@@ -567,7 +616,11 @@ _install_audio_body() {
                 else
                     restart_state="failed"
                     result_rc=1
-                    log_error "WirePlumber NOT restarted in the caller's user session (caller '$caller_user', systemctl rc=$fallback_rc). Log out/reboot, or re-run: systemctl --user restart wireplumber"
+                    if [ "$fallback_rc" = 124 ]; then
+                        log_error "systemctl restart timed out. The submitted job may still complete."
+                    else
+                        log_error "WirePlumber NOT restarted in the caller's user session (caller '$caller_user', systemctl rc=$fallback_rc). Log out/reboot, or re-run: systemctl --user restart wireplumber"
+                    fi
                 fi
                 ;;
             absent)

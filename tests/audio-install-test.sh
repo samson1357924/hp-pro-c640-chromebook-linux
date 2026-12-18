@@ -253,6 +253,11 @@ printf 'alsactl %s\n' "$*" >> "${STUB_CASE_DIR:?}/alsactl.log"
 exit "${STUB_ALSACTL_RC:-0}"
 EOF
 
+cat > "$TEMPLATE_STUB/id" << 'EOF'
+#!/bin/bash
+echo 1000
+exit "${STUB_ID_RC:-0}"
+EOF
 cat > "$TEMPLATE_STUB/aplay" << 'EOF'
 #!/usr/bin/env bash
 printf 'aplay %s\n' "$*" >> "${STUB_CASE_DIR:?}/aplay.log"
@@ -419,6 +424,14 @@ if [ "${1:-status}" = "inspect" ]; then
         printf '%s\n' "${STUB_WPCTL_INSPECT_OUTPUT}"
         exit 0
     fi
+    if [ -n "${STUB_WPCTL_FIXTURE_SEQUENCE:-}" ]; then
+        _fixture="$(cat "$STUB_CASE_DIR/current-fixture")"
+    fi
+    case "$_fixture:$2" in
+        outside-only:60 | not-default:118)
+            printf '%s\n' 'alsa.card_name = "sof-rt5682"' 'device.profile.name = "HiFi: HDMI: sink"'
+            exit 0 ;;
+    esac
     if [ "${STUB_WPCTL_ASSOC:-}" = "1" ]; then
         _assoc=1
     elif [ "${STUB_WPCTL_ASSOC:-}" = "0" ]; then
@@ -475,6 +488,7 @@ if [ -n "${STUB_WPCTL_FIXTURE_SEQUENCE:-}" ]; then
     if [ "$_idx" -lt 0 ]; then _idx=0; fi
     if [ "$_idx" -ge "${#_seq[@]}" ]; then _idx=$((${#_seq[@]} - 1)); fi
     _fixture="${_seq[$_idx]}"
+    echo "$_fixture" > "$STUB_CASE_DIR/current-fixture"
 fi
 if [ "$_count" -le "$_fail" ]; then
     printf '%s\n' "${STUB_WPCTL_FAIL_ERR:-Could not connect to PipeWire}" >&2
@@ -519,8 +533,7 @@ cat > "$RUNNER" << 'EOF'
 #!/usr/bin/env bash
 # shellcheck disable=SC1090
 source "${AUDIO_INSTALL_COPY:?}"
-get_real_user() { printf '%s\n' "${STUB_REAL_USER:-testuser}"; }
-get_real_user_uid() { printf '%s\n' "${STUB_REAL_UID:-1000}"; }
+export SUDO_USER=testuser
 manifest_lock() {
     if [ "$MANIFEST_LOCK_DEPTH" = 0 ] && [ "${STUB_WPCTL_FIXTURE:-}" = stalled ]; then
         exec 9> "$STUB_CASE_DIR/manifest/.install-manifest.lock"
@@ -1415,6 +1428,44 @@ test_inspect_failure_output_mentions_rt5682() {
     assert_not_contains "PipeWire Speaker sink verified" "$LAST_OUT" "inspect-fail-mentions-rt5682: no verified line"
 }
 
+test_endpoint_and_probe_errors() {
+    reset_knobs
+    new_case localized
+    export CASE_SESSION=1 STUB_WPCTL_FIXTURE=mixed
+    sed -i 's/52\. Speaker/52. Lautsprecher/' "$CASE_DIR/stubbin/wpctl" "$CASE_DIR/securebin/wpctl"
+    invoke_audio "$CASE_DIR"
+    assert_contains "routing unchanged" "$LAST_OUT" "renamed target after unrelated Speaker"
+
+    reset_knobs
+    new_case headphones
+    export CASE_SESSION=1
+    export STUB_WPCTL_INSPECT_OUTPUT='alsa.card_name = "sof-rt5682"
+device.profile.name = "HiFi: Headphones: sink"'
+    invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "same-card headphones mislabeled Speaker"
+
+    reset_knobs
+    new_case lookup
+    CASE_SESSION=1 STUB_ID_RC=124 invoke_audio "$CASE_DIR"
+    assert_rc_nonzero "$LAST_RC" "UID lookup timeout"
+    assert_contains "Could not resolve UID" "$LAST_OUT" "failed lookup discards printed UID"
+    assert_eq "" "$(cat "$CASE_DIR/systemctl.log")" "no manager contacted"
+
+    reset_knobs
+    new_case failed-check
+    STUB_CHECK=1 STUB_APLAY_RC=2 invoke_audio "$CASE_DIR"
+    assert_contains "aplay failed (rc=2)" "$LAST_OUT" "failed check reports rc"
+    assert_not_contains "card 0:" "$LAST_OUT" "failed check ignores card output"
+
+    reset_knobs
+    new_case missing-timeout
+    mv "$FARM/timeout" "$FARM/saved-timeout"
+    STUB_CHECK=1 invoke_audio "$CASE_DIR"
+    mv "$FARM/saved-timeout" "$FARM/timeout"
+    assert_contains "GNU timeout unavailable" "$LAST_OUT" "missing check dependency"
+    assert_eq "" "$(cat "$CASE_DIR/aplay.log" "$CASE_DIR/wpctl.log")" "no unbounded probes"
+}
+test_endpoint_and_probe_errors
 test_restart_failure
 test_primary_stale_dir
 test_primary_probe_indeterminate

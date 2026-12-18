@@ -76,6 +76,8 @@ chmod +x audio/install-audio.sh
 **Supported Flags**:
 
 * `./audio/install-audio.sh --check` : Inspect current card and PipeWire sink status.
+  Its exit status reflects UCM file presence only. Probe failures and
+  missing tools are reported separately.
 * `./audio/install-audio.sh --dry-run` : Preview file operations without modifying the filesystem.
 * `./audio/install-audio.sh --uninstall` : Remove installed UCM profiles and revert changes.
 
@@ -84,11 +86,12 @@ chmod +x audio/install-audio.sh
 Verification checks enumeration of the default `sofrt5682`-associated
 Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
 
-Installation requires GNU `timeout` (coreutils). ALSA initialization,
+Installation requires GNU `timeout` (coreutils). ALSA initialization, UID lookup,
 manager probes, restarts and routing checks share a 120-second budget.
 Each external probe or restart has a 15-second limit, with one extra second
-for forced termination. Each poll checks the default Speaker first, then
-other Speaker candidates until it confirms the card identity. A failed
+for forced termination. Each poll inspects up to 16 sinks, starting with the default.
+The installer requires a resolved UID before attempting a restart. A
+systemctl timeout leaves the job outcome unknown. A failed
 status query invalidates evidence from earlier polls.
 
 * **Restarted + routing verified → exit 0**: success banner
@@ -96,13 +99,15 @@ status query invalidates evidence from earlier polls.
   caller-fallback variant: `… installed and WirePlumber restarted
   (caller session); routing verified.`). Verification requires a positive
   `wpctl inspect` identity for the selected Speaker sink
-  (`alsa.card_name` containing `sof-rt5682`), not just a matching display
+  (`alsa.card_name` equal to `sof-rt5682`). UCM profile and node endpoint
+  properties identify the Speaker even after renaming. If neither gives
+  endpoint information, the installer requires `Speaker` in the display
   name.
 * **Restarted but target Speaker identity-verified and present while not the
   current default → exit 0 (qualified)**: warning that the `sof-rt5682`
   Speaker sink is present/verified but not the default (current routing
   unchanged); routing is not forced.
-* **Deferred (no reachable user manager: no active session / unreachable)
+* **Deferred (confirmed absence of a user manager)
   → exit 0**: qualified success banner (`… completed successfully
   (deferred activation): profiles installed; PipeWire/WirePlumber will
   activate on next login or reboot.`); routing/verification misses are
