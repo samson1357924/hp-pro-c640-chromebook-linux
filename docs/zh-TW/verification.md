@@ -130,7 +130,9 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 
 #### 現況與測試總數（截至 2026-12-16 — rollback／fingerprint／ec-control 於 HEAD `acdc616` 在 CI 量測；鍵盤 daemon／hook suite 於 `123cd23` 在本機實測，並已於 HEAD `acdc616` 即時重新驗證）
 
-> **歷史量測紀錄**　下表僅適用於各列標示的版本。PR #74 在 `d7cfe3e` 的[回復測試](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50285625497/job/155102703150)另有 10,084 項通過、0 項失敗。後續修訂須查閱各自的 CI 結果。
+> **歷史量測紀錄**　下表僅適用於各列標示的版本。PR #74 在
+> `d7cfe3e` 的回復測試（run `50285625497`）另有 10,084 項通過、0 項失敗。
+> 後續修訂須查閱各自的 CI 結果。
 
 > **量測時點註記：**下方 rollback／fingerprint／ec-control 的總數為於 HEAD
 > `acdc616` 在 2026-12-16 量測的結果，已取代 `7f2c80d` 的量測

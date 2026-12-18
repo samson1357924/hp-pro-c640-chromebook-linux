@@ -143,7 +143,9 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 
 #### Current status and unit-test totals (as of 2026-12-16 — rollback/fingerprint/ec-control measured in CI at HEAD `acdc616`; the keyboard daemon/hook suites were measured at `123cd23` on this machine and re-verified live at HEAD `acdc616`)
 
-> **Historical measurements** apply only to the revisions listed below. The separate [rollback run for PR #74 at `d7cfe3e`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50285625497/job/155102703150) recorded 10,084 passes and zero failures. Consult the CI run for each subsequent revision.
+> **Historical measurements** apply only to the revisions listed below. The separate
+> rollback run for PR #74 at `d7cfe3e` (run `50285625497`) recorded 10,084 passes
+> and zero failures. Consult the CI run for each subsequent revision.
 
 > **Measured-at note:** the totals below for rollback/fingerprint/ec-control
 > are measured at HEAD `acdc616` on 2026-12-16; this supersedes the
