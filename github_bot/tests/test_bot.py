@@ -465,6 +465,27 @@ class TestStreamAndMessagePrep(unittest.TestCase):
         self.assertEqual(content, "Line 1\nLine 2")
         self.assertEqual(finish_reason, "completed")
 
+    def test_chat_status_metadata_is_unrelated_to_responses(self):
+        from llm_client import _extract_response_content_and_reason, _parse_sse_stream
+
+        choice = {"message": {"content": "OK"}, "finish_reason": "stop"}
+        payload = {"status": "success", "choices": [choice]}
+        self.assertEqual(_extract_response_content_and_reason(payload, "openai-completions"), ("OK", "stop"))
+        choice["delta"] = choice.pop("message")
+        stream = [f"data: {json.dumps(payload)}".encode()]
+        self.assertEqual(_parse_sse_stream(stream, "openai-completions"), ("OK", "stop"))
+
+    def test_malformed_responses_event_cannot_be_hidden_by_completion(self):
+        from llm_client import _parse_sse_stream
+
+        for event in (b"data: {", b"data: []", b'data: {"type":"response.completed","response":null}'):
+            stream = [
+                b'data: {"type":"response.output_text.delta","delta":"Review"}',
+                event,
+                b'data: {"type":"response.completed"}',
+            ]
+            self.assertEqual(_parse_sse_stream(stream, "responses"), ("Review", "incomplete"))
+
     def test_prepare_messages_multimodal_vs_text(self) -> None:
         from llm_client import _prepare_messages_for_model
         messages = [
@@ -3824,6 +3845,8 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
         primary_reply,
         *,
         primary_finish_reason="stop",
+        responses_status=None,
+        sse=False,
         gate_min=0,
         gate_absent=False,
         fallback_reply=None,
@@ -3840,6 +3863,8 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             fallback_reply = padded_approve("hardware_driver")
         client = LLMClient()
         client.providers = {"test": {"name": "test", "baseUrl": "https://example.invalid/v1", "apikey": "test"}}
+        if responses_status is not None:
+            client.providers["test"]["api"] = "responses"
         client.default_provider = "test"
         client.models = {}
         client.same_model_retry_on_length = 0
@@ -3858,6 +3883,25 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             response = mock.MagicMock()
             response.headers = {"Content-Type": "application/json"}
             payload = {"choices": [{"message": {"content": replies[model]}, "finish_reason": finish_reasons.get(model, "stop")}]}
+            if responses_status is not None:
+                status = responses_status if model == "primary-hardware_driver" else "completed"
+                payload = {"status": status, "output": [{"type": "output_text", "text": replies[model]}]}
+                if status == "legacy":
+                    payload.pop("status")
+                if status == "contradictory":
+                    status = payload["status"] = "completed"
+                    payload["incomplete_details"] = {"reason": "max_output_tokens"}
+                if status == "incomplete":
+                    payload["incomplete_details"] = {"reason": "max_output_tokens"}
+                if sse:
+                    response.headers = {"Content-Type": "text/event-stream"}
+                    events = [{"type": "response.output_text.delta", "delta": replies[model]}]
+                    if status != "interrupted":
+                        if status == "malformed":
+                            events.append({"type": "response.completed", "response": []})
+                        else:
+                            events.append({"type": f"response.{status}", "response": payload})
+                    response.__iter__.return_value = [f"data: {json.dumps(event)}\n".encode() for event in events]
             response.read.return_value = json.dumps(payload).encode()
             response.__enter__.return_value = response
             return response
@@ -3875,6 +3919,43 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             self.assertIn("fallback-model", orch._resolve_role_fallbacks(orch.config["roles"]["hardware_driver"]))
             report = orch.run_pr_review(_review_context())
         return report, requested_models
+
+    def test_responses_completion_required_for_approval(self):
+        approve = _approve_reply_for("hardware_driver")
+        for sse in (False, True):
+            for status in ("completed", "incomplete", "failed", "cancelled", "queued", "in_progress", "interrupted"):
+                with self.subTest(sse=sse, status=status):
+                    report, models = self._run_real_client_review(approve, responses_status=status, sse=sse)
+                    self.assertEqual("fallback-model" in models, status != "completed")
+                    self.assertIn("✅ **APPROVED**", report)
+            report, models = self._run_real_client_review(
+                approve.replace("APPROVE", "NEEDS_CHANGES"), responses_status="incomplete", sse=sse
+            )
+            self.assertNotIn("fallback-model", models)
+            self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+            report, _ = self._run_real_client_review(approve, responses_status="incomplete", sse=sse, fallback_reply="")
+            self.assertNotIn("✅ **APPROVED**", report)
+
+    def test_responses_legacy_json_and_malformed_metadata(self):
+        approve = _approve_reply_for("hardware_driver")
+        report, models = self._run_real_client_review(approve, responses_status="legacy")
+        self.assertNotIn("fallback-model", models)
+        self.assertIn("✅ **APPROVED**", report)
+        for status, sse in (("contradictory", False), ("contradictory", True), ("malformed", True)):
+            with self.subTest(status=status, sse=sse):
+                _, models = self._run_real_client_review(approve, responses_status=status, sse=sse)
+                self.assertIn("fallback-model", models)
+                report, models = self._run_real_client_review(
+                    approve.replace("APPROVE", "NEEDS_CHANGES"), responses_status=status, sse=sse
+                )
+                self.assertNotIn("fallback-model", models)
+                self.assertIn("hardware_driver: NEEDS_CHANGES", report)
+
+    def test_empty_analysis_cannot_be_repaired_after_action_items(self):
+        report = _approve_reply_for("hardware_driver").replace("  - No issues found in the reviewed changes.", "")
+        report += "- **Key Findings**: Late analysis.\n"
+        self.assertIn("Key Findings", validate_review_report(report, "hardware_driver"))
+        self.assertIn("Analysis Section", validate_review_report(report))
 
     def test_negative_survives_real_client_gate_and_fallback(self) -> None:
         negative = "### Review\n- **Verdict**: NEEDS_CHANGES\nA serious issue requires correction."

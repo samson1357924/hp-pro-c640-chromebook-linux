@@ -723,6 +723,7 @@ class LLMClient:
 
         # Check API endpoints (CPA responses vs OpenAI chat/completions)
         if api_type == "responses" or base_url.rstrip("/").endswith("/responses"):
+            api_type = "responses"
             endpoint = f"{base_url}responses" if not base_url.rstrip("/").endswith("/responses") else base_url
             body: dict[str, Any] = {
                 "model": model_id,
@@ -872,6 +873,9 @@ def _parse_sse_stream(
     chunks: list[str] = []
     finish_reason: str | None = None
 
+    responses_stream = api_type == "responses"
+    completed = False
+    failed = False
     for raw_line in resp:
         line_str = raw_line.decode("utf-8", errors="replace").strip()
         if not line_str or line_str.startswith(":"):
@@ -882,6 +886,30 @@ def _parse_sse_stream(
                 break
             try:
                 chunk = json.loads(data_body)
+                event = str(chunk.get("type", ""))
+                response = chunk.get("response", {})
+                responses_stream |= event.startswith("response.") or (
+                    isinstance(response, dict) and "status" in response and "choices" not in chunk
+                )
+                if responses_stream:
+                    if not isinstance(response, dict):
+                        failed = True
+                        response = {}
+                    statuses = {str(obj["status"]).lower() for obj in (chunk, response) if "status" in obj}
+                    if event in {"response.failed", "response.incomplete", "response.cancelled", "error"}:
+                        failed = True
+                    if any(obj.get("incomplete_details") is not None or obj.get("error") is not None
+                           for obj in (chunk, response)):
+                        failed = True
+                    if statuses - {"queued", "in_progress", "completed"}:
+                        failed = True
+                    if event == "response.completed" or "completed" in statuses:
+                        completed = True
+                        failed |= bool(statuses - {"completed"})
+                        finish_reason = "completed"
+                    elif statuses:
+                        completed = False
+
                 piece = ""
                 # 1. CPA responses format
                 if "delta" in chunk and isinstance(chunk["delta"], str):
@@ -896,9 +924,6 @@ def _parse_sse_stream(
                         piece = delta["content"]
                     if c.get("finish_reason"):
                         finish_reason = str(c["finish_reason"]).lower()
-                elif "response" in chunk and isinstance(chunk["response"], dict):
-                    if chunk["response"].get("status"):
-                        finish_reason = str(chunk["response"]["status"]).lower()
 
                 if piece:
                     chunks.append(piece)
@@ -908,28 +933,44 @@ def _parse_sse_stream(
                         sys.stdout.write(piece)
                         sys.stdout.flush()
             except Exception:
-                pass
+                # Retain any negative verdict text, but a malformed event
+                # may have hidden a provider failure.
+                failed = True
 
     if print_progress and chunks:
         sys.stdout.write("\n")
         sys.stdout.flush()
 
+    if responses_stream and (failed or not completed):
+        finish_reason = "incomplete"
     return "".join(chunks).strip(), finish_reason
 
 
 def _extract_response_content_and_reason(payload: dict[str, Any], api_type: str) -> tuple[str, str | None]:
     """Extract output text and finish_reason from varied JSON payload formats."""
+    # Legacy JSON providers can omit status. An explicit status takes
+    # precedence over any contradictory successful finish reason.
+    is_responses = api_type == "responses" or "output" in payload or payload.get("object") == "response"
+    incomplete = is_responses and (
+        str(payload.get("status", "completed")).lower() != "completed"
+        or payload.get("incomplete_details") is not None
+        or payload.get("error") is not None
+    )
     # 1. Standard OpenAI format
     if "choices" in payload and isinstance(payload["choices"], list) and payload["choices"]:
         choice = payload["choices"][0]
         finish_reason = choice.get("finish_reason") or choice.get("native_finish_reason")
         content = (choice.get("message") or {}).get("content", "")
+        if incomplete:
+            finish_reason = "incomplete"
         return _normalize_content(content), str(finish_reason).lower() if finish_reason else None
 
     # 2. CPA responses API format
     if "output" in payload:
         texts: list[str] = []
         finish_reason = payload.get("finish_reason") or payload.get("status")
+        if incomplete:
+            finish_reason = "incomplete"
         for item in payload.get("output", []):
             if isinstance(item, dict):
                 if item.get("type") == "message" and isinstance(item.get("content"), list):
@@ -947,7 +988,7 @@ def _extract_response_content_and_reason(payload: dict[str, Any], api_type: str)
 
     # 3. Direct content or text
     if "content" in payload and isinstance(payload["content"], str):
-        return payload["content"].strip(), None
+        return payload["content"].strip(), "incomplete" if incomplete else None
 
     return "", "empty_payload"
 
@@ -1019,7 +1060,7 @@ def unusable_completion_reason(
             missing_marker = marker
             break
 
-    if reason in reject_reasons:
+    if reason in reject_reasons or reason in {"incomplete", "failed", "cancelled", "queued", "in_progress", "max_output_tokens"}:
         rejection: str | None = f"unusable completion (finish_reason={reason})"
     elif not content:
         rejection = "LLM returned empty content"

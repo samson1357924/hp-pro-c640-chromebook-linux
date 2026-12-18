@@ -248,21 +248,16 @@ def _has_substantive_content(text: str) -> bool:
     return _is_substantive_content(_cleaned_section_content(text))
 
 
-def _label_section_is_substantive(lines: list[str], label: str) -> bool:
-    """True if ``label`` has same-line content or a qualifying following line.
-
-    Following lines are scanned past blanks and non-qualifying lines until a
-    boundary (a heading or a known field-label line; unknown bold-lead
-    content bullets do not stop the scan).
-    Multiple occurrences of the label are tried; any substantive one wins.
-    """
-    pattern = re.compile(rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*{re.escape(label)}\*\*:[ \t]*(.*)$")
+def _first_section(lines: list[str], labels: tuple[str, ...]) -> tuple[int | None, bool]:
+    """Return the first matching label's position and whether its section has content."""
+    alternatives = "|".join(re.escape(label) for label in labels)
+    pattern = re.compile(rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*(?:{alternatives})\*\*:[ \t]*(.*)$")
     for idx, line in enumerate(lines):
         match = pattern.match(line)
         if not match:
             continue
         if _has_substantive_content(match.group(1)):
-            return True
+            return idx, True
         for following in lines[idx + 1 :]:
             if not following.strip():
                 continue
@@ -271,25 +266,9 @@ def _label_section_is_substantive(lines: list[str], label: str) -> bool:
             if not (_INDENTED_LINE_RE.match(following) or _BULLET_LINE_RE.match(following) or _NUMBERED_LINE_RE.match(following)):
                 continue
             if _has_substantive_content(following):
-                return True
-    return False
-
-
-def _first_label_index(lines: list[str], labels: tuple[str, ...]) -> int | None:
-    """Index of the first exact field-label line for any of ``labels``, else None.
-
-    Uses the exact-case/exact-colon field pattern (same shape as
-    ``_label_section_is_substantive``); substantiveness is irrelevant --
-    the first label *occurrence* determines section order.
-    """
-    patterns = [
-        re.compile(rf"^[ ]{{0,3}}(?:[-*][ \t]*)?\*\*{re.escape(label)}\*\*:")
-        for label in labels
-    ]
-    for idx, line in enumerate(lines):
-        if any(pattern.match(line) for pattern in patterns):
-            return idx
-    return None
+                return idx, True
+        return idx, False
+    return None, False
 
 
 def validate_review_report(report_text: str, role_name: str | None = None) -> list[str]:
@@ -315,22 +294,17 @@ def validate_review_report(report_text: str, role_name: str | None = None) -> li
     if not _RISK_LEVEL_LINE_RE.search(unfenced):
         missing.append("Risk Level")
     analysis_label = _ROLE_ANALYSIS_LABELS.get(role_name) if isinstance(role_name, str) else None
-    analysis_first = _first_label_index(
+    analysis_first, has_analysis = _first_section(
         lines,
         (analysis_label,) if analysis_label is not None else tuple(_ROLE_ANALYSIS_LABELS.values()),
     )
-    action_first = _first_label_index(lines, ("Required Action Items",))
+    action_first, has_actions = _first_section(lines, ("Required Action Items",))
     analysis_out_of_order = (
         analysis_first is not None and action_first is not None and action_first < analysis_first
     )
-    if analysis_label is not None:
-        if analysis_out_of_order or not _label_section_is_substantive(lines, analysis_label):
-            missing.append(analysis_label)
-    elif analysis_out_of_order or not any(
-        _label_section_is_substantive(lines, label) for label in _ROLE_ANALYSIS_LABELS.values()
-    ):
-        missing.append("Analysis Section")
-    if not _label_section_is_substantive(lines, "Required Action Items"):
+    if analysis_out_of_order or not has_analysis:
+        missing.append(analysis_label or "Analysis Section")
+    if not has_actions:
         missing.append("Required Action Items")
     return missing
 

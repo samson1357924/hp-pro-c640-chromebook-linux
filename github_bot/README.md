@@ -47,6 +47,10 @@ Production multi-agent GitHub review and issue triage bot for
      (gitlink) changes remain unreviewed and prevent approval. A scanner blocker
      or an explicit `NEEDS_CHANGES` takes precedence over
      incomplete coverage, even when the negative report lacks approval fields.
+   - Responses API JSON may omit status for legacy providers. An explicit status must be
+     `completed` for approval. Streaming Responses require a `response.completed` event
+     or a completed response status. A bare `[DONE]` or disconnected stream cannot establish
+     success. A complete fallback may supply approval, while explicit negative verdicts stand.
    - For API reviews, the runner checks the base and head before and after fetching the
      files and diff. It reconciles paths, change counts, available patch edits and metadata
      for changes without hunks. These checks cannot detect a ref that moves away and back
