@@ -2003,8 +2003,8 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertLess(max(rev_parse_idx), min(diff_idx))
         self.assertIn(["git", "rev-parse", "--verify", "refs/c640-bot/review-base^{commit}"], git_calls)
         self.assertIn(["git", "rev-parse", "--verify", "refs/c640-bot/review-head^{commit}"], git_calls)
-        self.assertIn(["git", "diff", "--no-ext-diff", expected_range], git_calls)
-        self.assertIn(["git", "diff", "--no-ext-diff", "--name-only", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range], git_calls)
         api_instance.get_pr_diff.assert_not_called()
         api_instance.get_pr_files.assert_not_called()
         api_instance.get_pr_file_entries.assert_not_called()
@@ -3098,8 +3098,8 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(
             diff_calls,
             [
-                ["git", "diff", "--no-ext-diff", expected_range],
-                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range],
             ],
         )
         self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
@@ -3134,8 +3134,8 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(
             diff_calls,
             [
-                ["git", "diff", "--no-ext-diff", expected_range],
-                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range],
             ],
         )
         self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
@@ -3213,8 +3213,8 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(
             diff_calls,
             [
-                ["git", "diff", "--no-ext-diff", expected_range],
-                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range],
             ],
         )
         self.assertEqual((result["ctx"].base_sha, result["ctx"].head_sha), ("a" * 40, "b" * 40))
@@ -3495,8 +3495,8 @@ class TestPinnedReviewPaths(unittest.TestCase):
         self.assertEqual(
             diff_calls,
             [
-                ["git", "diff", "--no-ext-diff", expected_range],
-                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range],
             ],
         )
         _args, kwargs = result["orch"].run_explanation.call_args
@@ -3750,8 +3750,8 @@ class TestPinnedRefValidation(unittest.TestCase):
         # Standalone wrapper resolves each ref exactly once.
         self.assertEqual(len(rev_parse_idx), 2)
         self.assertLess(max(rev_parse_idx), min(diff_idx))
-        self.assertIn(["git", "diff", "--no-ext-diff", expected_range], git_calls)
-        self.assertIn(["git", "diff", "--no-ext-diff", "--name-only", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range], git_calls)
+        self.assertIn(["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range], git_calls)
 
     def test_git_diff_between_shas_rejects_empty_or_invalid_shas_without_git_call(self) -> None:
         import github_runner
@@ -3792,8 +3792,8 @@ class TestPinnedRefValidation(unittest.TestCase):
         self.assertEqual(
             git_calls,
             [
-                ["git", "diff", "--no-ext-diff", expected_range],
-                ["git", "diff", "--no-ext-diff", "--name-only", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", expected_range],
+                ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", expected_range],
             ],
         )
 

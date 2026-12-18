@@ -380,6 +380,27 @@ def _diff_header_b_path(header_line: str, changed_files: list[str] | set[str] | 
     return header_b_path(header_line, changed_files)
 
 
+def _submodule_log_coverage_name(line: str, known_files: set[str], fallback: str) -> str:
+    """Coverage name for a ``--submodule=log``/``=diff`` line at column 0.
+
+    Grounds the name in ``known_files`` (longest known path that is a
+    ``Submodule <path> `` prefix, so paths with spaces or one path being a
+    prefix of another still resolve correctly); falls back to the second
+    whitespace token, then to ``fallback`` (the enclosing section's file, or
+    ``"unknown submodule"`` for preamble lines). Hunk content is +/-/space
+    prefixed, so a column-0 match can never be quoted documentation text.
+    """
+    grounded = [path for path in known_files if path and line.startswith(f"Submodule {path} ")]
+    if grounded:
+        return max(grounded, key=len)
+    parts = line.split()
+    if len(parts) >= 2:
+        token = parts[1].rstrip(":")
+        if token:
+            return token
+    return fallback
+
+
 def _prompt_file_names(paths: list[str]) -> str:
     """Render filenames safely on one prompt line while preserving their identity."""
     return ", ".join(path.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n") for path in paths)
@@ -454,22 +475,59 @@ class AgentOrchestrator:
         known_files = set(context.changed_files)
         opaque_files: list[str] = []
         diff_sections: list[tuple[str, list[str]]] = []
+        preamble_lines: list[str] = []
         for line in (context.diff_text or "").split("\n"):
             if line.startswith("diff --git "):
                 diff_sections.append((line, [line]))
             elif diff_sections:
                 diff_sections[-1][1].append(line)
+            else:
+                preamble_lines.append(line)
+        # --submodule=log bump (and =diff preamble) lines precede any
+        # "diff --git" header, so preamble lines must be checked too; a
+        # bump alone has no section at all and was previously dropped.
+        for line in preamble_lines:
+            if line.startswith("Submodule "):
+                name = _submodule_log_coverage_name(line, known_files, "unknown submodule")
+                if name not in opaque_files:
+                    opaque_files.append(name)
         for header, section_lines in diff_sections:
             # Exact filenames (incl. trailing spaces) are preserved by the
             # runner's reconciliation; for scanner matching only, rstrip so
             # extension-gated rules (.sh/.hwdb/.rules) cannot be evaded by
             # trailing whitespace in the filename.
             fname = _diff_header_b_path(header, known_files)
+            # Submodules (mode 160000) are pointer-only: the diff shows only the
+            # SHA bump, never the target content, so they are opaque like binary.
+            # Hunk content lines carry diff prefixes, so anchored prefixes do
+            # not false-positive on quoted docs, except a literal added
+            # "Subproject commit ..." line, which fails closed.
             if any(
-                line.startswith("GIT binary patch") or line.startswith("Binary files ")
+                line.startswith("GIT binary patch")
+                or line.startswith("Binary files ")
+                or line.startswith(
+                    (
+                        "new file mode 160000",
+                        "deleted file mode 160000",
+                        "old mode 160000",
+                        "new mode 160000",
+                        "-Subproject commit ",
+                        "+Subproject commit ",
+                    )
+                )
+                or re.fullmatch(r"index [0-9a-fA-F]+\.\.[0-9a-fA-F]+ 160000[ \t\r]*", line)
                 for line in section_lines[1:]
             ) and fname not in opaque_files:
                 opaque_files.append(fname)
+            # --submodule=log/=diff lines at column 0 have no 160000 header
+            # (verified with real git: neither format emits one). Inside a
+            # section they trail the .gitmodules section, so prefer the
+            # grounded submodule path over this section's fname for coverage.
+            for line in section_lines[1:]:
+                if line.startswith("Submodule "):
+                    name = _submodule_log_coverage_name(line, known_files, fname)
+                    if name not in opaque_files:
+                        opaque_files.append(name)
             findings = self.scanner.scan_diff_file(fname.rstrip(), "\n".join(section_lines))
             all_findings.extend(findings)
 

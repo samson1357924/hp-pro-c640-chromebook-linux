@@ -669,9 +669,16 @@ def _git_diff_between_shas(base_sha: str, head_sha: str) -> tuple[str, list[str]
     _validate_pinned_sha(head_sha, "head")
     try:
         diff_range = f"{base_sha}...{head_sha}"
-        diff_text = subprocess.check_output(["git", "diff", "--no-ext-diff", diff_range], text=True, errors="replace")
+        # Keep gitlink changes visible in both the patch and file list even
+        # when diff.ignoreSubmodules or submodule.<name>.ignore hides them.
+        # Short format exposes the pointer instead of a log or nested diff.
+        diff_text = subprocess.check_output(
+            ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", diff_range], text=True, errors="replace"
+        )
         names = subprocess.check_output(
-            ["git", "diff", "--no-ext-diff", "--name-only", diff_range], text=True, errors="replace"
+            ["git", "diff", "--no-ext-diff", "--submodule=short", "--ignore-submodules=none", "--name-only", diff_range],
+            text=True,
+            errors="replace",
         )
         changed_files = [_git_path_token(name) for name in names.split("\n") if name]
     except Exception as exc:

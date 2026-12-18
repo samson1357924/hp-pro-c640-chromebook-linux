@@ -43,8 +43,9 @@ Production multi-agent GitHub review and issue triage bot for
    - `docs_public`: Bilingual sync between `README.md` and `README.zh-TW.md`, REUSE/SPDX licensing, MarkdownLint.
    - `explainer_agent`: Plain-language maintainer summary.
    - Approval requires a complete report from every mandatory reviewer and a nonempty,
-     untruncated diff with both commit IDs. Binary content remains unreviewed and prevents
-     approval. A scanner blocker or an explicit `NEEDS_CHANGES` takes precedence over
+     untruncated diff with both commit IDs. Binary content and submodule pointer
+     (gitlink) changes remain unreviewed and prevent approval. A scanner blocker
+     or an explicit `NEEDS_CHANGES` takes precedence over
      incomplete coverage, even when the negative report lacks approval fields.
    - For API reviews, the runner checks the base and head before and after fetching the
      files and diff. It reconciles paths, change counts, available patch edits and metadata
