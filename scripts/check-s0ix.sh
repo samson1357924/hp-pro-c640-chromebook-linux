@@ -239,7 +239,7 @@ read_pmc_counter() {
             PMC_ERROR="privileged access failure: sudo test -e probe failed (privileged access denied or sudo test unsupported)"
             return 1
         fi
-        PMC_ERROR="path missing: $counter_file not found (debugfs not mounted or intel_pmc_core module not loaded)"
+        PMC_ERROR="cannot verify $counter_file (path missing or privileged access denied; check debugfs and intel_pmc_core)"
         return 1
     fi
 
@@ -250,7 +250,7 @@ read_pmc_counter() {
             PMC_ERROR="privileged access failure: sudo test -f probe failed (privileged access denied or sudo test unsupported)"
             return 1
         fi
-        PMC_ERROR="non-regular path: $counter_file exists but is not a regular file"
+        PMC_ERROR="cannot verify file type for $counter_file (non-regular path or privileged access denied)"
         return 1
     fi
 

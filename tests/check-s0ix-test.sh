@@ -257,6 +257,9 @@ done
 set -- "${MAPPED_ARGS[@]}"
 
 if [ "${1:-}" = "test" ] && [ -n "${STUB_CASE_DIR:-}" ]; then
+    if [[ ${3:-} == */slp_s0_residency_usec && -f "$STUB_CASE_DIR/target${2:-}.deny" ]]; then
+        exit 1
+    fi
     if [ "${2:-}" = "-e" ] && [ -f "$STUB_CASE_DIR/sudo.test-e.fail" ]; then
         exit 1
     fi
@@ -943,6 +946,19 @@ test_before_sudo_deny() {
     assert_file_empty "$CASE_DIR/rtcwake.log" "before sudo denied: rtcwake never invoked"
     assert_file_empty "$CASE_DIR/sleep.log" "before sudo denied: sleep never invoked"
     assert_file_empty "$CASE_DIR/mount.log" "before sudo denied: mount never invoked"
+}
+
+test_target_denied() {
+    local flag
+    for flag in -e -f; do
+        new_case "target${flag}-deny"
+        set_counter "$CASE_DIR" "1000000" "9000000"
+        : > "$CASE_DIR/target${flag}.deny"
+        invoke_s0ix "$CASE_DIR" --test-suspend
+        assert_eq "3" "$LAST_RC" "target $flag denied: unavailable"
+        assert_contains "or privileged access denied" "$LAST_OUT" "target $flag denied: ambiguous probe"
+        assert_file_empty "$CASE_DIR/rtcwake.log" "target $flag denied: no suspend"
+    done
 }
 
 test_before_sudo_test_e_denied() {
@@ -1895,6 +1911,7 @@ test_test_mem_sleep_fifo_gate
 test_before_missing
 test_before_nonregular
 test_before_sudo_deny
+test_target_denied
 test_before_sudo_test_e_denied
 test_before_sudo_test_f_denied
 test_before_readfail

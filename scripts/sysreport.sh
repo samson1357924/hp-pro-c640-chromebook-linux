@@ -94,20 +94,25 @@ file_identity_status() {
     #   3 identity or absence could not be established (unverified).
     local path="$1"
     local id=""
-    local stat_err=""
     local stat_rc=0
     if [ -L "$path" ]; then
         return 2
     fi
     if [ ! -e "$path" ]; then
-        stat_err="$(LC_ALL=C stat -c '%d:%i' -- "$path" 2>&1 > /dev/null)" || stat_rc=$?
-        if [ "$stat_rc" -ne 0 ]; then
-            case "$stat_err" in
-                *"No such file or directory"*) return 1 ;;
-                *) return 3 ;;
-            esac
+        # Only ENOENT establishes absence. A diagnostic can include arbitrary
+        # pathname text. Reserve a distinct status for a completed probe.
+        if command -v perl > /dev/null 2>&1; then
+            perl -e 'exit(lstat($ARGV[0]) ? 0 : $!{ENOENT} ? 42 : 3)' -- "$path" 2> /dev/null || stat_rc=$?
+        elif command -v python3 > /dev/null 2>&1; then
+            python3 -I -c '
+import os, sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(42)
+' "$path" 2> /dev/null || stat_rc=$?
         fi
-        # TOCTOU: -e was false but stat succeeded; do not guess.
+        [ "$stat_rc" -eq 42 ] && return 1
         return 3
     fi
     if [ ! -f "$path" ]; then

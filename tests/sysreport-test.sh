@@ -2503,7 +2503,7 @@ test_publish_after_rename_stat_failure_honest() {
 # wording (not claiming no archive), preserve the archive at the destination,
 # and clean staging. Restores perms after invoke so assertions can inspect.
 test_publish_uninspectable_dest_after_rename_honest() {
-    new_case publish-uninspectable-dest
+    new_case "publish-uninspectable-dest-No such file or directory"
     : > "$CASE_DIR/mv.publish.uninspectable_dest"
 
     invoke_sysreport "$CASE_DIR"
