@@ -67,7 +67,69 @@ _ec_uninstall_pending_gate() {
     return 0
 }
 
+_ec_no_dropins() {
+    local paths rc=0
+    paths="$(LC_ALL=C systemctl show --property=DropInPaths --value c640-battery-limit.service 2>&1)" || rc=$?
+    # The caller separately requires strict cat absence without a local fragment.
+    if [ "$rc" -ne 0 ] && [ ! -e "$1" ] && [ "$paths" = "Unit c640-battery-limit.service could not be found." ]; then
+        return 0
+    fi
+    if [ "$rc" -ne 0 ] || [ -n "$paths" ]; then
+        log_error "Cannot confirm absence of battery service drop-ins. Check systemctl cat c640-battery-limit.service before retrying."
+        return 1
+    fi
+}
+
+_ec_invocation() {
+    local id
+    id="$(systemctl show --property=InvocationID --value c640-battery-limit.service)" || return 1
+    [[ "$id" =~ ^[a-fA-F0-9]{32}$ && "$id" != 00000000000000000000000000000000 ]] || return 1
+    printf '%s' "$id"
+}
+
+# A reload can change the effective command without replacing the running
+# process. Accept only a simple, unambiguous original ExecStart and its
+# exact live argv (including the common shell-script interpreter form).
+_ec_restored_process_matches() {
+    local pid rc=0 script=/usr/local/bin/c640-ec-control
+    pid="$(systemctl show --property=MainPID --value c640-battery-limit.service)" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    python3 - "$1" "$pid" "$script" << 'PYTHON' || rc=$?
+import pathlib, re, shlex, sys
+unit = pathlib.Path(sys.argv[1]).read_text()
+commands = re.findall(r"(?m)^[ \t]*ExecStart[ \t]*=(.*)$", unit)
+if len(commands) != 1:
+    sys.exit(1)
+expected = shlex.split(commands[0])
+actual = pathlib.Path("/proc", sys.argv[2], "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+if actual[0] in ("bash", "/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh") and actual != expected:
+    actual = actual[1:]
+if not expected or actual != expected:
+    sys.exit(1)
+sys.exit(10 if expected[0] == sys.argv[3] else 0)
+PYTHON
+    if [ "$rc" != 10 ]; then
+        # A foreign active original may have arbitrary stop semantics.
+        # Only recognize it during restoration, never take it over.
+        if [ "${2:-}" = before-restart ]; then return 1; fi
+        return "$rc"
+    fi
+    # Installation may have just replaced this file while the old daemon
+    # was running. That path explicitly restarts and checks InvocationID.
+    if [ "${2:-}" = before-restart ]; then return 0; fi
+    # After rollback a stale project daemon can have exactly the original
+    # argv. Bash keeps its open script on fd 255 even across replacement.
+    # Native originals expose their actual executable through /proc/exe.
+    local ref
+    for ref in "/proc/$pid/fd/255" "/proc/$pid/exe"; do
+        if [ "$ref" -ef "$script" ]; then return 0; fi
+        if [ "$EUID" -ne 0 ] && [ "${DRY_RUN:-0}" != 1 ] && sudo test "$ref" -ef "$script"; then return 0; fi
+    done
+    return 1
+}
+
 _ec_battery_install_preflight() {
+    _ec_no_dropins "$1" || return 1
     # Do not replace an administrator mask or a link whose original
     # referent the rollback identity check cannot safely inspect.
     local unit="$1"
@@ -84,6 +146,16 @@ _ec_battery_install_preflight() {
     # one. Check the original before that happens. Only a confirmed
     # absence can substitute for a restorable enabled/disabled state.
     if [ -f "$unit" ]; then
+        _ec_battery_daemon_state
+        if [ "$_EC_BATTERY_DAEMON_STATE" = active ]; then
+            if ! _ec_restored_process_matches "$unit" before-restart || ! _ec_invocation > /dev/null; then
+                log_error "Cannot identify the active original battery service. Verify its MainPID and ExecStart, or stop it before retrying."
+                return 1
+            fi
+        elif [ "$_EC_BATTERY_DAEMON_STATE" != inactive ]; then
+            log_error "Cannot determine whether the original battery service is running."
+            return 1
+        fi
         case "$_EC_BATTERY_ENABLED_STATE" in enabled | disabled) return 0 ;; esac
     else
         # Without a local fragment there is nothing we can back up and
@@ -118,11 +190,11 @@ _install_ec_tools_body() {
     local udev_warned=0
 
     log_step 1 3 "Installing c640-ec-control to $bin_dst..."
-    backup_file_manifest_aware "$bin_dst" "ec"
+    backup_file_manifest_aware "$bin_dst" "ec" || return 1
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install -D -m 0755 $bin_src -> $bin_dst"
     else
-        sudo install -D -m 0755 "$bin_src" "$bin_dst"
+        sudo install -D -C -m 0755 "$bin_src" "$bin_dst" || return 1
         log_success "Installed $bin_dst"
     fi
 
@@ -156,13 +228,17 @@ _install_ec_tools_body() {
 
     # Install udev rule for /dev/cros_ec if not present
     local udev_dst="/etc/udev/rules.d/60-cros-ec.rules"
-    backup_file_manifest_aware "$udev_dst" "ec"
+    if [ -L "$udev_dst" ]; then
+        log_error "Refusing to overwrite symbolic link $udev_dst."
+        return 1
+    fi
+    backup_file_manifest_aware "$udev_dst" "ec" || return 1
     log_step 3 3 "Installing udev rule for /dev/cros_ec..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install 60-cros-ec.rules"
     else
-        sudo mkdir -p "$(dirname "$udev_dst")"
-        echo 'KERNEL=="cros_ec", SUBSYSTEM=="misc", GROUP="plugdev", MODE="0660", TAG+="uaccess"' | sudo tee "$udev_dst" > /dev/null
+        sudo mkdir -p "$(dirname "$udev_dst")" || return 1
+        echo 'KERNEL=="cros_ec", SUBSYSTEM=="misc", GROUP="plugdev", MODE="0660", TAG+="uaccess"' | sudo tee "$udev_dst" > /dev/null || return 1
 
         # Ensure plugdev group exists and add user
         if ! getent group plugdev > /dev/null 2>&1; then
@@ -212,7 +288,7 @@ _install_ec_tools_body() {
             log_warn "udevadm trigger --subsystem-match=misc failed (rc=$udev_step_rc); /dev/cros_ec permissions may not apply until the next boot."
             udev_warned=1
         fi
-        if [ -e /dev/cros_ec ]; then
+        if [ -c /dev/cros_ec ] && [ ! -L /dev/cros_ec ]; then
             udev_step_rc=0
             sudo chmod 0660 /dev/cros_ec 2> /dev/null || udev_step_rc=$?
             if [ "$udev_step_rc" -ne 0 ]; then
@@ -389,6 +465,24 @@ _enable_battery_service_body() {
                 log_error "systemctl daemon-reload failed (rc=$reload_rc). No activation attempted by this run. Existing recovery records retained."
                 return 1
             fi
+            if ! _ec_effective_unit_trusted "$srv_dst" "/usr/local/bin/c640-ec-control battery-daemon 90" "/usr/local/bin/c640-ec-control battery-full"; then
+                log_error "Cannot verify the effective project battery service after reload. No activation attempted."
+                return 1
+            fi
+            local previous_id="" current_id="" main_pid=""
+            _ec_battery_daemon_state
+            case "$_EC_BATTERY_DAEMON_STATE" in
+                active)
+                    if ! _ec_restored_process_matches "$srv_dst"; then
+                        previous_id="$(_ec_invocation)" || return 1
+                    fi
+                    ;;
+                inactive) ;;
+                *)
+                    log_error "Cannot verify battery daemon state before activation."
+                    return 1
+                    ;;
+            esac
             # Publish intent immediately before activation. The same
             # manifest transaction withdraws the fresh baseline exemption.
             # From here even an interrupted enable may have changed charging.
@@ -406,6 +500,16 @@ _enable_battery_service_body() {
             sudo systemctl enable --now c640-battery-limit.service || enable_rc=$?
             if [ "$enable_rc" -ne 0 ]; then
                 log_error "Failed to enable c640-battery-limit.service (rc=$enable_rc); the battery-full-pending intent is retained so an uninstall can still reset charging state."
+                return 1
+            fi
+            if [ -n "$previous_id" ]; then
+                sudo systemctl restart c640-battery-limit.service || return 1
+            fi
+            current_id="$(_ec_invocation)" || current_id=""
+            main_pid="$(systemctl show --property=MainPID --value c640-battery-limit.service)" || main_pid=""
+            _ec_battery_daemon_state
+            if [[ "$_EC_BATTERY_DAEMON_STATE" != active || ! "$main_pid" =~ ^[1-9][0-9]*$ || -z "$current_id" || "$current_id" = "$previous_id" ]] || ! _ec_restored_process_matches "$srv_dst"; then
+                log_error "Cannot verify the active battery daemon invocation. Reset intent retained."
                 return 1
             fi
             # The daemon may already have changed charging state. Retain
@@ -630,7 +734,10 @@ _ec_battery_off() {
 _ec_original_goal_matches() {
     local enabled=disabled active=inactive
     if [ "$1" = 1 ]; then enabled=enabled; fi
-    if [ "$2" = 1 ]; then active=active; fi
+    if [ "$2" = 1 ]; then
+        _ec_restored_process_matches "$ec_unit_dst" || return 1
+        active=active
+    fi
     if [[ "${3:-}" = v1:*:mask:* ]]; then
         [ "$1:$2" = 0:0 ] || return 1
         enabled=masked
@@ -1008,14 +1115,65 @@ _uninstall_ec_tools_body() {
     # does not authorize a reset. Rollback may consume it before a retry.
     local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
     local hook_rc=0 hook_warning=""
-    if [ "$svc_owned" = 0 ] && [ "$reset_auth" = 0 ] && [ "$reset_done" = 0 ]; then
-        manifest_has_target "$sleep_dst" ec || hook_rc=$?
-        if [ "$hook_rc" -gt 1 ]; then
-            log_error "Cannot verify the EC resume hook record. Refusing to continue the EC uninstall."
-            return 1
-        elif [ "$hook_rc" = 0 ]; then
-            hook_warning="A legacy EC resume hook may have changed charging state. The current state is unknown. After uninstall, check charging and, if full charging is desired, run scripts/c640-ec-control.sh battery-full from a trusted checkout."
+    manifest_has_target "$sleep_dst" ec || hook_rc=$?
+    if [ "$hook_rc" -gt 1 ]; then
+        log_error "Cannot verify the EC resume hook record. Refusing to continue the EC uninstall."
+        return 1
+    fi
+    if [ "$hook_rc" = 0 ] && [ "$svc_owned" = 0 ] && [ "$reset_auth" = 0 ] && [ "$reset_done" = 0 ]; then
+        hook_warning="A legacy EC resume hook may have changed charging state. The current state is unknown. After uninstall, check charging and, if full charging is desired, run scripts/c640-ec-control.sh battery-full from a trusted checkout."
+    fi
+    # An executable hook conflicts with an undispatched install or a
+    # completed reset. Never silently reuse stale reset evidence.
+    # systemd runs as root. A user-level -x probe misses root-only 0700
+    # hooks. Only ENOENT establishes absence. Reject links and stat errors.
+    # d7cfe3e shipped a bounded two-second evaluation without flock.
+    local legacy_hook_sha=e41d8f5e3db6bdb8b411a9483ae7168c1860ef837744e2735da679e2ded36ced
+    local hook_src="$SCRIPT_DIR/systemd/c640-ec-sleep.sh"
+    _ec_hook_state() {
+        python3 - "$1" << 'PYMODE'
+import os, stat, sys
+try:
+    st = os.lstat(sys.argv[1])
+    mode = st.st_mode
+except FileNotFoundError:
+    print("inactive")
+else:
+    if not stat.S_ISREG(mode) or st.st_nlink != 1:
+        sys.exit(1)
+    print("executable" if mode & 0o111 else "inactive")
+PYMODE
+    }
+    local hook_problem="" hook_check=1 hook_state=""
+    # Stage 8 can consume files-done before the terminal marker. A
+    # restored backup is no longer ours to disable on cleanup retries.
+    if [ "$files_done" = 1 ] || { [ "$restored" = 1 ] && [ "$hook_rc" = 1 ] && [ "$reset_auth" = 0 ]; }; then
+        hook_check=0
+    elif [ "$pending_retry" = 1 ] && [ "$reset_done" = 1 ] && [ "$reset_auth" = 0 ] && [ "$hook_rc" = 1 ]; then
+        # Stage 5 consumed the target before a group or marker failure.
+        # Reset already completed and the restored original is unowned.
+        hook_check=0
+    elif ! hook_state="$(_ec_hook_state "$sleep_dst")"; then
+        hook_problem="Cannot inspect EC resume hook $sleep_dst. Verify its type and permissions before retrying."
+    fi
+    if [ "$hook_state" = executable ]; then
+        if [ "$undispatched" = 1 ] || [ "$reset_done" = 1 ]; then
+            hook_problem="The live EC resume hook conflicts with the recorded battery stage. Disable it and verify charging manually before retrying."
+        elif [ "$hook_rc" != 0 ] || [ -L "$sleep_dst" ] || [ ! -f "$sleep_dst" ]; then
+            hook_problem="Cannot establish ownership of the executable EC resume hook. Inspect and disable $sleep_dst manually before retrying."
+        elif ! cmp -s "$sleep_dst" "$hook_src" && ! printf '%s  %s\n' "$legacy_hook_sha" "$sleep_dst" | sha256sum --check --status; then
+            hook_problem="The installed EC resume hook differs from known project versions. Inspect $sleep_dst before retrying."
+        elif [ "${DRY_RUN:-0}" = 1 ]; then
+            log_dryrun "Would disable the EC resume hook before resetting charging"
         fi
+    fi
+    if [ -n "$hook_problem" ]; then
+        if [ "${DRY_RUN:-0}" = 1 ]; then
+            log_dryrun "Would REFUSE uninstall. $hook_problem"
+            return 0
+        fi
+        log_error "$hook_problem"
+        return 1
     fi
 
     # Stage 5 stores the identity of the file actually restored from
@@ -1103,7 +1261,7 @@ _uninstall_ec_tools_body() {
                 # Stage 7 can safely retry a failed enablement check for
                 # this exact file. Legacy entries still require either
                 # the terminal marker or matching live enablement.
-                if [ "$orig_active" = 1 ]; then
+                if [ "$orig_active" = 1 ] && _ec_restored_process_matches "$ec_unit_dst"; then
                     if [ -n "$unit_proof" ]; then
                         restored_exempt=1
                     elif [ ! -e "$ec_unit_dst" ] || _ec_unit_differs "$ec_unit_dst" "$ec_unit_src"; then
@@ -1188,6 +1346,7 @@ _uninstall_ec_tools_body() {
                             return 1
                         fi
                         reset_done=0
+                        hook_check=1
                     fi
                     if [ "$quiesced" -eq 1 ]; then
                         local inv_quiesce_rc=0
@@ -1252,6 +1411,11 @@ _uninstall_ec_tools_body() {
         local authonly_bin_rc=0
         manifest_has_target "$ec_binary" "ec" || authonly_bin_rc=$?
         if [ "$authonly_bin_rc" -eq 1 ] && { [ -n "$unit_proof" ] || _ec_unit_differs "$ec_unit_dst" "$ec_unit_src"; }; then
+            _ec_battery_daemon_state
+            if [ "$_EC_BATTERY_DAEMON_STATE" = active ] && ! _ec_restored_process_matches "$ec_unit_dst"; then
+                log_error "Cannot identify the active restored battery process. Stop it before retrying."
+                return 1
+            fi
             authonly_restored_exempt=1
             if [ "${DRY_RUN:-0}" != 1 ]; then
                 log_info "The binary record is consumed and the restored original service was identified: the Stage 7-verified restore and the Stage 5 rollback already completed, so cleanup can continue without stopping or disabling the original."
@@ -1457,7 +1621,55 @@ _uninstall_ec_tools_body() {
         return 1
     fi
 
-    # Stage 2 (quiesce): stop the battery daemon first, so its loop
+    # Preserve the target and backup record for Stage 5. The non-executable
+    # mode persists across interruption, even before quiesced is recorded.
+    if [ "$hook_check" = 1 ] && ! hook_state="$(_ec_hook_state "$sleep_dst")"; then
+        log_error "Cannot verify the EC resume hook before quiescing."
+        return 1
+    fi
+    # chmod alone cannot prove that a legacy evaluation has drained.
+    # Recheck owned inert hooks on each retry that still needs a reset.
+    if [ "$hook_state" = executable ] || { [ "$hook_check" = 1 ] && [ "$hook_rc" = 0 ] \
+        && [ "$need_reset" = 1 ] && [ "$reset_done" = 0 ]; }; then
+        if [ "$hook_rc" != 0 ] || [ "$undispatched" = 1 ] || [ "$reset_done" = 1 ] \
+            || ! sudo python3 - "$sleep_dst" "$hook_src" "$legacy_hook_sha" << 'PYHOOK'; then
+import fcntl, hashlib, os, stat, sys, time
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    sys.exit(0)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("EC resume hook is busy. Retry after resume completes.")
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    sys.exit(1)
+with os.fdopen(fd, "rb", closefd=False) as hook:
+    content = hook.read()
+legacy = hashlib.sha256(content).hexdigest() == sys.argv[3]
+if st.st_mode & 0o111:
+    if not legacy:
+        with open(sys.argv[2], "rb") as source:
+            if content != source.read():
+                sys.exit(1)
+    os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~0o111)
+elif not legacy:
+    sys.exit(0)
+os.fsync(fd)
+if legacy:
+    time.sleep(3)  # Let a previously dispatched battery-eval reach its deadline.
+PYHOOK
+            log_error "Cannot disable the EC resume hook. Records retained for retry."
+            return 1
+        fi
+        if ! hook_state="$(_ec_hook_state "$sleep_dst")" || [ "$hook_state" != inactive ]; then
+            log_error "Cannot verify the EC resume hook is disabled. Refusing to reset charging."
+            return 1
+        fi
+    fi
+
+    # Stage 2 (quiesce): stop the battery daemon so its loop
     # cannot re-apply charge limits after the explicit reset below
     # (its ExecStop also runs battery-full as a first pass).
     # Reaching the disable with svc_owned==1 implies trust was proven

@@ -33,8 +33,18 @@ case "$1" in
             # wait again after KILL: a kernel-blocked task may not exit yet.
             if command -v python3 > /dev/null 2>&1; then
                 python3 -c '
-import os, signal, subprocess, sys
-p = subprocess.Popen(sys.argv[1:], start_new_session=True)
+import fcntl, os, signal, subprocess, sys
+# Stage 2 takes the exclusive lock before removing execute permission.
+# Recheck after locking in case this process started before uninstall.
+hook = open(sys.argv.pop(1), "rb")
+try:
+    fcntl.flock(hook.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+if not os.fstat(hook.fileno()).st_mode & 0o111:
+    sys.exit(0)
+# Keep the lock through control execution even if the supervisor dies.
+p = subprocess.Popen(sys.argv[1:], start_new_session=True, pass_fds=(hook.fileno(),))
 try:
     rc = p.wait(timeout=2)
 except subprocess.TimeoutExpired:
@@ -44,7 +54,7 @@ except subprocess.TimeoutExpired:
         pass
     sys.exit(124)
 sys.exit(rc if rc >= 0 else 128 - rc)
-' "$control_bin" battery-eval 90 || rc=$?
+' "$0" "$control_bin" battery-eval 90 || rc=$?
             else
                 rc=127
             fi

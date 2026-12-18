@@ -6292,15 +6292,15 @@ _manifest_undo_failed_ec_intent() {
     printf '%s' "$MANIFEST_JSON" | sudo python3 -c "$_MESON_TXN_DURABILITY_PY"'import copy, sys
 mp, ts = sys.argv[1:3]
 before = json.load(sys.stdin)
-if any(a["component"] == "ec" and a["name"] in ("battery-full", "battery-full-pending")
-       for a in before.get("actions", [])):
-    sys.exit(0)
 expected = copy.deepcopy(before)
+for key, value in (("version", "2.0"), ("records", []), ("services", []), ("groups", []), ("packages", []), ("actions", [])):
+    expected.setdefault(key, value)
 battery = [s for s in expected["services"] if s["component"] == "ec"
            and s["name"] == "c640-battery-limit.service" and s.get("scope", "system") == "system"]
-if len(battery) != 1 or battery[0].pop("activation_undispatched", None) is not True:
-    sys.exit(0)
-expected["actions"].append({"component": "ec", "name": "battery-full-pending", "installed_at": ts})
+for svc in battery:
+    svc.pop("activation_undispatched", None)
+if not any(a.get("component") == "ec" and a.get("name") == "battery-full-pending" for a in expected["actions"]):
+    expected["actions"].append({"component": "ec", "name": "battery-full-pending", "installed_at": ts})
 with open(mp) as f:
     current = json.load(f)
 if current == before:
@@ -7590,11 +7590,14 @@ if ec_unit:
 
 # Detect conflicts before the first verb, independent of record order.
 # A pending sibling must not be bypassed by a promoted duplicate.
-def power_target(s):
+def service_target(s):
     unit = s.get("name", "")
     return (unit if "." in unit else unit + ".service", s.get("scope", "system"))
 
-power_targets = Counter(power_target(s) for s in services if s.get("component") == "power")
+power_targets = Counter(service_target(s) for s in services if s.get("component") == "power")
+keyd_target = ("keyd.service", "system")
+# Component labels do not distinguish systemd units.
+keyd_count = sum(service_target(s) == keyd_target for s in services)
 
 for svc in services:
     if target_comp != "all" and svc.get("component") != target_comp:
@@ -7643,7 +7646,14 @@ for svc in services:
         remaining_services.append(svc)
         continue
 
-    if svc.get("component") == "power" and power_targets[power_target(svc)] != 1:
+    if service_target(svc) == keyd_target and keyd_count != 1:
+        problem("SERVICE_STATE_UNKNOWN",
+                "UNKNOWN ORIGINAL STATE name=%s scope=%s duplicate keyd service records; "
+                "skipping ALL state changes, records kept" % (name, scope))
+        remaining_services.append(svc)
+        continue
+
+    if svc.get("component") == "power" and power_targets[service_target(svc)] != 1:
         problem("SERVICE_STATE_UNKNOWN",
                 "UNKNOWN ORIGINAL STATE name=%s scope=%s duplicate power service records; "
                 "skipping ALL state changes, records kept" % (name, scope))

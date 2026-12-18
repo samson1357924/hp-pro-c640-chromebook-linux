@@ -1579,6 +1579,43 @@ test_daemon_degraded_and_trap() {
 # daemon sleeps via `sleep & wait`, so the trap interrupts the wait
 # instead of waiting out the interval. (Interval 30 here; the exit
 # must land well inside a 3s budget.)
+test_daemon_sigterm_during_poll() {
+    new_case daemon-blocked
+    printf 'inhibit-charge\n' > "$CASE_DIR/bat0/charge_behaviour"
+    cat > "$CASE_DIR/stubbin/od" << 'EOF'
+#!/bin/sh
+[ ! -e "$STUB_CASE_DIR/blocked" ] || exec /usr/bin/od "$@"
+touch "$STUB_CASE_DIR/blocked"
+exec sleep 60
+EOF
+    chmod +x "$CASE_DIR/stubbin/od"
+    start_daemon "$CASE_DIR" 30
+    local i
+    for ((i = 0; i < 100; i++)); do
+        [ ! -e "$CASE_DIR/blocked" ] || break
+        sleep 0.05
+    done
+    [ -e "$CASE_DIR/blocked" ] || fail "daemon did not enter blocked read"
+    local rc=0 tries=0
+    kill -TERM "$DAEMON_PID" 2> /dev/null || true
+    while kill -0 "$DAEMON_PID" 2> /dev/null && [ "$tries" -lt 50 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if kill -0 "$DAEMON_PID" 2> /dev/null; then
+        fail "daemon promptness: SIGTERM during blocked poll did not exit within 5s"
+        kill -9 "$DAEMON_PID" 2> /dev/null || true
+    else
+        ok
+    fi
+    wait "$DAEMON_PID" 2> /dev/null || rc=$?
+    assert_eq "0" "$rc" "daemon promptness: SIGTERM trap exits 0"
+    assert_eq auto "$(file_content "$CASE_DIR/bat0/charge_behaviour")" "blocked poll shutdown restored charging"
+    local daemon_out
+    daemon_out="$(cat "$CASE_DIR/daemon-out.txt" "$CASE_DIR/daemon-err.txt" 2> /dev/null || true)"
+    assert_not_contains "restoring full charging FAILED" "$daemon_out" "daemon promptness: restore succeeds via sysfs, no FAILED line"
+}
+
 test_daemon_sigterm_prompt_during_sleep() {
     new_case daemon-prompt
     printf '10\n' > "$CASE_DIR/bat0/capacity"
@@ -1753,6 +1790,7 @@ test_fan_and_kblight_unavailable
 test_kblight_sysfs
 test_installed_layout_honors_seams
 test_daemon_degraded_and_trap
+test_daemon_sigterm_during_poll
 test_daemon_sigterm_prompt_during_sleep
 test_daemon_sigint_prompt_during_sleep
 test_sleep_hook

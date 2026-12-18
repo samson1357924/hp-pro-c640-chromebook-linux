@@ -130,6 +130,8 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 
 #### 現況與測試總數（截至 2026-12-16 — rollback／fingerprint／ec-control 於 HEAD `acdc616` 在 CI 量測；鍵盤 daemon／hook suite 於 `123cd23` 在本機實測，並已於 HEAD `acdc616` 即時重新驗證）
 
+> **歷史量測紀錄**　下表僅適用於各列標示的版本。PR #74 在 `d7cfe3e` 的[回復測試](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50285625497/job/155102703150)另有 10,084 項通過、0 項失敗。後續修訂須查閱各自的 CI 結果。
+
 > **量測時點註記：**下方 rollback／fingerprint／ec-control 的總數為於 HEAD
 > `acdc616` 在 2026-12-16 量測的結果，已取代 `7f2c80d` 的量測
 > （9066/1698/305），後者現屬歷史紀錄。daemon／hook 數字未變更，並已於
@@ -163,7 +165,7 @@ host 執行仍可能出現這些 env-only 失敗，不宣稱目前的 host 計�
 rollback **3271/0**、keyd 38-case self-test PASS——是該 push SHA 自己的 CI，在該
 HEAD 上重跑；屬當時的歷史紀錄）。**＋51 daemon 案例（共 1240：48 R27-T＋3 R29 精度）**
 是 CI 之後在本機新增的；daemon／hook 總數已於 2026-12-16 於 HEAD `acdc616`
-即時重新驗證。就目前 stack 而言，HEAD `acdc616` 的 CI（run
+即時重新驗證。就 12 月 16 日的版本而言，HEAD `acdc616` 的 CI（run
 `49658884777`／`49658884889`，已完成且全綠）量測 rollback 為 **9760/0**
 （clean container，36m40s）、fingerprint 為 **1698/0**、ec-control 為
 **PASS=473 FAIL=0**。`7f2c80d` 的量測（9066/1698/305）已屬取代後的歷史紀錄，

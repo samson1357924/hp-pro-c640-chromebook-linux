@@ -185,11 +185,12 @@ check_ectool() {
 }
 
 # Run ectool without sudo if /dev/cros_ec is writable via uaccess/plugdev
+_ec_deadline=()
 run_ec() {
     if [ -w "/dev/cros_ec" ]; then
-        "$ECTOOL_BIN" "$@"
+        "${_ec_deadline[@]}" "$ECTOOL_BIN" "$@"
     else
-        sudo "$ECTOOL_BIN" "$@"
+        "${_ec_deadline[@]}" sudo "$ECTOOL_BIN" "$@"
     fi
 }
 
@@ -414,7 +415,7 @@ _valid_battery_pct() {
 # rc 1 = check ran and the file contains no NUL byte.
 _file_has_nul() {
     local file="$1" hex=""
-    hex="$(od -An -tx1 "$file" 2> /dev/null)" || return 0
+    hex="$("${_ec_deadline[@]}" od -An -tx1 "$file" 2> /dev/null)" || return 0
     hex=" $hex "
     hex="${hex//$'\n'/ }"
     case "$hex" in
@@ -437,7 +438,7 @@ _trimmed_file_value() {
     if _file_has_nul "$file"; then
         return 1
     fi
-    raw="$(cat "$file" 2> /dev/null)" || return 1
+    raw="$("${_ec_deadline[@]}" cat "$file" 2> /dev/null)" || return 1
     # Bound the char-by-char trim cost before trimming: >4096 chars is
     # treated as unreadable (fail-closed; real sysfs values are short).
     if [ "${#raw}" -gt 4096 ]; then
@@ -470,9 +471,9 @@ _trimmed_file_value() {
 _write_sysfs_value() {
     local file="$1" value="$2"
     if [ -w "$file" ]; then
-        printf '%s\n' "$value" | tee "$file" > /dev/null
+        printf '%s\n' "$value" | "${_ec_deadline[@]}" tee "$file" > /dev/null
     else
-        printf '%s\n' "$value" | sudo tee "$file" > /dev/null
+        printf '%s\n' "$value" | "${_ec_deadline[@]}" sudo tee "$file" > /dev/null
     fi
 }
 
@@ -491,7 +492,7 @@ set_sysfs_charge_behaviour() {
     if _file_has_nul "$file"; then
         return 1
     fi
-    cur=$(cat "$file" 2> /dev/null) || read_rc=$?
+    cur=$("${_ec_deadline[@]}" cat "$file" 2> /dev/null) || read_rc=$?
     if [ "$read_rc" -ne 0 ]; then
         return 1
     fi
@@ -511,7 +512,7 @@ set_sysfs_charge_behaviour() {
         return 1
     fi
     read_rc=0
-    cur=$(cat "$file" 2> /dev/null) || read_rc=$?
+    cur=$("${_ec_deadline[@]}" cat "$file" 2> /dev/null) || read_rc=$?
     if [ "$read_rc" -ne 0 ]; then
         return 1
     fi
@@ -535,7 +536,7 @@ _probe_sysfs_charge_behaviour() {
     if _file_has_nul "$file"; then
         return 1
     fi
-    cur=$(cat "$file" 2> /dev/null) || read_rc=$?
+    cur=$("${_ec_deadline[@]}" cat "$file" 2> /dev/null) || read_rc=$?
     if [ "$read_rc" -ne 0 ]; then
         return 1
     fi
@@ -739,7 +740,7 @@ _daemon_log_degraded() {
     local msg="$1"
     log_warn "$msg"
     if command -v logger > /dev/null 2>&1; then
-        logger -t c640-ec-control -p user.warning "$msg" > /dev/null 2>&1 || true
+        "${_ec_deadline[@]}" logger -t c640-ec-control -p user.warning "$msg" > /dev/null 2>&1 || true
     fi
 }
 
@@ -772,6 +773,10 @@ daemon_battery_limit() {
         return 1
     fi
 
+    # Bash defers traps while waiting on foreground helpers. Bound each
+    # daemon I/O operation, including the shutdown restore, and kill the
+    # helper process group even when a child ignores TERM.
+    local -a _ec_deadline=(timeout -s KILL 2s)
     local daemon_sleep_pid=""
     local daemon_prev_quiet="${C640_EC_EVAL_QUIET:-}"
     cleanup_daemon() {

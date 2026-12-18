@@ -117,19 +117,16 @@ _keyd_managed_by_us() {
     printf '%s' "$MANIFEST_JSON" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-for svc in data.get("services", []) or []:
-    if (svc.get("name") in ("keyd", "keyd.service")
-            and svc.get("component") == "keyboard"
-            and svc.get("scope", "system") != "user"
-            and svc.get("was_present") is not False
-            and svc.get("project_mutated") is not False
-            and svc.get("scope_migrated_unverified") is not True
-            and isinstance(svc.get("was_enabled"), bool)
-            and isinstance(svc.get("was_active"), bool)):
-        print(1)
-        break
-else:
-    print(0)
+matches = [svc for svc in data.get("services", []) or []
+           if svc.get("name") in ("keyd", "keyd.service")
+           and svc.get("scope", "system") == "system"]
+print(int(len(matches) == 1 and matches[0].get("component") == "keyboard"
+          and matches[0].get("was_present") is not False
+          and matches[0].get("project_mutated") is not False
+          and matches[0].get("attempt_pending") is not True
+          and matches[0].get("scope_migrated_unverified") is not True
+          and isinstance(matches[0].get("was_enabled"), bool)
+          and isinstance(matches[0].get("was_active"), bool)))
 ' 2> /dev/null || echo 0
 }
 

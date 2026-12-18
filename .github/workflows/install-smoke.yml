@@ -63,7 +63,7 @@ jobs:
           set -euo pipefail
           # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
           # The service is absent until the installer creates the local
-          # unit. Afterwards the stub reports a disabled, inactive service.
+          # unit. Track activation and quiescence after deployment.
           # Removing the local unit exposes no vendor fallback.
           # The --quiet is-active form stays silent rc 3 (rc-only
           # callers are unaffected).
@@ -76,14 +76,24 @@ jobs:
           printf '%s\n' '#!/bin/bash' \
             'unit=c640-battery-limit.service' \
             'echo "$*" >> /tmp/ec-systemctl.log' \
+            'global=0; if [[ "$1" == --global ]]; then global=1; shift; fi' \
             'if [[ "$1" == daemon-reload && -f /tmp/ec-fail-reload ]]; then exit 1; fi' \
             'if [[ "$*" == *"$unit"* && ! -e "/etc/systemd/system/$unit" ]]; then' \
             '  case "$1" in' \
+            '    show) exit 0;;' \
             '    cat) echo "No files found for $unit." >&2; exit 1;;' \
             '    is-enabled) echo not-found; exit 4;;' \
             '  esac' \
             'fi' \
+            'if [[ "$global" == 1 && "$1" == cat ]]; then exit 1; fi' \
             'case "$*" in' \
+            '  *DropInPaths*"--value"*) exit 0;;' \
+            '  *InvocationID*) printf "%032d\n" "$((1 + $(grep -c "^restart " /tmp/ec-systemctl.log)))";;' \
+            '  *MainPID*) cat /tmp/ec-active;;' \
+            '  enable*"--now"*"$unit") if [[ ! -e /tmp/ec-active ]]; then /usr/local/bin/c640-ec-control battery-daemon 90 </dev/null >/tmp/daemon.log 2>&1 & echo $! >/tmp/ec-active; fi;;' \
+            '  disable*"--now"*"$unit") kill "$(cat /tmp/ec-active)" && rm -f /tmp/ec-active;;' \
+            '  is-active*"$unit") if [[ -e /tmp/ec-active ]]; then echo active; else echo inactive; exit 3; fi;;' \
+            '  is-enabled*"$unit") if [[ -e /tmp/ec-active ]]; then echo enabled; else echo disabled; exit 1; fi;;' \
             '  *show*c640-battery-limit.service*)' \
             '    printf "%s\n" "FragmentPath=/etc/systemd/system/c640-battery-limit.service" "DropInPaths=" "ExecStart={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-daemon 90 ; }" "ExecStop={ path=/usr/local/bin/c640-ec-control ; argv[]=/usr/local/bin/c640-ec-control battery-full ; }";;' \
             '  *is-active*--quiet*|*--quiet*is-active*) exit 3;;' \
@@ -94,6 +104,14 @@ jobs:
             '  *) exit 0;;' \
             'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
+          unit=c640-battery-limit.service
+          test -z "$(systemctl show --property=FragmentPath "$unit")"
+          for scope in "" --global; do
+            rc=0
+            result="$(systemctl $scope is-enabled "$unit")" || rc=$?
+            test "$rc" = 4
+            test "$result" = not-found
+          done
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
           printf '%s\n' '#!/bin/bash' 'echo "$*" >> /tmp/ec-ectool.log' > /usr/local/bin/ectool
@@ -135,6 +153,10 @@ jobs:
           useradd -m smoketest
           USER=smoketest ./ec/install-ec.sh --install
           USER=smoketest ./ec/install-ec.sh --enable-battery-limit
+          original_pid=$(cat /tmp/ec-active)
+          USER=smoketest ./ec/install-ec.sh --enable-battery-limit
+          test "$original_pid" = "$(cat /tmp/ec-active)"
+          if grep -q '^restart ' /tmp/ec-systemctl.log; then exit 1; fi
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |

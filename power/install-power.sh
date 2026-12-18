@@ -135,11 +135,11 @@ _power_auto_resolve_pending_service() {
     local unit="$1" pending_pre="$2" live_state="" probe_rc=0
     live_state="$(_power_live_service_state "$unit")" || probe_rc=$?
     if [ "$probe_rc" -ne 0 ] || [ -z "$live_state" ]; then
-        log_error "Failed to query the current state of $unit while resolving its pending service attempt (pre=$pending_pre); its service record remains pending (retry the install to reconcile)"
+        log_error "Failed to query the current state of $unit while resolving its pending service attempt (pre=$pending_pre); its service record remains pending. If the unit is failed, inspect it with systemctl status $unit and journalctl -u $unit; after resolving the failure, run sudo systemctl reset-failed $unit and retry the install"
         return 1
     fi
     if [ "$live_state" != "$pending_pre" ]; then
-        log_error "The $unit service record has an unresolved pending attempt (pre=$pending_pre, current=$live_state); refusing to treat the state difference as project-owned or as proven no-mutation — the record remains pending for operator review: if confirmed project-caused, run manifest_mark_service_mutated; if confirmed external/admin, run manifest_clear_service_attempt_pending and retry (the retry re-baselines from a fresh probe)"
+        log_error "The $unit service record has an unresolved pending attempt (pre=$pending_pre, current=$live_state); refusing to treat the state difference as project-owned or as proven no-mutation — the record remains pending for operator review: after validating the cause, from the project root run: sudo bash -c 'source lib/logger.sh; source lib/backup.sh; run_manifest_operation manifest_mark_service_mutated $unit power system' if project-caused, or sudo bash -c 'source lib/logger.sh; source lib/backup.sh; run_manifest_operation manifest_clear_service_attempt_pending $unit power system' if external/admin; then retry"
         return 1
     fi
     if ! manifest_clear_service_attempt_pending "$unit" "power" "system"; then

@@ -143,6 +143,8 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 
 #### Current status and unit-test totals (as of 2026-12-16 — rollback/fingerprint/ec-control measured in CI at HEAD `acdc616`; the keyboard daemon/hook suites were measured at `123cd23` on this machine and re-verified live at HEAD `acdc616`)
 
+> **Historical measurements** apply only to the revisions listed below. The separate [rollback run for PR #74 at `d7cfe3e`](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50285625497/job/155102703150) recorded 10,084 passes and zero failures. Consult the CI run for each subsequent revision.
+
 > **Measured-at note:** the totals below for rollback/fingerprint/ec-control
 > are measured at HEAD `acdc616` on 2026-12-16; this supersedes the
 > `7f2c80d` measurements (9066/1698/305), which are now historical. The
@@ -180,7 +182,7 @@ still see those env-only fails, and no current host count is claimed.
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
 that HEAD; historical at that point). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)**
 are post-CI local additions on this machine; the daemon/hook totals were
-re-verified live at HEAD `acdc616` on 2026-12-16. For the current stack, CI at
+re-verified live at HEAD `acdc616` on 2026-12-16. For the December 16 snapshot, CI at
 HEAD `acdc616` (runs `49658884777`/`49658884889`, completed green) measured
 rollback **9760/0** (clean container, 36m40s), fingerprint **1698/0** and
 ec-control **PASS=473 FAIL=0**. The `7f2c80d` measurements (9066/1698/305)
