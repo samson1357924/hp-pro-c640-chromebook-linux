@@ -868,6 +868,7 @@ def _parse_sse_stream(
     print_progress: bool = False,
 ) -> tuple[str, str | None]:
     """Parse Server-Sent Events (SSE) stream chunks with real-time progress display."""
+    import http.client
     import sys
 
     chunks: list[str] = []
@@ -876,7 +877,15 @@ def _parse_sse_stream(
     responses_stream = api_type == "responses"
     completed = False
     failed = False
-    for raw_line in resp:
+    iterator = iter(resp)
+    while True:
+        try:
+            raw_line = next(iterator)
+        except StopIteration:
+            break
+        except (OSError, EOFError, http.client.HTTPException):
+            failed = True
+            break
         line_str = raw_line.decode("utf-8", errors="replace").strip()
         if not line_str or line_str.startswith(":"):
             continue
@@ -941,7 +950,7 @@ def _parse_sse_stream(
         sys.stdout.write("\n")
         sys.stdout.flush()
 
-    if responses_stream and (failed or not completed):
+    if failed or (responses_stream and not completed):
         finish_reason = "incomplete"
     return "".join(chunks).strip(), finish_reason
 
@@ -988,7 +997,8 @@ def _extract_response_content_and_reason(payload: dict[str, Any], api_type: str)
 
     # 3. Direct content or text
     if "content" in payload and isinstance(payload["content"], str):
-        return payload["content"].strip(), "incomplete" if incomplete else None
+        reason = payload.get("finish_reason") or payload.get("native_finish_reason") or payload.get("status")
+        return payload["content"].strip(), "incomplete" if incomplete else (str(reason).lower() if reason else None)
 
     return "", "empty_payload"
 

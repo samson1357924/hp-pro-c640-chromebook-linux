@@ -437,6 +437,27 @@ class TestMediaOcr(unittest.TestCase):
 
 
 class TestStreamAndMessagePrep(unittest.TestCase):
+    def test_interrupted_sse_retains_content_and_marks_incomplete(self) -> None:
+        import http.client
+        import urllib.error
+
+        from llm_client import _parse_sse_stream
+
+        for verdict, error in (("NEEDS_CHANGES", OSError()), ("APPROVE", urllib.error.URLError("reset")), ("APPROVE", http.client.IncompleteRead(b""))):
+            def interrupted():
+                yield json.dumps({"choices": [{"delta": {"content": f"- **Verdict**: {verdict}"}, "finish_reason": "stop"}]}).join(["data: ", ""]).encode()
+                raise error
+
+            content, reason = _parse_sse_stream(interrupted(), "openai-completions")
+            self.assertIn(verdict, content)
+            self.assertEqual(reason, "incomplete")
+
+    def test_direct_content_retains_finish_metadata(self) -> None:
+        from llm_client import _extract_response_content_and_reason
+
+        self.assertEqual(_extract_response_content_and_reason(
+            {"content": "partial", "finish_reason": "length"}, "openai-completions"), ("partial", "length"))
+
     def test_parse_sse_stream_openai(self) -> None:
         import io
 
@@ -3901,7 +3922,17 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
                             events.append({"type": "response.completed", "response": []})
                         else:
                             events.append({"type": f"response.{status}", "response": payload})
-                    response.__iter__.return_value = [f"data: {json.dumps(event)}\n".encode() for event in events]
+                    lines = [f"data: {json.dumps(event)}\n".encode() for event in events]
+                    if status == "io_error":
+                        import http.client
+
+                        def interrupted():
+                            yield lines[0]
+                            raise http.client.IncompleteRead(b"partial")
+
+                        response.__iter__.side_effect = interrupted
+                    else:
+                        response.__iter__.return_value = lines
             response.read.return_value = json.dumps(payload).encode()
             response.__enter__.return_value = response
             return response
@@ -3919,6 +3950,17 @@ class TestReviewVerdictFailClosed(unittest.TestCase):
             self.assertIn("fallback-model", orch._resolve_role_fallbacks(orch.config["roles"]["hardware_driver"]))
             report = orch.run_pr_review(_review_context())
         return report, requested_models
+
+    def test_stream_io_failure_preserves_negative_and_falls_back_for_approval(self):
+        approve = _approve_reply_for("hardware_driver")
+        report, models = self._run_real_client_review(approve, responses_status="io_error", sse=True)
+        self.assertIn("fallback-model", models)
+        self.assertIn("✅ **APPROVED**", report)
+        report, models = self._run_real_client_review(
+            approve.replace("APPROVE", "NEEDS_CHANGES"), responses_status="io_error", sse=True
+        )
+        self.assertNotIn("fallback-model", models)
+        self.assertIn("NEEDS_CHANGES", report)
 
     def test_responses_completion_required_for_approval(self):
         approve = _approve_reply_for("hardware_driver")
