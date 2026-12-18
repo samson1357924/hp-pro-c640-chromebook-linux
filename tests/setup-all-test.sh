@@ -96,7 +96,7 @@ REAL_BASH="$(command -v bash)"
 # Sandbox tree: real setup.sh + real libs, stub components.
 # ---------------------------------------------------------------------------
 mkdir -p "$SANDBOX/lib" "$SANDBOX/keyboard" "$SANDBOX/fingerprint" \
-    "$SANDBOX/audio" "$SANDBOX/power" "$SANDBOX/scripts" \
+    "$SANDBOX/audio" "$SANDBOX/power" "$SANDBOX/ec" "$SANDBOX/scripts" \
     "$SANDBOX/manifest" "$SANDBOX/backups" "$SANDBOX/tmp"
 
 cp "$REPO_ROOT/setup.sh" "$SANDBOX/setup.sh"
@@ -123,6 +123,7 @@ make_stub "$SANDBOX/keyboard/install-keyboard.sh" "keyboard"
 make_stub "$SANDBOX/audio/install-audio.sh" "audio"
 make_stub "$SANDBOX/fingerprint/install-fingerprint.sh" "fingerprint"
 make_stub "$SANDBOX/power/install-power.sh" "power"
+make_stub "$SANDBOX/ec/install-ec.sh" "ec"
 make_stub "$SANDBOX/scripts/detect-hardware.sh" "check"
 
 # ---------------------------------------------------------------------------
@@ -153,6 +154,28 @@ new_case() {
 }
 
 SUCCESS_BANNER="Complete setup finished successfully!"
+
+test_uninstall_prep_failure_continues() {
+    CASE_DIR="$SANDBOX/uninstall-prep-failure"
+    mkdir -p "$CASE_DIR"
+    rm -f "$SANDBOX/audio/install-audio.sh"
+    LAST_RC=0
+    MARKER_DIR="$CASE_DIR" \
+        LOG_FILE="$CASE_DIR/setup.log" \
+        TMPDIR="$SANDBOX/tmp" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" \
+        CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" \
+        "$REAL_BASH" "$SANDBOX/setup.sh" --uninstall > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
+    LAST_OUT="$(cat "$CASE_DIR/out.txt" 2> /dev/null || true)"
+    assert_rc_nonzero "$LAST_RC" "uninstall prep failure: rc nonzero"
+    assert_file_exists "$CASE_DIR/keyboard.log" "uninstall prep failure: keyboard rollback ran"
+    assert_file_exists "$CASE_DIR/fingerprint.log" "uninstall prep failure: fingerprint rollback ran"
+    assert_file_exists "$CASE_DIR/power.log" "uninstall prep failure: power rollback ran"
+    assert_file_exists "$CASE_DIR/ec.log" "uninstall prep failure: ec rollback ran"
+    assert_contains "--uninstall" "$(cat "$CASE_DIR/keyboard.log")" "uninstall prep failure: keyboard called with uninstall"
+    assert_contains "Failed to prepare audio uninstall script" "$LAST_OUT" "uninstall prep failure: preparation error reported"
+    make_stub "$SANDBOX/audio/install-audio.sh" "audio"
+}
 
 test_all_pass() {
     new_case "all-pass"
@@ -206,6 +229,7 @@ test_all_pass
 test_audio_failure_continues
 test_keyboard_failure_continues
 test_check_failure_fails_all
+test_uninstall_prep_failure_continues
 
 echo "setup-all-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

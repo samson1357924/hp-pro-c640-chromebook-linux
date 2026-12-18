@@ -165,21 +165,17 @@ run_sysreport() {
 
 run_uninstall() {
     log_section "Uninstalling All HP Pro c640 Linux Enablement Components"
-    make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh" \
-        "$SCRIPT_DIR/audio/install-audio.sh" \
-        "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" \
-        "$SCRIPT_DIR/power/install-power.sh" \
-        "$SCRIPT_DIR/ec/install-ec.sh" || {
-        log_error "Failed to make uninstall scripts executable"
-        return 1
-    }
-
     local failed=0
-    "$SCRIPT_DIR/keyboard/install-keyboard.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/audio/install-audio.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/power/install-power.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/ec/install-ec.sh" --uninstall || failed=1
+    local component script
+    for component in keyboard audio fingerprint power ec; do
+        script="$SCRIPT_DIR/$component/install-$component.sh"
+        if ! make_executable "$script"; then
+            log_error "Failed to prepare $component uninstall script; skipping it."
+            failed=1
+            continue
+        fi
+        "$script" --uninstall || failed=1
+    done
 
     if [ "$failed" -ne 0 ]; then
         log_error "One or more components failed to uninstall; check the log above."
