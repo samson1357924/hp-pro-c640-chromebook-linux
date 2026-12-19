@@ -64,6 +64,19 @@ chmod +x install-fingerprint.sh
 ./install-fingerprint.sh --source
 ```
 
+If the installer cannot create its temporary download directory, it stops
+before downloading, installing packages or configuring PAM. Check free space
+and write access in `$TMPDIR` (normally `/tmp`) and retry. On Debian, cleanup
+after a failed package installation accepts only a missing package record,
+`deinstall ok config-files` (configuration files remain) or
+`purge ok not-installed` as evidence of removal.
+
+**If you see “Fingerprint activation unverified”**, the driver and PAM steps
+finished, but the service restart or device check failed. These checks alone
+do not change the installer's exit status. Before enrolling, inspect
+`journalctl -u fprintd.service -b`, check that `/dev/cros_fp` exists, then run
+`sudo systemctl restart fprintd.service` and `fprintd-list "$USER"`.
+
 **Supported Options**:
 
 * `./install-fingerprint.sh --install` (or `-i`): Default hybrid installation.
@@ -71,7 +84,11 @@ chmod +x install-fingerprint.sh
 * `./install-fingerprint.sh --clean-local-libfprint`: Applies when a source
   install runs — with `--source`, or when the hybrid install falls back to
   source (directly, or via `setup.sh --fingerprint`/`--all`): clean
-  pre-existing `/usr/local` libfprint artifacts. A source install refuses to
+  pre-existing `/usr/local` libfprint artifacts. The check covers
+  `libfprint-2.so*`, `pkgconfig/libfprint-2.pc` and
+  `girepository-1.0/FPrint-2.0.typelib` under `/usr/local/lib`,
+  `/usr/local/lib64` and `/usr/local/lib/<multiarch>`, plus the GIR file and
+  headers. A source install refuses to
   delete them unless this flag is given; with it, each conflict is backed up
   (rollback-restorable) and removed before install, while invalid or
   unrestorable conflicts are refused untouched (nothing is deleted). A conflict

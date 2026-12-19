@@ -1558,7 +1558,7 @@ configure_udev_and_sleep_hook() {
 }
 
 configure_service_and_pam() {
-    local real_user restart_ok=0 list_ok=0
+    local real_user restart_rc=0 list_rc=0
     # Activation evidence is per-call: reset before anything (the
     # DRY_RUN branch below never verifies, so the global stays 0).
     _FP_ACTIVATION_VERIFIED=0
@@ -1578,27 +1578,27 @@ configure_service_and_pam() {
         # (this runs in an errexit-suppressed tested context when called
         # from _install_fp_body): a silent failure here must not fall
         # through to the success banner. The fprintd restart and the
-        # fprintd-list probe stay best-effort for THIS function's rc
-        # contract (their failure never fails the install, #71-5
-        # deferred), but their outcomes are captured explicitly: only
-        # restart_ok AND list_ok set _FP_ACTIVATION_VERIFIED=1, which is
-        # the evidence _fp_complete_seed_ownership requires before
-        # promoting a seed intent to created ownership.
+        # fprintd-list probe are advisory. Both must succeed before we
+        # can promote seed ownership or print enrollment instructions.
         if ! sudo systemctl daemon-reload; then
             log_error "systemctl daemon-reload failed; refusing to continue with fprintd/PAM configuration"
             return 1
         fi
-        if sudo systemctl restart fprintd.service 2> /dev/null || sudo systemctl restart fprintd 2> /dev/null; then
-            restart_ok=1
+        if ! sudo systemctl restart fprintd.service 2> /dev/null; then
+            sudo systemctl restart fprintd 2> /dev/null || restart_rc=$?
+            if [ "$restart_rc" -ne 0 ]; then
+                log_error "fprintd restart failed (rc=$restart_rc). Check 'journalctl -u fprintd.service -b' and retry 'sudo systemctl restart fprintd.service'. Continuing with PAM configuration."
+            fi
         fi
         if ! configure_pam_fingerprint; then
             log_error "PAM fingerprint configuration failed; refusing to claim a successful fingerprint setup"
             return 1
         fi
-        if fprintd-list "$real_user"; then
-            list_ok=1
+        fprintd-list "$real_user" || list_rc=$?
+        if [ "$list_rc" -ne 0 ]; then
+            log_error "fprintd-list failed (rc=$list_rc). Check /dev/cros_fp and 'journalctl -u fprintd.service -b', then retry 'fprintd-list \"$real_user\"'."
         fi
-        if [ "$restart_ok" = "1" ] && [ "$list_ok" = "1" ]; then
+        if [ "$restart_rc" -eq 0 ] && [ "$list_rc" -eq 0 ]; then
             _FP_ACTIVATION_VERIFIED=1
         fi
     fi
@@ -1645,7 +1645,8 @@ configure_service_and_pam() {
 #         recorded failed-candidate outcome F; an unknown or changed
 #         fresh state means no removal is attempted (cleanup rc 3,
 #         manual guidance). Never fall back blindly.
-#   rc 3  fail-closed stop: a dependency failure (always, cause
+#   rc 3  fail-closed stop: download directory creation failed
+#         (download-dir-failed), a dependency failure (always, cause
 #         dep-failed), an unknown pre-candidate snapshot (precand-unknown),
 #         a stale-record revocation that cannot be persisted before the
 #         candidate transaction (revoke-failed),
@@ -1658,7 +1659,7 @@ configure_service_and_pam() {
 #         removal, fall back, or configure PAM.
 #   rc 4  (cleanup only, not a try_install_prebuilt_package outcome):
 #         the snapshot-gated cleanup's removal command failed yet its
-#         final query proves libfprint-crfpmoc absent-clean. Wider
+#         final query confirms removal (Debian config may remain). Wider
 #         transaction/database health is NOT proven, so the cleanup
 #         returns 4 and the reporter demands guided manual inspection
 #         of transaction health before any retry/re-run; no source
@@ -1703,6 +1704,9 @@ PREBUILT_SNAP_TAKEN=0
 PREBUILT_CLEANUP_REMOVE_RC=""
 
 query_prebuilt_package_state() {
+    # Optional $2=cleanup narrows the Debian absence check for failed
+    # candidate cleanup only. Install and uninstall keep their ownership
+    # classifications, including the separate config-files-only class.
     # $1 = pkg_type (deb|rpm|arch). Normalized tri-state query captured with
     # LC_ALL=C so the absent message matching is locale-independent:
     #   rc 0  decidable present; PREBUILT_QUERY_CLASS is present-healthy or
@@ -1799,6 +1803,22 @@ query_prebuilt_package_state() {
             read -r deb_want deb_err deb_state deb_extra_tok <<< "$deb_status" || true
             if [ -z "$deb_want" ] || [ -z "$deb_err" ] || [ -z "$deb_state" ] || [ -n "$deb_extra_tok" ]; then
                 return 2
+            fi
+            # The exact no-record diagnostic already returned above. For
+            # a remaining dpkg row, accept only the expected removal and
+            # purge outcomes. Any other absence-like row needs review.
+            if [ "${2:-}" = cleanup ]; then
+                case "$deb_state" in
+                    not-installed | config-files)
+                        case "$deb_status" in
+                            "purge ok not-installed" | "deinstall ok config-files") ;;
+                            *)
+                                log_error "Cannot verify cleanup of libfprint-crfpmoc with dpkg status '$deb_status'. Inspect the package state manually."
+                                return 2
+                                ;;
+                        esac
+                        ;;
+                esac
             fi
             PREBUILT_QUERY_EVRA="$deb_version"
             PREBUILT_QUERY_ARCH="$deb_arch"
@@ -2486,7 +2506,7 @@ cleanup_failed_prebuilt_package() {
     # Snapshot-gated cleanup after an rc-2 failure (#60, R72-01/R72-04).
     # $1 (optional) = pkg_type; defaults to the snapshot type, then to the
     # distro family. Returns:
-    #   0  verified absent-clean after an eligible removal
+    #   0  verified removal (Debian configuration files may remain)
     #   1  still present/dirty after an attempted removal
     #   2  preserved/no-remove: snapshot present-healthy/dirty unchanged, or
     #      snapshot absent-clean and already absent-clean (no spurious rm)
@@ -2496,7 +2516,7 @@ cleanup_failed_prebuilt_package() {
     #      state (pre-candidate snapshot not absent-clean, or the fresh
     #      query differs from the recorded post state)
     #   4  removal command failed (rc recorded in PREBUILT_CLEANUP_REMOVE_RC)
-    #      yet the final query is absent-clean: the package name is gone,
+    #      yet the final query verifies removal (binaries gone),
     #      but the wider transaction/database health is NOT proven, so the
     #      reporter demands manual inspection (R72-04 tail) — never rc 0.
     # A removal is attempted ONLY when the snapshot was absent-clean and the
@@ -2506,7 +2526,7 @@ cleanup_failed_prebuilt_package() {
     # recorded failed-candidate state F, or no removal is attempted
     # (R72-15 defense in depth). A failed removal command is never
     # downgraded to verified absence: rc 0 requires remove_rc == 0 AND a
-    # final absent-clean query (rc 1 from the helper). Called from a tested
+    # final cleanup query confirming absence (rc 1). Called from a tested
     # context, so every rc is captured explicitly rather than relying on
     # errexit.
     local pkg_type="${1:-${PREBUILT_SNAP_PKG_TYPE:-}}"
@@ -2533,7 +2553,7 @@ cleanup_failed_prebuilt_package() {
         return 3
     fi
     local post_rc=0
-    query_prebuilt_package_state "$pkg_type" || post_rc=$?
+    query_prebuilt_package_state "$pkg_type" cleanup || post_rc=$?
     local post_class="$PREBUILT_QUERY_CLASS" post_evra="$PREBUILT_QUERY_EVRA" post_arch="$PREBUILT_QUERY_ARCH"
     if [ "$PREBUILT_SNAP_CLASS" != "absent-clean" ]; then
         if [ "$post_rc" -eq 2 ]; then
@@ -2587,10 +2607,13 @@ cleanup_failed_prebuilt_package() {
     esac
     PREBUILT_CLEANUP_REMOVE_RC="$remove_rc"
     local final_rc=0
-    query_prebuilt_package_state "$pkg_type" || final_rc=$?
+    query_prebuilt_package_state "$pkg_type" cleanup || final_rc=$?
     if [ "$final_rc" -eq 1 ]; then
+        if [ "$PREBUILT_QUERY_CLASS" = config-files-only ]; then
+            log_info "Debian reports libfprint-crfpmoc binaries removed. Configuration files remain."
+        fi
         if [ "$remove_rc" -ne 0 ]; then
-            log_error "Cleanup removal command failed (rc=$remove_rc), but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health is NOT proven — manual inspection required"
+            log_error "Cleanup removal command failed (rc=$remove_rc), but libfprint-crfpmoc is $PREBUILT_QUERY_CLASS by query; wider package transaction/database health is NOT proven — manual inspection required"
             return 4
         fi
         log_info "Cleanup removed the partially installed libfprint-crfpmoc; its absence verified"
@@ -2640,7 +2663,7 @@ report_failed_prebuilt_cleanup() {
             fi
             ;;
         4)
-            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is absent-clean by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is ${PREBUILT_QUERY_CLASS:-unknown} by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
             ;;
         *)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup returned unexpected rc=$cleanup_rc. Inspect the libfprint-crfpmoc package state manually before retrying."
@@ -2664,6 +2687,10 @@ log_prebuilt_rc3_guidance() {
     local snap_class="${PREBUILT_SNAP_CLASS:-unknown}" snap_evra="${PREBUILT_SNAP_EVRA:-}" snap_arch="${PREBUILT_SNAP_ARCH:-}"
     local post_class="${PREBUILT_POST_CLASS:-unknown}" post_evra="${PREBUILT_POST_EVRA:-}" post_arch="${PREBUILT_POST_ARCH:-}"
     case "${PREBUILT_FAILURE_CAUSE:-}" in
+        download-dir-failed)
+            log_error "Prebuilt install stopped (rc=3). Check temporary directory permissions and free space before retrying. No download, package transaction, source fallback or PAM configuration was attempted."
+            return 0
+            ;;
         dep-failed)
             log_error "Prebuilt install failed (rc=3); runtime dependency installation failed (snapshot ${snap_class} ${snap_evra}, current state is ${post_class} ${post_evra}); the dependency transaction may have partially mutated other packages; health unproven, so no preserved state is claimed. Refusing candidate install, source fallback and PAM; inspect the package state manually before retrying."
             return 0
@@ -2841,7 +2868,14 @@ try_install_prebuilt_package() {
         esac
 
         local tmp_download_dir
-        tmp_download_dir="$(mktemp -d -t crfpmoc-pkg-XXXXXX)"
+        # The caller captures our rc, so errexit cannot protect this path.
+        # Never construct /<package> or arm cleanup without a private tree.
+        if ! tmp_download_dir="$(mktemp -d -t crfpmoc-pkg-XXXXXX)" \
+            || [ ! -d "$tmp_download_dir" ] || [ -L "$tmp_download_dir" ]; then
+            PREBUILT_FAILURE_CAUSE="download-dir-failed"
+            log_error "Failed to create a secure temporary download directory for the prebuilt package (rc=3)"
+            return 3
+        fi
         # Temp-dir cleanup (FRESH-04): RETURN cleans up as the function
         # unwinds; EXIT cleans up only; INT/TERM clean up and exit with
         # the conventional 128+signal codes (130/143) instead of being
@@ -3465,8 +3499,8 @@ _install_fp_source_temp_cleanup() {
 # Populate LOCAL_LIBFPRINT_CONFLICTS (deduped, order-stable) with the
 # pre-existing /usr/local libfprint artifacts a source install would
 # conflict with (#56): libraries + soname symlinks, pkgconfig,
-# GIR/typelib, and the headers directory — exactly the path set the old
-# unconditional `sudo rm` block deleted. An unmatched glob stays literal
+# GIR/typelib, and the headers directory in multiarch and flat layouts.
+# An unmatched glob stays literal
 # and is filtered out by the existence test; a dangling symlink still
 # counts (-e or -L). Candidates are NOT filtered for control characters
 # here: preflight must see (and refuse) them, never silently drop or
@@ -3478,8 +3512,13 @@ enumerate_local_libfprint_conflicts() {
     for candidate in \
         /usr/local/lib/*/libfprint-2.so* \
         /usr/local/lib/libfprint-2.so* \
+        /usr/local/lib64/libfprint-2.so* \
         /usr/local/lib/*/pkgconfig/libfprint-2.pc \
+        /usr/local/lib/pkgconfig/libfprint-2.pc \
+        /usr/local/lib64/pkgconfig/libfprint-2.pc \
         /usr/local/lib/*/girepository-1.0/FPrint-2.0.typelib \
+        /usr/local/lib/girepository-1.0/FPrint-2.0.typelib \
+        /usr/local/lib64/girepository-1.0/FPrint-2.0.typelib \
         /usr/local/share/gir-1.0/FPrint-2.0.gir \
         /usr/local/include/libfprint-2; do
         if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
@@ -3491,7 +3530,12 @@ enumerate_local_libfprint_conflicts() {
         esac
         duplicate=0
         for existing in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
-            if [ "$existing" = "$candidate" ]; then
+            # lib64 can be a link to lib. Compare parent directories and
+            # literal leaf names so distinct soname links stay separate.
+            if [ "$existing" = "$candidate" ] || {
+                [ "${existing##*/}" = "${candidate##*/}" ] \
+                    && [ "${existing%/*}" -ef "${candidate%/*}" ]
+            }; then
                 duplicate=1
                 break
             fi
@@ -4986,6 +5030,8 @@ _install_fp_body() {
         # Dry-run honesty (R3-01): a preview must not print the success
         # banner or imperative enrol/verify instructions.
         log_dryrun "Dry-run preview complete; no fingerprint setup was performed"
+    elif [ "$_FP_ACTIVATION_VERIFIED" != "1" ]; then
+        log_warn "Fingerprint activation unverified. Driver installation and PAM configuration finished. Resolve the fprintd errors above before enrollment."
     else
         log_section "Fingerprint setup completed successfully! 🎉"
         echo "To enroll your fingerprint, run:"
