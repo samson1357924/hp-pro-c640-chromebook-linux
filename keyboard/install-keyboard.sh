@@ -2990,7 +2990,11 @@ _uninstall_keyboard_body() {
     # retains state for a later retry, so a SUCCESS line here
     # would mislead both users and log parsers (see docs/UNINSTALL.md).
     if [ "$rollback_rc" -eq 0 ]; then
-        log_success "Keyboard mapping uninstallation completed."
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Uninstall preview complete; no changes were made."
+        else
+            log_success "Keyboard mapping uninstallation completed."
+        fi
     else
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
     fi

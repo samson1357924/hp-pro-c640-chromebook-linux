@@ -159,6 +159,10 @@ run_check() {
 }
 
 run_sysreport() {
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would generate a diagnostic archive; no report was created."
+        return 0
+    fi
     make_executable "$SCRIPT_DIR/scripts/sysreport.sh" || return $?
     "$SCRIPT_DIR/scripts/sysreport.sh"
 }
@@ -181,7 +185,11 @@ run_uninstall() {
         log_error "One or more components failed to uninstall; check the log above."
         return 1
     fi
-    log_success "All components uninstalled."
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Uninstall preview complete; no components were uninstalled."
+    else
+        log_success "All components uninstalled."
+    fi
 }
 
 # Parse CLI flags

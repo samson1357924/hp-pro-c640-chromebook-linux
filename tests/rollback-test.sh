@@ -18859,7 +18859,11 @@ test_caller_uninstall_rollback_success() {
 # could be defeated by deleting `fi`, moving log_error out of the else branch,
 # or appending a legacy log_success after the guarded one:
 #   if [ "$rollback_rc" -eq 0 ]; then
-#       log_success "<original message>"
+#       if [ "${DRY_RUN:-0}" = "1" ]; then
+#           log_dryrun "Uninstall preview complete; no changes were made."
+#       else
+#           log_success "<original message>"
+#       fi
 #   else
 #       log_error "<shared incomplete message>"
 #   fi
@@ -18916,13 +18920,17 @@ if len(hits) != 1:
 i = hits[0]
 expected = [
     'if [ "$rollback_rc" -eq 0 ]; then',
+    'if [ "${DRY_RUN:-0}" = "1" ]; then',
+    'log_dryrun "Uninstall preview complete; no changes were made."',
+    'else',
     'log_success "' + success_msg + '"',
+    'fi',
     'else',
     'log_error "' + err_msg + '"',
     'fi',
     'return "$rollback_rc"',
 ]
-actual = body[i - 1:i + 5]
+actual = body[i - 4:i + 6]
 if len(actual) != len(expected) or any(got != want for got, want in zip(actual, expected)):
     sys.exit(1)
 PY

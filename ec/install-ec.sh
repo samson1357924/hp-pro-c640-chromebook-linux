@@ -2401,7 +2401,11 @@ PYMODE
     # retains state for a later retry, so a success line here would
     # mislead both users and log parsers (see docs/UNINSTALL.md).
     if [ "$rollback_rc" -eq 0 ]; then
-        log_success "EC utilities removed."
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Uninstall preview complete; no changes were made."
+        else
+            log_success "EC utilities removed."
+        fi
     else
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
     fi

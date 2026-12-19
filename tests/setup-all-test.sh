@@ -111,6 +111,7 @@ make_stub() {
     cat > "$tmp_stub" << 'EOF'
 #!/usr/bin/env bash
 printf '%s %s\n' "__NAME__" "$*" >> "${MARKER_DIR:?}/__NAME__.log"
+printf '%s\n' "${DRY_RUN:-unset}" > "${MARKER_DIR:?}/__NAME__.dry-run"
 if [ -f "${MARKER_DIR:?}/fail-__NAME__" ]; then printf '%s stub forced failure\n' "__NAME__" >&2; exit 1; fi
 exit 0
 EOF
@@ -125,6 +126,7 @@ make_stub "$SANDBOX/fingerprint/install-fingerprint.sh" "fingerprint"
 make_stub "$SANDBOX/power/install-power.sh" "power"
 make_stub "$SANDBOX/ec/install-ec.sh" "ec"
 make_stub "$SANDBOX/scripts/detect-hardware.sh" "check"
+make_stub "$SANDBOX/scripts/sysreport.sh" "sysreport"
 
 # ---------------------------------------------------------------------------
 # Case runner
@@ -175,6 +177,43 @@ test_uninstall_prep_failure_continues() {
     assert_contains "--uninstall" "$(cat "$CASE_DIR/keyboard.log")" "uninstall prep failure: keyboard called with uninstall"
     assert_contains "Failed to prepare audio uninstall script" "$LAST_OUT" "uninstall prep failure: preparation error reported"
     make_stub "$SANDBOX/audio/install-audio.sh" "audio"
+}
+
+test_dry_previews() {
+    local mode script
+    for mode in sysreport uninstall; do
+        CASE_DIR="$SANDBOX/dry-$mode"
+        mkdir -p "$CASE_DIR"
+        if [ "$mode" = sysreport ]; then chmod -x "$SANDBOX/scripts/sysreport.sh"; fi
+        LAST_RC=0
+        MARKER_DIR="$CASE_DIR" LOG_FILE="$CASE_DIR/setup.log" TMPDIR="$SANDBOX/tmp" \
+            CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" \
+            "$REAL_BASH" "$SANDBOX/setup.sh" "--$mode" --dry-run > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
+        LAST_OUT="$(cat "$CASE_DIR/out.txt")"
+        assert_eq "0" "$LAST_RC" "dry $mode: success"
+        if [ "$mode" = sysreport ]; then
+            assert_contains "no report was created" "$LAST_OUT" "dry report: preview"
+            if [ -e "$CASE_DIR/sysreport.log" ] || [ -x "$SANDBOX/scripts/sysreport.sh" ]; then
+                fail "dry report: script was invoked or modified"
+            else ok; fi
+        else
+            assert_contains "Uninstall preview complete" "$LAST_OUT" "dry uninstall: preview"
+            assert_not_contains "All components uninstalled." "$LAST_OUT" "dry uninstall: no success claim"
+            for script in keyboard audio fingerprint power ec; do
+                assert_file_exists "$CASE_DIR/$script.log" "dry uninstall: $script preview invoked"
+                assert_eq "1" "$(cat "$CASE_DIR/$script.dry-run")" "dry uninstall: $script inherits DRY_RUN"
+            done
+        fi
+    done
+    CASE_DIR="$SANDBOX/real-sysreport"
+    mkdir -p "$CASE_DIR"
+    LAST_RC=0
+    MARKER_DIR="$CASE_DIR" LOG_FILE="$CASE_DIR/setup.log" TMPDIR="$SANDBOX/tmp" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" \
+        "$REAL_BASH" "$SANDBOX/setup.sh" --sysreport > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
+    assert_eq "0" "$LAST_RC" "real report: success"
+    assert_file_exists "$CASE_DIR/sysreport.log" "real report: script invoked"
+    if [ -x "$SANDBOX/scripts/sysreport.sh" ]; then ok; else fail "real report: executable restored"; fi
 }
 
 test_all_pass() {
@@ -246,6 +285,7 @@ test_check_failure_fails_all() {
     assert_not_contains "$SUCCESS_BANNER" "$LAST_OUT" "check-failure: no success banner"
 }
 
+test_dry_previews
 test_all_pass
 test_audio_failure_continues
 test_install_prep_failure_continues
