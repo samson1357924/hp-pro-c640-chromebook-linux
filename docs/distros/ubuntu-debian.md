@@ -26,15 +26,17 @@ sudo apt install -y build-essential meson ninja-build pkg-config \
                     libgudev-1.0-dev libudev-dev libjson-glib-dev \
                     libgirepository1.0-dev gobject-introspection \
                     fprintd libpam-fprintd firmware-sof-signed \
-                    pipewire wireplumber alsa-ucm-conf
+                    pipewire wireplumber alsa-ucm-conf alsa-utils
 ```
 
 ### (2) Deploy Audio UCM Configuration
 
 ```bash
 sudo cp -r audio/ucm/ucm2/* /usr/share/alsa/ucm2/
-sudo alsactl init
-systemctl --user restart wireplumber
+sudo alsactl init    # requires alsa-utils; automated path warns and skips if absent
+systemctl --user restart pipewire wireplumber
+wpctl status         # verify: default Speaker sink
+aplay -l             # verify: sofrt5682 card
 ```
 
 ### (3) Deploy Keyboard Top-Row Mapping + Backlight Sync

@@ -62,6 +62,8 @@ jobs:
         run: |
           bash tests/sysreport-test.sh
           bash tests/check-s0ix-test.sh
+          bash tests/audio-install-test.sh
+          bash tests/setup-all-test.sh
 
       - name: Run actionlint (Workflow & Inline Shell Validation)
         run: |

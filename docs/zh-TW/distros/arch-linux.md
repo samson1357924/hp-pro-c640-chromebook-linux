@@ -36,15 +36,17 @@ makepkg -si
 sudo pacman -S --needed base-devel meson ninja pkgconf glib2 \
                         libgusb pixman libgudev json-glib \
                         gobject-introspection fprintd \
-                        sof-firmware pipewire pipewire-pulse wireplumber alsa-ucm-conf
+                        sof-firmware pipewire pipewire-pulse wireplumber alsa-ucm-conf alsa-utils
 ```
 
 ### (2) 部署音訊 UCM 配置
 
 ```bash
 sudo cp -r audio/ucm/ucm2/* /usr/share/alsa/ucm2/
-sudo alsactl init
-systemctl --user restart wireplumber
+sudo alsactl init    # requires alsa-utils; automated path warns and skips if absent
+systemctl --user restart pipewire wireplumber
+wpctl status         # verify: default Speaker sink
+aplay -l             # verify: sofrt5682 card
 ```
 
 ### (3) 部署鍵盤頂排映射＋背光同步

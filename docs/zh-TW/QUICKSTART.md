@@ -55,7 +55,7 @@ sudo -k && sudo whoami
 ## 🔊 音效即時測試
 
 ```bash
-# 測試立體聲喇叭輸出
+# 測試立體聲喇叭輸出 (speaker-test/aplay 來自 alsa-utils；wpctl 隨 wireplumber 提供)
 speaker-test -c 2 -t wav
 
 # 查看當前音效設備狀態

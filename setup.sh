@@ -50,7 +50,7 @@ show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --all, -a            Run complete setup (Keyboard + Audio + Fingerprint + Power)"
+    echo "  --all, -a            Run complete setup (Keyboard + Audio + Fingerprint + Power + Check); continues through components and exits nonzero if any failed"
     echo "  --audio, -u          Install ALSA UCM2 audio profiles"
     echo "  --fingerprint, -f    Install crfpmoc libfprint driver (Hybrid: prebuilt package with source fallback only when a prebuilt package is safely unavailable)"
     echo "  --source, --build    Force building fingerprint driver from source (Plan A)"
@@ -108,7 +108,7 @@ make_executable() {
 }
 
 run_keyboard() {
-    make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh"
+    make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh" || return $?
     if [ "${WITH_KEYD:-0}" = "1" ]; then
         # Forward --backspace-delete only when explicitly given, so the
         # default command line stays byte-identical to earlier releases.
@@ -123,7 +123,7 @@ run_keyboard() {
 }
 
 run_fingerprint() {
-    make_executable "$SCRIPT_DIR/fingerprint/install-fingerprint.sh"
+    make_executable "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" || return $?
     local -a fp_args=()
     if [ "${FP_FORCE_SOURCE:-0}" = "1" ]; then
         fp_args+=(--source)
@@ -139,44 +139,43 @@ run_fingerprint() {
 }
 
 run_audio() {
-    make_executable "$SCRIPT_DIR/audio/install-audio.sh"
+    make_executable "$SCRIPT_DIR/audio/install-audio.sh" || return $?
     "$SCRIPT_DIR/audio/install-audio.sh" --install
 }
 
 run_power() {
-    make_executable "$SCRIPT_DIR/power/install-power.sh"
+    make_executable "$SCRIPT_DIR/power/install-power.sh" || return $?
     "$SCRIPT_DIR/power/install-power.sh" --install
 }
 
 run_ec() {
-    make_executable "$SCRIPT_DIR/ec/install-ec.sh"
+    make_executable "$SCRIPT_DIR/ec/install-ec.sh" || return $?
     "$SCRIPT_DIR/ec/install-ec.sh" --install
 }
 
 run_check() {
-    make_executable "$SCRIPT_DIR/scripts/detect-hardware.sh"
+    make_executable "$SCRIPT_DIR/scripts/detect-hardware.sh" || return $?
     "$SCRIPT_DIR/scripts/detect-hardware.sh"
 }
 
 run_sysreport() {
-    make_executable "$SCRIPT_DIR/scripts/sysreport.sh"
+    make_executable "$SCRIPT_DIR/scripts/sysreport.sh" || return $?
     "$SCRIPT_DIR/scripts/sysreport.sh"
 }
 
 run_uninstall() {
     log_section "Uninstalling All HP Pro c640 Linux Enablement Components"
-    make_executable "$SCRIPT_DIR/keyboard/install-keyboard.sh" \
-        "$SCRIPT_DIR/audio/install-audio.sh" \
-        "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" \
-        "$SCRIPT_DIR/power/install-power.sh" \
-        "$SCRIPT_DIR/ec/install-ec.sh" || true
-
     local failed=0
-    "$SCRIPT_DIR/keyboard/install-keyboard.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/audio/install-audio.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/fingerprint/install-fingerprint.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/power/install-power.sh" --uninstall || failed=1
-    "$SCRIPT_DIR/ec/install-ec.sh" --uninstall || failed=1
+    local component script
+    for component in keyboard audio fingerprint power ec; do
+        script="$SCRIPT_DIR/$component/install-$component.sh"
+        if ! make_executable "$script"; then
+            log_error "Failed to prepare $component uninstall script; skipping it."
+            failed=1
+            continue
+        fi
+        "$script" --uninstall || failed=1
+    done
 
     if [ "$failed" -ne 0 ]; then
         log_error "One or more components failed to uninstall; check the log above."
@@ -328,11 +327,24 @@ fi
 case "$MODE" in
     all)
         log_section "Starting Complete HP Pro c640 Linux Enablement"
-        run_keyboard
-        run_audio
-        run_fingerprint
-        run_power
-        run_check
+        # Aggregate failures like run_uninstall instead of aborting at the
+        # first failure under set -e: the components are independent, and
+        # audio now has honest rc1 paths (restart/verify/probe) that must
+        # not abort fingerprint/power/diagnostics. Note: the `||` context
+        # suppresses errexit inside the run_* wrappers (e.g. make_executable
+        # chmod), but the component installers are child processes with
+        # their own set -e, so rc capture remains correct (same pattern as
+        # run_uninstall).
+        failed=0
+        run_keyboard || failed=1
+        run_audio || failed=1
+        run_fingerprint || failed=1
+        run_power || failed=1
+        run_check || failed=1
+        if [ "$failed" -ne 0 ]; then
+            log_error "Complete setup finished WITH FAILURES (see FAIL lines above); re-run the failed components individually, e.g.: ./setup.sh --keyboard / --audio / --fingerprint / --power"
+            exit 1
+        fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Dry-run preview complete; no setup was performed"
         else

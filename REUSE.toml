@@ -30,6 +30,18 @@ path = [
 SPDX-FileCopyrightText = "2026 Samson <https://github.com/samson1357924>"
 SPDX-License-Identifier = "MIT"
 
+# Root-level test scripts (hermetic harnesses)
+[[annotations]]
+path = [
+    "tests/sysreport-test.sh",
+    "tests/check-s0ix-test.sh",
+    "tests/rollback-test.sh",
+    "tests/audio-install-test.sh",
+    "tests/setup-all-test.sh"
+]
+SPDX-FileCopyrightText = "2026 Samson <https://github.com/samson1357924>"
+SPDX-License-Identifier = "MIT"
+
 # Keyboard hwdb mapping data (derived from systemd 60-chromebook-keyboard.hwdb)
 [[annotations]]
 path = [

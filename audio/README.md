@@ -37,25 +37,25 @@ verification evidence** (see [VERIFICATION.md](../docs/verification.md)).
 * **Ubuntu / Debian**:
 
   ```bash
-  sudo apt install -y firmware-sof-signed pipewire wireplumber alsa-ucm-conf
+  sudo apt install -y firmware-sof-signed pipewire wireplumber alsa-ucm-conf alsa-utils
   ```
 
 * **Fedora**:
 
   ```bash
-  sudo dnf install -y alsa-sof-firmware pipewire wireplumber alsa-ucm
+  sudo dnf install -y alsa-sof-firmware pipewire wireplumber alsa-ucm alsa-utils
   ```
 
 * **Arch Linux / EndeavourOS**:
 
   ```bash
-  sudo pacman -S --needed sof-firmware pipewire pipewire-pulse wireplumber alsa-ucm-conf
+  sudo pacman -S --needed sof-firmware pipewire pipewire-pulse wireplumber alsa-ucm-conf alsa-utils
   ```
 
 * **openSUSE (Tumbleweed / Leap)**:
 
   ```bash
-  sudo zypper install -y sof-firmware pipewire wireplumber alsa-ucm-conf
+  sudo zypper install -y sof-firmware pipewire wireplumber alsa-ucm-conf alsa-utils
   ```
 
 ---
@@ -76,15 +76,72 @@ chmod +x audio/install-audio.sh
 **Supported Flags**:
 
 * `./audio/install-audio.sh --check` : Inspect current card and PipeWire sink status.
+  Its exit status reflects UCM file presence only. Probe failures and
+  missing tools are reported separately.
 * `./audio/install-audio.sh --dry-run` : Preview file operations without modifying the filesystem.
 * `./audio/install-audio.sh --uninstall` : Remove installed UCM profiles and revert changes.
+
+#### Installer outcomes and exit codes
+
+Verification checks enumeration of the default `sofrt5682`-associated
+Speaker sink (and the `sofrt5682` ALSA card), not audible playback.
+
+Installation requires GNU `timeout` (coreutils). ALSA initialization, UID lookup,
+manager probes, restarts and routing checks share a 120-second budget.
+Each external probe or restart has a 15-second limit, with one extra second
+for forced termination. Each poll inspects up to 16 sinks, starting with the default.
+The installer requires a resolved UID before attempting a restart. A
+systemctl timeout leaves the job outcome unknown. A failed
+status query invalidates evidence from earlier polls.
+
+* **Restarted + routing verified → exit 0**: success banner
+  (`Audio UCM configuration completed successfully! … routing verified.`;
+  caller-fallback variant: `… installed and WirePlumber restarted
+  (caller session); routing verified.`). Verification requires a positive
+  `wpctl inspect` identity for the selected Speaker sink
+  (`alsa.card_name` equal to `sof-rt5682`). UCM profile and node endpoint
+  properties identify the Speaker even after renaming. If neither gives
+  endpoint information, the installer requires `Speaker` in the display
+  name.
+* **Restarted but target Speaker identity-verified and present while not the
+  current default → exit 0 (qualified)**: warning that the `sof-rt5682`
+  Speaker sink is present/verified but not the default (current routing
+  unchanged); routing is not forced.
+* **Deferred (confirmed absence of a user manager)
+  → exit 0**: qualified success banner (`… completed successfully
+  (deferred activation): profiles installed; PipeWire/WirePlumber will
+  activate on next login or reboot.`); routing/verification misses are
+  warn-only in this state, except that a timed-out probe fails installation.
+  A missing `alsactl` binary alone is warn-only. A present-but-failing
+  `alsactl init` and an `alsactl` sudo probe failure both exit 1 (FAIL).
+* **Restart failed, or manager probe indeterminate → exit 1**: FAIL
+  banner (`Audio UCM configuration FAILED; profiles may be installed but
+  audio is NOT fully active …`); profiles installed but audio not active,
+  remediation in the log (session-user path: `Log out/reboot, or re-run:
+  systemctl --user restart pipewire wireplumber`; caller fallback:
+  `… re-run: systemctl --user restart wireplumber`, omitted when
+  `systemctl` itself is missing); no restart is attempted when the probe
+  is indeterminate.
+* **Restarted but verification fails → exit 1**: FAIL banner; the sink/card
+  is absent, unassociated with `sofrt5682`, identity cannot be confirmed
+  by inspect, or a verification tool is missing/failed (`aplay` comes from
+  `alsa-utils`; `wpctl` ships with `wireplumber`).
+* **Present-but-failing `alsactl init` → exit 1** (always): a real
+  `alsactl init` failure is not treated as deferred/warn-only even if no
+  user session was restarted; install fails with a clear error.
+  A missing `alsactl` binary alone → warn-only (`alsactl not found;
+  skipping ALSA control initialization …`), UCM profiles still deployed.
+* **`--dry-run` → exit 0**: no changes, dry-run lines only (unless a
+  source UCM file is missing, which fails rc 1 even in dry-run).
 
 #### Option B: Manual Steps (Declarative)
 
 ```bash
 sudo cp -r audio/ucm/ucm2/* /usr/share/alsa/ucm2/
-sudo alsactl init
-systemctl --user restart wireplumber
+sudo alsactl init    # requires alsa-utils; automated path warns and skips if absent
+systemctl --user restart pipewire wireplumber
+wpctl status         # verify: default Speaker sink
+aplay -l             # verify: sofrt5682 card
 ```
 
 ---
@@ -103,7 +160,9 @@ systemctl --user restart wireplumber
    ```bash
    wpctl status
    # Output should list:
-   # Sinks: Comet Lake PCH-LP cAVS Speaker (* default), Headphones, HDMI 1-3
+   # Sinks: <Speaker> (* default) — display name varies by WirePlumber version
+   # (e.g. "400 Series Chipset Family On-Package HD Audio Speaker" on WP 1.6.x,
+   # "Comet Lake PCH-LP cAVS Speaker" on older releases), Headphones, HDMI 1-3
    # Sources: Comet Lake PCH-LP cAVS 1 (Mic1 Split), Headset Microphone
    ```
 

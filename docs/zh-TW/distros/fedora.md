@@ -26,15 +26,17 @@ sudo dnf install -y gcc meson ninja-build pkgconf-pkg-config \
                     glib2-devel libgusb-devel pixman-devel \
                     libgudev-devel json-glib-devel \
                     gobject-introspection-devel fprintd fprintd-pam \
-                    alsa-sof-firmware pipewire wireplumber alsa-ucm
+                    alsa-sof-firmware pipewire wireplumber alsa-ucm alsa-utils
 ```
 
 ### (2) 部署音訊 UCM 配置
 
 ```bash
 sudo cp -r audio/ucm/ucm2/* /usr/share/alsa/ucm2/
-sudo alsactl init
-systemctl --user restart wireplumber
+sudo alsactl init    # requires alsa-utils; automated path warns and skips if absent
+systemctl --user restart pipewire wireplumber
+wpctl status         # verify: default Speaker sink
+aplay -l             # verify: sofrt5682 card
 ```
 
 ### (3) 部署鍵盤頂排映射＋背光同步
