@@ -69,7 +69,8 @@ chmod +x setup.sh
 
 | Requirement | Command |
 | :--- | :--- |
-| **Full installation (keyboard + audio + fingerprint + power + EC)** | `./setup.sh --all` |
+| **Install keyboard, audio, fingerprint and power, then run the hardware check** | `./setup.sh --all` |
+| **Install EC utilities separately** | `./setup.sh --ec` |
 | **Install audio UCM only** | `./setup.sh --audio` (or `./audio/install-audio.sh`) |
 | **Install fingerprint driver + PAM (Hybrid A+C)** | `./setup.sh --fingerprint` |
 | **Force compile fingerprint from source (Plan A)** | `./setup.sh --source` |

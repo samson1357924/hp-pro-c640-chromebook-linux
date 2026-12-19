@@ -90,6 +90,30 @@ jobs:
         run: |
           echo "Validated commit: $(git rev-parse HEAD)"
 
+      - name: Check loginctl session and seat properties
+        run: |
+          # Hosted systemd runners may have no graphical seat or login.
+          # Leave schema mismatches and failed queries visible on live hosts.
+          if [[ $(cat /proc/1/comm) == systemd ]] && command -v loginctl >/dev/null; then
+            sessions=$(loginctl list-sessions --no-legend)
+            seats=$(loginctl list-seats --no-legend)
+            if [[ -z "$sessions" || -z "$seats" ]]; then
+              echo "SKIP: loginctl has no sessions or seats on this runner"
+              exit 0
+            fi
+            active=0
+            while read -r seat _; do
+              [[ -n "$seat" ]] || continue
+              session=$(loginctl show-seat "$seat" -p ActiveSession --value)
+              if [[ -n "$session" ]]; then active=1; fi
+            done <<< "$seats"
+            if [[ "$active" == 0 ]]; then
+              echo "SKIP: no active seat on this runner"
+              exit 0
+            fi
+          fi
+          bash keyboard/tests/loginctl-contract-check.sh
+
       - name: Validate systemd-hwdb & Test DMI Queries
         run: |
           SANDBOX_DIR=$(mktemp -d)

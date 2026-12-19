@@ -55,7 +55,8 @@ chmod +x setup.sh
 
 | 需求 | 指令 |
 | :--- | :--- |
-| **完整安裝（鍵盤 + 音效 + 指紋 + 電源 + EC）** | `./setup.sh --all` |
+| **安裝鍵盤、音效、指紋與電源，並執行硬體檢查** | `./setup.sh --all` |
+| **另行安裝 EC 工具** | `./setup.sh --ec` |
 | **僅安裝音訊 UCM 設定檔** | `./setup.sh --audio` (或 `./audio/install-audio.sh`) |
 | **僅安裝指紋驅動與 PAM（混合 A+C 模式）** | `./setup.sh --fingerprint` (或 `./fingerprint/install-fingerprint.sh`) |
 | **強制從源碼編譯安裝指紋驅動（Plan A）** | `./setup.sh --source` (或 `./fingerprint/install-fingerprint.sh --source`) |

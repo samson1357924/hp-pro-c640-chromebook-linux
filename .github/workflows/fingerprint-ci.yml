@@ -136,12 +136,7 @@ jobs:
             su builder -c '
               cd fingerprint/packaging &&
               echo \"=== Checking PKGBUILD with namcap ===\" &&
-              namcap_output=$(namcap PKGBUILD || true) &&
-              printf \"%s\n\" \"$namcap_output\" &&
-              if printf \"%s\n\" \"$namcap_output\" | grep -qE \"(^|[ :])E: \"; then
-                echo \"namcap found errors (E: lines above)\";
-                exit 1;
-              fi
+              bash check-lint.sh namcap PKGBUILD
             '
             "
 
@@ -155,12 +150,7 @@ jobs:
             echo \"=== Validating RPM Spec syntax ===\" &&
             rpmspec -q --srpm libfprint-crfpmoc.spec &&
             echo \"=== Running rpmlint on spec file ===\" &&
-            rpmlint_output=$(rpmlint libfprint-crfpmoc.spec || true) &&
-            printf \"%s\n\" \"$rpmlint_output\" &&
-            if printf \"%s\n\" \"$rpmlint_output\" | grep -qE \"(^|[ :])E: \"; then
-              echo \"rpmlint found errors (E: lines above)\";
-              exit 1;
-            fi
+            bash check-lint.sh rpmlint libfprint-crfpmoc.spec
             "
 
       - name: Validate Debian Packaging Script & Control Metadata

@@ -141,7 +141,21 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-16 — rollback/fingerprint/ec-control measured in CI at HEAD `acdc616`; the keyboard daemon/hook suites were measured at `123cd23` on this machine and re-verified live at HEAD `acdc616`)
+#### Current status and unit-test totals (main `146b3e9`, 2026-12-19)
+
+These CI results cover main commit `146b3e9`. Hardware checks and later revisions have separate records.
+
+| Suite | Passed | Failed | CI run |
+| :--- | ---: | ---: | :--- |
+| Rollback sandbox | 10238 | 0 | [50477238410](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238410) |
+| EC control | 485 | 0 | [50477238410](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238410) |
+| Fingerprint installer | 1698 | 0 | [50477238360](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238360) |
+| Keyboard daemon / sleep hook | 1240 / 579 | 0 / 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+| Sysreport / S0ix | 926 / 887 | 0 / 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+| Audio installer / setup aggregation | 271 / 44 | 0 / 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+| Bot tests | 315 | 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+
+#### Historical unit-test totals (2026-12-16, revisions listed below)
 
 > **Historical measurements** apply only to the revisions listed below. The separate
 > rollback run for PR #74 at `d7cfe3e` (run `50285625497`) recorded 10,084 passes

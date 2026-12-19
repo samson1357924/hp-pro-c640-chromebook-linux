@@ -128,7 +128,21 @@ user daemon。下方 checklist 的項目均已在上方最終循環執行通過�
 > `PrepareForSleep` freeze/thaw 與 system-sleep hook 路徑。**手動蓋蓋**循環不在
 > 本次範圍內，仍列為補充待測項目。
 
-#### 現況與測試總數（截至 2026-12-16 — rollback／fingerprint／ec-control 於 HEAD `acdc616` 在 CI 量測；鍵盤 daemon／hook suite 於 `123cd23` 在本機實測，並已於 HEAD `acdc616` 即時重新驗證）
+#### 現況與測試總數（main `146b3e9`，2026-12-19）
+
+下表記錄 main 提交 `146b3e9` 的 CI 結果。硬體驗證與後續版本另有紀錄。
+
+| 測試套件 | 通過 | 失敗 | CI run |
+| :--- | ---: | ---: | :--- |
+| Rollback sandbox | 10238 | 0 | [50477238410](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238410) |
+| EC control | 485 | 0 | [50477238410](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238410) |
+| 指紋安裝器 | 1698 | 0 | [50477238360](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238360) |
+| 鍵盤 daemon／sleep hook | 1240 / 579 | 0 / 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+| Sysreport／S0ix | 926 / 887 | 0 / 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+| 音效安裝器／setup 聚合 | 271 / 44 | 0 / 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+| Bot 測試 | 315 | 0 | [50477238347](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/actions/runs/50477238347) |
+
+#### 歷史測試總數（2026-12-16，版本見各列）
 
 > **歷史量測紀錄**　下表僅適用於各列標示的版本。PR #74 在
 > `d7cfe3e` 的回復測試（run `50285625497`）另有 10,084 項通過、0 項失敗。
