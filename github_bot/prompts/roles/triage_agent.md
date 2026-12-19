@@ -47,7 +47,7 @@ If a claim cannot be grounded, write `NOT_ENOUGH_INFO`.
 - **Symptom: High battery drain during suspend**:
   - Check 1: `/sys/power/mem_sleep` should advertise both `s2idle` and `deep`; the bracketed mode is the current default (e.g. `s2idle [deep]`). If the default is `deep` (S3), that is normal on Coreboot/MrChromebox firmware; the kernel does not panic on S3.
   - Check 2: If high drain during suspend, check whether S0ix is in use: read the default from `/sys/power/mem_sleep`, optionally switch with `echo s2idle | sudo tee /sys/power/mem_sleep`.
-  - Check 3: Check Intel PMC Core residency with `sudo cat /sys/kernel/debug/pmc_core/slp_s0_residency_usec`. If residency is 0 after sleep, a peripheral blocked Package C10 entry.
+  - Check 3: Check Intel PMC Core residency with `sudo cat /sys/kernel/debug/pmc_core/slp_s0_residency_usec` (or run `./scripts/check-s0ix.sh --test-suspend`). A delta of 0 means no SLP_S0 residency was measured; possible causes include peripheral/power-gating blockers and unmet PMC substate requirements, but this does not by itself identify a specific device. A negative delta (counter reset/wrap) is an invalid measurement (exit 3).
   - Check 4: Check wake-up inhibition for touchpad/touchscreen in `/etc/udev/rules.d/90-c640-power.rules`.
 
 ---
@@ -85,8 +85,8 @@ REPORTER_NEXT_STEPS
 - Suggest exact diagnostic commands:
   - `./scripts/detect-hardware.sh`
   - `./audio/diagnose-audio.sh`
-  - `./scripts/check-s0ix.sh`
-  - `./scripts/sysreport.sh` (generates full `c640-diagnostic-*.tar.gz` bundle)
+  - `./scripts/check-s0ix.sh` (info mode; exit codes 0 pass/assessable, 1 fail, 2 partial, 3 unavailable, 64 usage/config error; `--test-suspend` requires sudo and debugfs and intentionally suspends)
+  - `./scripts/sysreport.sh` (generates pattern-redacted, best-effort `c640-diagnostic-*.tar.gz`; fail-closed: non-zero exit, no archive on redaction/listing/definite publish failure; unverifiable post-rename outcome is reported as unverified and may leave an archive at the destination; review before sharing)
 
 MAINTAINER_NEXT_STEPS
 - Short actionable checklist for maintainers. No auto-close without verification.

@@ -89,7 +89,20 @@ jobs:
           - name: "Ubuntu 24.04 (Noble)"
             image: "ubuntu:24.04@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb"
             family: "debian"
+            diagnostics: "true"
             init_cmd: "apt-get update -y && apt-get install -y --no-install-recommends bash coreutils sudo ca-certificates git"
+            check_pkgs_cmd: "apt-get install --dry-run -y"
+
+          # R75-08: Debian 12 ships coreutils 9.1 (pre-9.5, no chmod -h);
+          # the diagnostics-gated step below runs the REAL sysreport.sh
+          # (python3 absent -> perl fallback) and then the full harness.
+          # Digest e67eeea... re-verified against the Docker Hub registry
+          # index for library/debian:12-slim.
+          - name: "Debian 12 (Bookworm)"
+            image: "debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
+            family: "debian"
+            diagnostics: "true"
+            init_cmd: "apt-get update -y && apt-get install -y --no-install-recommends bash coreutils sudo ca-certificates git tar gzip findutils sed grep"
             check_pkgs_cmd: "apt-get install --dry-run -y"
 
           - name: "Fedora 42"
@@ -801,3 +814,94 @@ jobs:
             exit 1
           fi
           echo "real pam-config configure/restore round-trip OK"
+
+      # R75-08: real-tool sysreport coverage on pre-9.5 coreutils
+      # (Ubuntu 24.04 / Debian 12 ship coreutils without `chmod -h`).
+      # The two E2E runs happen BEFORE python3 is installed, so the
+      # SGID-outdir leg exercises the perl O_NOFOLLOW fallback shipped
+      # in perl-base on a bare image (the normal leg needs neither
+      # backend). python3 is then installed and the full stub harness
+      # runs as the unprivileged ci user inside a ci-owned TMPDIR, so
+      # the python3 O_NOFOLLOW path is exercised there too.
+      - name: Verify sysreport on pre-9.5 coreutils (real tools)
+        if: matrix.distro.diagnostics == 'true'
+        run: |
+          set -euo pipefail
+          chmod --version | head -1
+          command -v python3 perl || true
+
+          if ! id ci > /dev/null 2>&1; then
+            useradd --uid 10001 --create-home ci
+          fi
+
+          normal_out=/tmp/ci-sysreport-normal
+          sgid_out=/tmp/ci-sysreport-sgid
+          rm -rf -- "${normal_out}" "${sgid_out}"
+          mkdir -p -- "${normal_out}" "${sgid_out}"
+          chown ci:ci "${normal_out}" "${sgid_out}"
+          chmod 0755 "${normal_out}"
+          chmod 2770 "${sgid_out}"
+          if [ "$(stat -c %a -- "${sgid_out}")" != "2770" ]; then
+            echo "::error::SGID outdir fixture not effective (mode $(stat -c %a -- "${sgid_out}"), expected 2770)"
+            exit 1
+          fi
+
+          check_sysreport_archive() {
+            local outdir="$1"
+            local label="$2"
+            local archive=""
+            local archive_mode=""
+            local listing=""
+            local leftovers=""
+            archive="$(find "${outdir}" -maxdepth 1 -type f -name 'c640-diagnostic-*.tar.gz' -print | sort | head -n 1)"
+            if [ -z "${archive}" ] || [ ! -f "${archive}" ]; then
+              echo "::error::${label}: no published archive in ${outdir}"
+              exit 1
+            fi
+            archive_mode="$(stat -c %a -- "${archive}")"
+            if [ "${archive_mode}" != "600" ]; then
+              echo "::error::${label}: archive mode ${archive_mode} != 600 (${archive})"
+              exit 1
+            fi
+            listing="$(tar --numeric-owner -tvzf "${archive}")"
+            if [ -z "${listing}" ]; then
+              echo "::error::${label}: archive has no tar members"
+              exit 1
+            fi
+            if printf '%s\n' "${listing}" | grep -vq ' 0/0 '; then
+              echo "::error::${label}: tar members are not all numeric-owner 0/0:"
+              printf '%s\n' "${listing}"
+              exit 1
+            fi
+            leftovers="$(find "${outdir}" -name '.c640-diagnostic-*' -print)"
+            if [ -n "${leftovers}" ]; then
+              echo "::error::${label}: leftover temp archive entries in ${outdir}:"
+              printf '%s\n' "${leftovers}"
+              exit 1
+            fi
+            echo "${label}: archive OK (${archive}, mode 600, numeric-owner 0/0, no temp leftovers)"
+          }
+
+          # Normal outdir first (no SGID to clear: no backend needed,
+          # and no python3 exists yet on the bare image).
+          runuser -u ci -- env HOME=/home/ci "C640_SYSREPORT_OUTPUT_DIR=${normal_out}" bash ./scripts/sysreport.sh
+          check_sysreport_archive "${normal_out}" "normal-outdir"
+
+          # SGID outdir: mktemp inherits mode 2700, so the clear must
+          # run through the perl O_NOFOLLOW fallback (python3 absent).
+          runuser -u ci -- env HOME=/home/ci "C640_SYSREPORT_OUTPUT_DIR=${sgid_out}" bash ./scripts/sysreport.sh
+          check_sysreport_archive "${sgid_out}" "sgid-outdir"
+          if [ "$(stat -c %a -- "${sgid_out}")" != "2770" ]; then
+            echo "::error::SGID outdir mode changed (got $(stat -c %a -- "${sgid_out}"), expected 2770)"
+            exit 1
+          fi
+          echo "sgid-outdir mode still 2770 OK"
+
+          apt-get update -y
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+
+          mkdir -p /tmp/ci-sysreport-tmp
+          chown ci:ci /tmp/ci-sysreport-tmp
+          chmod 0700 /tmp/ci-sysreport-tmp
+          runuser -u ci -- env HOME=/home/ci TMPDIR=/tmp/ci-sysreport-tmp "PATH=${PATH}" bash tests/sysreport-test.sh
+          echo "real sysreport on pre-9.5 coreutils OK"

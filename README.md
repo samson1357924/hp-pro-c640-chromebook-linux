@@ -63,6 +63,8 @@ chmod +x setup.sh
 | **Clean pre-existing /usr/local libfprint artifacts on source install (explicit opt-in)** — by default a source install refuses (deletes nothing) when /usr/local libfprint conflicts exist; with `--clean-local-libfprint` they are backed up first (rollback-restorable), then removed | `./setup.sh --source --clean-local-libfprint` (or `./fingerprint/install-fingerprint.sh --source --clean-local-libfprint`) |
 | **Install top-row keyboard mapping + backlight sync** | `./setup.sh --keyboard` (or `./keyboard/install-keyboard.sh`, add `--with-keyd` for Search dual-role) |
 | **Run system hardware comprehensive diagnostics** | `./setup.sh --check` (or `./scripts/detect-hardware.sh`) |
+| **Generate redacted diagnostic bundle** | `./scripts/sysreport.sh` — writes `c640-diagnostic-*.tar.gz` (default repo root; `C640_SYSREPORT_OUTPUT_DIR` overrides destination); fail-closed (non-zero exit and no archive on redaction, listing, or definite publish failure; unverifiable post-rename outcome is reported as unverified and may leave an archive at the destination); best-effort pattern redaction, not guaranteed anonymization (review before sharing) |
+| **Check S0ix Modern Standby / run suspend diagnostic** | `./scripts/check-s0ix.sh` (info mode: never suspends; uses sudo for PMC reads and may auto-mount debugfs) or `./scripts/check-s0ix.sh --test-suspend` (additionally runs `rtcwake` freeze suspend; requires sudo and debugfs; threshold is 70% of configured suspend duration; exit codes: `0` pass/assessable, `1` fail, `2` partial, `3` unavailable, `64` usage/config error) |
 | **Preview mode (no system files modified)** | `./setup.sh --all --dry-run` |
 | **One-click uninstall and system restore** | `./setup.sh --uninstall` |
 

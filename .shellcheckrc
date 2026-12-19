@@ -6,7 +6,10 @@ shell=bash
 enable=all
 
 # Severity threshold: style, info, warning, error
-severity=style
+# CI enforces warning severity explicitly via `shellcheck -S warning`.
+# Local ShellCheck 0.11.0 ignores `severity=` in .shellcheckrc, so plain local
+# runs may still show style/info notes; use `-S warning` locally as well.
+severity=warning
 
 # Disables:
 # SC1091: Not following dynamic sourced files (/etc/os-release, etc.)
