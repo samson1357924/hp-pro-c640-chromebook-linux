@@ -77,6 +77,32 @@ c640-ec-control battery-limit 90
 c640-ec-control fan-silent
 ```
 
+> **`c640-ec-control` 寫入指令的結果合約**（`battery-*`、`fan-*`、
+> `kblight`）：結束碼 `0` 為 DONE、`1` 為 failed、`2` 為 unsupported；
+> 回 `1`／`2` 時 stderr 會印出 `RESULT: failed ...`／
+> `RESULT: unsupported ...` detail 行。sysfs `charge_behaviour`
+> 適用時，電池 DONE 必須經最終 read-back 與請求相符——狀態唯有在該
+> 最終 read-back 才算 **verified**。僅有 `ectool` 的 DONE（以及任何
+> 風扇 DONE，因其無 EC read-back）僅代表 `ectool` **accepted** 該
+> 指令、硬體狀態未經驗證，成功措辭亦會明示。若決策所需的感測讀數
+> （AC online，或交流電下的 capacity）未知或無法讀取，指令會完全
+> 拒絕寫入並回 `2`，不猜測。有兩個長／短生命週期例外：`battery-daemon` 的 polls
+> 為 quiet（不印 per-poll `RESULT:` 行——僅有 transition 的 degraded／recovery 行），
+> 其 SIGTERM／SIGINT exit trap 在還原失敗時以 error／degraded log 回報，但刻意以 `0`
+> 結束；system-sleep hook wrapper（`c640-ec-sleep.sh post`）亦永遠以 `0` 結束，僅在 resume 的
+> `battery-eval` 失敗或 control binary 缺失／不可執行時記錄 degraded 行，成功時則保持沉默，
+> 使 resume 不會失敗。post hook 使用 Python subprocess session 將 `battery-eval 90` 限制在
+> 2 秒內，逾時時會終止整個 process group，接著將 degraded 日誌限制在 1 秒內；若沒有
+> Python 3，則略過 evaluation 並記錄 degraded 結果。若
+> 逾時或讀回失敗，先前的寫入可能已生效，充電模式仍待確認。hook 不會重試，
+> 執行中的 daemon 會在下次輪詢時重試。one-shot
+> `battery-limit 90` 指令只評估一次後結束：它不會安裝或啟動 daemon，也不保證持續執行
+> 保護。若要啟用開機／喚醒服務與 daemon 持續執行，請使用
+> `./ec/install-ec.sh --enable-battery-limit`。另行說明：若 checkout 的 unit 或
+> sleep-hook 來源缺失或不可讀，`./ec/install-ec.sh --enable-battery-limit` 的 enable 步驟會在
+> 該步驟內的任何寫入之前以 rc 1 拒絕——但合併呼叫會先安裝 EC tools（binary、runtime
+> libraries、udev rule），故 enable 步驟隨後拒絕時，這些寫入仍會保留。
+
 ---
 
 ## 📖 下一步閱讀

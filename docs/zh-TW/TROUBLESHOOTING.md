@@ -3,7 +3,7 @@
 # 🛠️ 疑難排解與避坑 FAQ (Troubleshooting & Pitfall Guide)
 
 本文整理了在 **HP Pro c640 Chromebook (Google `dratini`)** 安裝與使用 Linux 時
-最常遇到的十六大問題與根本解決之道。
+最常遇到的十七大問題與根本解決之道。
 
 ---
 
@@ -773,5 +773,79 @@
      ```
 
   2. 該服務採用守護程式 (`battery-daemon 90`) 搭配 `sysinit.target` 開機提早啟動與 `systemd-sleep` 喚醒鉤子，
-     主動下達 0 mA AC 旁路 (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
-  3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證（目前充電電流應為 `0 mA`）。
+     主動要求停止充電 (`idle` / `inhibit-charge`，即 AC 旁路請求)，無需依賴 EC Sustainer。
+     sysfs `charge_behaviour` 適用時，該請求由最終 read-back 驗證；僅有 `ectool` 的結果屬
+     **accepted（硬體狀態未經驗證）**，非 read-back verified。
+  3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證停止充電狀態（sysfs 路徑為經
+     read-back 驗證的狀態；僅 `ectool` accepted 本身不證明硬體狀態，無論其回報電流為何）。
+
+### 17. Power uninstall retained：`SERVICE_STATE_UNKNOWN`／`attempt_pending`
+
+* **症狀**：`./power/install-power.sh --uninstall`（或完整 uninstall）回 rc 1，
+  並顯示 `Uninstall incomplete; retained state will be retried ...` 與類似
+  `UNKNOWN ORIGINAL STATE name=<unit> attempt_pending=...
+  pending_pre_state=... baseline=...; mutation outcome unknown, skipping ALL
+  state changes, record kept` 的log 行。Install retry 則會以
+  `unresolved pending attempt (pre=..., current=...)` 拒絕。該 unit 不會
+  被謊報成功，也沒有對它執行任何 `systemctl` 動詞。
+* **根因**：已 journal 的 power attempt（在套件步驟或 `enable --now` 之前記錄）
+  從未被證明已解決——其結果 probe 或 promotion／clear 寫入失敗，或執行被中斷。
+  因此紀錄雖然是 `project_mutated=false`，卻仍 pending（`attempt_pending=true`
+  並帶 `pending_pre_state`；若為上一版所 mint、無 journal 欄位的紀錄，則為隱含
+  pending，其 pre-state 是所記錄的 `was_*` baseline）。Pending 不等於已證明無
+  mutation，因此 uninstall 會以 verb-less 方式保留它，不猜測。
+* **檢視紀錄與即時狀態**：
+
+  ```bash
+  sudo python3 -c 'import json; d=json.load(open("/var/lib/cros-enablement/install-manifest.json")); [print(s) for s in d.get("services", []) if s.get("component") == "power"]'
+  systemctl cat thermald.service   # 僅 rc!=0 且恰為 "No files found for
+                                   # thermald.service." 或 "Unit
+                                   # thermald.service could not be found."
+                                   # 時為 absent；其餘皆為 unknown
+  systemctl is-enabled thermald    # rc 0 "enabled" => 1；rc 1 "disabled"、
+                                   # "masked" 或 "masked-runtime" => 0；
+                                   # 其餘皆為 unknown
+  systemctl is-active thermald     # rc 0 "active" => 1、rc 3 "inactive" => 0；
+                                   # 其餘皆為 unknown
+  # tlp 亦同；僅當每個 probe 皆可辨識時，才將即時狀態編為 absent |
+  # present:<enabled>:<active>（enabled/active 為 1/0；probe 為 unknown 時
+  # 不編碼），baseline 亦由 was_present/was_enabled/was_active 以相同方式
+  # 讀取（was_present=false => absent）。
+  ```
+
+* **判定歸屬後，只套用其中一項補救**：
+  * 即時狀態**等於** `pending_pre_state`（上一版紀錄則為所記錄 baseline）：net-zero
+    已被證明。Install retry 會自動清除——直接重跑 install 即可。若要 uninstall，
+    則以 `manifest_clear_service_attempt_pending <unit> power system`（見下方）
+    確認其非本專案 mutation，再重跑 uninstall；紀錄隨後會以零 `systemctl` 動詞消耗。
+  * 即時狀態**不同於** `pending_pre_state`：差異本身無法說明是誰造成的——可能來自
+    本專案的套件 postinst／`enable --now`，也可能是管理員在兩次 attempt 之間的獨立
+    變更。請依 install log 的時間點與管理員操作判定，然後：
+    * 確認是**本專案造成** →
+
+      ```bash
+      cd <checkout>
+      source lib/backup.sh
+      manifest_mark_service_mutated <unit> power system   # <unit> = thermald | tlp
+      ```
+
+      此舉會 promote 該紀錄（`project_mutated=true`、清除 journal、`was_*` 維持在
+      該次 attempt 的 pre-state），之後 uninstall 會還原該 baseline（或 absent-goal
+      的 `disable`／`stop`），install retry 則以已 mutation 的紀錄繼續。
+    * 確認是**外部／管理員造成** →
+
+      ```bash
+      cd <checkout>
+      source lib/backup.sh
+      manifest_clear_service_attempt_pending <unit> power system
+      ./power/install-power.sh   # retry：先以新 probe 重新建立 baseline
+      ```
+
+      （若要 uninstall 而非 retry install，clear 後重跑 uninstall 即可：紀錄會以
+      verb-less 方式消耗，外部狀態原樣保留。）
+  * 即時 probe 結果不明（`cat`／`is-enabled`／`is-active` 回 unknown）：先修復該
+    systemd 查詢——net-zero 無法靠猜測證明，兩個 writer 都不應用於掩蓋 unknown 狀態。
+
+* 請勿手動編輯 journal 欄位，安裝與 uninstall 之間勿降版至上一版（其不理解 journal），
+  也勿把保留中的紀錄當成已完成：它會一直保留，直到上述補救證明其結果、且 retry
+  消耗或還原它為止。

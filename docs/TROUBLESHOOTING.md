@@ -1,6 +1,6 @@
 # 🛠️ Troubleshooting & Pitfall Guide
 
-This article covers the sixteen most common problems and their root-cause solutions
+This article covers the seventeen most common problems and their root-cause solutions
 when installing and using Linux on the **HP Pro c640 Chromebook (Google
 `dratini`)**.
 
@@ -912,6 +912,93 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
      ```
 
   2. The service uses an active daemon (`battery-daemon 90`) with immediate `sysinit.target` early
-     boot startup and a `systemd-sleep` resume hook to enforce 0 mA AC bypass (`idle` / `inhibit-charge`)
-     without relying on the unsupported firmware sustainer.
-  3. Verify with `c640-ec-control status` or `ectool battery` (Present current should be `0 mA`).
+     boot startup and a `systemd-sleep` resume hook to request charging inhibited
+     (`idle` / `inhibit-charge`, the AC-bypass request) without relying on the
+     unsupported firmware sustainer. Where sysfs `charge_behaviour` applies that
+     request is verified by the final read-back; an ectool-only result is
+     **accepted (hardware state unverified)**, not read-back verified.
+  3. Verify the inhibited state with `c640-ec-control status` or `ectool battery`
+     (on the sysfs path, the read-back-verified state; an ectool-only accepted
+     result alone does not prove the hardware state, whatever current it reports).
+
+### 17. Power uninstall retained: `SERVICE_STATE_UNKNOWN` / `attempt_pending`
+
+* **Symptoms**: `./power/install-power.sh --uninstall` (or full uninstall)
+  returns rc 1 with `Uninstall incomplete; retained state will be retried ...`
+  and a line like `UNKNOWN ORIGINAL STATE name=<unit> attempt_pending=...
+  pending_pre_state=... baseline=...; mutation outcome unknown, skipping ALL
+  state changes, record kept`. An install retry instead refuses with
+  `unresolved pending attempt (pre=..., current=...)`. No false success is
+  claimed and no `systemctl` verb was run for that unit.
+* **Root cause**: a journaled power attempt (recorded before the package step
+  or an `enable --now`) was never proven resolved — its outcome probe or
+  promotion/clear write failed, or the run was interrupted. The record is
+  therefore `project_mutated=false` but pending (`attempt_pending=true` with
+  `pending_pre_state`, or — for a record minted by the previous release with
+  no journal fields — pending by implication, with the recorded `was_*`
+  baseline as its pre-state). Pending is not proven no-mutation, so uninstall
+  retains it verb-less instead of guessing.
+* **Inspect the record and the live state**:
+
+  ```bash
+  sudo python3 -c 'import json; d=json.load(open("/var/lib/cros-enablement/install-manifest.json")); [print(s) for s in d.get("services", []) if s.get("component") == "power"]'
+  systemctl cat thermald.service   # absent only on rc!=0 with exactly
+                                   # "No files found for thermald.service."
+                                   # or "Unit thermald.service could not
+                                   # be found."; anything else is unknown
+  systemctl is-enabled thermald    # rc 0 "enabled" => 1; rc 1 "disabled",
+                                   # "masked" or "masked-runtime" => 0;
+                                   # anything else => unknown
+  systemctl is-active thermald     # rc 0 "active" => 1, rc 3 "inactive"
+                                   # => 0; anything else => unknown
+  # repeat for tlp; encode live as absent | present:<enabled>:<active>
+  # (enabled/active as 1/0) only when every probe is recognised (an
+  # "unknown" probe encodes neither), and read the baseline the same
+  # way from was_present/was_enabled/was_active (was_present=false
+  # => absent).
+  ```
+
+* **Decide, then apply exactly one remedy**:
+  * Live state **equals** `pending_pre_state` (or the recorded baseline, for
+    a previous-release record): net-zero is proven. An install retry
+    auto-clears it — just re-run the install. If you are uninstalling
+    instead, confirm it as not project-mutated with
+    `manifest_clear_service_attempt_pending <unit> power system` (below),
+    then re-run uninstall; the record is then consumed with no `systemctl`
+    verbs.
+  * Live state **differs** from `pending_pre_state`: the difference alone
+    does not say who caused it — it may be this project's package postinst /
+    `enable --now`, or an administrator's independent change between
+    attempts. Decide from the install log timing and any admin actions, then:
+    * confirmed **project-caused** →
+
+      ```bash
+      cd <checkout>
+      source lib/backup.sh
+      manifest_mark_service_mutated <unit> power system   # <unit> = thermald | tlp
+      ```
+
+      This promotes the record (`project_mutated=true`, journal cleared,
+      `was_*` left at the attempt pre-state), so a later uninstall restores
+      that baseline (or the absent-goal `disable`/`stop`), or an install
+      retry proceeds with the already-mutated record.
+    * confirmed **external/admin** →
+
+      ```bash
+      cd <checkout>
+      source lib/backup.sh
+      manifest_clear_service_attempt_pending <unit> power system
+      ./power/install-power.sh   # retry: re-baselines from a fresh probe first
+      ```
+
+      (If uninstalling instead of retrying the install, re-run uninstall
+      after the clear: the record is consumed verb-less and the external
+      state is left untouched.)
+  * A live probe is inconclusive (unknown `cat`/`is-enabled`/`is-active`
+    answer): fix the systemd query first — net-zero cannot be proven by
+    guessing, and neither writer may be used to paper over an unknown state.
+
+* Do not hand-edit the journal fields, do not downgrade to a previous release
+  between install and uninstall (it does not understand the journal), and do
+  not treat a retained record as done: it stays until one remedy above proves
+  its outcome and a retry consumes or restores it.

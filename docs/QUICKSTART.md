@@ -78,6 +78,42 @@ c640-ec-control battery-limit 90
 c640-ec-control fan-silent
 ```
 
+> **Result contract for the `c640-ec-control` write commands**
+> (`battery-*`, `fan-*`, `kblight`): exit `0` is DONE, `1` is failed
+> and `2` is unsupported; a `RESULT: failed ...` /
+> `RESULT: unsupported ...` detail line is printed to stderr on
+> `1`/`2`. When sysfs `charge_behaviour` applies, battery DONE
+> requires the final read-back to match the request — the state is
+> **verified** only on that final read-back. An ectool-only DONE
+> (and any fan DONE, which has no EC read-back) means ectool
+> **accepted** the command with the hardware state unverified, and
+> the success wording says so. If a sensor reading needed for the
+> decision (AC online, or capacity while on AC) is unknown or
+> unreadable, the command refuses to write at all and returns `2`
+> instead of guessing. Two long-/short-lived exceptions: the
+> `battery-daemon` polls are quiet (no per-poll `RESULT:` line — only
+> transition degraded/recovery lines), and its SIGTERM/SIGINT exit trap
+> reports a failed restore via error/degraded logs but deliberately
+> exits `0`; the system-sleep hook wrapper (`c640-ec-sleep.sh post`)
+> always exits `0`, logging a degraded line only when the resume
+> `battery-eval` fails or the control binary is missing/not executable
+> and staying silent on success, so resume never fails. The post hook
+> uses a Python subprocess session to bound `battery-eval 90` to 2 seconds
+> and kill its process group on timeout, then bounds degraded logging to 1 second;
+> if Python 3 is unavailable, it skips the evaluation and logs a
+> degraded outcome. A timeout or failed read-back can occur after a
+> write. The charge mode remains unverified until the next successful
+> check. The hook does not retry. A running daemon retries on its next poll. The
+> one-shot `battery-limit 90` command evaluates once and exits: it does
+> not install or start the daemon, and does not promise ongoing
+> enforcement. Use `./ec/install-ec.sh --enable-battery-limit` for the
+> boot/resume service and ongoing daemon enforcement. Separately, the enable step
+> of `./ec/install-ec.sh --enable-battery-limit` refuses rc 1 before
+> any write *within that step* if the checkout's unit or sleep-hook
+> source is missing or unreadable — but a combined invocation installs
+> the EC tools (binary, runtime libraries, udev rule) first, so those
+> writes stand when the enable step then refuses.
+
 ---
 
 ## 📖 What's Next

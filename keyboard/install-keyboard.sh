@@ -82,7 +82,12 @@ else:
 }
 
 # Echo 1 when the manifest explicitly tracks a keyboard-scoped, system-scope
-# keyd service WITH a valid original-state snapshot, otherwise 0. A user-scope
+# keyd service WITH a valid original-state snapshot, otherwise 0. A record
+# flagged scope_migrated_unverified (its was_* came from the wrong manager)
+# never claims ownership. Neither does an unresolved record
+# (project_mutated=false): the `project_mutated is not False` conjunct below
+# excludes every false record, while legacy records with the field absent
+# (and promoted true records) still pass it. A user-scope
 # record (the kbd backlight sync service uses that scope) must never authorize
 # disabling the system keyd. The service record's was_enabled/was_active are
 # safety-decision fields: if either is missing or not a bool, the original
@@ -112,16 +117,16 @@ _keyd_managed_by_us() {
     printf '%s' "$MANIFEST_JSON" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-for svc in data.get("services", []) or []:
-    if (svc.get("name") in ("keyd", "keyd.service")
-            and svc.get("component") == "keyboard"
-            and svc.get("scope", "system") != "user"
-            and isinstance(svc.get("was_enabled"), bool)
-            and isinstance(svc.get("was_active"), bool)):
-        print(1)
-        break
-else:
-    print(0)
+matches = [svc for svc in data.get("services", []) or []
+           if svc.get("name") in ("keyd", "keyd.service")
+           and svc.get("scope", "system") == "system"]
+print(int(len(matches) == 1 and matches[0].get("component") == "keyboard"
+          and matches[0].get("was_present") is not False
+          and matches[0].get("project_mutated") is not False
+          and matches[0].get("attempt_pending") is not True
+          and matches[0].get("scope_migrated_unverified") is not True
+          and isinstance(matches[0].get("was_enabled"), bool)
+          and isinstance(matches[0].get("was_active"), bool)))
 ' 2> /dev/null || echo 0
 }
 

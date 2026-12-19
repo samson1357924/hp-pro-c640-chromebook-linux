@@ -89,7 +89,9 @@ cat /proc/acpi/wakeup
   (`chargecontrol normal <lower> <upper>`)，由 EC 內部硬體自動維持電量區間。
 * **EC v1 (HP Pro c640 Dratini)**：實作標準三狀態充電控制：
   * `normal` (0)：正常充電至 100%。
-  * `idle` (1)：**硬體 AC 旁路模式 (AC Bypass)**（停止對電池充電，電池電流為 **0 mA**，整機直接由變壓器供電）。
+  * `idle` (1)：**硬體 AC 旁路模式 (AC Bypass)**（以 `idle`／`inhibit-charge` 要求停止對電池充電，
+    使整機直接由變壓器供電；sysfs `charge_behaviour` 適用時，停止充電狀態由最終 read-back 驗證，
+    僅 `ectool` accepted 的結果則硬體狀態未經驗證）。
   * `discharge` (2)：插電時強制由電池放電。
 
 因為本機 EC 韌體屬於 v1 架構，不支援 Sustainer 區間指令（會回傳 `ERROR: Old EC doesn't support sustainer`），
@@ -118,8 +120,11 @@ cat /proc/acpi/wakeup
 ### 解決方案：sysinit Target + systemd-sleep 喚醒鉤子
 
 * **開機提早啟動**：`c640-battery-limit.service` 設定為 `After=sysinit.target`，在開機 ~1.5 秒內即刻就緒。
-* **喚醒即時鉤子**：`/usr/lib/systemd/system-sleep/c640-ec-sleep.sh` 在系統自 S3/S0ix 喚醒瞬間
-  （`post` 鉤子）於 <0.05 秒內重新評估電量並下達 `inhibit-charge` / `idle`。
+* **喚醒鉤子**：`/usr/lib/systemd/system-sleep/c640-ec-sleep.sh` 在系統自 S3/S0ix 喚醒時
+  （`post` 鉤子）重新評估電池上限。Python subprocess session 將 evaluation 限制在 2 秒內，
+  逾時會終止整個 process group；degraded 日誌則另限 1 秒。若 evaluation 失敗、逾時或沒有 Python 3，
+  hook 會記錄 degraded 結果並成功結束，讓 resume 繼續；
+  正常運作的 daemon 會在下一次輪詢重試。
 * **硬體 S3 保持特性**：經實機測試驗證，處於 `idle` (0 mA) 狀態的 EC 晶片在經歷 S3 deep sleep 休眠後，
   喚醒時仍持續精確維持 0 mA AC 旁路，不發生狀態丟失。
 
@@ -152,10 +157,11 @@ sudo install -D -m 0755 src/ectool /usr/local/bin/ectool
 # 查看完整 EC 儀表板（電池詳細數據、風扇轉速、主機板 3 處熱敏電阻溫度、鍵盤背光）
 c640-ec-control status
 
-# 設定 90% 充電上限保護
+# 單次評估並套用 90% 上限（持續執行需啟用 service）
 c640-ec-control battery-limit 90
 
-# 強制切換為純 AC 旁路供電（電池 0 mA 靜止）
+# 抑制電池充電（充電被抑制；僅在有 AC 時由 AC 供電——sysfs
+# charge_behaviour 已驗證，或 ectool accepted 而硬體狀態未經驗證）
 c640-ec-control battery-idle
 
 # 恢復 100% 完整充電模式

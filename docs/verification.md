@@ -141,40 +141,68 @@ brightness = `0` (screen already blank), ScreenSaver = `true`.
 > **manual lid-close cycle** was not part of this run and remains a supplementary
 > to-test item.
 
-#### Current status and unit-test totals (as of 2026-12-15 — rollback suite re-measured at HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on top of `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code), the Round-5 base); the other three suites were measured at `123cd23` and are unaffected by the meson fix; local pre-push; docs commit follows)
+#### Current status and unit-test totals (as of 2026-12-16 — rollback/fingerprint/ec-control measured in CI at HEAD `acdc616`; the keyboard daemon/hook suites were measured at `123cd23` on this machine and re-verified live at HEAD `acdc616`)
+
+> **Historical measurements** apply only to the revisions listed below. The separate
+> rollback run for PR #74 at `d7cfe3e` (run `50285625497`) recorded 10,084 passes
+> and zero failures. Consult the CI run for each subsequent revision.
+
+> **Measured-at note:** the totals below for rollback/fingerprint/ec-control
+> are measured at HEAD `acdc616` on 2026-12-16; this supersedes the
+> `7f2c80d` measurements (9066/1698/305), which are now historical. The
+> daemon/hook numbers are unchanged and were re-verified live at HEAD
+> `acdc616` on 2026-12-16.
 
 | Suite | Result | Scope |
 | :--- | :--- | :--- |
-| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine (1240 = 1189 + 51 post-CI cases: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases) |
-| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine |
-| `tests/rollback-test.sh` | **8660 passed, 3 failed (8663 total, 0750 home)** / **traversable copy not re-measured at this SHA** | root; measured 2026-12-15 at HEAD `422aa21` + this docs fix pending on this machine, CI-like env-cleared (private mount namespace hiding the host `/etc/systemd/user` user unit, `SUDO_USER` cleared; worktree still under the `0750` home) — a plain host run aborts earlier in `test_kbd_backlight_sync_install` (see provenance below); the 3 failures are the documented 3× PAM-164 same-uid sudo-backed helper probes (`PAM-164: same uid compares state via the sudo-backed helper`, `... selection ...`, `... byte copies ...`, each expected `0`, got `3`) — uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`; PAM-19 isolation passed in this run |
-| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root (`sudo -n`); measured 2026-12-15 at HEAD `123cd23` + this docs fix pending on this machine; sandboxed (stubbed privileged tools, redirected host paths) |
+| `keyboard/tests/kbd-backlight-daemon-test.sh` | **1240 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` on this machine (1240 = 1189 + 51 post-CI cases: 48 R27-T + 3 R29 trailing/NUL-only guard-kept pointer-only sampler / NUL / max / pipeline-fault cases); re-verified live at HEAD `acdc616` (2026-12-16) |
+| `keyboard/tests/kbd-backlight-sleep-hook-test.sh` | **579 passed, 0 failed** | stub run (`bash`, per CI); measured 2026-12-15 at HEAD `123cd23` on this machine; re-verified live at HEAD `acdc616` (2026-12-16) |
+| `tests/rollback-test.sh` | **9760 passed, 0 failed** | root; measured in CI at HEAD `acdc616` (Backup/Rollback Sandbox Tests job, run `49658884777`, 36m40s, clean container): `rollback tests: 9760 passed, 0 failed`. Caveat: earlier base-era host measurements under the `0750` home showed 3× PAM-164 environment fails (uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`); a host run under a `0750` home may still see those env-only fails — no current host count is claimed; the CI container run has 0 fails |
+| `tests/fingerprint-install-test.sh` | **1698 passed, 0 failed** | root (`sudo -n`); CI at HEAD `acdc616` (run `49658884889`): `fingerprint-install-test: 1698 passed, 0 failed`; sandboxed (stubbed privileged tools, redirected host paths) |
+| `tests/ec-control-test.sh` | **473 passed, 0 failed** | stub run (`bash tests/ec-control-test.sh`); **473/0 at HEAD `acdc616`**; CI and local identical (`ec-control-test: PASS=473 FAIL=0`, EC smoke job run `49658884777`) |
+
+**CI measurement at HEAD `acdc616` (2026-12-16):** CI runs
+`49658884777`/`49658884889` completed green. The Backup/Rollback Sandbox
+Tests job (run `49658884777`, 36m40s, clean container) reports
+`rollback tests: 9760 passed, 0 failed`; the fingerprint job (run
+`49658884889`) reports `fingerprint-install-test: 1698 passed, 0 failed`;
+and `tests/ec-control-test.sh` reports **473 passed, 0 failed**,
+identical in CI and locally
+(`ec-control-test: PASS=473 FAIL=0`, EC smoke job run `49658884777`).
+The other workflows at HEAD `acdc616` also completed successfully:
+lint-and-validate run `49658885009`, distro-matrix run `49658884810`
+(4 distros), pages run `49658884941` (build-only on this PR, deploy
+skipped by design), fingerprint-ci run `49658884846`, audio-ci run
+`49658884871`, and reuse-lint run `49658884928`. The PAM-164 caveat is
+re-scoped accordingly: earlier base-era host measurements under the
+`0750` home showed 3× PAM-164 environment fails
+(uid 65534 cannot traverse the `0750` home to source `lib/pam.sh`), while
+the CI container run has 0 fails; a host run under a `0750` home may
+still see those env-only fails, and no current host count is claimed.
 
 **Provenance:** CI is **7/7 SUCCESS** at `c840c01` (daemon **1189/0**, hook **579/0**,
 rollback **3271/0**, keyd 38-case self-test PASS — the pushed SHA's own CI, re-run on
-that HEAD). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)** are post-CI local additions on
-this machine and will be covered by CI on the next push. The local rollback run at
-HEAD `422aa21` + this docs fix pending (Stages 1-6 `0fc8148`..`123cd23` plus
-the final-review meson NUL fix `422aa21`, on the
-Round-5 base `ac2235d` + `b2e9e87` (docs) + `c93b0ec` (code); 2026-12-15, this
-machine, CI-like env-cleared as in the
-table above) is
-**8660 passed / 3 failed
-(8663 total)** on a
-`0750` home; the traversable-copy variant has not been re-measured at this SHA
-(pending CI) — the **3271/0** above is the historical `c840c01` CI run. Real-S3
-evidence below is real-machine runs on this HP Pro c640, distinct from all stub suites.
+that HEAD; historical at that point). The **+51 daemon cases (1240 total: 48 R27-T + 3 R29 precision)**
+are post-CI local additions on this machine; the daemon/hook totals were
+re-verified live at HEAD `acdc616` on 2026-12-16. For the December 16 snapshot, CI at
+HEAD `acdc616` (runs `49658884777`/`49658884889`, completed green) measured
+rollback **9760/0** (clean container, 36m40s), fingerprint **1698/0** and
+ec-control **PASS=473 FAIL=0**. The `7f2c80d` measurements (9066/1698/305)
+are superseded and historical, as is the **3271/0** historical `c840c01` CI
+run above. Real-S3 evidence below is real-machine runs on this HP Pro c640,
+distinct from all stub suites.
 
-**Provenance:** the four numbers above are **local pre-push runs, not CI results** and **not
-real-S3 evidence**. At HEAD `422aa21` + this docs fix pending (Stages 1-6
-`0fc8148`..`123cd23` plus the final-review meson NUL fix `422aa21`, on the Round-5 base `ac2235d` + `b2e9e87` (docs) +
-`c93b0ec` (code)) on this non-traversable
-`0750` home the rollback suite reports **8660/3 (8663 total)** in the CI-like
-env-cleared run described in the table — only the
-3× PAM-164 same-uid sudo-backed helper probes
-(state/selection/byte copies) fail, because uid 65534 cannot traverse the `0750` home to
-source `lib/pam.sh`; the traversable-copy variant is not re-measured at this SHA (pending
-CI). The plain host run (`sudo -n`, logged-in session with `/run/user/1000`
+**Provenance:** the five numbers above are scoped per suite in the table
+(daemon/hook local at `123cd23`, re-verified live at HEAD `acdc616`;
+rollback/fingerprint/ec-control CI at `acdc616`) and are **not real-S3
+evidence**. The rollback CI run in the clean container has 0 fails.
+Earlier base-era host measurements under the non-traversable `0750` home
+showed only the 3× PAM-164 same-uid sudo-backed helper probes
+(state/selection/byte copies) failing, because uid 65534 cannot traverse
+the `0750` home to source `lib/pam.sh`; that is an environment-only
+caveat — a host run under a `0750` home may still see those env-only
+fails, and no current host count is claimed. The plain host run
+(`sudo -n`, logged-in session with `/run/user/1000`
 present, real `/etc/systemd/user/c640-kbd-backlight-sync.service` present)
 instead aborts in `test_kbd_backlight_sync_install`
 (`kbd sync install records user service (expected: '1', got: '0')`): the real
@@ -191,13 +219,15 @@ HEAD); in the env-cleared run both tests run and pass. Historically, in the
 from a byte-identical traversable copy, and a non-traversable `0750` run at that time
 instead reported **SEVEN** local-environment failures — **3× PAM-164 uid-65534 probes +
 4× PAM-167 restore-seam fault injection**; the real PAM helper + libpam oracle CI job
-passed at the review baseline, and a real libpam self-test passed at the ownership stage. No CI
-numbers exist yet for current HEAD `422aa21` + this docs fix pending (the Fedora/SUSE real-tool
-round-trips, EC smoke, plan capture/parser steps, actionlint and rollback jobs
-included — all pending the final push; the previous SHA's full rollback CI
-passed, but that is not evidence for this SHA): **only the final
-pushed SHA's own CI, re-run on the pushed HEAD, is acceptance evidence**; CI must re-run
-on the pushed HEAD. Round-2 supersedes two previously disclosed residuals: the
+passed at the review baseline, and a real libpam self-test passed at the ownership stage. CI
+has since run on the pushed HEAD `acdc616` (runs
+`49658884777`/`49658884889`, completed green; the rollback job took
+36m40s in a clean container):
+**only a pushed SHA's own CI, re-run on that HEAD, is acceptance
+evidence**, so the CI counts above replace the earlier local-only
+rollback total for this stack and supersede the historical `7f2c80d`
+measurements (9066/1698/305). This counts-only docs pass does not
+change code. Round-2 supersedes two previously disclosed residuals: the
 keyboard brightness strand-on-reboot is fixed by the durable cleanup marker plus the
 saved-value sidecar, and the EC ExecStop unit-byte-compare-only check is superseded by
 the effective-unit verification (the seed `scope_key` grouping is unchanged, so
@@ -206,12 +236,12 @@ keyboard quiescence/uid and EC scope/generic-entrypoint/lifecycle residuals
 disclosed at that review: the keyboard uninstall now verifies quiescence at
 gate-1 and gate-2, binds retry evidence to the capturing uid, defers the
 backlight service restore until after the verified cleanup, and refuses
-install while cleanup is pending; EC service records now carry explicit scope
+install while cleanup is incomplete; EC service records now carry explicit scope
 (with lone legacy user-scope migration flagged unverified and both-scope
 refusal), the generic `backup-restore` entry point routes EC through the
 staged uninstall, and EC install/enable plus retry-entry live-quiescence are
 gated as documented in UNINSTALL.md (all fixed at the static/unit level and
-covered by the local suites above; distro CI still pending). Round-4 further
+covered by the suites above and by CI at `acdc616`). Round-4 further
 supersedes residuals from that review: the CI dnf-singular grep and SUSE sudo
 PAM fixture are fixed, `systemctl cat` query errors are classified apart from
 confirmed-absent units, the migrated EC scope record stays flagged
@@ -221,8 +251,8 @@ service records capture their owner uid/user at creation, the keyboard
 deferred restore is bound to that original user and consumes evidence last
 after a verified reload, and the dispatcher routes keyboard through its
 staged uninstall with the generic `all` pass excluding `ec,keyboard` (all
-fixed at the static/unit level and covered by the local suites above; distro
-CI still pending). Round-5 further supersedes residuals from that review:
+fixed at the static/unit level and covered by the suites above and by CI at
+`acdc616`). Round-5 further supersedes residuals from that review:
 service-state capture at mint now requires proven `is-enabled`/`is-active`
 outputs — a query that cannot prove the state (e.g. in a systemd-less
 container) refuses to mint a baseline instead of recording a guessed state,
@@ -232,9 +262,9 @@ user (ownership is never inferred from intact file records); and the
 `kbd-backlight-cleanup-done` marker records cleanup completion before the
 original service is restarted, so a retry never replays brightness/state
 cleanup against the restored service (all fixed at the static/unit level
-and covered by the local suites above; distro CI still pending). The one
-Round-3 item that remains
-**CI-probe pending** is the dnf auto-confirm disable on executing removes:
+and covered by the suites above and by CI at `acdc616`). The one
+Round-3 item that remains a **CI-probe item** is the dnf auto-confirm
+disable on executing removes:
 Fedora CI must prove `--setopt=assumeyes=False`/`defaultyes=False`/
 `assumeno=False` holds on the pushed SHA, with manual-only removal as the
 documented fallback if it does not. Other disclosed residuals (e.g. a

@@ -9,7 +9,6 @@ on:
       - 'tests/fingerprint-install-test.sh'
       - '.github/workflows/fingerprint-ci.yml'
   pull_request:
-    branches: [ main, master ]
     paths:
       - 'fingerprint/**'
       - 'setup.sh'

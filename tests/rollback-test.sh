@@ -9076,6 +9076,227 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# 11e-bis2. #64 service provenance: manifest_add_service $4=record_absent
+#     opt-in mints confirmed-absent baselines, was_present is emitted on
+#     every newly minted record, project_mutated=false is emitted ONLY
+#     when $4 was explicitly passed, invalid $4 refuses (also in
+#     DRY_RUN), manifest_mark_service_mutated promotes exactly one
+#     triple monotonically (dry = no-op rc0, missing rc1), and the
+#     _manifest_service_state / _manifest_service_record_state probes
+#     print absent | present:<e>:<a> with rc1 on unknown.
+# ---------------------------------------------------------------------------
+test_manifest_add_service_record_absent_project_mutated_provenance() {
+    local sandbox="/tmp/rollback-test-svc-record-absent"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+
+    # Phase A: present unit, enabled=1 active=0 canonical forms.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "present-legacy.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/legacy.rc"
+        rc=0; manifest_add_service "present-optin.service" "demo" "system" 1 || rc=$?; printf "%s\n" "$rc" > "$2/optin.rc"
+        rc=0; manifest_add_service "present-explicit0.service" "demo" "system" 0 || rc=$?; printf "%s\n" "$rc" > "$2/explicit0.rc"
+        rc=0; live_state="$(_manifest_service_state system "present-legacy.service")" || rc=$?; printf "%s|%s\n" "$rc" "$live_state" > "$2/live-present.txt"
+        rc=0; rec_state="$(_manifest_service_record_state "present-optin.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-present.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: legacy present mint rc 0"
+    assert_eq "0" "$(cat "$sandbox/optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: opt-in present mint rc 0"
+    assert_eq "0" "$(cat "$sandbox/explicit0.rc" 2> /dev/null || echo MISSING)" "#64 provenance: explicit-0 present mint rc 0"
+    assert_eq "present-legacy.service:true:true:false:none:none:none present-optin.service:true:true:false:false:false:none present-explicit0.service:true:true:false:false:false:none" "$(_power_service_dump "$manifest")" \
+        "#64 provenance: was_present everywhere; project_mutated only on explicit \$4 mints"
+    assert_eq "0|present:1:0" "$(cat "$sandbox/live-present.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: live probe prints present:1:0"
+    assert_eq "0|present:1:0" "$(cat "$sandbox/rec-present.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: record-state probe echoes the minted baseline"
+
+    # Phase B: confirmed-absent unit (exact normalized cat form). The
+    # is-enabled/is-active arms must never be consulted for a mint.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) printf 'Unit %s could not be found.\n' "${@: -1}" >&2; exit 1 ;;
+    *) printf 'stub: must not probe absent unit state\n' >&2; exit 99 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "absent-legacy.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/absent-legacy.rc"
+        rc=0; manifest_add_service "absent-explicit0.service" "demo" "system" 0 || rc=$?; printf "%s\n" "$rc" > "$2/absent-explicit0.rc"
+        rc=0; manifest_add_service "absent-optin.service" "demo" "system" 1 || rc=$?; printf "%s\n" "$rc" > "$2/absent-optin.rc"
+        rc=0; live_state="$(_manifest_service_state system "absent-optin.service")" || rc=$?; printf "%s|%s\n" "$rc" "$live_state" > "$2/live-absent.txt"
+        rc=0; rec_state="$(_manifest_service_record_state "absent-optin.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-absent.txt"
+    '
+    assert_eq "0" "$(cat "$sandbox/absent-legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent legacy mint rc 0 (no record)"
+    assert_eq "0" "$(cat "$sandbox/absent-explicit0.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent explicit-0 mint rc 0 (no record)"
+    assert_eq "0" "$(cat "$sandbox/absent-optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: absent opt-in mint rc 0"
+    assert_eq "present-legacy.service:true:true:false:none:none:none present-optin.service:true:true:false:false:false:none present-explicit0.service:true:true:false:false:false:none absent-optin.service:false:false:false:false:false:none" "$(_power_service_dump "$manifest")" \
+        "#64 provenance: only the opt-in absent baseline was minted"
+    assert_eq "0|absent" "$(cat "$sandbox/live-absent.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: live probe prints absent"
+    assert_eq "0|absent" "$(cat "$sandbox/rec-absent.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: record-state probe prints absent for was_present=false"
+
+    # Phase C: present stub again — invalid $4 (also dry), dry mints,
+    # promotion semantics (legacy gains the field, idempotent,
+    # dry no-op, missing rc1, invalid scope rc1), validator accepts
+    # the minted bool provenance fields on load.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_add_service "bad-yes.service" "demo" "system" yes || rc=$?; printf "%s\n" "$rc" > "$2/bad-yes.rc"
+        rc=0; manifest_add_service "bad-two.service" "demo" "system" 2 || rc=$?; printf "%s\n" "$rc" > "$2/bad-two.rc"
+        rc=0; manifest_add_service "bad-empty.service" "demo" "system" "" || rc=$?; printf "%s\n" "$rc" > "$2/bad-empty.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "bad-dry.service" "demo" "system" 2 || rc=$?; printf "%s\n" "$rc" > "$2/bad-dry.rc"
+        rc=0; DRY_RUN=1 manifest_add_service "dry-optin.service" "demo" "system" 1 || rc=$?; printf "%s\n" "$rc" > "$2/dry-optin.rc"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load.rc"
+        rc=0; manifest_mark_service_mutated "nope.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-missing.rc"
+        rc=0; manifest_mark_service_mutated "present-legacy.service" "demo" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/mark-badscope.rc"
+        rc=0; manifest_mark_service_mutated "present-legacy.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-legacy.rc"
+        rc=0; manifest_mark_service_mutated "present-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-optin1.rc"
+        rc=0; manifest_mark_service_mutated "present-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-optin2.rc"
+        rc=0; DRY_RUN=1 manifest_mark_service_mutated "absent-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-dry.rc"
+        rc=0; mid_state="$(_manifest_service_record_state "absent-optin.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$mid_state" > "$2/rec-midabsent.txt"
+        rc=0; manifest_mark_service_mutated "absent-optin.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-absent.rc"
+        rc=0; rec_state="$(_manifest_service_record_state "present-legacy.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-legacy.txt"
+        rc=0; rec_state="$(_manifest_service_record_state "nope.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-nope.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/bad-yes.rc" 2> /dev/null || echo MISSING)" "#64 provenance: record_absent=yes rc 1"
+    assert_eq "1" "$(cat "$sandbox/bad-two.rc" 2> /dev/null || echo MISSING)" "#64 provenance: record_absent=2 rc 1"
+    assert_eq "1" "$(cat "$sandbox/bad-empty.rc" 2> /dev/null || echo MISSING)" "#64 provenance: record_absent='' rc 1"
+    assert_eq "1" "$(cat "$sandbox/bad-dry.rc" 2> /dev/null || echo MISSING)" "#64 provenance: invalid record_absent rc 1 even in DRY_RUN"
+    assert_eq "0" "$(cat "$sandbox/dry-optin.rc" 2> /dev/null || echo MISSING)" "#64 provenance: valid opt-in rc 0 in DRY_RUN"
+    assert_eq "0" "$(cat "$sandbox/load.rc" 2> /dev/null || echo MISSING)" "#64 provenance: minted provenance fields validate on load"
+    assert_eq "1" "$(cat "$sandbox/mark-missing.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark on a missing record rc 1"
+    assert_eq "1" "$(cat "$sandbox/mark-badscope.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark with a bogus scope rc 1"
+    assert_eq "0" "$(cat "$sandbox/mark-legacy.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark promotes a legacy (field-less) record"
+    assert_eq "0" "$(cat "$sandbox/mark-optin1.rc" 2> /dev/null || echo MISSING)" "#64 provenance: mark promotes an opt-in record"
+    assert_eq "0" "$(cat "$sandbox/mark-optin2.rc" 2> /dev/null || echo MISSING)" "#64 provenance: re-mark is an idempotent rc 0"
+    assert_eq "0" "$(cat "$sandbox/mark-dry.rc" 2> /dev/null || echo MISSING)" "#64 provenance: dry mark rc 0"
+    assert_eq "0|absent" "$(cat "$sandbox/rec-midabsent.txt" 2> /dev/null || echo MISSING)" "#64 provenance: dry mark changed nothing (still absent baseline)"
+    assert_eq "0" "$(cat "$sandbox/mark-absent.rc" 2> /dev/null || echo MISSING)" "#64 provenance: real mark on the absent record rc 0"
+    assert_eq "0|present:1:0" "$(cat "$sandbox/rec-legacy.txt" 2> /dev/null || echo MISSING)" "#64 provenance: record-state probe after promotion"
+    assert_eq "1|" "$(cat "$sandbox/rec-nope.txt" 2> /dev/null || echo MISSING)" "#64 provenance: record-state probe rc 1 with no output for a missing record"
+    assert_eq "present-legacy.service:true:true:false:true:false:none present-optin.service:true:true:false:true:false:none present-explicit0.service:true:true:false:false:false:none absent-optin.service:false:false:false:true:false:none" "$(_power_service_dump "$manifest")" \
+        "#64 provenance: promotions applied exactly (legacy gained the field, explicit0 untouched, no bad/dry records)"
+
+    # Phase D: unknown live state (garbage cat) is rc1 with no output,
+    # never a guessed absent/present.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf 'stub: garbage cat answer\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; live_state="$(_manifest_service_state system "present-legacy.service")" || rc=$?; printf "%s|%s\n" "$rc" "$live_state" > "$2/live-unknown.txt"
+    '
+    assert_eq "1|" "$(cat "$sandbox/live-unknown.txt" 2> /dev/null || echo MISSING)" \
+        "#64 provenance: live probe rc 1 with no output on an unknown cat answer"
+
+    # Phase E (P3 hardening): a DIRECT body call with an explicitly
+    # empty $4 refuses rc1 (unset $4 still mints the legacy shape);
+    # record-state and mark fail closed rc1 (no write) on a
+    # scope_migrated_unverified=true record and on an inconsistent
+    # was_present=false record — including already-true records, where
+    # fail-closed takes precedence over the idempotent rc0.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo enabled; exit 0 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    python3 - "$manifest" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"].append({
+    "name": "unverified.service", "component": "demo",
+    "was_present": True, "was_enabled": True, "was_active": False,
+    "project_mutated": True, "scope": "system",
+    "scope_migrated_unverified": True})
+data["services"].append({
+    "name": "inconsistent.service", "component": "demo",
+    "was_present": False, "was_enabled": True, "was_active": False,
+    "project_mutated": True, "scope": "system"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    local before_e
+    before_e="$(file_hex "$manifest")"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; _manifest_add_service_body "body-empty.service" "demo" "system" "" || rc=$?; printf "%s\n" "$rc" > "$2/body-empty.rc"
+        rc=0; _manifest_add_service_body "body-unset.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/body-unset.rc"
+        rc=0; rec_state="$(_manifest_service_record_state "unverified.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-unverified.txt"
+        rc=0; manifest_mark_service_mutated "unverified.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-unverified.rc"
+        rc=0; rec_state="$(_manifest_service_record_state "inconsistent.service" "demo" "system")" || rc=$?; printf "%s|%s\n" "$rc" "$rec_state" > "$2/rec-inconsistent.txt"
+        rc=0; manifest_mark_service_mutated "inconsistent.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-inconsistent.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/body-empty.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: direct body call with empty \$4 rc 1"
+    assert_eq "0" "$(cat "$sandbox/body-unset.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: direct body call with unset \$4 rc 0 (legacy mint)"
+    assert_eq "1|" "$(cat "$sandbox/rec-unverified.txt" 2> /dev/null || echo MISSING)" \
+        "#64 P3: record-state rc 1 with no output on an unverified record"
+    assert_eq "1" "$(cat "$sandbox/mark-unverified.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: mark rc 1 on an unverified already-true record (fail-closed precedence)"
+    assert_eq "1|" "$(cat "$sandbox/rec-inconsistent.txt" 2> /dev/null || echo MISSING)" \
+        "#64 P3: record-state rc 1 on an inconsistent was_present=false record"
+    assert_eq "1" "$(cat "$sandbox/mark-inconsistent.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: mark rc 1 on an inconsistent already-true record"
+    assert_eq "present-legacy.service:true:true:false:true:false:none present-optin.service:true:true:false:true:false:none present-explicit0.service:true:true:false:false:false:none absent-optin.service:false:false:false:true:false:none unverified.service:true:true:false:true:none:none inconsistent.service:false:true:false:true:none:none body-unset.service:true:true:false:none:none:none" "$(_power_service_dump "$manifest")" \
+        "#64 P3: empty-\$4 mint refused; unset-\$4 legacy mint; unverified/inconsistent records untouched"
+    local after_e
+    after_e="$(file_hex "$manifest")"
+    # The only legitimate Phase-E write is the body-unset mint above;
+    # snapshot the post-mint bytes and prove a further mark attempt on
+    # each fail-closed record is byte-identical (no write).
+    before_e="$after_e"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_service_mutated "unverified.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-unverified2.rc"
+        rc=0; manifest_mark_service_mutated "inconsistent.service" "demo" "system" || rc=$?; printf "%s\n" "$rc" > "$2/mark-inconsistent2.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/mark-unverified2.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: repeated mark on unverified record rc 1"
+    assert_eq "1" "$(cat "$sandbox/mark-inconsistent2.rc" 2> /dev/null || echo MISSING)" \
+        "#64 P3: repeated mark on inconsistent record rc 1"
+    assert_eq "$before_e" "$(file_hex "$manifest")" \
+        "#64 P3: fail-closed marks leave the manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
 # 11f. R73-04 owner fields in the validator: owner_uid must be a genuine
 #     non-negative int (bool trap: true is invalid; the string "1000" is
 #     invalid; 0 is valid) and owner_user must be a non-empty string.
@@ -13485,7 +13706,11 @@ test_keyd_managed_by_us_fail_safe() {
     for case_name in no_manifest corrupt no_services_key null_services \
         wrong_component keyd_service_name user_scope managed \
         keyd_service_name_missing_flags managed_missing_flags non_bool_flags \
-        keyd_service_name_with_flags managed_with_flags; do
+        keyd_service_name_with_flags managed_with_flags \
+        was_present_false was_present_true \
+        project_mutated_false project_mutated_true \
+        project_mutated_false_pending project_mutated_false_resolved \
+        scope_migrated_unverified_keyd; do
         setup_keyd_uninstall_sandbox "$sandbox"
         manifest="$sandbox/manifest/install-manifest.json"
         case "$case_name" in
@@ -13544,6 +13769,45 @@ test_keyd_managed_by_us_fail_safe() {
             managed_with_flags)
                 write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"scope":"system"}]'
                 expected=1
+                ;;
+            was_present_false)
+                # #64: a confirmed-absent baseline record never
+                # authorizes disabling/stopping keyd.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":false,"was_active":false,"was_present":false,"scope":"system"}]'
+                expected=0
+                ;;
+            was_present_true)
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"scope":"system"}]'
+                expected=1
+                ;;
+            project_mutated_false)
+                # P3-3: an unpromoted (project_mutated=false) record
+                # never authorizes disabling/stopping keyd, mirroring
+                # the rollback consume gate. All other predicates pass.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":false,"scope":"system"}]'
+                expected=0
+                ;;
+            project_mutated_true)
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":true,"scope":"system"}]'
+                expected=1
+                ;;
+            project_mutated_false_pending)
+                # R74 journal: an unresolved pending attempt (mutated=
+                # false, attempt_pending=true) never claims ownership.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:1:0","scope":"system"}]'
+                expected=0
+                ;;
+            project_mutated_false_resolved)
+                # Explicitly resolved never-mutated: still not managed
+                # (project_mutated=false), now via the explicit journal.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":false,"attempt_pending":false,"scope":"system"}]'
+                expected=0
+                ;;
+            scope_migrated_unverified_keyd)
+                # R74/R73-03A1: a migrated-unverified keyd record's
+                # was_* are untrusted and must never claim ownership.
+                write_keyd_manifest "$sandbox" '[{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"was_present":true,"project_mutated":true,"scope_migrated_unverified":true,"scope":"system"}]'
+                expected=0
                 ;;
         esac
         if [ -f "$manifest" ]; then
@@ -13930,6 +14194,9 @@ test_manifest_field_type_payloads_fail_closed() {
         string_false_was_existing int_was_existing component_not_string \
         installed_at_not_string version_not_string service_name_not_string \
         service_component_not_string service_was_enabled_not_bool \
+        service_was_present_not_bool service_project_mutated_not_bool \
+        service_attempt_pending_not_bool service_pending_pre_state_bad_enum \
+        service_pending_pre_state_not_string \
         service_scope_not_string group_name_not_string \
         group_was_member_not_bool record_missing_was_existing \
         service_missing_was_enabled service_missing_was_active \
@@ -13979,6 +14246,22 @@ test_manifest_field_type_payloads_fail_closed() {
                 ;;
             service_was_enabled_not_bool)
                 payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":"true","was_active":true}],"groups":[]}'
+                ;;
+            service_was_present_not_bool)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"was_present":"yes"}],"groups":[]}'
+                ;;
+            service_project_mutated_not_bool)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":1}],"groups":[]}'
+                ;;
+            service_attempt_pending_not_bool)
+                # R74 journal: a present non-bool attempt_pending is invalid.
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":false,"attempt_pending":1}],"groups":[]}'
+                ;;
+            service_pending_pre_state_bad_enum)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:2:0"}],"groups":[]}'
+                ;;
+            service_pending_pre_state_not_string)
+                payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"project_mutated":false,"attempt_pending":true,"pending_pre_state":0}],"groups":[]}'
                 ;;
             service_scope_not_string)
                 payload='{"version":"2.0","records":[],"services":[{"name":"probe.service","component":"keyboard","was_enabled":true,"was_active":true,"scope":7}],"groups":[]}'
@@ -15417,6 +15700,65 @@ test_rollback_absent_unit_disabled_inactive_goal_achieved() {
         "absent goal: stop attempted"
     assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
         "absent goal: finished line printed"
+}
+
+test_rollback_masked_unit_promoted_record_consumed_and_stays_masked() {
+    # Masked round-trip (#64): a PROMOTED masked present baseline
+    # (was_present=true, was_enabled=false, was_active=false,
+    # project_mutated=true) restores via the legacy verbs: disable is
+    # attempted (rc0 no-op on a masked unit; the mask itself is not
+    # touched), then stop per was_active=false under the absent-goal
+    # umbrella (stub stop answers the exact rc5 not-loaded form,
+    # exempted per-call). Record consumed rc0 and the unit still
+    # probes masked afterwards.
+    local sandbox="/tmp/rollback-test-masked-unit"
+    setup_keyd_caller_sandbox "$sandbox" valid
+    local manifest="$sandbox/manifest/install-manifest.json"
+    write_demo_services_manifest "$sandbox" \
+        '[{"name":"thermald","component":"power","was_present":true,"was_enabled":false,"was_active":false,"project_mutated":true,"scope":"system"}]'
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:?}"
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo masked; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *disable*) exit 0 ;;
+    *stop*)
+        printf 'Failed to stop thermald.service: Unit thermald.service not loaded.\n' >&2
+        exit 5
+        ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    : > "$sandbox/systemctl.log"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rc=0; rollback_component "power" || rc=$?
+        printf "%s\n" "$rc" > "$2/rollback-rc.txt"
+    ' 2> "$sandbox/rollback.log"
+    assert_eq "0" "$(cat "$sandbox/rollback-rc.txt" 2> /dev/null || echo MISSING)" \
+        "masked unit: rollback rc 0"
+    assert_eq "0" "$(manifest_count "$manifest" services)" \
+        "masked unit: promoted record consumed"
+    assert_contains "disable thermald" "$(cat "$sandbox/systemctl.log")" \
+        "masked unit: disable attempted (no-op on masked)"
+    assert_contains "stop thermald" "$(cat "$sandbox/systemctl.log")" \
+        "masked unit: stop attempted per was_active=false"
+    assert_contains "[UNIT ABSENT] name=thermald action=stop rc=5" \
+        "$(cat "$sandbox/rollback.log")" "masked unit: stop not-loaded exempted under the absent goal"
+    assert_not_contains "SERVICE_RESTORE_FAILED name=thermald" \
+        "$(cat "$sandbox/rollback.log")" "masked unit: no restore failure marker"
+    assert_contains "finished!" "$(cat "$sandbox/log.txt")" \
+        "masked unit: rollback finished line"
+    local probe_out="" probe_rc=0
+    probe_out="$(STUB_SYSTEMCTL_LOG="$sandbox/systemctl.log" "$sandbox/stub/systemctl" is-enabled thermald 2>&1)" || probe_rc=$?
+    assert_eq "1" "$probe_rc" "masked unit: is-enabled still rc 1 after rollback"
+    assert_eq "masked" "$probe_out" "masked unit: unit remains masked after rollback"
+    assert_contains "is-enabled thermald" "$(cat "$sandbox/systemctl.log")" \
+        "masked unit: post-rollback probe logged"
 }
 
 test_rollback_absent_unit_disable_goal_stop_generic_keeps_record() {
@@ -18173,6 +18515,13 @@ prepare_caller_sandbox_script() {
         -e "s|/usr/local/lib/c640-ec|$sandbox/ec-lib|g" \
         -e '/^ACTION=/,$d' \
         "$src" > "$sandbox/install-caller-sandbox.sh"
+    if [ "$comp" = ec ]; then
+        # Synthetic original services in rollback fixtures have no real PID.
+        echo '_ec_restored_process_matches() {
+            [ ! -e "$STUB_DIR/wrong-process" ] && [ ! -e "$STUB_DIR/no-daemon" ] || return 1
+            [ "${2:-}" = before-restart ] || [ -e "$STUB_DIR/correct" ] || [ ! -e "$STUB_DIR/active" ] || grep -q "systemctl restart" "$STUB_CALL_LOG"
+        }' >> "$sandbox/install-caller-sandbox.sh"
+    fi
 }
 
 setup_caller_uninstall_sandbox() {
@@ -18270,8 +18619,17 @@ case "$*" in
         printf 'inactive\n'
         exit 3
         ;;
+    *is-enabled*c640-battery-limit.service*)
+        if [ -e "$_CROS_SANDBOX/daemon-enabled-state-on" ]; then
+            printf 'enabled\n'; exit 0
+        fi
+        printf 'disabled\n'; exit 1
+        ;;
     *disable*c640-battery-limit.service*|*stop*c640-battery-limit.service*)
-        rm -f "$_CROS_SANDBOX/daemon-active-on" "$_CROS_SANDBOX/daemon-started-on"
+        rm -f "$_CROS_SANDBOX/daemon-active-on" "$_CROS_SANDBOX/daemon-started-on" "$_CROS_SANDBOX/daemon-enabled-state-on"
+        ;;
+    *enable*c640-battery-limit.service*)
+        : > "$_CROS_SANDBOX/daemon-enabled-state-on"
         ;;
     *show*c640-battery-limit.service*)
         _bin="$_CROS_SANDBOX/ec/c640-ec-control"
@@ -18288,6 +18646,12 @@ EOF
     chmod +x "$sandbox/stub/"*
 
     prepare_caller_sandbox_script "$sandbox" "$comp"
+    if [ "$comp" = power ]; then
+        # Use all shipped profiles. Confine both backup and rollback
+        # to the sandbox even when a test stubs install as a no-op.
+        cp -r "$REPO_ROOT/power" "$sandbox/power"
+        sed -i "s|\"/etc/|\"$sandbox/etc/|g" "$sandbox/install-caller-sandbox.sh"
+    fi
 
     python3 - "$sandbox/manifest/install-manifest.json" "$comp" << 'PY'
 import json, sys
@@ -24252,7 +24616,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control ectool-only: rc 0"
     assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log")" \
         "#73 6a ec-control ectool-only: ectool chargecontrol called"
-    assert_contains "restored to 100% standard mode" "$err" "#73 6a ec-control ectool-only: success line"
+    assert_contains "via ectool accepted (hardware state unverified)" "$err" "#73 6a ec-control ectool-only: success line"
 
     # 5. sysfs absent + no ectool: UNSUPPORTED rc 2, no success.
     _ec_unit_set_behaviour "$sandbox" absent
@@ -24361,7 +24725,7 @@ EOF
     assert_eq "0" "$(cat "$sandbox/rc.txt")" "#73 6a ec-control kblight ectool-ok: rc 0"
     assert_contains "pwmsetkblight 50" "$(cat "$sandbox/ectool.log")" \
         "#73 6a ec-control kblight ectool-ok: ectool pwmsetkblight called"
-    assert_contains "Keyboard backlight set to 50% via ectool." "$err" \
+    assert_contains "Keyboard backlight set to 50% via ectool accepted (hardware state unverified)." "$err" \
         "#73 6a ec-control kblight ectool-ok: success line"
     assert_not_contains "RESULT:" "$err" "#73 6a ec-control kblight ectool-ok: no RESULT failure line"
 
@@ -24427,8 +24791,10 @@ _setup_ec_control_stub() {
     # $1=sandbox. EC binary stub at the rewritten sandbox path; records
     # execution in STUB_EC_MARKER and logs to STUB_CALL_LOG. Stage 6b
     # (R73-03/04): per-subcommand rc (STUB_EC_BATTERY_RC for battery-full,
-    # falling back to STUB_EC_RC), plus TRUSTED artifact copies for the
-    # uninstaller's byte-compare seams: $sandbox/ec/c640-ec-control.src
+    # falling back to STUB_EC_RC; a failing battery-* also emits a
+    # RESULT detail line on stderr like the real tool), plus TRUSTED
+    # artifact copies for the uninstaller's byte-compare seams:
+    # $sandbox/ec/c640-ec-control.src
     # (the "checkout" the installer deployed from — tests export it as
     # CROS_ENABLEMENT_EC_CONTROL_SRC) and $sandbox/ec-lib/{logger,syscheck}.sh
     # (real repo libs, matching the sandbox lib-dir rewrite).
@@ -24439,9 +24805,17 @@ _setup_ec_control_stub() {
 printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
 : > "${STUB_EC_MARKER:?}"
 case "${1:-}" in
-    battery-*) exit "${STUB_EC_BATTERY_RC:-${STUB_EC_RC:-0}}" ;;
-    *) exit "${STUB_EC_RC:-0}" ;;
+    battery-*) _stub_rc="${STUB_EC_BATTERY_RC:-${STUB_EC_RC:-0}}" ;;
+    *) _stub_rc="${STUB_EC_RC:-0}" ;;
 esac
+# Faithful to the real tool contract: a failing battery reset emits
+# its RESULT detail line on stderr (the installer must surface it).
+if [ "$_stub_rc" -ne 0 ]; then
+    case "${1:-}" in
+        battery-*) printf 'RESULT: failed action=%s detail=stub-forced-failure\n' "$1" >&2 ;;
+    esac
+fi
+exit "$_stub_rc"
 EOF
     chmod +x "$sandbox/ec/c640-ec-control"
     cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
@@ -24680,6 +25054,18 @@ case "$*" in
         exit 3
         ;;
     *is-enabled*c640-battery-limit.service*)
+        if [ -L "$_CROS_SANDBOX/etc/systemd/system/c640-battery-limit.service" ] && [ "$(readlink "$_CROS_SANDBOX/etc/systemd/system/c640-battery-limit.service")" = /dev/null ]; then
+            if [ -e "$_CROS_SANDBOX/mask-wrong-on" ]; then printf 'enabled\n'; exit 0; fi
+            printf 'masked\n'; exit 1
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-enabled-unknown-on" ]; then
+            printf 'stub: is-enabled probe failed unexpectedly\n' >&2
+            exit 1
+        fi
+        if [ -e "$_CROS_SANDBOX/daemon-enabled-wrong-on" ]; then
+            printf 'disabled\n'
+            exit 1
+        fi
         if [ -e "$_CROS_SANDBOX/daemon-notfound-on" ]; then
             printf 'not-found\n'
             exit 4
@@ -24791,6 +25177,12 @@ case "$*" in
     *enable*c640-battery-limit.service*)
         if [ "$_disable_mode" = "staged-toggle" ]; then
             : > "$_CROS_SANDBOX/daemon-enabled-state-on"
+            if [ -e "$_CROS_SANDBOX/force-enabled-wrong-after-verb-on" ]; then
+                : > "$_CROS_SANDBOX/daemon-enabled-wrong-on"
+            fi
+            if [ -e "$_CROS_SANDBOX/force-enabled-unknown-after-verb-on" ]; then
+                : > "$_CROS_SANDBOX/daemon-enabled-unknown-on"
+            fi
         fi
         ;;
     *start*c640-battery-limit.service*)
@@ -24860,6 +25252,109 @@ _setup_ec_remove_service_fail_stub() {
 if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_SERVICE"* ]] && [ -e "$_REMOVE_SERVICE_FAIL_FLAG" ]; then
     printf 'stub: forced manifest_remove_service writer failure\n' >&2
     exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    } > "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/python3"
+}
+
+_setup_ec_remove_action_fail_stub() {
+    # $1=sandbox $2=action name (Stage C P1 fault injection): replace
+    # the caller sandbox's python3 stub with one that fails ONLY the
+    # manifest_remove_action writer for $2 (its python code carries
+    # the MANIFEST_REMOVE_ACTION marker and $5 is the action name,
+    # argc=6 exactly like the STUB_FAIL_ACTION pattern in
+    # _setup_ec_enable_install_sandbox) while the flag file
+    # $sandbox/remove-action-fail-on exists; every other python call
+    # passes through to the real interpreter. Removing the flag
+    # between two uninstall runs models a transient writer failure
+    # (e.g. the Stage 8 first cleanup consume of
+    # uninstall-files-rolled-back) that heals for the retry.
+    local sandbox="$1" marker="$2"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_REMOVE_ACTION_FAIL_FLAG=%q\n' "$sandbox/remove-action-fail-on"
+        printf '_REMOVE_ACTION_FAIL_MARKER=%q\n' "$marker"
+        cat << 'EOF'
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_ACTION"* ]] && [ "${5:-}" = "$_REMOVE_ACTION_FAIL_MARKER" ] && [ -e "$_REMOVE_ACTION_FAIL_FLAG" ]; then
+    printf 'stub: forced manifest_remove_action writer failure for %s\n' "$_REMOVE_ACTION_FAIL_MARKER" >&2
+    exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    } > "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/python3"
+}
+
+_setup_ec_remove_action_fail_stub_stage8() {
+    # $1=sandbox $2=action name (W6/W7 Stage 8-only fault
+    # injection): like _setup_ec_remove_action_fail_stub, but the
+    # forced manifest_remove_action failure for $2 fires ONLY
+    # once the on-disk manifest ($3 in the writer call) contains
+    # uninstall-service-restored -- i.e. only at Stage 8 cleanup
+    # time. This modelling is necessary because UNGATED, a
+    # battery-full/-pending remove failure trips Stage 3's
+    # REQUIRED auth consume first (reset verified, abort before
+    # any rollback, service record retained: a different, already
+    # converging window), while a Stage 8-only writer/lock fault
+    # is the W6/W7 window. While
+    # $sandbox/remove-action-fail-on exists and the manifest gate
+    # matches, the writer exits 1; every other python call passes
+    # through to the real interpreter. Removing the flag between
+    # runs models the fault healing for the retry.
+    local sandbox="$1" marker="$2"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_REMOVE_ACTION_FAIL_FLAG=%q\n' "$sandbox/remove-action-fail-on"
+        printf '_REMOVE_ACTION_FAIL_MARKER=%q\n' "$marker"
+        cat << 'EOF'
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_REMOVE_ACTION"* ]] && [ "${5:-}" = "$_REMOVE_ACTION_FAIL_MARKER" ] && [ -e "$_REMOVE_ACTION_FAIL_FLAG" ] && grep -q 'uninstall-service-restored' "${3:-/nonexistent}" 2> /dev/null; then
+    printf 'stub: forced Stage 8 manifest_remove_action writer failure for %s\n' "$_REMOVE_ACTION_FAIL_MARKER" >&2
+    exit 1
+fi
+if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
+    printf 'stub: forced rollback failure\n' >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    } > "$sandbox/stub/python3"
+    chmod +x "$sandbox/stub/python3"
+}
+
+_setup_ec_trust_flip_stub() {
+    # $1=sandbox (Stage C TOCTOU seam): replace the caller sandbox's
+    # python3 stub with one that, while $sandbox/trust-flip-on
+    # exists, touches $sandbox/daemon-active-on the moment the
+    # uninstaller's trust compute runs its manifest_has_target probe
+    # (the probe python carries the R73_PROBE_HAS_TARGET marker;
+    # only the binary probe should trigger, since hook ownership
+    # is checked earlier. The binary probe runs AFTER the entry
+    # is-active probe and BEFORE Stage 2 writes any marker). That
+    # models a same-name daemon (re)started during the trust-compute
+    # window: the entry probe legitimately read inactive, and only
+    # the Stage 2 immediately-before-write re-probe can still catch
+    # it. Every other python call passes through (rollback-fail
+    # branch preserved like _setup_ec_remove_service_fail_stub);
+    # removing trust-flip-on heals the seam for a retry.
+    local sandbox="$1"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_TRUST_FLIP_ON=%q\n' "$sandbox/trust-flip-on"
+        printf '_DAEMON_ACTIVE_ON=%q\n' "$sandbox/daemon-active-on"
+        cat << 'EOF'
+if [ "$1" = "-c" ] && [[ "$2" == *"R73_PROBE_HAS_TARGET"* && "${3:-}" == */c640-ec-control ]] && [ -e "$_TRUST_FLIP_ON" ]; then
+    printf 'stub: daemon (re)started during trust compute\n' >> "$_DAEMON_ACTIVE_ON.flip-log" 2> /dev/null || true
+    : > "$_DAEMON_ACTIVE_ON"
 fi
 if [ "$1" = "-c" ] && [ "$#" -eq 6 ] && [[ "$2" == *"ROLLBACK_INCOMPLETE"* ]] && [ "${STUB_FAIL_ROLLBACK_PY:-0}" = "1" ]; then
     printf 'stub: forced rollback failure\n' >&2
@@ -24966,7 +25461,7 @@ test_backup_restore_entrypoint_ec_reset_done_routes_staged() {
         "R73-03B entrypoint ec (reset-done): rc 0 via staged subprocess"
     assert_contains "EC utilities removed." "$out" \
         "R73-03B entrypoint ec (reset-done): staged success line present"
-    assert_contains "already verified the battery reset (uninstall-reset-done)" "$out" \
+    assert_contains "already recorded the battery reset outcome (uninstall-reset-done)" "$out" \
         "R73-03B entrypoint ec (reset-done): staged reset-done entry taken (reset not re-run)"
     if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R73-03B entrypoint ec (reset-done): ZERO additional ec-control executions"; fi
     assert_not_contains "ec-control battery-full" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
@@ -25168,7 +25663,7 @@ test_backup_restore_entrypoint_ec_dry_run_previews_only() {
 
     assert_eq "0" "$(cat "$sandbox/entry-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-03B entrypoint ec dry-run: rc 0"
-    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+    assert_contains "Would skip EC hardware reset (reset outcome already recorded as uninstall-reset-done)" "$out" \
         "R73-03B entrypoint ec dry-run: staged dry-run preview present"
     assert_not_contains "EC utilities removed." "$out" \
         "R73-03B entrypoint ec dry-run: no success claim for a preview"
@@ -25344,6 +25839,10 @@ case "$*" in
         fi
         printf 'inactive\n'
         exit 3
+        ;;
+    *is-enabled*c640-battery-limit.service*)
+        printf 'disabled\n'
+        exit 1
         ;;
     *show*c640-battery-limit.service*)
         _bin="$_CROS_SANDBOX/ec/c640-ec-control"
@@ -25682,7 +26181,7 @@ test_backup_restore_entrypoint_keyboard_dry_run_previews_only() {
 
     assert_eq "0" "$(cat "$sandbox2/entry-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage 7 entrypoint all dry-run: rc 0"
-    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+    assert_contains "Would skip EC hardware reset (reset outcome already recorded as uninstall-reset-done)" "$out" \
         "Stage 7 entrypoint all dry-run: EC staged preview present"
     assert_contains "Would persist the kbd-backlight-cleanup marker" "$out" \
         "Stage 7 entrypoint all dry-run: keyboard staged preview present"
@@ -25731,7 +26230,7 @@ PY
         "Stage 7 entrypoint all dry-run pending: rc 0 (no false refusal at the generic pass)"
     assert_contains "Would use the pending kbd-backlight-cleanup marker" "$out" \
         "Stage 7 entrypoint all dry-run pending: keyboard pending-evidence preview present"
-    assert_contains "Would skip EC hardware reset (verified reset already recorded as uninstall-reset-done)" "$out" \
+    assert_contains "Would skip EC hardware reset (reset outcome already recorded as uninstall-reset-done)" "$out" \
         "Stage 7 entrypoint all dry-run pending: EC staged preview present"
     assert_not_contains "Refusing generic rollback for all" "$out" \
         "Stage 7 entrypoint all dry-run pending: no guard false-refusal diagnostic"
@@ -26010,6 +26509,8 @@ test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
         "#73 6b EC reset-fail run1: service pre-disable ran before the reset"
     assert_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC reset-fail run1: battery-full failure logged"
+    assert_contains "RESULT: failed action=battery-full detail=stub-forced-failure" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC reset-fail run1: RESULT detail from the reset binary is logged (not discarded)"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC reset-fail run1: incomplete uninstall logged explicitly"
     if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC reset-fail run1: tracked file RETAINED (rollback must not consume)"; fi
@@ -26052,6 +26553,765 @@ test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds() {
     _ec_trust_seams_clear
 }
 
+# ---------------------------------------------------------------------------
+# R74-06: staged EC uninstall driven by the REAL c640-ec-control in an
+# installed-prefix layout (byte-identical copies of the repo binary,
+# lib/*.sh and the battery unit), instead of the _setup_ec_control_stub
+# double above. The installer sandbox copy is repointed from the stub
+# paths ($sandbox/ec/c640-ec-control, $sandbox/ec-lib) to the prefix
+# ($sandbox/bin + $sandbox/lib/c640-ec — the layout the real binary's
+# */bin lib pinning resolves; cf. test_ec_control_installed_layout_
+# lib_pinning), the effective-unit systemctl stub is repointed to
+# match, and the trust seams point at byte-identical trusted copies.
+# Stage 3 execs the binary DIRECTLY (`"$ec_binary" battery-full`), so
+# the C640_BAT0_DIR/C640_AC_DIR/C640_ECTOOL seams exported by the
+# runner reach the real script unfiltered (no sudo env scrubbing on
+# that path; the ectool call INSIDE the binary goes through the
+# sandbox sudo stub, which execs the PATH stub verbatim — the seam is
+# the bare name "ectool", so a real sudo would resolve the same PATH
+# stub). C640_ECTOOL is always set explicitly ("none" or "ectool") so
+# the host /usr/local/bin/ectool ELF can never be reached. Both the
+# systemctl stub (via STUB_CALL_LOG) and the ectool stub append to one
+# shared sequence log ($sandbox/seq.log), so cross-tool ordering is
+# asserted on append order, not timestamps.
+# ---------------------------------------------------------------------------
+_setup_real_ec_installed_layout() {
+    # $1=sandbox. Byte-identical installed prefix: binary, runtime
+    # libs, trusted checkout copies for the trust seams, installed
+    # unit, fake AC dir, and the logging ectool stub (rc from
+    # $sandbox/ectool.rc, default 0). BAT0 content is per-case state
+    # set via _real_ec_set_behaviour.
+    local sandbox="$1"
+    mkdir -p "$sandbox/bin" "$sandbox/lib/c640-ec" "$sandbox/ec" \
+        "$sandbox/etc/systemd/system" "$sandbox/bat0" "$sandbox/ac"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/bin/c640-ec-control"
+    chmod +x "$sandbox/bin/c640-ec-control"
+    cp "$REPO_ROOT"/lib/*.sh "$sandbox/lib/c640-ec/"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/ec/c640-ec-control.src"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" \
+        "$sandbox/etc/systemd/system/c640-battery-limit.service"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" \
+        "$sandbox/ec/c640-battery-limit.service.src"
+    printf '1\n' > "$sandbox/ac/online"
+    printf '0\n' > "$sandbox/ectool.rc"
+    cat > "$sandbox/stub/ectool" << 'EOF'
+#!/usr/bin/env bash
+_sb="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'ectool %s\n' "$*" >> "$_sb/seq.log"
+printf 'ectool %s\n' "$*" >> "$_sb/ectool.log"
+_rc=0
+[ -f "$_sb/ectool.rc" ] && _rc="$(cat "$_sb/ectool.rc")"
+exit "$_rc"
+EOF
+    chmod +x "$sandbox/stub/ectool"
+    : > "$sandbox/ectool.log"
+    : > "$sandbox/seq.log"
+    if cmp -s "$sandbox/bin/c640-ec-control" "$REPO_ROOT/scripts/c640-ec-control.sh"; then ok; else fail "R74-06 real-ec fixture: installed binary is NOT byte-identical to scripts/c640-ec-control.sh"; fi
+    if cmp -s "$sandbox/lib/c640-ec/logger.sh" "$REPO_ROOT/lib/logger.sh"; then ok; else fail "R74-06 real-ec fixture: installed logger.sh is NOT byte-identical"; fi
+    if cmp -s "$sandbox/lib/c640-ec/syscheck.sh" "$REPO_ROOT/lib/syscheck.sh"; then ok; else fail "R74-06 real-ec fixture: installed syscheck.sh is NOT byte-identical"; fi
+    if cmp -s "$sandbox/etc/systemd/system/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-battery-limit.service"; then ok; else fail "R74-06 real-ec fixture: installed unit is NOT byte-identical"; fi
+}
+
+_repoint_real_ec_paths() {
+    # $1=sandbox. Rewrite the stub paths baked into the generated
+    # installer copy and systemctl stub to the installed prefix.
+    # Must run AFTER _setup_ec_systemctl_stub.
+    local sandbox="$1"
+    sed -i \
+        -e "s|$sandbox/ec/c640-ec-control|$sandbox/bin/c640-ec-control|g" \
+        -e "s|$sandbox/ec-lib|$sandbox/lib/c640-ec|g" \
+        "$sandbox/install-caller-sandbox.sh"
+    sed -i \
+        -e "s|_CROS_SANDBOX/ec/c640-ec-control|_CROS_SANDBOX/bin/c640-ec-control|g" \
+        "$sandbox/stub/systemctl"
+    # Remnant guard: both seds must LAND COMPLETELY in the generated
+    # files. If a future stub refactor splits the _bin format from
+    # the start-snapshot presence-check format, one sed could miss
+    # its target and the happy-path binary-absent snapshot assert
+    # would silently read the never-deployed stub path (vacuous).
+    # Assert the exact NEW strings landed (installer ec_binary
+    # assignment; stub _bin AND snapshot check; lib dir) and the
+    # exact OLD sed-target strings are gone. Legitimate remaining
+    # ec/ references match neither needle: SCRIPT_DIR=$sandbox/ec
+    # and installer comments in the installer copy, and the trusted
+    # .src/unit seam paths (runtime env, not file text).
+    assert_contains "local ec_binary=\"$sandbox/bin/c640-ec-control\"" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: installer ec_binary assignment repointed to the prefix bin path"
+    assert_not_contains "$sandbox/ec/c640-ec-control" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: no stub binary path remnant in the installer copy"
+    assert_contains "$sandbox/lib/c640-ec" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: installer lib dir repointed to the prefix lib path"
+    assert_not_contains "$sandbox/ec-lib" \
+        "$(cat "$sandbox/install-caller-sandbox.sh")" \
+        "R74-06 real-ec repoint: no ec-lib remnant in the installer copy"
+    assert_contains '_bin="$_CROS_SANDBOX/bin/c640-ec-control"' \
+        "$(cat "$sandbox/stub/systemctl")" \
+        "R74-06 real-ec repoint: stub effective-unit _bin repointed to the prefix bin path"
+    assert_contains '[ -e "$_CROS_SANDBOX/bin/c640-ec-control" ]' \
+        "$(cat "$sandbox/stub/systemctl")" \
+        "R74-06 real-ec repoint: stub start-snapshot presence check repointed to the prefix bin path"
+    assert_not_contains '$_CROS_SANDBOX/ec/c640-ec-control' \
+        "$(cat "$sandbox/stub/systemctl")" \
+        "R74-06 real-ec repoint: no stub binary path remnant in the systemctl stub"
+}
+
+_add_real_ec_records() {
+    # $1=sandbox $2=add binary record 1/0, $3=add service record 1/0,
+    # $4=comma-separated ec actions (empty = none), $5=was_enabled
+    # 1/0, $6=was_active 1/0. Same manifest shapes as
+    # _add_ec_target_records, with the binary record target at the
+    # installed-prefix path.
+    local sandbox="$1" mp="$1/manifest/install-manifest.json"
+    python3 - "$mp" "$sandbox" "$2" "$3" "${4:-}" "${5:-0}" "${6:-0}" << 'PY'
+import json, sys
+mp, sandbox, want_binary, want_service, actions, was_enabled, was_active = sys.argv[1:8]
+data = json.load(open(mp))
+if want_binary == "1":
+    data["records"].append({"target": sandbox + "/bin/c640-ec-control",
+                            "component": "ec", "was_existing": False})
+if want_service == "1":
+    data["services"].append({"name": "c640-battery-limit.service",
+                             "component": "ec", "was_enabled": was_enabled == "1",
+                             "was_active": was_active == "1", "scope": "system"})
+data.setdefault("actions", [])
+for name in [a for a in actions.split(",") if a]:
+    data["actions"].append({"component": "ec", "name": name,
+                            "installed_at": "2026-01-01 00:00:00"})
+json.dump(data, open(mp, "w"), indent=2)
+PY
+}
+
+_real_ec_trust_seams() {
+    # $1=sandbox. Same seam variables as _ec_trust_seams, pointed at
+    # the installed-prefix copies. Cleared by _ec_trust_seams_clear.
+    export CROS_ENABLEMENT_EC_CONTROL_SRC="$1/ec/c640-ec-control.src"
+    export CROS_ENABLEMENT_EC_LIB_DIR="$1/lib/c640-ec"
+    export CROS_ENABLEMENT_EC_UNIT_DST="$1/etc/systemd/system/c640-battery-limit.service"
+    export CROS_ENABLEMENT_EC_UNIT_SRC="$1/ec/c640-battery-limit.service.src"
+}
+
+_setup_real_ec_case() {
+    # $1=sandbox $2=add binary record, $3=add service record,
+    # $4=actions, $5=was_enabled, $6=was_active. Full R74-06 fixture:
+    # caller sandbox + installed prefix + staged-toggle systemctl
+    # stub (repointed) + tracked manifest + trust seams.
+    local sandbox="$1"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_real_ec_installed_layout "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _repoint_real_ec_paths "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_real_ec_records "$sandbox" "$2" "$3" "$4" "$5" "$6"
+    _real_ec_trust_seams "$sandbox"
+}
+
+_real_ec_set_behaviour() {
+    # $1=sandbox $2=raw charge_behaviour content | absent
+    local sandbox="$1"
+    rm -rf "$sandbox/bat0"
+    mkdir -p "$sandbox/bat0"
+    if [ "$2" != "absent" ]; then
+        printf '%s\n' "$2" > "$sandbox/bat0/charge_behaviour"
+    fi
+}
+
+_real_ec_set_ectool_rc() {
+    # $1=sandbox $2=rc the ectool stub exits with on chargecontrol
+    printf '%s\n' "$2" > "$1/ectool.rc"
+}
+
+_run_real_ec_uninstall() {
+    # $1=sandbox $2=C640_ECTOOL seam value (none|ectool). Mirrors
+    # run_ownership_uninstall's essential exports, with STUB_CALL_LOG
+    # pointed at the shared sequence log and the fake-sysfs seams
+    # exported into the uninstaller environment (Stage 3's direct
+    # exec inherits them). rc lands in uninstall-rc.txt.
+    local sandbox="$1" rc=0
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/seq.log" \
+            STUB_DIR="$2/stub" STUB_FAIL_ROLLBACK_PY=0 \
+            C640_BAT0_DIR="$2/bat0" C640_AC_DIR="$2/ac" \
+            C640_ECTOOL="$3" \
+            CROS_ENABLEMENT_EC_CONTROL_SRC="${CROS_ENABLEMENT_EC_CONTROL_SRC:-}" \
+            CROS_ENABLEMENT_EC_LIB_DIR="${CROS_ENABLEMENT_EC_LIB_DIR:-}" \
+            CROS_ENABLEMENT_EC_UNIT_DST="${CROS_ENABLEMENT_EC_UNIT_DST:-}" \
+            CROS_ENABLEMENT_EC_UNIT_SRC="${CROS_ENABLEMENT_EC_UNIT_SRC:-}"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        DISTRO_FAMILY=debian
+        uninstall_ec_tools < /dev/null
+    ' "$2"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+_real_ec_seq_at() {
+    # $1=sandbox $2=needle: first line number in seq.log, empty when
+    # the needle never appears.
+    grep -n -m 1 -F -- "$2" "$1/seq.log" 2> /dev/null | cut -d: -f1 || true
+}
+
+test_uninstall_ownership_ec_real_binary_happy_path_order() {
+    # R74-06 case 1: owned+enabled service, sysfs supports
+    # charge_behaviour, ectool ok. The REAL binary drives the fake
+    # sysfs file to auto and answers chargecontrol; the shared
+    # sequence log must show disable --now BEFORE the ectool reset,
+    # the file rollback and post-restore verbs after it, and every
+    # record/marker drained at the end.
+    local sandbox="/tmp/rollback-test-own-ec-real-happy"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: rc 0"
+    local disable_at="" reset_at="" reload_at="" enable_at="" start_at=""
+    disable_at="$(_real_ec_seq_at "$sandbox" 'disable --now c640-battery-limit.service')"
+    reset_at="$(_real_ec_seq_at "$sandbox" 'chargecontrol normal')"
+    reload_at="$(_real_ec_seq_at "$sandbox" 'daemon-reload')"
+    enable_at="$(_real_ec_seq_at "$sandbox" 'enable c640-battery-limit.service')"
+    start_at="$(_real_ec_seq_at "$sandbox" 'start-snapshot binary-absent')"
+    if [ -n "$disable_at" ] && [ -n "$reset_at" ] && [ "$disable_at" -lt "$reset_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: disable --now (line $disable_at) must precede the ectool chargecontrol reset (line $reset_at)"
+    fi
+    if [ -n "$reset_at" ] && [ -n "$reload_at" ] && [ "$reset_at" -lt "$reload_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: ectool reset (line $reset_at) must precede daemon-reload (line $reload_at)"
+    fi
+    if [ -n "$reload_at" ] && [ -n "$enable_at" ] && [ "$enable_at" -gt "$reload_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: post-restore enable (line $enable_at) must follow daemon-reload (line $reload_at)"
+    fi
+    if [ -n "$reset_at" ] && [ -n "$start_at" ] && [ "$start_at" -gt "$reset_at" ]; then
+        ok
+    else
+        fail "R74-06 real-ec happy: post-restore start (snapshot line $start_at) must follow the reset (line $reset_at)"
+    fi
+    assert_contains "start-snapshot unit-present" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: post-restore start ran against the rolled-back unit file"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: REAL binary drove fake charge_behaviour to auto"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: REAL binary called ectool chargecontrol normal"
+    assert_not_contains "RESULT:" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: no RESULT failure detail in the uninstall log"
+    assert_not_contains "battery-full failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: no reset-failure claim on the happy path"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real-ec happy: success line"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real-ec happy: installed binary consumed by rollback"; fi
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real-ec happy: tracked file consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real-ec happy: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_outcome_retry() {
+    local kind sandbox evidence
+    for kind in verified accepted legacy; do
+        sandbox="/tmp/rollback-test-own-ec-outcome-$kind"
+        _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+        _real_ec_set_ectool_rc "$sandbox" 0
+        if [ "$kind" != accepted ]; then
+            _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+        else
+            rm -f "$sandbox/bat0/charge_behaviour"
+        fi
+        _setup_ec_remove_action_fail_stub "$sandbox" battery-full
+        : > "$sandbox/remove-action-fail-on"
+        _run_real_ec_uninstall "$sandbox" ectool
+        evidence="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(a.get("evidence", "") for a in d["actions"] if a.get("name")=="uninstall-reset-done"))' "$sandbox/manifest/install-manifest.json")"
+        if [ "$kind" = legacy ]; then
+            assert_eq verified "$evidence" "real reset initially verified"
+            python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); [a.pop("evidence", None) for a in d["actions"] if a.get("name")=="uninstall-reset-done"]; open(p,"w").write(json.dumps(d))' "$sandbox/manifest/install-manifest.json"
+            kind=unknown
+        else
+            assert_eq "$kind" "$evidence" "real reset persists $kind outcome"
+        fi
+        rm -f "$sandbox/remove-action-fail-on"
+        : > "$sandbox/ectool.log"
+        _run_real_ec_uninstall "$sandbox" ectool
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt")" "real $kind retry succeeds"
+        assert_contains "outcome: $kind" "$(cat "$sandbox/log.txt")" "real retry reports $kind outcome"
+        assert_not_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log")" "real retry skips reset"
+        _ec_trust_seams_clear
+    done
+}
+
+test_uninstall_ownership_ec_real_rc2_retained_then_healed() {
+    # R74-06 case 2: no reset channel at all (empty BAT0 dir +
+    # C640_ECTOOL=none). The REAL binary's unsupported path returns
+    # rc 2 with a RESULT line (precondition asserted by direct
+    # execution first); Stage 3 must fold that rc to uninstall rc 1,
+    # log the RESULT detail (P1b), and retain binary, service record,
+    # battery-full authorization and the quiesced marker. Healing the
+    # channel (charge_behaviour file + ectool stub) makes run 2
+    # succeed and drain everything.
+    local sandbox="/tmp/rollback-test-own-ec-real-rc2"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" absent
+    _real_ec_set_ectool_rc "$sandbox" 0
+
+    local direct_rc=0
+    (
+        export C640_BAT0_DIR="$sandbox/bat0" C640_AC_DIR="$sandbox/ac" \
+            C640_ECTOOL=none LOG_FILE="$sandbox/direct.log"
+        "$sandbox/bin/c640-ec-control" battery-full \
+            > "$sandbox/direct-out.txt" 2> "$sandbox/direct-err.txt"
+    ) || direct_rc=$?
+    assert_eq "2" "$direct_rc" \
+        "R74-06 real rc2 precondition: REAL binary rc 2 with no sysfs channel and ectool disabled"
+    assert_contains "RESULT: unsupported action=battery-full detail=no-sysfs-no-ectool" \
+        "$(cat "$sandbox/direct-err.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 precondition: REAL binary RESULT unsupported line"
+
+    _run_real_ec_uninstall "$sandbox" none
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: rc 1 (real rc 2 folded, not consumed)"
+    assert_contains "battery-full failed (rc=2)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: Stage 3 logged the REAL binary rc 2"
+    assert_contains "RESULT: unsupported action=battery-full detail=no-sysfs-no-ectool" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: RESULT detail from the REAL script is logged (P1b)"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: incomplete uninstall logged explicitly"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: ectool stub never invoked (seam=none)"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run1: no chargecontrol in the sequence log"
+    if [ -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc2 run1: installed binary RETAINED for retry"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real rc2 run1: tracked file RETAINED (rollback must not consume)"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: service record retained"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run1: battery-full authorization + quiesced marker retained"
+
+    # Run 2: channel healed (sysfs file appears, ectool seam live).
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    : > "$sandbox/seq.log"
+    : > "$sandbox/ectool.log"
+    _run_real_ec_uninstall "$sandbox" ectool
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: rc 0 after channel healed"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: REAL binary drove fake charge_behaviour to auto"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc2 run2: REAL binary called ectool chargecontrol normal"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc2 run2: installed binary consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc2 run2: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_rc1_retained_then_healed() {
+    # R74-06 case 3: sysfs writable but the ectool stub fails
+    # chargecontrol. The REAL binary's dual-track aggregation
+    # returns rc 1 (ectool-failed) after driving sysfs to auto;
+    # Stage 3 retains everything exactly like the rc 2 case, and a
+    # healed ectool (rc 0) drains run 2.
+    local sandbox="/tmp/rollback-test-own-ec-real-rc1"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 1
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: rc 1 (real ectool failure folded, not consumed)"
+    assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run1: Stage 3 logged the REAL binary rc 1"
+    assert_contains "RESULT: failed action=battery-full detail=ectool-failed" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run1: RESULT ectool-failed detail from the REAL script is logged"
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: REAL binary drove sysfs to auto before the ectool call"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run1: REAL binary attempted ectool chargecontrol normal"
+    if [ -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc1 run1: installed binary RETAINED for retry"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real rc1 run1: tracked file RETAINED (rollback must not consume)"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: service record retained"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run1: battery-full authorization + quiesced marker retained"
+
+    # Run 2: ectool healed.
+    _real_ec_set_ectool_rc "$sandbox" 0
+    : > "$sandbox/seq.log"
+    : > "$sandbox/ectool.log"
+    _run_real_ec_uninstall "$sandbox" ectool
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: rc 0 after ectool healed"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real rc1 run2: REAL binary re-ran ectool chargecontrol normal"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real rc1 run2: installed binary consumed"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real rc1 run2: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_tools_only_never_executes() {
+    # R74-06 case 4: tools-only install (binary record, NO service
+    # record, NO battery-full authorization). The REAL binary must
+    # NEVER execute: the fake charge_behaviour keeps its
+    # inhibit-charge content (execution would rewrite it to auto),
+    # the ectool stub log stays empty, and no disable is attempted,
+    # while the component record still drains rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-real-tools"
+    _setup_real_ec_case "$sandbox" 1 0 "" 0 0
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: rc 0"
+    assert_eq "[inhibit-charge] auto" "$(cat "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: charge_behaviour UNCHANGED (REAL binary never executed)"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: ectool stub log empty (REAL binary never executed)"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: no chargecontrol in the sequence log"
+    assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: no service disable attempted"
+    assert_contains "Skipping EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: reset skip logged"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tools-only: success line"
+    if [ ! -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real tools-only: binary record drained by rollback"; fi
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real tools-only: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_reactivation_between_runs() {
+    # R74-06 case 5: run 1 fails rc 2 (no channel) after quiescing;
+    # an admin restart flips the service back active through the
+    # systemctl stub between runs. Run 2 (channel healed) must
+    # detect the reactivation, invalidate the stale quiesced marker
+    # under a full trust preflight, re-disable --now BEFORE the
+    # reset, and drain rc 0.
+    local sandbox="/tmp/rollback-test-own-ec-real-reactivate"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" absent
+    _real_ec_set_ectool_rc "$sandbox" 0
+    _run_real_ec_uninstall "$sandbox" none
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run1: rc 1 (rc 2 failure retained)"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run1: quiesced marker retained for the retry"
+
+    # Admin restart through the systemctl stub (its state model then
+    # reports active), verified with the stub's own is-active.
+    if STUB_CALL_LOG="$sandbox/admin.log" "$sandbox/stub/systemctl" start c640-battery-limit.service > /dev/null 2>&1; then
+        ok
+    else
+        fail "R74-06 real reactivation: admin start via systemctl stub failed"
+    fi
+    local admin_probe=""
+    admin_probe="$(STUB_CALL_LOG="$sandbox/admin.log" "$sandbox/stub/systemctl" is-active c640-battery-limit.service 2> /dev/null || echo MISSING)"
+    assert_eq "active" "$admin_probe" \
+        "R74-06 real reactivation: stub reports the service active again"
+
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    : > "$sandbox/seq.log"
+    : > "$sandbox/ectool.log"
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: rc 0 after re-quiesce and healed channel"
+    assert_contains "active again despite a retained staged EC uninstall" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real reactivation run2: stale quiesce evidence invalidated and logged"
+    local disable_at="" reset_at=""
+    disable_at="$(_real_ec_seq_at "$sandbox" 'disable --now c640-battery-limit.service')"
+    reset_at="$(_real_ec_seq_at "$sandbox" 'chargecontrol normal')"
+    if [ -n "$disable_at" ] && [ -n "$reset_at" ] && [ "$disable_at" -lt "$reset_at" ]; then
+        ok
+    else
+        fail "R74-06 real reactivation run2: re-disable --now (line $disable_at) must precede the reset (line $reset_at)"
+    fi
+    assert_eq "auto" "$(head -n 1 "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: REAL binary drove fake charge_behaviour to auto"
+    assert_contains "chargecontrol normal" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo "")" \
+        "R74-06 real reactivation run2: REAL binary called ectool chargecontrol normal"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: file records drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: service record drained"
+    assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" actions 2> /dev/null || echo MISSING)" \
+        "R74-06 real reactivation run2: markers drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_tampered_binary_refused() {
+    # R74-06 case 6: one flipped byte in the installed binary copy
+    # must fail the trust byte-compare BEFORE any disable/execute:
+    # rc 1, ectool log empty, no disable --now, all records retained.
+    local sandbox="/tmp/rollback-test-own-ec-real-tampered"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    printf 'x' >> "$sandbox/bin/c640-ec-control"
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: rc 1 (trust refusal)"
+    assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: refusal logged"
+    assert_contains "differs from the project artifact" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: byte-compare reason logged"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: ectool stub never invoked"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: no chargecontrol in the sequence log"
+    assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "R74-06 real tampered: NO disable before trust (ExecStop ordering proof)"
+    assert_eq "[inhibit-charge] auto" "$(cat "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: charge_behaviour UNCHANGED (tampered binary never executed)"
+    if [ -e "$sandbox/bin/c640-ec-control" ]; then ok; else fail "R74-06 real tampered: binary RETAINED"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-06 real tampered: tracked file RETAINED"; fi
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: service record retained"
+    assert_eq "battery-full" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "R74-06 real tampered: battery-full authorization retained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_real_symlink_sibling_poison_refused() {
+    # Stage D item 1 (P2 symlink trust bypass): cmp follows symlinks,
+    # so a byte-identical copy in an attacker bin/ reached through a
+    # symlink at the installed-binary path used to pass the trust
+    # compare while the executed script resolved sibling libraries
+    # from the ATTACKER dir, bypassing the pinned-lib compares. The
+    # pinned seam here stays genuine ($sandbox/lib/c640-ec) while the
+    # symlink target's sibling lib dir is poisoned -- they diverge
+    # exactly like production (/usr/local/bin symlink ->
+    # attacker/bin, sibling attacker/lib/c640-ec vs pinned
+    # /usr/local/lib/c640-ec). Refusal must precede any disable/exec.
+    local sandbox="/tmp/rollback-test-own-ec-real-symlink-poison"
+    _setup_real_ec_case "$sandbox" 1 1 "battery-full" 1 1
+    _real_ec_set_behaviour "$sandbox" '[inhibit-charge] auto'
+    _real_ec_set_ectool_rc "$sandbox" 0
+    mkdir -p "$sandbox/attacker/bin" "$sandbox/attacker/lib/c640-ec"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/attacker/bin/c640-ec-control"
+    chmod +x "$sandbox/attacker/bin/c640-ec-control"
+    printf 'POISON-LOGGER\n' > "$sandbox/attacker/lib/c640-ec/logger.sh"
+    printf 'POISON-SYSCHECK\n' > "$sandbox/attacker/lib/c640-ec/syscheck.sh"
+    rm -f "$sandbox/bin/c640-ec-control"
+    ln -s "$sandbox/attacker/bin/c640-ec-control" "$sandbox/bin/c640-ec-control"
+    if cmp -s "$sandbox/bin/c640-ec-control" "$sandbox/ec/c640-ec-control.src"; then ok; else fail "Stage D symlink-poison setup: attacker copy must be byte-identical (the old cmp-only check would pass)"; fi
+    if [ -L "$sandbox/bin/c640-ec-control" ]; then ok; else fail "Stage D symlink-poison setup: installed binary path must be a symlink"; fi
+    assert_contains "POISON-LOGGER" "$(cat "$sandbox/attacker/lib/c640-ec/logger.sh" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison setup: poisoned sibling lib planted at the symlink target's lib dir"
+    _run_real_ec_uninstall "$sandbox" ectool
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: rc 1 (symlink trust refusal)"
+    assert_contains "not verified project artifacts" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: refusal logged"
+    assert_contains "is a symlink" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: refusal names the symlink condition"
+    assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: ZERO disable verbs before refusal"
+    assert_not_contains "chargecontrol" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+        "Stage D symlink-poison: ZERO ec executions (no chargecontrol in the sequence log)"
+    assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: ectool stub never invoked"
+    assert_eq "[inhibit-charge] auto" "$(cat "$sandbox/bat0/charge_behaviour" 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: charge_behaviour UNCHANGED (binary never executed)"
+    assert_eq "2" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: file records retained"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: service record retained"
+    assert_eq "battery-full" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D symlink-poison: battery-full authorization retained"
+
+    # Pinned-lib symlink phases: heal the binary to a regular file,
+    # then for each pinned lib replace it with a symlink to a
+    # byte-identical copy -- cmp would pass, the symlink gate must not.
+    # Both pinned libs are restored regular each iteration so only the
+    # named lib can trip its gate.
+    rm -f "$sandbox/bin/c640-ec-control"
+    cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$sandbox/bin/c640-ec-control"
+    chmod +x "$sandbox/bin/c640-ec-control"
+    mkdir -p "$sandbox/genuine-lib"
+    local pinned_lib
+    for pinned_lib in logger.sh syscheck.sh; do
+        cp "$REPO_ROOT/lib/logger.sh" "$sandbox/genuine-lib/logger.sh"
+        cp "$REPO_ROOT/lib/syscheck.sh" "$sandbox/genuine-lib/syscheck.sh"
+        rm -f "$sandbox/lib/c640-ec/logger.sh" "$sandbox/lib/c640-ec/syscheck.sh"
+        cp "$REPO_ROOT/lib/logger.sh" "$sandbox/lib/c640-ec/logger.sh"
+        cp "$REPO_ROOT/lib/syscheck.sh" "$sandbox/lib/c640-ec/syscheck.sh"
+        rm -f "$sandbox/lib/c640-ec/$pinned_lib"
+        ln -s "$sandbox/genuine-lib/$pinned_lib" "$sandbox/lib/c640-ec/$pinned_lib"
+        if cmp -s "$sandbox/lib/c640-ec/$pinned_lib" "$REPO_ROOT/lib/$pinned_lib"; then ok; else fail "Stage D pinned-lib setup ($pinned_lib): symlinked lib must be byte-identical (the old cmp-only check would pass)"; fi
+        : > "$sandbox/seq.log"
+        : > "$sandbox/ectool.log"
+        : > "$sandbox/log.txt"
+        _run_real_ec_uninstall "$sandbox" ectool
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage D pinned-lib symlink ($pinned_lib): rc 1 (symlink trust refusal)"
+        assert_contains "installed runtime library $pinned_lib" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage D pinned-lib symlink ($pinned_lib): refusal names the pinned lib"
+        assert_contains "is a symlink" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage D pinned-lib symlink ($pinned_lib): refusal names the symlink condition"
+        assert_not_contains "disable --now" "$(cat "$sandbox/seq.log" 2> /dev/null || echo "")" \
+            "Stage D pinned-lib symlink ($pinned_lib): ZERO disable verbs before refusal"
+        assert_eq "" "$(cat "$sandbox/ectool.log" 2> /dev/null || echo MISSING)" \
+            "Stage D pinned-lib symlink ($pinned_lib): ectool stub never invoked"
+        assert_eq "battery-full" \
+            "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+            "Stage D pinned-lib symlink ($pinned_lib): battery-full authorization retained"
+    done
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_undispatched_reprobe() {
+    local sandbox="/tmp/rollback-test-ec-undispatched-reprobe" mp mode dry verb
+    mp="$sandbox/manifest/install-manifest.json"
+    for dry in 0 1; do
+        for mode in active enabled unknown off; do
+            setup_caller_uninstall_sandbox "$sandbox" ec
+            mkdir -p "$sandbox/etc"
+            printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+            _setup_ec_control_stub "$sandbox"
+            _write_ownership_manifest "$sandbox" ec tracked
+            _add_ec_target_records "$sandbox" 1 1 ""
+            python3 - "$mp" << 'PYCODE'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d['services'][0]['activation_undispatched'] = True
+json.dump(d, open(p, 'w'))
+PYCODE
+            _ec_trust_seams "$sandbox"
+            _setup_ec_systemctl_stub "$sandbox" show-ok
+            # Change the second observation, after the entry gate has seen off.
+            case "$mode" in enabled) verb=is-enabled ;; *) verb=is-active ;; esac
+            if [ "$mode" != off ]; then
+                python3 - "$sandbox/stub/systemctl" "$sandbox" "$verb" "$mode" << 'PYCODE'
+import sys
+p, sandbox, verb, mode = sys.argv[1:]
+s = open(p).read()
+needle = '    *' + verb + '*c640-battery-limit.service*)\n'
+flag = sandbox + '/probe-count-' + verb
+reply = {'active': "printf 'active\n'; exit 0", 'enabled': "printf 'enabled\n'; exit 0", 'unknown': "printf 'unknown\n'; exit 1"}[mode]
+inject = '        if [ -e "' + flag + '" ]; then ' + reply + '; fi\n        : > "' + flag + '"\n'
+assert needle in s
+open(p, 'w').write(s.replace(needle, needle + inject, 1))
+PYCODE
+            fi
+            : > "$sandbox/caller.log"
+            if [ "$dry" = 1 ]; then
+                _run_ec_ownership_uninstall_dryrun "$sandbox"
+            else
+                run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            fi
+            if [ "$mode" = off ]; then
+                assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "R74-20 $dry stable off succeeds"
+                if [ "$dry" = 0 ]; then
+                    assert_eq 0 "$(manifest_count "$mp" records)" 'R74-20 stable off drains records'
+                fi
+            else
+                if [ "$dry" = 0 ]; then
+                    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "R74-20 $mode refuses"
+                else
+                    assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "R74-20 dry $mode preview succeeds"
+                fi
+                assert_eq 1 "$(manifest_count "$mp" services)" "R74-20 $dry $mode service retained"
+                assert_contains 'immediately before recording uninstall-quiesced' "$(cat "$sandbox/log.txt")" "R74-20 $dry $mode recheck reported"
+                assert_not_contains 'uninstall-quiesced' "$(manifest_names "$mp" actions name)" "R74-20 $dry $mode no marker"
+                assert_eq 2 "$(manifest_count "$mp" records)" "R74-20 $dry $mode records retained"
+                if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "R74-20 $dry $mode file retained"; fi
+            fi
+            if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R74-20 $dry $mode no reset"; fi
+            for verb in stop disable reset; do
+                assert_not_contains "$verb " "$(cat "$sandbox/caller.log")" "R74-20 $dry $mode no $verb"
+            done
+            _ec_trust_seams_clear
+        done
+    done
+}
+
+test_uninstall_ownership_ec_legacy_hook_uncertainty() {
+    local sandbox="/tmp/rollback-test-ec-legacy-hook" mp mode target comp
+    mp="$sandbox/manifest/install-manifest.json"
+    for mode in hook dry_hook foreign tools; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 0 ""
+        if [ "$mode" != tools ]; then
+            target="$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+            mkdir -p "$(dirname "$target")"
+            : > "$target"
+            comp=ec
+            [ "$mode" = foreign ] && comp=keyboard
+            python3 - "$mp" "$target" "$comp" << 'PYCODE'
+import json, sys
+p, target, comp = sys.argv[1:]
+d = json.load(open(p))
+d['records'].append({'target': target, 'component': comp, 'was_existing': False})
+json.dump(d, open(p, 'w'))
+PYCODE
+        fi
+        sed -i "s|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|g" "$sandbox/install-caller-sandbox.sh"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" nonexistent
+        if [ "$mode" = dry_hook ]; then
+            _run_ec_ownership_uninstall_dryrun "$sandbox"
+        else
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        fi
+        assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "R74-21 $mode uninstall succeeds"
+        if [ "$mode" = hook ] || [ "$mode" = dry_hook ]; then
+            assert_contains 'legacy EC resume hook may have changed charging state' "$(cat "$sandbox/log.txt")" 'R74-21 hook uncertainty'
+            assert_contains 'scripts/c640-ec-control.sh battery-full' "$(cat "$sandbox/log.txt")" 'R74-21 recovery guidance'
+        else
+            assert_not_contains 'legacy EC resume hook may have changed charging state' "$(cat "$sandbox/log.txt")" 'R74-21 tools control'
+        fi
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "R74-21 $mode no reset"; fi
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_standard_install_no_reset() {
     # Stage 6b (R73-04) supersedes the B1 no-service-record case: a
     # standard install (no --enable-battery-limit) has ec records, a
@@ -26075,8 +27335,20 @@ test_uninstall_ownership_ec_standard_install_no_reset() {
 
     assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
         "#73 6b EC standard-install: rc 0 (no spurious disable failure)"
-    assert_not_contains "c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
         "#73 6b EC standard-install: service disable never called"
+    # F5 strengthened form: EVERY caller.log line mentioning the
+    # battery unit must be the strict is-active probe line -- the
+    # count of unit-mentioning lines must equal the count of
+    # is-active probe lines (no disable/enable/start/stop/show
+    # line for the unit may hide among them).
+    local _unit_lines _probe_lines
+    _unit_lines="$(grep -c 'c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)"
+    _probe_lines="$(grep -c '^is-active c640-battery-limit\.service$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "$_probe_lines" "$_unit_lines" \
+        "#73 6b EC standard-install: every unit-mentioning caller.log line is the is-active probe (unit=$_unit_lines probe=$_probe_lines)"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#73 6b EC standard-install: strict is-active re-probe ran before the quiesced marker (Stage C F6 fresh tools-only probe; read-only, no disable)"
     assert_contains "skipping service disable" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC standard-install: skip logged as never deployed"
     assert_contains "Skipping EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
@@ -26124,6 +27396,8 @@ test_uninstall_ownership_ec_service_record_disable_failure_retains() {
         "#73 6b EC service-record: disable forced LC_ALL=C through sudo env"
     assert_contains "Failed to disable c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC service-record: disable failure logged"
+    assert_contains "disable error output: Failed to disable unit: Connection timed out." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC service-record: captured disable stderr is logged bounded on failure"
     assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC service-record: incomplete uninstall logged explicitly"
     if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "#73 6b EC service-record: ec-control must not run after failed pre-disable"; fi
@@ -26136,6 +27410,215 @@ test_uninstall_ownership_ec_service_record_disable_failure_retains() {
         "#73 6b EC service-record: NO uninstall-quiesced marker (failed disable must not be staged as done)"
     if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "#73 6b EC service-record: tracked file RETAINED (no rollback after required failure)"; fi
     if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "#73 6b EC service-record: ec-control binary retained"; fi
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_detail_flatten_bound() {
+    # Stage D item 4 (P3): Stage 2/3 failure detail must be bounded
+    # BEFORE flattening and flattened like _result_disp (every
+    # non-printable byte incl. BEL/BS/VT/FF/DEL/ESC and every literal
+    # backslash -> "_"), staying exactly one inert log line through
+    # log_error's `echo -e`, with rc semantics unchanged. Adversarial
+    # payloads drive Stage 3 (stub binary stderr) and Stage 2
+    # (systemctl stub disable stderr) in turn.
+    local sandbox="/tmp/rollback-test-own-ec-detail-stage3"
+    local detail_info=""
+
+    # --- Stage 3: battery-full stub emits ESC[31m, literal \n, real
+    # LF, BEL, BS, VT, FF, DEL, then a second line; RESULT is early
+    # (within the first 300 bytes) and must remain visible verbatim.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    cat > "$sandbox/ec/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+: > "${STUB_EC_MARKER:?}"
+printf '\033[31mRESULT: failed action=battery-full detail=adversarial-marker lit\\nnext\a\b\v\f\177after\nsecond-line\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/ec/c640-ec-control"
+    cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3: rc 1 retained (binary rc 1 semantics unchanged)"
+    assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D detail Stage3: battery-full failure logged"
+    detail_info="$(
+        python3 - "$sandbox/log.txt" << 'PY'
+import sys
+hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"battery-full output:" in l]
+ctrl = any((b < 32 or b == 127) for l in hits for b in l)
+print("hits=%d ctrl=%d result=%d second=%d backslash=%d flat=%d" % (
+    len(hits), 1 if ctrl else 0,
+    1 if hits and b"RESULT: failed action=battery-full detail=adversarial-marker" in hits[0] else 0,
+    1 if hits and b"second-line" in hits[0] else 0,
+    1 if hits and 92 in hits[0] else 0,
+    1 if hits and b"lit_nnext" in hits[0] else 0))
+PY
+    )"
+    assert_contains "hits=1" "$detail_info" "Stage D detail Stage3: exactly one detail log line"
+    assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage3: detail line has NO control bytes (ESC/BEL/BS/VT/FF/DEL/LF flattened)"
+    assert_contains "result=1" "$detail_info" "Stage D detail Stage3: early RESULT substring visible within the bound"
+    assert_contains "second=1" "$detail_info" "Stage D detail Stage3: post-LF payload folded onto the same single line"
+    # Literal-backslash pin: the stub printf emits a real 0x5c byte
+    # followed by 'n' ("lit\nnext" from the stub's lit\\nnext) -- a
+    # printable byte the first tr (non-printable->_) leaves alone.
+    # Only the second `tr '\\' '_'` flattens it to lit_nnext, so
+    # deleting that production tr must fail backslash=0/flat=1 here
+    # even though ctrl=0 would still pass.
+    assert_contains "backslash=0" "$detail_info" "Stage D detail Stage3: NO literal backslash byte (92) remains (second tr pin)"
+    assert_contains "flat=1" "$detail_info" "Stage D detail Stage3: lit\\nnext flattened to lit_nnext"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3: authorization + quiesced marker retained"
+    _ec_trust_seams_clear
+
+    # --- Stage 2: systemctl stub disable emits the same class of
+    # payload on stderr and exits 1; the flattened detail must be one
+    # control-free line and the binary must never execute.
+    sandbox="/tmp/rollback-test-own-ec-detail-stage2"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_CROS_SB=%q\n' "$sandbox"
+        cat << 'STUBEOF'
+printf '%s\n' "$*" >> "${STUB_CALL_LOG:?}"
+case "$*" in
+    *is-active*c640-battery-limit.service*)
+        printf 'inactive\n'
+        exit 3
+        ;;
+    *show*c640-battery-limit.service*)
+        _bin="$_CROS_SB/ec/c640-ec-control"
+        _frag="$_CROS_SB/etc/systemd/system/c640-battery-limit.service"
+        printf 'FragmentPath=%s\n' "$_frag"
+        printf 'DropInPaths=\n'
+        printf 'ExecStart={ path=%s ; argv[]=%s battery-daemon 90 ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        printf 'ExecStop={ path=%s ; argv[]=%s battery-full ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n' "$_bin" "$_bin"
+        ;;
+    *disable*c640-battery-limit.service*)
+        printf '\033[31mFailed to disable unit: AdversarialTimedOut.\a\b\v\f\177 lit\\n\nsecond-disable-line\n' >&2
+        exit 1
+        ;;
+    *cat*) echo '[Unit]' ;;
+esac
+exit 0
+STUBEOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage2: rc 1 retained (disable rc 1 semantics unchanged)"
+    assert_contains "Failed to disable c640-battery-limit.service (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D detail Stage2: disable failure logged"
+    detail_info="$(
+        python3 - "$sandbox/log.txt" << 'PY'
+import sys
+hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"disable error output:" in l]
+ctrl = any((b < 32 or b == 127) for l in hits for b in l)
+print("hits=%d ctrl=%d text=%d second=%d backslash=%d flat=%d" % (
+    len(hits), 1 if ctrl else 0,
+    1 if hits and b"Failed to disable unit: AdversarialTimedOut." in hits[0] else 0,
+    1 if hits and b"second-disable-line" in hits[0] else 0,
+    1 if hits and 92 in hits[0] else 0,
+    1 if hits and b"lit_n_second-disable-line" in hits[0] else 0))
+PY
+    )"
+    assert_contains "hits=1" "$detail_info" "Stage D detail Stage2: exactly one detail log line"
+    assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage2: detail line has NO control bytes (ESC/BEL/BS/VT/FF/DEL/LF flattened)"
+    assert_contains "text=1" "$detail_info" "Stage D detail Stage2: failure text visible within the bound"
+    assert_contains "second=1" "$detail_info" "Stage D detail Stage2: post-LF payload folded onto the same single line"
+    # Literal-backslash pin: the stub printf emits a real 0x5c byte
+    # followed by 'n' then a real LF ("lit\n<LF>second-disable-line"
+    # from the stub's lit\\n\nsecond-disable-line). Flattened by the
+    # second `tr '\\' '_'` (and the LF by the first tr) it reads
+    # lit_n_second-disable-line; deleting that production tr must
+    # fail backslash=0/flat=1 here even though ctrl=0 still passes.
+    assert_contains "backslash=0" "$detail_info" "Stage D detail Stage2: NO literal backslash byte (92) remains (second tr pin)"
+    assert_contains "flat=1" "$detail_info" "Stage D detail Stage2: lit\\n<LF> flattened to lit_n_second-disable-line"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage D detail Stage2: ec-control must not run after failed pre-disable"; fi
+    assert_eq "battery-full" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage2: NO uninstall-quiesced marker (failed disable not staged as done)"
+    _ec_trust_seams_clear
+
+    # --- Stage 3, >300-byte payload: early RESULT text, then filler,
+    # then a marker token AFTER byte 400. Production bounds with
+    # `head -c 300` BEFORE flattening, so the detail must keep the
+    # early text, drop the late marker, and stay <=300 bytes on
+    # exactly one control-free line. Removing the head -c bound
+    # would surface the late marker and blow the length pin.
+    sandbox="/tmp/rollback-test-own-ec-detail-stage3-long"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    cat > "$sandbox/ec/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'ec-control %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+: > "${STUB_EC_MARKER:?}"
+printf 'RESULT: failed action=battery-full detail=early-marker ' >&2
+_i=0
+while [ "$_i" -lt 350 ]; do printf 'F' >&2; _i=$((_i + 1)); done
+printf ' LATE-MARKER-AFTER-BYTE-400\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/ec/c640-ec-control"
+    cp "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-ec-control.src"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3-long: rc 1 retained (binary rc 1 semantics unchanged)"
+    assert_contains "battery-full failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D detail Stage3-long: battery-full failure logged"
+    detail_info="$(
+        python3 - "$sandbox/log.txt" << 'PY'
+import sys
+hits = [l for l in open(sys.argv[1], "rb").read().splitlines() if b"battery-full output:" in l]
+ctrl = any((b < 32 or b == 127) for l in hits for b in l)
+detail = hits[0].split(b"battery-full output: ", 1)[1] if hits and b"battery-full output: " in hits[0] else b""
+print("hits=%d ctrl=%d backslash=%d early=%d late=%d bounded=%d" % (
+    len(hits), 1 if ctrl else 0,
+    1 if hits and 92 in hits[0] else 0,
+    1 if hits and b"RESULT: failed action=battery-full detail=early-marker" in hits[0] else 0,
+    1 if hits and b"LATE-MARKER-AFTER-BYTE-400" in hits[0] else 0,
+    1 if hits and len(detail) <= 300 else 0))
+PY
+    )"
+    assert_contains "hits=1" "$detail_info" "Stage D detail Stage3-long: exactly one detail log line"
+    assert_contains "ctrl=0" "$detail_info" "Stage D detail Stage3-long: detail line has NO control bytes"
+    assert_contains "backslash=0" "$detail_info" "Stage D detail Stage3-long: NO literal backslash byte (92) remains"
+    assert_contains "early=1" "$detail_info" "Stage D detail Stage3-long: early RESULT text visible within the bound"
+    assert_contains "late=0" "$detail_info" "Stage D detail Stage3-long: marker after byte 400 dropped by the 300-byte bound"
+    assert_contains "bounded=1" "$detail_info" "Stage D detail Stage3-long: detail content bounded to <=300 bytes (head -c 300 before flatten)"
+    assert_eq "battery-full uninstall-quiesced" \
+        "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name 2> /dev/null || echo MISSING)" \
+        "Stage D detail Stage3-long: authorization + quiesced marker retained"
     _ec_trust_seams_clear
 }
 
@@ -26615,8 +28098,12 @@ test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
         "#73 6b EC effective dry-run: read-only show probed in DRY_RUN"
     assert_contains "Would REFUSE to disable c640-battery-limit.service or execute" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC effective dry-run: REFUSE preview for the disable/execute step"
-    assert_contains "Would refuse EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "#73 6b EC effective dry-run: refuse preview for the reset step"
+    assert_not_contains "Would refuse EC hardware reset" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: early return after the trust refusal (no later reset preview)"
+    assert_not_contains "Would restore the original c640-battery-limit.service state" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: early return after the trust refusal (no Would-restore step)"
+    assert_not_contains "Would record the staged ec uninstall markers" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#73 6b EC effective dry-run: early return after the trust refusal (no Would-record step)"
     assert_contains "systemd effective ExecStop does not match" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "#73 6b EC effective dry-run: effective ExecStop reason in preview"
     assert_not_contains "systemctl disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
@@ -26696,8 +28183,9 @@ test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview() {
 
 _setup_ec_enable_install_sandbox() {
     # $1=sandbox. Caller sandbox + install-side stubs for
-    # _enable_battery_service_body: a systemd unit SOURCE under the
-    # sandbox SCRIPT_DIR (no sleep-hook source, so that branch skips),
+    # _enable_battery_service_body: systemd unit AND sleep-hook
+    # SOURCEs under the sandbox SCRIPT_DIR (both are required; a
+    # missing source refuses before any write),
     # a worded systemctl stub modelling manifest_add_service's probes
     # (plain cat succeeds => system scope; is-enabled prints
     # "disabled" rc 1 / is-active prints "inactive" rc 3 =>
@@ -26705,19 +28193,28 @@ _setup_ec_enable_install_sandbox() {
     # daemon-reload/enable --now (the sudo stub logs those lines), and
     # a python3 stub that fails ONLY the writer argv selected by
     # STUB_FAIL_ACTION ("add:<name>" / "remove:<name>":
-    # manifest_add_action is argc=6 with $5=action name;
+    # manifest_add_action is argc=6 (7 with evidence) with $5=action name;
     # manifest_remove_action is argc=5 with $5=name and the
     # MANIFEST_REMOVE_ACTION marker in $2).
     local sandbox="$1"
     setup_caller_uninstall_sandbox "$sandbox" ec
+    sed -i -e "s|/etc/systemd/system/c640-battery-limit.service|$sandbox/etc/systemd/system/c640-battery-limit.service|g" \
+        -e "s|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|g" \
+        "$sandbox/install-caller-sandbox.sh"
     mkdir -p "$sandbox/ec/systemd"
     printf '[Unit]\nDescription=test battery limit\n[Service]\nExecStart=/bin/true\n' \
         > "$sandbox/ec/systemd/c640-battery-limit.service"
+    cp "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" \
+        "$sandbox/ec/systemd/c640-ec-sleep.sh"
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
     *"--global cat"*) exit 1 ;;
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo "No files found for c640-battery-limit.service." >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
@@ -26745,6 +28242,42 @@ _run_ec_enable_install() {
     # the REAL enable wrapper under the sandbox copy; rc lands in
     # $sandbox/enable-rc.txt.
     local sandbox="$1"
+    # Keep each fixture's pre-install probes. After dispatch, model
+    # systemd launching a fresh invocation unless a fault was injected.
+    mv "$sandbox/stub/systemctl" "$sandbox/stub/systemctl-original"
+    cat > "$sandbox/stub/systemctl" << 'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    *FragmentPath,DropInPaths*)
+        root="${STUB_DIR%/stub}"
+        echo "FragmentPath=$root/etc/systemd/system/c640-battery-limit.service"
+        if [ -e "$STUB_DIR/late-dropin" ]; then echo "DropInPaths=/override.conf"; else echo "DropInPaths="; fi
+        echo "ExecStart={ argv[]=$root/ec/c640-ec-control battery-daemon 90 ; }"
+        echo "ExecStop={ argv[]=$root/ec/c640-ec-control battery-full ; }"
+        exit 0 ;;
+    *DropInPaths*) if [ -e "$STUB_DIR/dropin" ]; then echo /override.conf; fi; exit 0 ;;
+    *MainPID*)
+        if [ -e "$STUB_DIR/delayed" ] && [ ! -e "$STUB_DIR/queried" ]; then
+            touch "$STUB_DIR/queried"
+            echo 0
+        else
+            echo 42
+        fi
+        exit 0 ;;
+    *InvocationID*)
+        if [ -e "$STUB_DIR/replaced" ] && [ -e "$STUB_DIR/queried" ]; then printf '%032d\n' 3; exit 0; fi
+        if grep -q 'systemctl restart' "$STUB_CALL_LOG" && [ ! -e "$STUB_DIR/stale" ]; then
+            printf '%032d\n' 2
+        else
+            printf '%032d\n' 1
+        fi
+        exit 0 ;;
+    *is-active*)
+        if [ -e "$STUB_DIR/active" ] || grep -q 'systemctl enable --now' "$STUB_CALL_LOG"; then echo active; exit 0; fi ;;
+esac
+exec "$STUB_DIR/systemctl-original" "$@"
+STUB
+    chmod +x "$sandbox/stub/systemctl"
     : > "$sandbox/caller.log"
     : > "$sandbox/log.txt"
     if run_sandboxed "$sandbox" '
@@ -26759,6 +28292,7 @@ _run_ec_enable_install() {
     else
         :
     fi
+    mv "$sandbox/stub/systemctl-original" "$sandbox/stub/systemctl"
 }
 
 _run_ec_tools_install() {
@@ -26785,7 +28319,7 @@ _run_ec_tools_install() {
 
 test_ec_enable_battery_install_intent() {
     # Stage 6A (R73-03 install seam): the durable
-    # battery-full-pending intent is written BEFORE daemon-reload/
+    # battery-full-pending intent is written after daemon-reload and before
     # enable --now (its failure refuses the enable entirely), then
     # battery-full after a successful enable (its failure returns 1
     # with pending retained), then pending is consumed (failure is
@@ -26795,7 +28329,7 @@ test_ec_enable_battery_install_intent() {
     local mp="$sandbox/manifest/install-manifest.json"
     local enable_count reload_at enable_at
 
-    # Happy path: pending -> reload -> enable -> battery-full ->
+    # Happy path: reload -> pending -> enable -> battery-full ->
     # pending consumed.
     _setup_ec_enable_install_sandbox "$sandbox"
     _run_ec_enable_install "$sandbox" ""
@@ -26817,18 +28351,21 @@ test_ec_enable_battery_install_intent() {
     assert_contains "90% Battery protection service and resume hook enabled!" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage 6A EC install intent: success line logged"
+    assert_contains "install -D -m 0755 $sandbox/ec/systemd/c640-ec-sleep.sh" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage 6A EC install intent: sleep hook deployed via install -D (sudo stub logs the verb)"
 
     # Pending-intent writer failure: rc 1 and enable --now NEVER
-    # called (fail-closed before any charging-state change); not even
-    # daemon-reload runs.
+    # called (fail-closed before any charging-state change); the
+    # daemon-reload has already succeeded.
     _setup_ec_enable_install_sandbox "$sandbox"
     _run_ec_enable_install "$sandbox" "add:battery-full-pending"
     assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage 6A EC install intent: pending writer failure rc 1"
     enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "0" "$enable_count" "Stage 6A EC install intent: enable --now NEVER called without the pending intent"
-    assert_not_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
-        "Stage 6A EC install intent: daemon-reload also gated on the pending intent"
+    assert_contains "daemon-reload" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R74-16: reload precedes the pending intent"
     assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
         "Stage 6A EC install intent: no action markers after pending failure"
     assert_contains "refusing to enable c640-battery-limit.service" \
@@ -26865,6 +28402,301 @@ test_ec_enable_battery_install_intent() {
         "Stage 6A EC install intent: success still logged after consume failure"
 }
 
+test_ec_restored_script_inode() {
+    local sandbox script unit pid i
+    sandbox="$(mktemp -d /tmp/rollback-test-inode.XXXXXX)"
+    script="$sandbox/c640-ec-control"
+    unit="$sandbox/battery.service"
+    # Use the production helper with only its deployment path relocated.
+    sed -n '/^_ec_restored_process_matches()/,/^}/p' "$REPO_ROOT/ec/install-ec.sh" \
+        | sed "s|/usr/local/bin/c640-ec-control|$script|g" > "$sandbox/probe"
+    printf '[Service]\nExecStart=%s battery-daemon 90\n' "$script" > "$unit"
+    printf '#!/bin/bash\necho ready > "%s/ready"\nwhile :; do sleep 1; done\n' "$sandbox" > "$script"
+    chmod +x "$script"
+    "$script" battery-daemon 90 &
+    pid=$!
+    for ((i = 0; i < 100; i++)); do
+        if [ -e "$sandbox/ready" ]; then break; fi
+        sleep 0.02
+    done
+    printf '#!/bin/bash\necho %s\n' "$pid" > "$sandbox/systemctl"
+    chmod +x "$sandbox/systemctl"
+    local -a probe=(env "PATH=$sandbox:$PATH" bash -c 'source "$1"; _ec_restored_process_matches "$2" "${3:-}"' _ "$sandbox/probe" "$unit")
+    if "${probe[@]}"; then ok; else fail "matching live script should verify"; fi
+    mv "$script" "$script.old"
+    printf '#!/bin/bash\necho original\n' > "$script"
+    chmod +x "$script"
+    if "${probe[@]}"; then fail "same argv with a stale script inode must not verify"; else ok; fi
+    if "${probe[@]}" before-restart; then ok; else fail "upgrade can restart the old daemon"; fi
+    kill "$pid" || true
+    wait "$pid" 2> /dev/null || true
+}
+
+test_ec_enable_hook_retry() {
+    local sandbox=/tmp/rollback-test-ec-hook-enable target inode mode
+    target="$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    sed -i '2i case "$1" in cp|mkdir|install) echo "$*" >> "$STUB_CALL_LOG"; exec "$@" ;; esac' "$sandbox/stub/sudo"
+    mkdir -p "$(dirname "$target")"
+    echo original > "$target"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "first enable backs up foreign hook"
+    if grep -rlx original "$sandbox/backups" > /dev/null; then ok; else fail "foreign hook backup missing"; fi
+    inode="$(stat -c %i "$target")"
+    (
+        flock -s 9
+        _run_ec_enable_install "$sandbox" ""
+    ) 9< "$target"
+    assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "matching owned hook retry"
+    assert_eq "$inode" "$(stat -c %i "$target")" "running hook inode retained"
+    assert_not_contains 'install -D -m 0755' "$(cat "$sandbox/caller.log")" "hook not republished"
+    for mode in disabled legacy; do
+        if [ "$mode" = disabled ]; then chmod 600 "$target"; else
+            echo legacy > "$target"
+            chmod 755 "$target"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$mode owned hook refused"
+        assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "$mode refusal before deployment"
+        assert_contains 'retry uninstall' "$(cat "$sandbox/log.txt")" "$mode recovery guidance"
+        ENABLE_BATTERY=1 _run_ec_tools_install "$sandbox"
+        assert_eq 1 "$(cat "$sandbox/tools-install-rc.txt")" "$mode blocked before tools install"
+        assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "$mode no tools deployed"
+        assert_contains 'retry uninstall' "$(cat "$sandbox/log.txt")" "$mode tools recovery guidance"
+    done
+}
+
+test_ec_enable_process_checks() {
+    local sandbox=/tmp/rollback-test-ec-process mode
+    for mode in active correct stale dropin wrong-process no-daemon late-dropin delayed replaced; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        touch "$sandbox/stub/$mode"
+        if [ "$mode" = replaced ]; then touch "$sandbox/stub/delayed"; fi
+        if [[ "$mode" != no-daemon && "$mode" != late-dropin && "$mode" != delayed && "$mode" != replaced ]]; then
+            touch "$sandbox/stub/active"
+            ln -s /usr/bin/cp "$sandbox/stub/cp"
+            ln -s /usr/bin/mkdir "$sandbox/stub/mkdir"
+            mkdir -p "$sandbox/etc/systemd/system"
+            cp "$sandbox/ec/systemd/c640-battery-limit.service" "$sandbox/etc/systemd/system/"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        case "$mode" in
+            delayed)
+                assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "delayed daemon verified on retry"
+                [ -e "$sandbox/stub/queried" ] || fail "startup delay was not exercised"
+                ;;
+            replaced)
+                assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "replacement invocation refused during startup"
+                assert_eq battery-full-pending "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name)" "replacement retains intent"
+                ;;
+            active)
+                assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "active service restarted"
+                assert_contains "systemctl restart" "$(cat "$sandbox/caller.log")" "explicit restart"
+                ;;
+            correct)
+                assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "correct invocation retained"
+                assert_not_contains 'systemctl restart' "$(cat "$sandbox/caller.log")" "no redundant restart"
+                ;;
+            late-dropin)
+                assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "drop-in after reload refused"
+                assert_not_contains 'enable --now' "$(cat "$sandbox/caller.log")" "no dispatch with drop-in"
+                assert_eq "" "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name)" "no authorization with drop-in"
+                ;;
+            no-daemon)
+                assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "unmatched daemon refused"
+                assert_eq battery-full-pending "$(manifest_names "$sandbox/manifest/install-manifest.json" actions name)" "reset evidence retained"
+                ;;
+            stale)
+                assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "unchanged invocation refused"
+                ;;
+            dropin | wrong-process)
+                assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$mode refused"
+                assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "no writes with $mode"
+                ;;
+        esac
+    done
+}
+
+test_ec_enable_dispatch_failures() {
+    local sandbox="/tmp/rollback-test-ec-dispatch" mp mode expected
+    mp="$sandbox/manifest/install-manifest.json"
+    for mode in reload enable; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        if [ "$mode" = reload ]; then
+            sed -i '/case "\$\*" in/a\    *daemon-reload*) exit 1 ;;' "$sandbox/stub/systemctl"
+            expected=""
+        else
+            sed -i '/case "\$\*" in/a\    *"enable --now"*) exit 1 ;;' "$sandbox/stub/systemctl"
+            expected="battery-full-pending"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$mode failure: install fails"
+        assert_eq "$expected" "$(manifest_names "$mp" actions name)" "$mode failure: reset intent reflects dispatch"
+        if [ "$mode" = reload ]; then
+            assert_eq True "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("activation_undispatched"))' "$mp")" "reload failure: undispatched evidence retained"
+            assert_not_contains 'enable --now' "$(cat "$sandbox/caller.log")" "reload failure: no activation"
+        else
+            assert_contains 'enable --now' "$(cat "$sandbox/caller.log")" "enable failure: activation attempted"
+        fi
+    done
+}
+
+test_ec_enable_prior_evidence_and_interruption() {
+    local sandbox="/tmp/rollback-test-ec-prior-evidence" mp mode field
+    mp="$sandbox/manifest/install-manifest.json"
+    for mode in hook auth interrupted; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        if [ "$mode" = hook ]; then
+            mkdir -p "$sandbox/usr/lib/systemd/system-sleep"
+            : > "$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+        elif [ "$mode" = auth ]; then
+            python3 - "$mp" << 'PYCODE'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d.setdefault('actions', []).append({'component': 'ec', 'name': 'battery-full', 'installed_at': '2026-01-01 00:00:00'})
+json.dump(d, open(p, 'w'))
+PYCODE
+        fi
+        if [ "$mode" = interrupted ]; then
+            sed -i '/case "\$\*" in/a\    *"enable --now"*) kill -TERM "$PPID"; exit 1 ;;' "$sandbox/stub/systemctl"
+        else
+            sed -i '/case "\$\*" in/a\    *daemon-reload*) exit 1 ;;' "$sandbox/stub/systemctl"
+        fi
+        _run_ec_enable_install "$sandbox" ""
+        field="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("activation_undispatched", False))' "$mp")"
+        if [ "$mode" = hook ]; then
+            assert_eq False "$field" "prior hook: no undispatched exemption"
+        else
+            assert_contains "battery-full" "$(manifest_names "$mp" actions name)" "$mode: reset authorization retained"
+            if [ "$mode" = interrupted ]; then
+                assert_eq False "$field" "interrupted enable: undispatched exemption withdrawn"
+                assert_contains 'battery-full-pending' "$(manifest_names "$mp" actions name)" "interrupted enable: pending intent retained"
+            fi
+        fi
+    done
+}
+
+test_ec_enable_intent_post_rename_failure() {
+    local sandbox="/tmp/rollback-test-ec-post-rename" mp
+    mp="$sandbox/manifest/install-manifest.json"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = -c ] && [ "${5:-}" = battery-full-pending ] && [[ "$2" != *MANIFEST_REMOVE_ACTION* ]]; then
+    /usr/bin/python3 "$@" || exit $?
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "post-rename intent failure: install fails"
+    assert_eq 0 "$(manifest_count "$mp" actions)" "post-rename intent failure: pending cleared"
+    assert_eq True "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0].get("activation_undispatched"))' "$mp")" "post-rename intent failure: baseline retained"
+    assert_not_contains 'enable --now' "$(cat "$sandbox/caller.log")" "post-rename intent failure: no activation"
+    assert_not_contains 'c640-ec-sleep.sh' "$(cat "$sandbox/caller.log")" "post-rename intent failure: hook not deployed"
+}
+
+test_ec_enable_missing_sources_refuse() {
+    # Stage D item 2 (P2): a missing unit source previously fell
+    # through to rc 0 with nothing deployed, and a missing sleep-hook
+    # source still claimed "service and resume hook enabled". Both
+    # must now refuse rc 1 BEFORE any write (no manifest record, no
+    # intent, no install verb), in DRY_RUN previews too (mirroring
+    # the pending gate, which refuses even in dry).
+    local sandbox="/tmp/rollback-test-ec-enable-missing-src"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before enable_count
+
+    # Missing unit source.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-battery-limit.service"
+    before="$(file_hex "$mp")"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit: rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-unit: manifest byte-identical (no service record, no intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit: zero service records"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit: zero actions (no battery-full-pending intent)"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit: zero writes (no install verb for unit or sleep hook)"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "Stage D enable missing-unit: enable --now NEVER called"
+    assert_contains "required source $sandbox/ec/systemd/c640-battery-limit.service is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit: refusal names the missing source"
+    assert_not_contains "service and resume hook enabled" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit: NO false success line"
+
+    # Missing unit source, DRY_RUN mirror: still rc 1, still no writes.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-battery-limit.service"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" DRY_RUN=1
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; enable_battery_service || rc=$?; printf "%s\n" "$rc" > "$2/enable-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-unit dry: rc 1 refusal in preview too"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-unit dry: manifest byte-identical"
+    assert_contains "required source $sandbox/ec/systemd/c640-battery-limit.service is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-unit dry: refusal names the missing source"
+
+    # Missing sleep-hook source only.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-ec-sleep.sh"
+    before="$(file_hex "$mp")"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep: rc 1 refusal"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-sleep: manifest byte-identical (no service record, no intent)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep: zero service records"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep: zero actions (no battery-full-pending intent)"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep: zero writes (no install verb for unit or sleep hook)"
+    enable_count="$(grep -c "enable --now c640-battery-limit.service" "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$enable_count" "Stage D enable missing-sleep: enable --now NEVER called"
+    assert_contains "required source $sandbox/ec/systemd/c640-ec-sleep.sh is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep: refusal names the missing source"
+    assert_not_contains "service and resume hook enabled" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep: NO false success line"
+
+    # Missing sleep-hook source, DRY_RUN mirror: still rc 1.
+    _setup_ec_enable_install_sandbox "$sandbox"
+    rm -f "$sandbox/ec/systemd/c640-ec-sleep.sh"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub" DRY_RUN=1
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        rc=0; enable_battery_service || rc=$?; printf "%s\n" "$rc" > "$2/enable-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/enable-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D enable missing-sleep dry: rc 1 refusal in preview too"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage D enable missing-sleep dry: manifest byte-identical"
+    assert_contains "required source $sandbox/ec/systemd/c640-ec-sleep.sh is missing or unreadable" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D enable missing-sleep dry: refusal names the missing source"
+}
+
 test_ec_enable_battery_install_scope_coexistence() {
     # R73-03A (3) + enable-entry migration: the production writer no
     # longer probes --global for a SYSTEM add, so even a stub whose
@@ -26884,7 +28716,12 @@ test_ec_enable_battery_install_scope_coexistence() {
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *"--global cat"*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
@@ -27099,7 +28936,11 @@ test_ec_enable_state_query_error_blocks_enable() {
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) printf 'Failed to connect to bus: No such file or directory\n' >&2; exit 1 ;;
     *) exit 0 ;;
@@ -27131,7 +28972,11 @@ EOF
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo inactive; exit 3 ;;
     *) exit 0 ;;
@@ -27155,7 +29000,11 @@ EOF
     cat > "$sandbox/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
+    *cat*)
+        if ! grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+            echo 'No files found for c640-battery-limit.service.' >&2; exit 1
+        fi
+        echo '[Unit]'; exit 0 ;;
     *is-enabled*) echo disabled; exit 1 ;;
     *is-active*) echo activating; exit 3 ;;
     *) exit 0 ;;
@@ -27179,8 +29028,8 @@ EOF
 test_ec_enable_enabled_runtime_blocks_enable() {
     # R73-03 residual: is-enabled "enabled-runtime" rc 0 (unit exists,
     # is-active active) is runtime-only enablement, NOT a persistent
-    # enabled baseline — the writer refuses rc 1, so the enable body
-    # must stop BEFORE battery-full-pending, daemon-reload, or
+    # enabled baseline. Preflight must stop before deployment,
+    # battery-full-pending, daemon-reload, or
     # enable --now, with no service record and no actions. (Making
     # enablement persistent or fully disabling, then retrying, is the
     # operator recovery; the canonical disabled/inactive positive
@@ -27211,24 +29060,219 @@ EOF
         "R73-03 EC enable enabled-runtime: zero actions (no battery-full-pending intent)"
     assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "R73-03 EC enable enabled-runtime: no service record written"
-    assert_contains "Failed to query system-scope unit c640-battery-limit.service via systemctl is-enabled (rc=0)" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03 EC enable enabled-runtime: query refusal logged"
-    assert_contains "refusing to enable c640-battery-limit.service" \
-        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
-        "R73-03 EC enable enabled-runtime: enable refusal logged"
+    assert_contains "Refusing to enable c640-battery-limit.service because its original state" \
+        "$(cat "$sandbox/log.txt")" "R73-03 EC enable enabled-runtime: preflight refusal logged"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log")" "R73-03 EC enable enabled-runtime: no deployment"
+}
+
+_power_stub_unit() {
+    # $1=sandbox $2=unit $3=present $4=enabled $5=active (0/1 each):
+    # (re)seed one unit's state files for the stateful stub below.
+    local sandbox="$1" unit="$2"
+    mkdir -p "$sandbox/units"
+    rm -f "$sandbox/units/$unit.present" "$sandbox/units/$unit.enabled" "$sandbox/units/$unit.active"
+    if [ "$3" = "1" ]; then : > "$sandbox/units/$unit.present"; fi
+    if [ "$4" = "1" ]; then : > "$sandbox/units/$unit.enabled"; fi
+    if [ "$5" = "1" ]; then : > "$sandbox/units/$unit.active"; fi
+}
+
+_write_power_stateful_systemctl_stub() {
+    # $1=sandbox — stateful systemctl stub for the #64 power tests.
+    # Per-unit state lives in $sandbox/units/<unit>.{present,enabled,active}
+    # (seed via _power_stub_unit; a package postinst flip is modelled
+    # by _write_power_pkg_stub flipping those files). Uses the BASE
+    # strict forms only: cat present rc0 / exact absent text rc1,
+    # is-enabled enabled rc0 / disabled rc1 (absent rc4),
+    # is-active active rc0 / inactive rc3 (absent rc4), enable/disable
+    # exact absent rc1, stop exact absent ("not loaded") rc5, start
+    # exact absent ("not found") rc5. Every invocation logs one
+    # "systemctl-stub ..." line to STUB_CALL_LOG (the sudo stub adds
+    # its own "systemctl ..." line for sudo-wrapped verbs, so counts
+    # anchor on the stub prefix). Failure knobs (space-separated unit
+    # lists in the environment): STUB_POWER_ENABLE_FAIL_UNITS makes
+    # enable fail rc1 with generic text and no state change;
+    # STUB_POWER_DISABLE_FAIL_UNITS makes disable fail rc1 with
+    # GENERIC text (never the exact-absent form) and no state change.
+    # R74 journal knobs: a unit with a $sandbox/units/<unit>.probefail
+    # marker file fails every `cat` probe generically (state unknown);
+    # STUB_POWER_ENABLE_PROBEFAIL_UNITS makes a successful enable
+    # plant that marker (so the post-enable resolve probe fails);
+    # STUB_POWER_POSTINST_PROBEFAIL (pkg stub) plants it at package
+    # time (so the post-package resolve probe fails).
+    local sandbox="$1"
+    mkdir -p "$sandbox/units" "$sandbox/stub"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '_CROS_SANDBOX=%q\n' "$sandbox"
+        cat << 'EOF'
+printf 'systemctl-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+_unit=""
+for _a in "$@"; do _unit="$_a"; done
+case "$_unit" in
+    *.service) _unit="${_unit%.service}" ;;
+esac
+_state="$_CROS_SANDBOX/units/$_unit"
+_present=0
+if [ -e "$_state.present" ]; then _present=1; fi
+_in_list() {
+    case " $1 " in
+        *" $_unit "*) return 0 ;;
+    esac
+    return 1
+}
+_verb=""
+for _a in "$@"; do
+    case "$_a" in
+        cat | is-enabled | is-active | enable | disable | start | stop)
+            _verb="$_a"
+            break
+            ;;
+    esac
+done
+case "$_verb" in
+    cat)
+        if [ -e "$_state.probefail" ]; then
+            printf 'stub: forced probe failure for %s\n' "$_unit" >&2
+            exit 1
+        fi
+        if [ "$_present" = "1" ]; then
+            printf '[Unit]\nDescription=%s stub\n' "$_unit"
+            exit 0
+        fi
+        printf 'Unit %s.service could not be found.\n' "$_unit" >&2
+        exit 1
+        ;;
+    is-enabled)
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to get unit file state for %s.service: No such file or directory\n' "$_unit" >&2
+            exit 4
+        fi
+        if [ -e "$_state.enabled" ]; then
+            echo enabled
+            exit 0
+        fi
+        echo disabled
+        exit 1
+        ;;
+    is-active)
+        if [ "$_present" != "1" ]; then
+            printf 'Unit %s.service could not be found.\n' "$_unit" >&2
+            exit 4
+        fi
+        if [ -e "$_state.active" ]; then
+            echo active
+            exit 0
+        fi
+        echo inactive
+        exit 3
+        ;;
+    enable)
+        if _in_list "${STUB_POWER_ENABLE_FAIL_UNITS:-}"; then
+            printf 'stub: forced enable failure for %s\n' "$_unit" >&2
+            exit 1
+        fi
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to enable unit: Unit file /etc/systemd/system/%s.service does not exist.\n' "$_unit" >&2
+            exit 1
+        fi
+        : > "$_state.enabled"
+        case "$*" in
+            *--now*) : > "$_state.active" ;;
+        esac
+        if _in_list "${STUB_POWER_ENABLE_PROBEFAIL_UNITS:-}"; then
+            : > "$_state.probefail"
+        fi
+        exit 0
+        ;;
+    disable)
+        if _in_list "${STUB_POWER_DISABLE_FAIL_UNITS:-}"; then
+            printf 'stub: generic disable failure for %s\n' "$_unit" >&2
+            exit 1
+        fi
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to disable unit: Unit file /etc/systemd/system/%s.service does not exist.\n' "$_unit" >&2
+            exit 1
+        fi
+        rm -f "$_state.enabled"
+        exit 0
+        ;;
+    start)
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to start %s.service: Unit %s.service not found.\n' "$_unit" "$_unit" >&2
+            exit 5
+        fi
+        : > "$_state.active"
+        exit 0
+        ;;
+    stop)
+        if [ "$_present" != "1" ]; then
+            printf 'Failed to stop %s.service: Unit %s.service not loaded.\n' "$_unit" "$_unit" >&2
+            exit 5
+        fi
+        rm -f "$_state.active"
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+    } > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+}
+
+_write_power_pkg_stub() {
+    # $1=sandbox — writes $sandbox/pkg-stub.sh defining an
+    # install_packages() override (sourced by _run_power_install
+    # after its default): logs one "install_packages ..." line, flips
+    # each unit in $STUB_POWER_POSTINST_FLIP to
+    # present+enabled+active (the package-postinst simulation),
+    # plants a probefail marker for each unit in
+    # $STUB_POWER_POSTINST_PROBEFAIL, and returns
+    # ${STUB_POWER_PKG_RC:-0}.
+    local sandbox="$1"
+    cat > "$sandbox/pkg-stub.sh" << 'EOF'
+install_packages() {
+    printf 'install_packages %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+    local _u _sb="${STUB_DIR%/stub}"
+    mkdir -p "$_sb/units"
+    for _u in ${STUB_POWER_POSTINST_FLIP:-}; do
+        : > "$_sb/units/$_u.present"
+        : > "$_sb/units/$_u.enabled"
+        : > "$_sb/units/$_u.active"
+    done
+    for _u in ${STUB_POWER_POSTINST_PROBEFAIL:-}; do
+        : > "$_sb/units/$_u.probefail"
+    done
+    return "${STUB_POWER_PKG_RC:-0}"
+}
+EOF
+}
+
+_power_service_dump() {
+    # $1=manifest path — prints per service record
+    # "<name>:<was_present>:<was_enabled>:<was_active>:<project_mutated>:<attempt_pending>:<pending_pre_state>"
+    # (JSON booleans lower-cased via Python str(); a missing field
+    # prints "None"; a present pending_pre_state prints its raw enum,
+    # e.g. "absent" or "present:0:0"), space-separated, in manifest
+    # order.
+    python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}:{}:{}:{}:{}:{}".format(s["name"], str(s.get("was_present")).lower(), str(s["was_enabled"]).lower(), str(s["was_active"]).lower(), str(s.get("project_mutated")).lower(), str(s.get("attempt_pending")).lower(), str(s.get("pending_pre_state")).lower()) for s in ss))' "$1" 2> /dev/null || echo MISSING
 }
 
 _run_power_install() {
-    # $1=sandbox. Runs the REAL install_power wrapper under the
-    # sandbox copy (setup_caller_uninstall_sandbox power) with the
-    # package/DMI seams stubbed; config sources are absent under the
-    # sandbox SCRIPT_DIR, so those deploy branches skip. rc lands in
-    # $sandbox/install-rc.txt. The `|| rc=$?` dispatch deliberately
-    # suppresses errexit inside the body (the harness class that hid
-    # the bare manifest_add_service calls): the guard must refuse
-    # explicitly, not rely on `set -e`.
-    local sandbox="$1"
+    # $1=sandbox [$2=DISTRO_FAMILY override, default debian]. Runs
+    # the REAL install_power wrapper under the sandbox copy
+    # (setup_caller_uninstall_sandbox power) with the package/DMI
+    # seams stubbed and config paths sandboxed.
+    # If $sandbox/pkg-stub.sh exists it is sourced
+    # after the default install_packages definition (see
+    # _write_power_pkg_stub). STUB_POWER_* knob variables exported
+    # by the caller are inherited by the sandbox shell and by the
+    # systemctl/pkg stubs. rc lands in $sandbox/install-rc.txt. The
+    # `|| rc=$?` dispatch deliberately suppresses errexit inside the
+    # body (the harness class that hid the bare manifest_add_service
+    # calls): the flow must refuse explicitly, not rely on `set -e`.
+    local sandbox="$1" distro_family="${2:-debian}"
     : > "$sandbox/caller.log"
     : > "$sandbox/log.txt"
     if run_sandboxed "$sandbox" '
@@ -27238,13 +29282,55 @@ _run_power_install() {
         get_real_user() { echo "testuser"; }
         check_dmi_board() { return 0; }
         install_packages() { return 0; }
-        DISTRO_FAMILY=debian
+        if [ -f "$2/pkg-stub.sh" ]; then source "$2/pkg-stub.sh"; fi
+        DISTRO_FAMILY="$3"
         # Capture stdout/stderr: the success banner is a log_section
         # (terminal-only, never LOG_FILE), so banner assertions read
         # install.stdout, while log_error lines also land in log.txt.
         rc=0; install_power > "$2/install.stdout" 2>&1 || rc=$?
         printf "%s\n" "$rc" > "$2/install-rc.txt"
-    ' "$2"; then
+    ' "$distro_family"; then
+        :
+    else
+        :
+    fi
+}
+
+_run_power_uninstall() {
+    # $1=sandbox. Runs the REAL uninstall_power wrapper (plain call,
+    # errexit preserved) capturing combined output to
+    # $sandbox/uninstall.stdout (rollback python prints land there);
+    # rc lands in $sandbox/uninstall-rc.txt. STUB_POWER_* knobs
+    # exported by the caller reach the systemctl stub.
+    local sandbox="$1" rc=0
+    : > "$sandbox/caller.log"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$2/install-caller-sandbox.sh"
+        get_real_user() { echo "testuser"; }
+        uninstall_power > "$2/uninstall.stdout" 2>&1
+    '; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$rc" > "$sandbox/uninstall-rc.txt"
+}
+
+_power_operator_mark_mutated() {
+    # $1=sandbox $2=unit — operator recovery for a PENDING power
+    # record whose outcome the operator has confirmed project-owned:
+    # run the REAL manifest_mark_service_mutated writer against the
+    # sandbox manifest. rc lands in $sandbox/operator-rc.txt.
+    local sandbox="$1" unit="$2"
+    if run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+            STUB_DIR="$2/stub"
+        source "$1/lib/backup.sh"
+        rc=0; manifest_mark_service_mutated "$3" "power" "system" || rc=$?
+        printf "%s\n" "$rc" > "$2/operator-rc.txt"
+    ' "$unit"; then
         :
     else
         :
@@ -27260,7 +29346,9 @@ test_power_install_enabled_runtime_service_record_failure_refuses_enable() {
     # pre-fix code: the classifier accepted enabled-runtime as
     # was_enabled=1 AND the bare calls let the enables run regardless.
     # Positive twin: canonical disabled/inactive wording mints both
-    # records, enables each unit exactly once, rc 0 with the banner.
+    # records, enables each unit exactly once, rc 0 with the banner
+    # (now before any enable). The pre-package capture also precedes
+    # install_packages, which the logging pkg stub proves never runs.
     local sandbox="/tmp/rollback-test-power-enabled-runtime"
     local mp="$sandbox/manifest/install-manifest.json"
     local enable_count
@@ -27276,9 +29364,12 @@ case "$*" in
 esac
 EOF
     chmod +x "$sandbox/stub/systemctl"
+    _write_power_pkg_stub "$sandbox"
     _run_power_install "$sandbox"
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime: install rc 1 when the thermald service record is refused"
+    assert_not_contains "install_packages" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: install_packages NEVER called (capture precedes packages)"
     enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "0" "$enable_count" "R73-03 power enabled-runtime: enable --now thermald NEVER called"
     enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
@@ -27295,63 +29386,59 @@ EOF
     assert_contains "Failed to record the thermald system-scope service state; refusing to enable thermald" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "R73-03 power enabled-runtime: enable refusal logged"
+    assert_contains "Refusing to install power packages: a pre-install service baseline could not be captured" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R73-03 power enabled-runtime: package refusal logged"
 
-    # Positive canonical twin: disabled rc 1 + inactive rc 3 mint
-    # false/false records for both units and enable each once.
+    # Positive canonical twin: present disabled/inactive units (the
+    # stateful stub flips them on enable --now, so the post-enable
+    # verification can genuinely pass) mint false/false records,
+    # enable each unit exactly once, promote both records on the
+    # verified enable, and finish rc 0 with the banner.
     setup_caller_uninstall_sandbox "$sandbox" power
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
     _run_power_install "$sandbox"
     assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: install rc 0"
-    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "R73-03 power enabled-runtime positive twin: enable --now thermald exactly once"
-    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "R73-03 power enabled-runtime positive twin: enable --now tlp exactly once"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: both power service records written"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "R73-03 power enabled-runtime positive twin: thermald+tlp records"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R73-03 power enabled-runtime positive twin: present records promoted by the verified enables"
     assert_contains "Power optimizations installed successfully!" \
         "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "R73-03 power enabled-runtime positive twin: success banner logged"
 }
 
 test_power_install_enable_failure_no_success_banner() {
-    # Stage-4 enable-failure honesty: a failed `enable --now` (e.g.
-    # masked/absent unit) must NOT be swallowed by `|| true` into a
-    # success banner. Both enables are attempted (no fail-fast), each
-    # failure is log_error-ed by unit, the install returns 1 before
-    # the banner/follow-up echoes, and both pre-enable records
-    # (false/false, captured before any enable) are retained for
-    # uninstall/retry. Symmetric tlp-fail sub-case swaps the unit.
-    # Positive twin (both succeed rc 0 + banner) is the Stage1 test
-    # above and must keep passing.
+    # Stage-4 enable-failure honesty (now stateful, #64): a failed
+    # `enable --now` (e.g. masked/absent unit) must NOT be swallowed
+    # into a success banner. Both enables are attempted (no
+    # fail-fast), each failure is log_error-ed by unit, the install
+    # returns 1 before the banner/follow-up echoes, and both
+    # pre-package records (false/false, captured before packages) are
+    # retained for uninstall/retry. The successfully enabled unit is
+    # promoted (verified enable); the failed unit, whose state still
+    # equals its baseline, stays unpromoted. Symmetric tlp-fail
+    # sub-case swaps the unit. Positive twin above must keep passing.
     local sandbox="/tmp/rollback-test-power-enable-fail"
     local mp="$sandbox/manifest/install-manifest.json"
     local enable_count dump
 
     setup_caller_uninstall_sandbox "$sandbox" power
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *"enable --now thermald"*) printf 'stub: forced thermald enable failure\n' >&2; exit 1 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_FAIL_UNITS=thermald
     _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_FAIL_UNITS
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald): install rc 1 (errexit-suppressed dispatch)"
     assert_contains "Failed to enable thermald (rc=1)" \
@@ -27360,35 +29447,32 @@ EOF
     assert_not_contains "Failed to enable tlp" \
         "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(thermald): no tlp failure logged (tlp enable succeeded)"
+    assert_not_contains "Failed to verify tlp" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): tlp verified enabled+active"
+    assert_contains "Failed to verify thermald after enable (state=present:0:0" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage4 power enable-fail(thermald): thermald verification failure logged with observed state"
     assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(thermald): NO success banner in install.stdout"
     assert_not_contains "To test your S0ix Modern Standby health" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(thermald): no follow-up echo after failure"
-    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(thermald): enable --now thermald attempted exactly once"
-    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(thermald): enable --now tlp attempted exactly once (no fail-fast)"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
-        "Stage4 power enable-fail(thermald): both service records retained (capture precedes enable)"
+        "Stage4 power enable-fail(thermald): both service records retained (capture precedes packages)"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald): thermald+tlp records retained"
-    dump="$(python3 -c 'import json,sys; ss=json.load(open(sys.argv[1]))["services"]; print(" ".join("{}:{}/{}".format(s["name"], str(s["was_enabled"]).lower(), str(s["was_active"]).lower()) for s in ss))' "$mp" 2> /dev/null || echo MISSING)"
-    assert_eq "thermald:false/false tlp:false/false" "$dump" \
-        "Stage4 power enable-fail(thermald): records are false/false (pre-enable capture)"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "Stage4 power enable-fail(thermald): false/false baselines retained; only verified tlp promoted"
 
-    # Heal sub-case (same sandbox): stub swapped to canonical success,
-    # rerun converges rc 0 with the banner, and the first-wins records
-    # stay exactly two (no duplicates, originals preserved).
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    # Heal sub-case (same sandbox): enable failure knob cleared, the
+    # stateful stub now flips thermald on enable; rerun converges
+    # rc 0 with the banner, both records promoted, and the
+    # first-wins baselines stay exactly two records (no duplicates,
+    # originals preserved).
     _run_power_install "$sandbox"
     assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald) heal: install rc 0 in same sandbox"
@@ -27399,21 +29483,17 @@ EOF
         "Stage4 power enable-fail(thermald) heal: still exactly 2 service records (first-wins)"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(thermald) heal: thermald+tlp records preserved"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "Stage4 power enable-fail(thermald) heal: both records promoted, baselines preserved"
 
     # Symmetric sub-case: tlp fails, thermald succeeds.
     setup_caller_uninstall_sandbox "$sandbox" power
-    cat > "$sandbox/stub/systemctl" << 'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    *cat*) echo '[Unit]'; exit 0 ;;
-    *is-enabled*) echo disabled; exit 1 ;;
-    *is-active*) echo inactive; exit 3 ;;
-    *"enable --now tlp"*) printf 'stub: forced tlp enable failure\n' >&2; exit 1 ;;
-    *) exit 0 ;;
-esac
-EOF
-    chmod +x "$sandbox/stub/systemctl"
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_FAIL_UNITS=tlp
     _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_FAIL_UNITS
     assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): install rc 1"
     assert_contains "Failed to enable tlp (rc=1)" \
@@ -27421,14 +29501,1305 @@ EOF
         "Stage4 power enable-fail(tlp): log_error names the failed tlp enable"
     assert_not_contains "Power optimizations installed successfully!" "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
         "Stage4 power enable-fail(tlp): NO success banner in install.stdout"
-    enable_count="$(grep -c "enable --now thermald" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(tlp): enable --now thermald attempted exactly once"
-    enable_count="$(grep -c "enable --now tlp" "$sandbox/caller.log" 2> /dev/null || true)"
+    enable_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
     assert_eq "1" "$enable_count" "Stage4 power enable-fail(tlp): enable --now tlp attempted exactly once"
     assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): both service records retained"
     assert_eq "thermald tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
         "Stage4 power enable-fail(tlp): thermald+tlp records retained"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "Stage4 power enable-fail(tlp): only verified thermald promoted"
+}
+
+test_power_postinst_flip_absent_baseline_promotes_and_uninstall_disables() {
+    # #64 core: both units are confirmed-absent before packages; the
+    # package postinst flips both to present+enabled+active. The
+    # pre-package capture must record absent baselines (was_present=
+    # false), the reconcile must promote both records, install must
+    # succeed with the banner, and uninstall must run the rollback
+    # verbs (disable+stop) and consume both records.
+    local sandbox="/tmp/rollback-test-power-postinst-flip"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 postinst-flip: install rc 0"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 postinst-flip: success banner"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 postinst-flip: packages installed after capture"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "#64 postinst-flip: absent baselines promoted by the postinst reconcile"
+    assert_contains "Detected a thermald state change from its pre-install baseline (absent -> present:1:1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 postinst-flip: thermald reconcile logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 postinst-flip: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 postinst-flip: both records consumed by uninstall"
+    local _u
+    for _u in thermald tlp; do
+        verb_count="$(grep -c "^systemctl-stub disable $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 postinst-flip: uninstall disables $_u exactly once"
+        verb_count="$(grep -c "^systemctl-stub stop $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 postinst-flip: uninstall stops $_u exactly once"
+        if [ -e "$sandbox/units/$_u.enabled" ] || [ -e "$sandbox/units/$_u.active" ]; then
+            fail "#64 postinst-flip: $_u back at the disabled+inactive absent goal"
+        else
+            ok
+        fi
+        assert_contains "[RESTORED SERVICE] $_u" \
+            "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+            "#64 postinst-flip: $_u restored marker logged"
+    done
+}
+
+test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs() {
+    # Partial postinst flip: only thermald appears during packages;
+    # tlp stays absent and its enable fails with the exact absent
+    # form, so install rc 1 with no banner. thermald is promoted
+    # (uninstall disables/stops it); tlp stays unpromoted (uninstall
+    # consumes its record with NO systemctl verbs at all).
+    local sandbox="/tmp/rollback-test-power-partial-flip"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_POSTINST_FLIP=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 partial-flip: install rc 1 (tlp enable fails on the absent unit)"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 partial-flip: no success banner"
+    assert_contains "Failed to enable tlp (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 partial-flip: tlp enable failure logged"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "#64 partial-flip: thermald promoted, tlp unpromoted"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 partial-flip: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 partial-flip: both records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "#64 partial-flip: uninstall disables promoted thermald"
+    verb_count="$(grep -c '^systemctl-stub stop thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "#64 partial-flip: uninstall stops promoted thermald"
+    verb_count="$(grep -c 'systemctl-stub .*tlp' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 partial-flip: uninstall runs NO systemctl verb for unpromoted tlp"
+    assert_contains "Consuming service record without systemctl verbs (project_mutated=false; this project never mutated tlp): tlp" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 partial-flip: verb-less consume of tlp logged"
+    if [ -e "$sandbox/units/thermald.enabled" ] || [ -e "$sandbox/units/thermald.active" ]; then
+        fail "#64 partial-flip: thermald disabled+inactive after uninstall"
+    else
+        ok
+    fi
+}
+
+test_power_pkg_failure_before_mutation_admin_state_untouched() {
+    # Package failure before any mutation (no postinst flip): install
+    # rc 1 under the suppressed dispatch, NO config backup/deploy and
+    # NO enables are attempted (config sources are planted so a
+    # fall-through would mint file records), and both absent records
+    # stay unpromoted. An admin then installs+enables thermald
+    # externally; uninstall must consume both records with no verbs
+    # and leave the admin state untouched.
+    local sandbox="/tmp/rollback-test-power-pkg-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    mkdir -p "$sandbox/power/tlp" "$sandbox/power/modprobe.d" \
+        "$sandbox/power/systemd/logind.conf.d" "$sandbox/power/wireplumber"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    printf 'MODPROBE_CONF\n' > "$sandbox/power/modprobe.d/99-hp-c640-power.conf"
+    printf 'LOGIND_CONF\n' > "$sandbox/power/systemd/logind.conf.d/99-hp-c640-lid.conf"
+    printf 'WP_CONF\n' > "$sandbox/power/wireplumber/50-disable-suspend.conf"
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: install rc 1"
+    assert_contains "Failed to install thermald/tlp packages (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: package failure logged"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: no success banner"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: package stub invoked once"
+    assert_not_contains "install -D" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: no config deploy attempted"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 pkg-fail: no enable attempted"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: no config file records minted (configs never attempted)"
+    assert_eq "thermald:false:false:false:false:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "#64 pkg-fail: both absent records retained unpromoted"
+
+    # Admin installs+enables thermald externally after the failure.
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 pkg-fail: both records consumed"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 pkg-fail: uninstall runs NO systemctl verbs"
+    assert_contains "project_mutated=false; this project never mutated thermald" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 pkg-fail: thermald verb-less consume logged"
+    if [ -e "$sandbox/units/thermald.present" ] && [ -e "$sandbox/units/thermald.enabled" ] && [ -e "$sandbox/units/thermald.active" ]; then
+        ok
+    else
+        fail "#64 pkg-fail: admin thermald state untouched by uninstall"
+    fi
+}
+
+test_power_missing_profile_preflight() {
+    local sandbox="/tmp/rollback-test-power-missing-profile"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local profile
+    for profile in tlp/99-hp-c640.conf modprobe.d/99-hp-c640-power.conf \
+        systemd/logind.conf.d/99-hp-c640-lid.conf wireplumber/50-disable-suspend.conf; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_pkg_stub "$sandbox"
+        _write_power_stateful_systemctl_stub "$sandbox"
+        rm "$sandbox/power/$profile"
+        _run_power_install "$sandbox"
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "Missing power profile $profile refuses install"
+        assert_contains "Missing or unreadable power configuration: $sandbox/power/$profile" "$(cat "$sandbox/install.stdout")" "Missing power profile names $profile"
+        assert_not_contains "install_packages" "$(cat "$sandbox/caller.log")" "Missing $profile skips packages"
+        assert_not_contains "systemctl-stub" "$(cat "$sandbox/caller.log")" "Missing $profile skips systemctl"
+        assert_eq "0" "$(manifest_count "$mp" services)" "Missing $profile skips capture"
+    done
+}
+
+test_power_aborted_package_preparation() {
+    # R74-12: fail the second begin either before its write or after
+    # rename. Nothing was dispatched; a later admin change must survive
+    # both direct uninstall and a successful re-baselining retry.
+    local sandbox="/tmp/rollback-test-power-aborted-package"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local mode
+    for mode in before after cleanup; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_stateful_systemctl_stub "$sandbox"
+        _write_power_pkg_stub "$sandbox"
+        _power_stub_unit "$sandbox" thermald 1 0 0
+        _power_stub_unit "$sandbox" tlp 1 0 0
+        cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [ -n "${STUB_POWER_BEGIN_FAILURE:-}" ]; then
+    if [[ "$2" == *"MANIFEST_SERVICE_ATTEMPT_PENDING"* ]] && [ "${4:-}" = tlp ]; then
+        if [ "$STUB_POWER_BEGIN_FAILURE" = after ]; then
+            /usr/bin/python3 "$@" || exit 2
+        fi
+        exit 1
+    fi
+    if [[ "$2" == *"MANIFEST_SERVICE_ATTEMPT_CLEAR"* ]] && [ "${4:-}" = thermald ] && [ "$STUB_POWER_BEGIN_FAILURE" = cleanup ]; then
+        exit 1
+    fi
+fi
+exec /usr/bin/python3 "$@"
+EOF
+        chmod +x "$sandbox/stub/python3"
+        export STUB_POWER_BEGIN_FAILURE="$mode"
+        _run_power_install "$sandbox"
+        unset STUB_POWER_BEGIN_FAILURE
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "R74-12 $mode: second begin failed"
+        assert_contains "Failed to record the pending tlp" "$(cat "$sandbox/install.stdout")" "R74-12 $mode: tlp journal write reached"
+        assert_not_contains "install_packages thermald tlp" "$(cat "$sandbox/caller.log")" "R74-12 $mode: packages never dispatched"
+        assert_not_contains "enable --now" "$(cat "$sandbox/caller.log")" "R74-12 $mode: no enables"
+        _power_stub_unit "$sandbox" thermald 1 1 1
+        if [ "$mode" = cleanup ]; then
+            assert_contains "Could not confirm cleanup" "$(cat "$sandbox/install.stdout")" "R74-12: cleanup failure reported"
+            _run_power_uninstall "$sandbox"
+            assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "R74-12: unconfirmed cleanup blocks rollback"
+            assert_eq "thermald:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" "R74-12: failed cleanup keeps original pending evidence"
+        else
+            assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" "R74-12 $mode: undispatched journals cleared"
+            if [ "$mode" = after ]; then
+                _run_power_install "$sandbox"
+                assert_eq "0" "$(cat "$sandbox/install-rc.txt")" "R74-12: retry re-baselines admin state"
+                assert_contains "thermald:true:true:true:false:false:none" "$(_power_service_dump "$mp")" "R74-12: retry does not claim admin service"
+            fi
+            _run_power_uninstall "$sandbox"
+            assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt")" "R74-12 $mode: uninstall succeeds"
+            assert_eq "0" "$(manifest_count "$mp" services)" "R74-12 $mode: no stranded journals"
+        fi
+        assert_not_contains "thermald" "$(cat "$sandbox/caller.log")" "R74-12 $mode: no rollback verbs for admin-owned thermald"
+    done
+}
+
+test_power_single_enable_begin_post_rename_cleanup() {
+    # R74-18: a TLP enable-begin write can be visible after rename even
+    # when durability reports failure. TLP enable never dispatches; clear only
+    # this invocation's newly staged journal. A prior pending journal is
+    # covered by the negative control below.
+    local sandbox="/tmp/rollback-test-power-enable-begin-postrename"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_SERVICE_ATTEMPT_PENDING"* ]] && [ "${4:-}" = tlp ] &&
+    [ ! -e "$STUB_DIR/visible.json" ] && grep -q '^systemctl-stub enable --now thermald' "$STUB_CALL_LOG"; then
+    # Fail only after the real enable journal has become visible.
+    /usr/bin/python3 "$@" || exit 2
+    cp "$3" "$STUB_DIR/visible.json" || exit 2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    _run_power_install "$sandbox"
+    assert_contains "tlp:true:false:false:false:true:present:0:0" "$(_power_service_dump "$sandbox/stub/visible.json")" "R74-18: enable intent visible before simulated failure"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "R74-18: post-rename enable begin failure aborts install"
+    assert_not_contains "enable --now tlp" "$(cat "$sandbox/caller.log")" "R74-18: failed begin never dispatches TLP enable"
+    assert_contains "tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" "R74-18: newly staged TLP intent cleared"
+
+    # External change after the failed attempt must be re-baselined on retry.
+    _power_stub_unit "$sandbox" tlp 1 1 1
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt")" "R74-18: retry heals after external change"
+    assert_contains "tlp:true:true:true:false:false:none" "$(_power_service_dump "$mp")" "R74-18: retry preserves admin TLP state"
+
+    # Negative control: previously unresolved intent is never auto-cleared
+    # by an enable-begin failure path.
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_PROBEFAIL_UNITS=tlp
+    _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_PROBEFAIL_UNITS
+    assert_contains "tlp:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" "R74-18 negative: dispatched enable left unresolved"
+    rm -f "$sandbox/units/tlp.probefail"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt")" "R74-18 negative: unresolved prior attempt blocks install"
+    assert_not_contains "install_packages" "$(cat "$sandbox/caller.log")" "R74-18 negative: retry blocked before package dispatch"
+    assert_contains "tlp:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" "R74-18 negative: prior pending evidence retained"
+}
+
+test_power_conflicting_service_records() {
+    local sandbox="/tmp/rollback-test-power-conflicting-records"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target
+    for target in thermald thermald.service; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_stateful_systemctl_stub "$sandbox"
+        write_demo_services_manifest "$sandbox" '[
+            {"component":"power","name":"thermald","was_enabled":false,"was_active":false,"project_mutated":true},
+            {"component":"power","name":"'"$target"'","scope":"system","was_enabled":false,"was_active":false,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:0:0"},
+            {"component":"power","name":"tlp","was_present":false,"was_enabled":true,"was_active":true,"project_mutated":true}
+        ]'
+        _run_power_uninstall "$sandbox"
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "Conflicting power records ($target) fail rollback"
+        assert_contains "duplicate power service records" "$(cat "$sandbox/uninstall.stdout")" "Duplicate $target rejected before any verb"
+        assert_contains "baseline=inconsistent:present:1:1" "$(cat "$sandbox/uninstall.stdout")" "Inconsistent promoted baseline rejected"
+        assert_eq "3" "$(manifest_count "$mp" services)" "All conflicting power records retained"
+        assert_not_contains "systemctl-stub" "$(cat "$sandbox/caller.log")" "No systemctl actions on contradictory records"
+    done
+}
+
+test_power_config_deploy_failure_refuses_enables() {
+    # Config-deploy failure AFTER packages succeed: the tlp config
+    # `install -D` is forced to fail (stub install binary exits 1).
+    # Install must rc 1 with no success banner and NO enables, while
+    # the pre-package present-disabled baselines are retained
+    # UNPROMOTED (packages ran but flipped nothing; enables never
+    # ran). The caller log proves order: install_packages ran before
+    # the failing config install.
+    local sandbox="/tmp/rollback-test-power-cfg-fail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count pkg_line install_line
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    mkdir -p "$sandbox/power/tlp"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    cat > "$sandbox/stub/install" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *0644*)
+        printf 'install-stub %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+        printf 'stub: forced power config install failure\n' >&2
+        exit 1
+        ;;
+    *)
+        exec /usr/bin/install "$@"
+        ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/install"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 cfg-fail: install rc 1 when config deploy fails"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 cfg-fail: no success banner"
+    assert_contains "Failed to deploy $sandbox/etc/tlp.d/99-hp-c640.conf (rc=1)" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 cfg-fail: config deploy failure logged"
+    assert_contains "Power configuration deployment failed; refusing to enable thermald/tlp" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 cfg-fail: refusal before enables logged"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "#64 cfg-fail: no enable --now attempted"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "#64 cfg-fail: baselines retained unpromoted"
+    pkg_line="$(grep -n '^install_packages thermald tlp$' "$sandbox/caller.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    install_line="$(grep -n '^install-stub ' "$sandbox/caller.log" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    if [ -n "$pkg_line" ] && [ -n "$install_line" ] && [ "$pkg_line" -lt "$install_line" ]; then
+        ok
+    else
+        fail "#64 cfg-fail: packages ran before the failing config install (pkg_line='$pkg_line' install_line='$install_line')"
+    fi
+}
+
+test_power_present_disabled_promoted_uninstall_restores() {
+    # Present-disabled baseline: install enables both units (verified
+    # -> promoted) rc 0; uninstall restores disabled+inactive via the
+    # rollback verbs and consumes both records.
+    local sandbox="/tmp/rollback-test-power-present-disabled"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count _u
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 present-disabled: install rc 0"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "#64 present-disabled: verified enables promoted both records"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 present-disabled: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 present-disabled: records consumed"
+    for _u in thermald tlp; do
+        verb_count="$(grep -c "^systemctl-stub disable $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 present-disabled: uninstall disables $_u"
+        verb_count="$(grep -c "^systemctl-stub stop $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 present-disabled: uninstall stops $_u"
+        if [ -e "$sandbox/units/$_u.enabled" ] || [ -e "$sandbox/units/$_u.active" ]; then
+            fail "#64 present-disabled: $_u restored disabled+inactive"
+        else
+            ok
+        fi
+    done
+}
+
+test_power_enable_failure_no_diff_unpromoted_then_heal_promotes() {
+    # Enable fails with no state diff (both units stay at their
+    # present-disabled baseline): install rc 1, no banner, records
+    # retained UNPROMOTED. Retry with the enables fixed converges
+    # rc 0 promoted (first-wins baselines preserved), and uninstall
+    # then disables both units.
+    local sandbox="/tmp/rollback-test-power-enable-nodiff"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count _u
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_FAIL_UNITS="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_FAIL_UNITS
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff: install rc 1 when both enables fail"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 enable-nodiff: no success banner"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "#64 enable-nodiff: records retained unpromoted (no diff, no verify)"
+
+    _run_power_install "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff heal: retry rc 0"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 enable-nodiff heal: banner on heal"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "#64 enable-nodiff heal: both records promoted on retry"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 enable-nodiff heal: records consumed"
+    for _u in thermald tlp; do
+        verb_count="$(grep -c "^systemctl-stub disable $_u\$" "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "1" "$verb_count" "#64 enable-nodiff heal: uninstall disables $_u"
+    done
+}
+
+test_power_unknown_and_nixos_distro_refused_before_capture() {
+    # Unsupported distro families (including nixos, whose
+    # install_packages can only warn) are refused BEFORE capture,
+    # packages or banners: rc 1, zero power service records, package
+    # stub never invoked, no enables.
+    local sandbox="/tmp/rollback-test-power-distro-refused"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local family verb_count
+    for family in unsupported nixos; do
+        setup_caller_uninstall_sandbox "$sandbox" power
+        _write_power_stateful_systemctl_stub "$sandbox"
+        _write_power_pkg_stub "$sandbox"
+        _power_stub_unit "$sandbox" thermald 1 0 0
+        _power_stub_unit "$sandbox" tlp 1 0 0
+        _run_power_install "$sandbox" "$family"
+        assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+            "#64 distro-refused($family): install rc 1"
+        assert_contains "Unsupported distribution family: $family" \
+            "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "#64 distro-refused($family): refusal logged with the family"
+        assert_not_contains "Power optimizations installed successfully!" \
+            "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+            "#64 distro-refused($family): no success banner"
+        assert_not_contains "install_packages" \
+            "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+            "#64 distro-refused($family): package stub never invoked"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "#64 distro-refused($family): zero power service records"
+        verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+        assert_eq "0" "$verb_count" "#64 distro-refused($family): no enable attempted"
+    done
+}
+
+test_power_capture_refusal_before_packages_attempts_both() {
+    # thermald capture refuses (enabled-runtime) while tlp captures
+    # cleanly: BOTH captures are attempted (tlp's unpromoted record
+    # is minted), then the install aborts rc 1 BEFORE install_packages
+    # and before any enable, with no banner.
+    local sandbox="/tmp/rollback-test-power-capture-refusal"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *"is-enabled thermald"*) echo enabled-runtime; exit 0 ;;
+    *is-enabled*) echo disabled; exit 1 ;;
+    *is-active*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    _write_power_pkg_stub "$sandbox"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 capture-refusal: install rc 1"
+    assert_not_contains "install_packages" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: install_packages NEVER called"
+    assert_not_contains "enable --now" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: no enable attempted"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: no success banner"
+    assert_contains "Failed to record the thermald system-scope service state; refusing to enable thermald" \
+        "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "#64 capture-refusal: thermald refusal logged"
+    assert_eq "tlp" "$(manifest_names "$mp" services name 2> /dev/null || echo MISSING)" \
+        "#64 capture-refusal: tlp capture still attempted (only its record minted)"
+    assert_eq "tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "#64 capture-refusal: minted tlp record is unpromoted"
+}
+
+test_power_promoted_absent_rollback_generic_error_then_exact_absent() {
+    # Promoted absent-baseline records (postinst flip install), then
+    # the unit files disappear externally. A GENERIC disable failure
+    # retains the record rc 1 (the exact-absent exemption must not
+    # fire); with the generic failure cleared, the exact-absent
+    # disable/stop forms consume the record rc 0 via the unchanged
+    # absent-goal logic.
+    local sandbox="/tmp/rollback-test-power-absent-generic"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: flip install rc 0"
+    rm -f "$sandbox"/units/thermald.present "$sandbox"/units/thermald.enabled "$sandbox"/units/thermald.active \
+        "$sandbox"/units/tlp.present "$sandbox"/units/tlp.enabled "$sandbox"/units/tlp.active
+    export STUB_POWER_DISABLE_FAIL_UNITS=thermald
+    _run_power_uninstall "$sandbox"
+    unset STUB_POWER_DISABLE_FAIL_UNITS
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: uninstall rc 1 on the generic disable failure"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: thermald record retained (tlp consumed via exact-absent)"
+    assert_eq "thermald:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "#64 absent-generic: retained record is thermald's promoted absent baseline"
+    assert_contains "stub: generic disable failure for thermald" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 absent-generic: generic failure surfaced"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: retry rc 0 on the exact-absent forms"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "#64 absent-generic: record consumed on retry"
+    assert_contains "[UNIT ABSENT] name=thermald" \
+        "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "#64 absent-generic: absent-goal exemption logged for thermald"
+}
+
+test_power_attempt_retry_rebaselines_admin_absent() {
+    # R74-02 (absent variant): attempt 1 fails at packages BEFORE any
+    # mutation (journal resolves equal => pending cleared, baseline
+    # stays absent). An admin then installs+enables thermald
+    # externally. The retry must RE-BASELINE thermald to the admin
+    # 1:1 state at its package-attempt begin (fresh probe), so the
+    # resolve diff sees no change and thermald stays unpromoted;
+    # tlp (flipped by the retry's own package postinst) promotes.
+    # Uninstall then runs ZERO thermald verbs and leaves the admin
+    # state intact. Pre-journal code kept the first-wins absent
+    # baseline, diff-promoted thermald on the retry, and disabled
+    # the admin's service at uninstall.
+    local sandbox="/tmp/rollback-test-power-attempt-admin-absent"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: attempt1 pkg-fail rc 1"
+    assert_eq "thermald:false:false:false:false:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 absent: attempt1 resolved equal (pending cleared, baselines absent, unpromoted)"
+
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    export STUB_POWER_POSTINST_FLIP=tlp
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: retry rc 0"
+    assert_eq "thermald:true:true:true:false:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 absent: retry re-baselined thermald to admin 1:1 unpromoted; tlp promoted by its own postinst flip"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-02 absent: both records consumed"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-02 absent: uninstall runs ZERO thermald verbs"
+    verb_count="$(grep -c '^systemctl-stub disable tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-02 absent: uninstall disables project-promoted tlp"
+    if [ -e "$sandbox/units/thermald.present" ] && [ -e "$sandbox/units/thermald.enabled" ] && [ -e "$sandbox/units/thermald.active" ]; then
+        ok
+    else
+        fail "R74-02 absent: admin thermald state intact after uninstall"
+    fi
+}
+
+test_power_attempt_retry_rebaselines_admin_present() {
+    # R74-02 (present variant): present-disabled baselines; attempt 1
+    # fails at packages with pending cleared. The admin then enables
+    # thermald (1:1). The retry re-baselines thermald to 1:1 at its
+    # begin probe, so neither the package resolve nor the (no-op)
+    # enable promotes it; tlp flipped by the retry postinst promotes
+    # from its refreshed 0:0 pre-state. Uninstall leaves the admin
+    # thermald untouched and restores tlp to 0:0.
+    local sandbox="/tmp/rollback-test-power-attempt-admin-present"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 present: attempt1 pkg-fail rc 1"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 present: attempt1 resolved equal (pending cleared, 0:0 baselines kept, unpromoted)"
+
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    export STUB_POWER_POSTINST_FLIP=tlp
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 present: retry rc 0"
+    assert_eq "thermald:true:true:true:false:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-02 present: retry re-baselined thermald to admin 1:1 unpromoted; tlp promoted from its 0:0 pre-state"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-02 present: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-02 present: both records consumed"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-02 present: uninstall runs ZERO thermald verbs"
+    verb_count="$(grep -c '^systemctl-stub disable tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-02 present: uninstall disables project-promoted tlp"
+    if [ -e "$sandbox/units/thermald.enabled" ] && [ -e "$sandbox/units/thermald.active" ]; then
+        ok
+    else
+        fail "R74-02 present: admin thermald enabled+active intact after uninstall"
+    fi
+    if [ -e "$sandbox/units/tlp.enabled" ] || [ -e "$sandbox/units/tlp.active" ]; then
+        fail "R74-02 present: tlp restored to its 0:0 baseline"
+    else
+        ok
+    fi
+}
+
+test_power_pending_after_postmutation_probe_failure_retained() {
+    # R74-08/T4: the package postinst flips thermald, then the
+    # resolve probe fails (unknown). The attempt must stay PENDING
+    # (mutated=false, attempt_pending=true, pre=absent), the install
+    # must abort before configs/enables, and uninstall must RETAIN
+    # the record rc1 with zero verbs and no success — never the
+    # pre-journal verb-less consume. A retry while the probe still
+    # fails must refuse BEFORE install_packages. Operator recovery:
+    # mark mutated, then uninstall restores.
+    local sandbox="/tmp/rollback-test-power-pending-probefail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    mkdir -p "$sandbox/power/tlp"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    export STUB_POWER_POSTINST_FLIP=thermald
+    export STUB_POWER_POSTINST_PROBEFAIL=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP STUB_POWER_POSTINST_PROBEFAIL
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: install rc 1 on the unresolved resolve"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: no success banner"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: packages ran (postinst flipped thermald)"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail: NO enable attempted after the unresolved resolve"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: NO config records minted (configs never entered)"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail: thermald PENDING (pre=absent), tlp resolved never"
+    assert_contains "remains pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: pending retention logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: uninstall rc 1 (no false success)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail: thermald record RETAINED (tlp consumed)"
+    assert_eq "thermald:false:false:false:false:true:absent" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail: retained record still pending"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail: uninstall runs ZERO thermald verbs"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names thermald"
+    assert_contains "attempt_pending=True" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names attempt_pending"
+    assert_contains "pending_pre_state='absent'" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names pending_pre_state"
+    assert_contains "baseline=absent" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: unknown-state names the baseline"
+    assert_not_contains "Power optimization profiles removed." "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 pkg-probefail: no uninstall success claim"
+
+    # Retry while the probe still fails: refuse BEFORE packages.
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail retry: rc 1 before packages"
+    verb_count="$(grep -c '^install_packages' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail retry: install_packages NEVER called"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 pkg-probefail retry: no enable attempted"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail retry: thermald still pending with its original pre-state"
+
+    # Operator recovery: probe healed, ownership confirmed by hand.
+    rm -f "$sandbox/units/thermald.probefail"
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail heal: operator mark rc 0"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 pkg-probefail heal: thermald promoted, journal cleared atomically"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 pkg-probefail heal: both records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 pkg-probefail heal: uninstall disables promoted thermald"
+    if [ -e "$sandbox/units/thermald.enabled" ] || [ -e "$sandbox/units/thermald.active" ]; then
+        fail "R74-08 pkg-probefail heal: thermald restored disabled+inactive"
+    else
+        ok
+    fi
+}
+
+test_power_pending_after_promotion_write_failure_aborts() {
+    # R74-08/T5: the resolve probe sees the postinst flip but the
+    # promotion WRITER fails (python stub refuses only the
+    # MANIFEST_SERVICE_MUTATED writer for thermald). The attempt
+    # stays PENDING, the install aborts before configs/enables, and
+    # uninstall retains the record rc1 with zero verbs.
+    local sandbox="/tmp/rollback-test-power-pending-promotefail"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    cat > "$sandbox/stub/python3" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-c" ] && [[ "$2" == *"MANIFEST_SERVICE_MUTATED"* ]] && [ -n "${STUB_POWER_FAIL_MUTATED_UNIT:-}" ] && [ "${4:-}" = "$STUB_POWER_FAIL_MUTATED_UNIT" ]; then
+    printf 'stub: forced promotion writer failure for %s\n' "$STUB_POWER_FAIL_MUTATED_UNIT" >&2
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    mkdir -p "$sandbox/power/tlp"
+    printf 'TLP_CONF\n' > "$sandbox/power/tlp/99-hp-c640.conf"
+    export STUB_POWER_POSTINST_FLIP=thermald
+    export STUB_POWER_FAIL_MUTATED_UNIT=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP STUB_POWER_FAIL_MUTATED_UNIT
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: install rc 1"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 promote-writefail: no success banner"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 promote-writefail: NO enable attempted"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: NO config records minted (abort before configs)"
+    assert_eq "thermald:true:false:false:false:true:present:0:0 tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 promote-writefail: thermald PENDING (pre=present:0:0), tlp resolved never"
+    assert_contains "remains pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-08 promote-writefail: pending retention logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail: thermald record RETAINED"
+    assert_eq "thermald:true:false:false:false:true:present:0:0" "$(_power_service_dump "$mp")" \
+        "R74-08 promote-writefail: retained record still pending"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 promote-writefail: uninstall runs ZERO thermald verbs"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74-08 promote-writefail: SERVICE_STATE_UNKNOWN reported"
+
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail heal: operator mark rc 0 (writer healed)"
+    assert_eq "thermald:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 promote-writefail heal: promoted, journal cleared"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 promote-writefail heal: records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 promote-writefail heal: uninstall disables thermald"
+    if [ -e "$sandbox/units/thermald.enabled" ] || [ -e "$sandbox/units/thermald.active" ]; then
+        fail "R74-08 promote-writefail heal: thermald restored to 0:0"
+    else
+        ok
+    fi
+}
+
+test_power_pending_after_enable_probe_failure_blocks_retry() {
+    # R74-08/T6: the enable succeeds (stateful stub flips thermald
+    # to 1:1 and plants the probefail marker), then the resolve
+    # probe fails. The attempt stays PENDING, NO further unit is
+    # enabled, uninstall retains rc1, and a retry refuses before
+    # packages/enables without attempting the enable again.
+    local sandbox="/tmp/rollback-test-power-pending-enableprobe"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    export STUB_POWER_ENABLE_PROBEFAIL_UNITS=thermald
+    _run_power_install "$sandbox"
+    unset STUB_POWER_ENABLE_PROBEFAIL_UNITS
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail: install rc 1"
+    assert_not_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 enable-probefail: no success banner"
+    verb_count="$(grep -c '^systemctl-stub enable --now thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 enable-probefail: thermald enable ran exactly once"
+    verb_count="$(grep -c '^systemctl-stub enable --now tlp$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail: tlp enable NEVER attempted (unresolved stops further enables)"
+    assert_eq "thermald:true:false:false:false:true:present:0:0 tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 enable-probefail: thermald PENDING (pre=present:0:0), tlp never"
+    assert_contains "remains pending" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74-08 enable-probefail: pending retention logged"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail: uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail: thermald record RETAINED"
+    verb_count="$(grep -c 'thermald' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail: uninstall runs ZERO thermald verbs"
+
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail retry: rc 1 before packages/enables"
+    assert_contains 'sudo systemctl reset-failed thermald' "$(cat "$sandbox/log.txt")" "pending probe failure gives reset command"
+    verb_count="$(grep -c '^install_packages' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail retry: install_packages NEVER called"
+    verb_count="$(grep -c '^systemctl-stub enable' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 enable-probefail retry: enable NEVER re-attempted"
+
+    rm -f "$sandbox/units/thermald.probefail"
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail heal: operator mark rc 0"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 enable-probefail heal: records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 enable-probefail heal: uninstall disables thermald"
+}
+
+test_power_pending_after_interruption_and_autoclear() {
+    # R74-08/T7: (A) the package stub flips thermald then kills the
+    # installer shell (kill -9 self) — both begun attempts stay
+    # PENDING, uninstall retains rc1 with zero verbs, and a retry
+    # whose live state differs from pending_pre refuses before
+    # packages (never diff-promoted against the stale baseline).
+    # (B) killed BEFORE any flip: the retry auto-clears both
+    # journals (live == pre, proven net-zero) and installs cleanly.
+    local sandbox="/tmp/rollback-test-power-pending-interrupt-flip"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    cat > "$sandbox/pkg-stub.sh" << 'EOF'
+install_packages() {
+    printf 'install_packages %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+    local _sb="${STUB_DIR%/stub}"
+    : > "$_sb/units/thermald.present"
+    : > "$_sb/units/thermald.enabled"
+    : > "$_sb/units/thermald.active"
+    kill -9 $$
+}
+EOF
+    _run_power_install "$sandbox"
+    assert_eq "MISSING" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip: installer killed mid-packages (no rc written)"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:true:absent" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-flip: both begun attempts PENDING with pre=absent"
+
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip: uninstall rc 1"
+    assert_eq "2" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip: BOTH records retained"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 interrupt-flip: uninstall runs ZERO verbs"
+
+    _write_power_pkg_stub "$sandbox"
+    _run_power_install "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip retry: rc 1 (live differs from pending pre)"
+    assert_contains "run_manifest_operation manifest_mark_service_mutated thermald power system" "$(cat "$sandbox/log.txt")" "pending mismatch gives promotion command"
+    assert_contains "run_manifest_operation manifest_clear_service_attempt_pending thermald power system" "$(cat "$sandbox/log.txt")" "pending mismatch gives clear command"
+    verb_count="$(grep -c '^install_packages' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74-08 interrupt-flip retry: install_packages NEVER called"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-flip retry: thermald journal unchanged (no baseline-diff promotion); tlp auto-cleared (live == its pre)"
+
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: operator mark thermald rc 0"
+    _power_operator_mark_mutated "$sandbox" tlp
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: operator mark tlp rc 0"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-flip heal: records consumed"
+    verb_count="$(grep -c '^systemctl-stub disable thermald$' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "1" "$verb_count" "R74-08 interrupt-flip heal: uninstall disables promoted thermald"
+
+    # (B) kill-before-flip: net-zero is proven on retry (auto-clear).
+    sandbox="/tmp/rollback-test-power-pending-interrupt-noflip"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    cat > "$sandbox/pkg-stub.sh" << 'EOF'
+install_packages() {
+    printf 'install_packages %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+    kill -9 $$
+}
+EOF
+    _run_power_install "$sandbox"
+    assert_eq "MISSING" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip: installer killed before any flip"
+    assert_eq "thermald:false:false:false:false:true:absent tlp:false:false:false:false:true:absent" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-noflip: both attempts PENDING (interrupted)"
+    _write_power_pkg_stub "$sandbox"
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip retry: rc 0 (auto-cleared net-zero, then installed)"
+    assert_contains "Power optimizations installed successfully!" \
+        "$(cat "$sandbox/install.stdout" 2> /dev/null || echo "")" \
+        "R74-08 interrupt-noflip retry: success banner"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74-08 interrupt-noflip retry: both promoted by the retry's own flips"
+    _run_power_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip: uninstall rc 0"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-08 interrupt-noflip: records consumed"
+}
+
+test_power_attempt_journal_compat_seeds() {
+    # R74/T9 compatibility seeds:
+    #  (A) a HEAD-minted record {project_mutated:false} with NO
+    #      attempt_pending field is an IMPLIED pending journal:
+    #      rollback retains it SERVICE_STATE_UNKNOWN rc1 zero verbs
+    #      (an explicit attempt_pending=false sibling still consumes
+    #      verb-less);
+    #  (B) the same implied shape auto-clears on retry when live ==
+    #      was_* baseline (the clear writes explicit false), then a
+    #      flipping retry promotes normally;
+    #  (C) manifest_mark_service_mutated on an already-true record
+    #      with attempt_pending=false is a byte-identical no-write,
+    #      while already-true + attempt_pending=true clears the
+    #      journal in the promote write;
+    #  (D) a non-bool attempt_pending is an invalid manifest;
+    #  (E) attempt_pending=false + a stray pending_pre_state (the
+    #      install reader rejects this rc1 forever) is RETAINED by
+    #      rollback rc1 zero verbs, never verb-less consumed rc0;
+    #  (F) the same for was_present=false inconsistent with a true
+    #      was_* (the validator accepts the bools, so rollback's own
+    #      predicate is what retains it);
+    #  (G) a HEAD-implied PRESENT record (was_present=true,
+    #      was_enabled/was_active=false, no journal fields) with
+    #      live present:0:0 auto-clears on retry like absent (B).
+    local sandbox="/tmp/rollback-test-power-attempt-seeds"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local verb_count before after
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    _power_stub_unit "$sandbox" tlp 1 1 1
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "thermald", "component": "power", "was_present": False,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "scope": "system"},
+    {"name": "tlp", "component": "power", "was_present": True,
+     "was_enabled": True, "was_active": True,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(A): HEAD-implied pending uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74 seeds(A): implied-pending record retained (explicit-never consumed)"
+    assert_eq "thermald:false:false:false:false:none:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(A): retained record is the HEAD-implied thermald"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74 seeds(A): ZERO verbs at uninstall"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): unknown-state names thermald"
+    assert_contains "attempt_pending=None" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): unknown-state shows the absent (implied) attempt_pending"
+    assert_contains "baseline=absent" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(A): unknown-state names the was_* baseline (the implied pre-state)"
+
+    # (B) implied-pending auto-clear on live == baseline.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-autoclear"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 0 0 0
+    _power_stub_unit "$sandbox" tlp 0 0 0
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": n, "component": "power", "was_present": False,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "scope": "system"}
+    for n in ("thermald", "tlp")]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(B): pkg-fail retry rc 1"
+    assert_eq "thermald:false:false:false:false:false:none tlp:false:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(B): implied pending auto-cleared to explicit never (attempt_pending=false written)"
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(B): flipping retry rc 0"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(B): both promoted by the retry's own flips"
+
+    # (C) already-true promote: no-write when resolved, journal-clear
+    # write when a stray pending journal is present.
+    before="$(file_hex "$mp")"
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C): re-mark already-true (pending=false) rc 0"
+    after="$(file_hex "$mp")"
+    assert_eq "$before" "$after" \
+        "R74 seeds(C): already-true + attempt_pending=false is a byte-identical no-write"
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+for s in data["services"]:
+    if s["name"] == "thermald":
+        s["attempt_pending"] = True
+        s["pending_pre_state"] = "present:1:1"
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _power_operator_mark_mutated "$sandbox" thermald
+    assert_eq "0" "$(cat "$sandbox/operator-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C): mark already-true + pending=true rc 0"
+    assert_eq "thermald:false:false:false:true:false:none tlp:false:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(C): already-true promote cleared the stray pending journal"
+
+    # (C2) DRY_RUN begin/clear are log-only rc0 (no write regardless of
+    # record state), and an invalid pre-state is refused even in dry.
+    before="$(file_hex "$mp")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; DRY_RUN=1 manifest_mark_service_attempt_pending "thermald" "power" "system" "present:1:1" || rc=$?; printf "%s\n" "$rc" > "$2/dry-begin.rc"
+        rc=0; DRY_RUN=1 manifest_clear_service_attempt_pending "thermald" "power" "system" || rc=$?; printf "%s\n" "$rc" > "$2/dry-clear.rc"
+        rc=0; DRY_RUN=1 manifest_mark_service_attempt_pending "thermald" "power" "system" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/dry-begin-bad.rc"
+        rc=0; DRY_RUN=1 manifest_clear_service_attempt_pending "thermald" "power" "bogus" || rc=$?; printf "%s\n" "$rc" > "$2/dry-clear-bad.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/dry-begin.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry begin rc 0"
+    assert_eq "0" "$(cat "$sandbox/dry-clear.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry clear rc 0"
+    assert_eq "1" "$(cat "$sandbox/dry-begin-bad.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry begin with an invalid pre-state rc 1 (dry cannot bless it)"
+    assert_eq "1" "$(cat "$sandbox/dry-clear-bad.rc" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(C2): dry clear with an invalid scope rc 1"
+    after="$(file_hex "$mp")"
+    assert_eq "$before" "$after" \
+        "R74 seeds(C2): dry begin/clear leave the manifest byte-identical"
+
+    # (D) non-bool attempt_pending fails manifest_load closed.
+    printf '%s' '{"version":"2.0","records":[],"services":[{"name":"thermald","component":"power","was_enabled":false,"was_active":false,"project_mutated":false,"attempt_pending":1,"scope":"system"}],"groups":[]}' \
+        > "$mp"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0; manifest_load || rc=$?; printf "%s\n" "$rc" > "$2/load-rc.txt"
+    '
+    assert_eq "1" "$(cat "$sandbox/load-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(D): non-bool attempt_pending is an invalid manifest"
+    assert_contains "MANIFEST_INVALID" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "R74 seeds(D): MANIFEST_INVALID logged"
+
+    # (E) stray pending_pre_state + attempt_pending=false (consistent
+    # was_*): the reader rejects this forever, so rollback must
+    # retain it rc1 zero verbs — an explicit-never sibling still
+    # consumes verb-less.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-stray"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "thermald", "component": "power", "was_present": True,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "attempt_pending": False,
+     "pending_pre_state": "present:0:0", "scope": "system"},
+    {"name": "tlp", "component": "power", "was_present": True,
+     "was_enabled": True, "was_active": True,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(E): stray pending_pre_state uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74 seeds(E): stray record RETAINED (explicit-never sibling consumed)"
+    assert_eq "thermald:true:false:false:false:false:present:0:0" "$(_power_service_dump "$mp")" \
+        "R74 seeds(E): retained record is the stray-journal thermald"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74 seeds(E): ZERO verbs at uninstall"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state names thermald"
+    assert_contains "attempt_pending=False" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state shows attempt_pending=false"
+    assert_contains "pending_pre_state='present:0:0'" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state names the stray pending_pre_state"
+    assert_contains "baseline=present:0:0" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(E): unknown-state names the consistent was_* baseline"
+
+    # (F) was_present=false with was_enabled=true (inconsistent) +
+    # attempt_pending=false: validator accepts the field types, so
+    # rollback's own consistency predicate retains it rc1 zero verbs.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-inconsistent"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 1 1
+    _power_stub_unit "$sandbox" tlp 1 1 1
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": "thermald", "component": "power", "was_present": False,
+     "was_enabled": True, "was_active": False,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"},
+    {"name": "tlp", "component": "power", "was_present": True,
+     "was_enabled": True, "was_active": True,
+     "project_mutated": False, "attempt_pending": False,
+     "scope": "system"}]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    _run_power_uninstall "$sandbox"
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(F): inconsistent was_* uninstall rc 1"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74 seeds(F): inconsistent record RETAINED (explicit-never sibling consumed)"
+    assert_eq "thermald:false:true:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(F): retained record is the inconsistent thermald"
+    verb_count="$(grep -c '^systemctl-stub' "$sandbox/caller.log" 2> /dev/null || true)"
+    assert_eq "0" "$verb_count" "R74 seeds(F): ZERO verbs at uninstall"
+    assert_contains "SERVICE_STATE_UNKNOWN" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): SERVICE_STATE_UNKNOWN reported"
+    assert_contains "name=thermald" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): unknown-state names thermald"
+    assert_contains "attempt_pending=False" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): unknown-state shows attempt_pending=false"
+    assert_contains "baseline=inconsistent:present:1:0" "$(cat "$sandbox/uninstall.stdout" 2> /dev/null || echo "")" \
+        "R74 seeds(F): unknown-state names the inconsistent baseline"
+
+    # (G) HEAD-implied PRESENT variant of (B): no journal fields,
+    # was_present=true/false/false, live present:0:0 == baseline, so
+    # the implied pending attempt auto-clears on retry (explicit
+    # attempt_pending=false written), then a flipping retry promotes.
+    sandbox="/tmp/rollback-test-power-attempt-seeds-present"
+    mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" power
+    _write_power_stateful_systemctl_stub "$sandbox"
+    _write_power_pkg_stub "$sandbox"
+    _power_stub_unit "$sandbox" thermald 1 0 0
+    _power_stub_unit "$sandbox" tlp 1 0 0
+    python3 - "$mp" << 'PY'
+import json, sys
+mp = sys.argv[1]
+data = json.load(open(mp))
+data["services"] = [
+    {"name": n, "component": "power", "was_present": True,
+     "was_enabled": False, "was_active": False,
+     "project_mutated": False, "scope": "system"}
+    for n in ("thermald", "tlp")]
+json.dump(data, open(mp, "w"), indent=2)
+PY
+    export STUB_POWER_PKG_RC=1
+    _run_power_install "$sandbox"
+    unset STUB_POWER_PKG_RC
+    assert_eq "1" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(G): pkg-fail retry rc 1"
+    assert_contains "install_packages thermald tlp" \
+        "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "R74 seeds(G): auto-clear proceeded (packages reached, not refused pre-packages)"
+    assert_eq "thermald:true:false:false:false:false:none tlp:true:false:false:false:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(G): implied present pending auto-cleared to explicit never (attempt_pending=false written)"
+    export STUB_POWER_POSTINST_FLIP="thermald tlp"
+    _run_power_install "$sandbox"
+    unset STUB_POWER_POSTINST_FLIP
+    assert_eq "0" "$(cat "$sandbox/install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74 seeds(G): flipping retry rc 0"
+    assert_eq "thermald:true:false:false:true:false:none tlp:true:false:false:true:false:none" "$(_power_service_dump "$mp")" \
+        "R74 seeds(G): both promoted by the retry's own flips"
 }
 
 test_uninstall_ownership_ec_pending_only_reset() {
@@ -27471,6 +30842,616 @@ test_uninstall_ownership_ec_pending_only_reset() {
     assert_eq "0" "$(manifest_count "$sandbox/manifest/install-manifest.json" records 2> /dev/null || echo MISSING)" \
         "Stage 6A EC pending-only: file records consumed"
     _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce() {
+    # P1b auth-only quiesce gap: battery-full authorization exists
+    # (reset_auth=1, need_reset/trust via auth alone) but NO battery
+    # service record owns the daemon (svc_owned=0), so Stage 2
+    # cannot disable it. With the daemon active (stub is-active =
+    # active via the daemon-active-on flag), the uninstall must
+    # refuse rc 1 BEFORE writing uninstall-quiesced or running the
+    # reset: records/markers retained for a manual-stop retry.
+    # An inconclusive (unknown) verdict refuses identically.
+    # Positive control: daemon strict-inactive -> proceeds, the
+    # reset runs exactly once, and everything drains rc 0.
+    # Retained-stage segment (P2-1): auths already consumed,
+    # uninstall-quiesced/uninstall-reset-done retained, daemon
+    # re-started -> same refusal; inactive -> drains, no re-reset.
+    local sandbox="/tmp/rollback-test-own-ec-authonly-quiesce"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: rc 1 refusal"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: strict is-active probe ran"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only active: reset must NOT execute while the unowned daemon is active"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P1b EC auth-only active: no battery-full execution"
+    assert_eq "battery-full" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: authorization retained, uninstall-quiesced NOT written"
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: file records retained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active: still no service record (unchanged)"
+    assert_contains "not verified inactive" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: not-inactive refusal logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: manual-stop recovery logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active: no success claim"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "P1b EC auth-only active: tracked file RETAINED"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "P1b EC auth-only active: ec-control binary retained"; fi
+
+    # DRY_RUN: the read-only probe still runs; the refusal previews
+    # rc 0 with the manifest byte-identical and no marker minted.
+    local authonly_before=""
+    authonly_before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only active dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active dry: would-refuse preview logged"
+    assert_contains "no c640-battery-limit.service service record owns the daemon" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only active dry: unowned-daemon reason in preview"
+    assert_eq "$authonly_before" "$(file_hex "$mp")" \
+        "P1b EC auth-only active dry: manifest byte-identical (no quiesced marker minted)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only active dry: ec binary must NEVER execute"; fi
+
+    # Unknown verdict (stub is-active inconclusive via the
+    # daemon-unknown-on flag): NOT strict-inactive, so the same
+    # rc 1 refusal with no marker and no reset execution.
+    rm -f "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-unknown-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only unknown: rc 1 refusal"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: strict is-active probe ran"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only unknown: reset must NOT execute on an inconclusive verdict"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P1b EC auth-only unknown: no battery-full execution"
+    assert_eq "battery-full" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only unknown: authorization retained, uninstall-quiesced NOT written"
+    assert_contains "not verified inactive (systemctl is-active verdict: unknown)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: unknown-verdict refusal logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only unknown: no success claim"
+
+    # Positive control: daemon strict-inactive -> the auth-only
+    # reset proceeds (no service record to disable/restore) and
+    # the staged uninstall drains rc 0.
+    rm -f "$sandbox/daemon-active-on" "$sandbox/daemon-unknown-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only inactive: rc 0 (proceeds past the quiesce gate)"
+    if [ -e "$sandbox/ec-marker" ]; then ok; else fail "P1b EC auth-only inactive: verified ec-control binary executed for the reset"; fi
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P1b EC auth-only inactive: explicit reset executed exactly once"
+    assert_not_contains "disable --now c640-battery-limit" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC auth-only inactive: no pre-disable (no service record to own)"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC auth-only inactive: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only inactive: authorization + stage markers consumed"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "P1b EC auth-only inactive: file records consumed"
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "P1b EC auth-only inactive: tracked file consumed"; fi
+
+    # Retained-stage segment (P2-1): hand-craft the exact post-
+    # Stage-3 retention shape -- the battery-full auth was consumed
+    # by the verified reset, uninstall-quiesced +
+    # uninstall-reset-done retained (e.g. a transient Stage 4/5
+    # failure stopped run 1 there), no service record, binary/unit
+    # still on disk. (No caller-sandbox knob fails the Stage 4
+    # marker write that would produce this shape organically, and
+    # the hand-crafted manifest is byte-for-byte that shape.) With
+    # the daemon re-started, reset_auth==0 must NOT skip the gate:
+    # refuse rc 1 before any rollback, markers/records retained.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "uninstall-quiesced,uninstall-reset-done"
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage active: rc 1 refusal (reset_auth consumed, markers retained)"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active: strict is-active probe ran"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P2-1 EC retained-stage active: ec binary must NOT re-execute"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P2-1 EC retained-stage active: no battery-full re-execution"
+    assert_eq "uninstall-quiesced uninstall-reset-done" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage active: stage markers retained verbatim"
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage active: file records retained (no rollback)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage active: still no service record (unchanged)"
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "P2-1 EC retained-stage active: binary NOT rolled back under the running daemon"; fi
+    if [ -e "$sandbox/etc/systemd/system/c640-battery-limit.service" ]; then ok; else fail "P2-1 EC retained-stage active: unit file NOT rolled back under the running daemon"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "P2-1 EC retained-stage active: tracked file RETAINED"; fi
+    assert_contains "not verified inactive" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active: not-inactive refusal logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active: manual-stop recovery logged"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active: no removed/success claim"
+
+    # DRY_RUN mirror: same refusal preview, manifest unchanged.
+    authonly_before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage active dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active dry: would-refuse preview logged"
+    assert_contains "retained uninstall-quiesced/uninstall-reset-done stage exists" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage active dry: retained-stage reason in preview"
+    assert_eq "$authonly_before" "$(file_hex "$mp")" \
+        "P2-1 EC retained-stage active dry: manifest byte-identical"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P2-1 EC retained-stage active dry: ec binary must NEVER execute"; fi
+
+    # Positive control: same retained state, daemon strict-inactive
+    # -> proceeds; the verified reset is NOT re-run (reset-done
+    # stage) and everything drains rc 0.
+    rm -f "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage inactive: rc 0 (proceeds past the widened gate)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "P2-1 EC retained-stage inactive: reset must NOT re-execute (reset-done already verified)"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "P2-1 EC retained-stage inactive: no battery-full re-execution"
+    assert_contains "already recorded the battery reset outcome (uninstall-reset-done)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage inactive: reset-done skip logged"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P2-1 EC retained-stage inactive: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage inactive: stage markers drained"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "P2-1 EC retained-stage inactive: file records consumed"
+    if [ ! -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "P2-1 EC retained-stage inactive: binary rolled back"; fi
+    if [ ! -e "$sandbox/etc/ec.conf" ]; then ok; else fail "P2-1 EC retained-stage inactive: tracked file consumed"; fi
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_authonly_toctou_reprobe_refuses() {
+    # Stage C TOCTOU: svc_owned=0 + battery-full authorization, daemon
+    # strict-inactive at the ENTRY auth-gate probe, then the daemon
+    # (re)starts during the trust compute (the _setup_ec_trust_flip_stub
+    # seam flips daemon-active-on when _ec_trust_compute's
+    # manifest_has_target probe runs -- for svc_owned=0 the trust
+    # compute invokes no systemctl show, so its python3 manifest probe
+    # is the faithful in-window seam). Pre-fix, Stage 2 wrote
+    # uninstall-quiesced with quiesce_probe_needed still 0 and the run
+    # proceeded to reset/rollback under the running daemon. Fixed:
+    # Stage 2 re-probes strict is-active immediately before the marker
+    # write and refuses rc 1 with NO marker, no reset, files intact.
+    # Healing the flip (and the daemon stopping) lets the retry drain.
+    local sandbox="/tmp/rollback-test-own-ec-authonly-toctou"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_trust_flip_stub "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/trust-flip-on"
+    rm -f "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run1: rc 1 (daemon restarted during trust compute)"
+    if [ -e "$sandbox/daemon-active-on" ]; then ok; else fail "Stage C TOCTOU run1: flip seam must have fired during trust compute"; fi
+    assert_eq "2" "$(grep -c 'is-active c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C TOCTOU run1: strict is-active probed at entry AND re-probed at Stage 2"
+    assert_contains "not verified inactive immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: Stage 2 re-probe refusal logged"
+    assert_contains "verdict: active" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: re-probe verdict active logged"
+    assert_eq "battery-full" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run1: authorization retained, uninstall-quiesced NOT written"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C TOCTOU run1: no reset execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C TOCTOU run1: reset must NOT execute"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C TOCTOU run1: tracked file intact (no rollback)"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "Stage C TOCTOU run1: binary intact (no rollback)"; fi
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run1: file records retained"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run1: no success claim"
+
+    # Run 2: arm removed (no more flip) and daemon stopped: the retry
+    # passes the entry gate and the Stage 2 re-probe, resets once, drains.
+    rm -f "$sandbox/trust-flip-on" "$sandbox/daemon-active-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run2: rc 0 after daemon stopped"
+    assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C TOCTOU run2: explicit reset executed exactly once"
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C TOCTOU run2: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run2: authorization + stage markers drained"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C TOCTOU run2: file records consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_tools_only_active_daemon_refuses_quiesce() {
+    # Stage C F6 (fresh tools-only): binary record only -- no battery
+    # service record, no battery-full authorization, no stage markers.
+    # Pre-fix Stage 2 wrote uninstall-quiesced with no probe at all, so
+    # a concurrently running same-name daemon was staged as quiesced
+    # and the rollback proceeded under it. Fixed: the unified Stage 2
+    # re-probe requires strict inactive before the marker (fail closed
+    # exactly like the auth gate); active/unknown refuses rc 1 with no
+    # marker and the payload untouched. The inactive fresh case still
+    # drains (covered by the standard-install and real tools-only
+    # tests, plus the healed retry below).
+    local sandbox="/tmp/rollback-test-own-ec-toolsonly-active"
+    local mp="$sandbox/manifest/install-manifest.json"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 ""
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only active: rc 1 refusal (fresh entry probed before any marker)"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: strict is-active probe ran"
+    assert_contains "not verified inactive immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: Stage 2 re-probe refusal logged"
+    assert_contains "will not restart" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: no-restart warning logged (F3 message pin)"
+    assert_eq "" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only active: NO uninstall-quiesced (or any stage) marker written"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C F6 tools-only active: no reset execution"
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: no disable attempted (no owned record)"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C F6 tools-only active: ec binary must NEVER execute"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C F6 tools-only active: tracked payload RETAINED untouched"; fi
+    if [ -e "$sandbox/ec/c640-ec-control" ]; then ok; else fail "Stage C F6 tools-only active: binary payload RETAINED untouched"; fi
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active: no success claim"
+
+    # F2 dry parity: the same fresh active fixture under DRY_RUN
+    # must preview the Stage 2 Would-REFUSE (the entry gate cannot
+    # fire here: no auth, no markers), rc 0, with the read-only
+    # probe actually run and the manifest byte-identical.
+    local tools_dry_before=""
+    tools_dry_before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only active dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall: c640-battery-limit.service is not verified inactive immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: Stage 2 Would-REFUSE preview logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: manual-stop guidance in preview"
+    assert_contains "is-active c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: read-only probe ran under DRY_RUN"
+    assert_eq "$tools_dry_before" "$(file_hex "$mp")" \
+        "Stage C F6 tools-only active dry: manifest byte-identical"
+    assert_not_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only active dry: no exemption skip preview"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C F6 tools-only active dry: ec binary must NEVER execute"; fi
+
+    # Unknown verdict (daemon-unknown-on): same rc 1, still no marker.
+    rm -f "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-unknown-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only unknown: rc 1 refusal (inconclusive is not inactive)"
+    assert_contains "verdict: unknown" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only unknown: unknown-verdict refusal logged"
+    assert_eq "" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only unknown: still NO marker written"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C F6 tools-only unknown: tracked payload RETAINED"; fi
+
+    # Healed retry: daemon strict-inactive -> fresh tools-only drains
+    # rc 0 with no reset (need_reset=0) and no disable.
+    rm -f "$sandbox/daemon-unknown-on" "$sandbox/ec-marker"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only inactive retry: rc 0 (fresh inactive still drains)"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C F6 tools-only inactive retry: no reset (no authorization)"
+    assert_not_contains "disable" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only inactive retry: still no disable verb"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C F6 tools-only inactive retry: ec binary must NEVER execute"; fi
+    assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C F6 tools-only inactive retry: success line"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only inactive retry: markers drained"
+    assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C F6 tools-only inactive retry: file records consumed"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_restored_without_files_done_not_exempt() {
+    # Stage C P1 exemption negative: a PLANTED uninstall-service-restored
+    # marker WITHOUT uninstall-files-rolled-back (plus quiesced/
+    # reset-done/daemon-reload and a battery-full auth), svc_owned=0,
+    # daemon active. The restored marker legitimately exists only
+    # post-files (Stage 7's tail), so this shape must NOT exempt: the
+    # auth-only gate still refuses rc 1 before any marker/reset/rollback
+    # (the Stage 2 re-probe text must NOT appear -- the entry gate owns
+    # this refusal), and DRY_RUN previews the same refusal.
+    local sandbox="/tmp/rollback-test-own-ec-restored-nofiles-unowned"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 0 "battery-full,uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-service-restored"
+    _ec_trust_seams "$sandbox"
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    rm -f "$sandbox/ec-marker"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: rc 1 refusal (planted marker without files-done never exempts)"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage C restored-nofiles-unowned: manifest byte-identical (refusal before any mutation)"
+    assert_eq "battery-full uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: all planted markers retained verbatim"
+    assert_eq "2" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: file records retained (no rollback)"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned: still no service record (unchanged)"
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Stage C restored-nofiles-unowned: no reset execution"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-nofiles-unowned: ec binary must NEVER execute"; fi
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C restored-nofiles-unowned: tracked file RETAINED"; fi
+    assert_contains "no c640-battery-limit.service service record owns the daemon" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: entry auth-gate refusal logged (gate not exempted)"
+    assert_not_contains "immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: refusal is the entry gate, not the Stage 2 re-probe"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned: no success claim"
+
+    # DRY_RUN mirror: same refusal preview, manifest unchanged.
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage C restored-nofiles-unowned dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned dry: would-refuse preview logged (exemption does not leak into dry)"
+    assert_not_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage C restored-nofiles-unowned dry: no exemption skip preview"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Stage C restored-nofiles-unowned dry: manifest byte-identical"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-nofiles-unowned dry: ec binary must NEVER execute"; fi
+    _ec_trust_seams_clear
+}
+
+test_ec_legacy_restored_activity() {
+    local sandbox=/tmp/rollback-test-legacy-activity mp state before rc
+    mp="$sandbox/manifest/install-manifest.json"
+    for state in unknown activating absent259-empty after-reload inactive active; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        echo EC_CONF > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 0 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+        echo ORIGINAL > "$sandbox/etc/systemd/system/c640-battery-limit.service"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        before="$(file_hex "$mp")"
+        rc=1
+        case "$state" in
+            after-reload)
+                # shellcheck disable=SC2016 # The systemctl stub expands its own sandbox path.
+                sed -i '/^    daemon-reload)/a\        touch "$_CROS_SANDBOX/daemon-unknown-on"' "$sandbox/stub/systemctl"
+                ;;
+            inactive) rc=0 ;;
+            active)
+                rc=0
+                touch "$sandbox/daemon-active-on"
+                ;;
+            *)
+                touch "$sandbox/daemon-$state-on"
+                _run_ec_ownership_uninstall_dryrun "$sandbox"
+                assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "legacy $state preview"
+                assert_contains "Would REFUSE" "$(cat "$sandbox/log.txt")" "legacy $state preview refusal"
+                assert_eq "$before" "$(file_hex "$mp")" "legacy $state dry retained"
+                ;;
+        esac
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "$rc" "$(cat "$sandbox/uninstall-rc.txt")" "legacy $state result"
+        assert_eq 0 "$(grep -Ec '^(start|stop|enable|disable|restart) ' "$sandbox/caller.log" || true)" "legacy $state no service verbs"
+        if [ "$rc" = 0 ]; then
+            assert_eq 0 "$(manifest_count "$mp" actions)" "legacy $state drained"
+        else
+            assert_eq "$before" "$(file_hex "$mp")" "legacy $state retained"
+        fi
+        _ec_trust_seams_clear
+    done
+}
+
+test_uninstall_ownership_ec_restored_evidence_negative_controls() {
+    # F1 evidence negatives: the restored marker plus files_done
+    # alone must NOT exempt. (a) binary record ABSENT and auth
+    # consumed, but the on-disk unit is still the PROJECT copy
+    # (byte-identical to src): present-and-different fails, so
+    # the entry gate refuses rc 1 byte-identical. (b) restored
+    # marker with a FOREIGN unit on disk, but the binary record
+    # is still PRESENT (Stage 5 rollback never consumed it):
+    # manifest_has_target returns 0, not the required exactly-1,
+    # so the gate refuses rc 1 byte-identical. (c) Same as (a) but
+    # the sandbox checkout unit SRC copy is removed: cmp rc 2
+    # (uncomparable) must NOT count as "differs" -- without the
+    # readable-src guards a byte-identical project dst would
+    # wrongly exempt and drain under the active daemon. All shapes have
+    # svc_owned=0, reset_auth=0 (no battery-full action planted),
+    # quiesced/reset-done/files/restored markers planted, and an
+    # active daemon. Pre-fixer (files_done && restored predicate)
+    # BOTH shapes exempted and drained under the active daemon.
+    local variant sandbox mp before expect_records
+    for variant in project-unit binary-present project-unit-src-missing cmp-error; do
+        sandbox="/tmp/rollback-test-own-ec-restored-neg-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        if [ "$variant" = "binary-present" ]; then
+            _add_ec_target_records "$sandbox" 1 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+            printf 'FOREIGN-ORIGINAL-UNIT\n' > "$sandbox/etc/systemd/system/c640-battery-limit.service"
+            expect_records="2"
+        elif [ "$variant" = "project-unit-src-missing" ]; then
+            # dst stays the byte-identical project copy planted by
+            # _setup_ec_control_stub; only the sandbox SRC copy
+            # (CROS_ENABLEMENT_EC_UNIT_SRC seam) is removed.
+            _add_ec_target_records "$sandbox" 0 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+            expect_records="1"
+            rm -f "$sandbox/ec/c640-battery-limit.service.src"
+        else
+            _add_ec_target_records "$sandbox" 0 0 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored"
+            expect_records="1"
+        fi
+        _ec_trust_seams "$sandbox"
+        local saved_path="$PATH"
+        if [ "$variant" = cmp-error ]; then
+            printf 'FOREIGN-ORIGINAL-UNIT\n' > "$sandbox/etc/systemd/system/c640-battery-limit.service"
+            mkdir -p "$sandbox/cmp-stub"
+            printf '#!/bin/sh\nexit 2\n' > "$sandbox/cmp-stub/cmp"
+            chmod +x "$sandbox/cmp-stub/cmp"
+            export PATH="$sandbox/cmp-stub:$PATH"
+        fi
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/daemon-active-on"
+        rm -f "$sandbox/ec-marker"
+        before="$(file_hex "$mp")"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): rc 1 refusal (evidence incomplete, never exempts)"
+        assert_eq "$before" "$(file_hex "$mp")" \
+            "Stage C restored-neg($variant): manifest byte-identical (refusal before any mutation)"
+        assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+            "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): all planted markers retained verbatim"
+        assert_eq "$expect_records" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): file records retained (no rollback)"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant): still no service record (unchanged)"
+        assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C restored-neg($variant): no reset execution"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-neg($variant): ec binary must NEVER execute"; fi
+        if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Stage C restored-neg($variant): tracked file RETAINED"; fi
+        assert_contains "no c640-battery-limit.service service record owns the daemon" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): entry auth-gate refusal logged (gate not exempted)"
+        assert_not_contains "immediately before recording the uninstall-quiesced marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): refusal is the entry gate, not the Stage 2 re-probe"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant): no success claim"
+
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        _run_ec_ownership_uninstall_dryrun "$sandbox"
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C restored-neg($variant) dry: preview rc 0"
+        assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant) dry: would-refuse preview logged"
+        assert_not_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C restored-neg($variant) dry: no exemption skip preview"
+        assert_eq "$before" "$(file_hex "$mp")" \
+            "Stage C restored-neg($variant) dry: manifest byte-identical"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C restored-neg($variant) dry: ec binary must NEVER execute"; fi
+        export PATH="$saved_path"
+        _ec_trust_seams_clear
+    done
 }
 
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry() {
@@ -28153,6 +32134,202 @@ PY
         "R73-03C EC auth-marker control: no pending-gate refusal logged"
 }
 
+test_ec_tools_udev_links() {
+    local sandbox=/tmp/rollback-test-ec-udev-links mode
+    for mode in regular dangling; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        sed -i "s|/etc/udev/rules.d/60-cros-ec.rules|$sandbox/rule|g" "$sandbox/install-caller-sandbox.sh"
+        if [ "$mode" = regular ]; then echo original > "$sandbox/admin"; fi
+        ln -s "$sandbox/admin" "$sandbox/rule"
+        _run_ec_tools_install "$sandbox"
+        assert_eq 1 "$(cat "$sandbox/tools-install-rc.txt")" "$mode rule link refused"
+        assert_not_contains "tee $sandbox/rule" "$(cat "$sandbox/caller.log")" "link never written"
+        assert_eq "$sandbox/admin" "$(readlink "$sandbox/rule")" "rule link preserved"
+        if [ "$mode" = regular ]; then
+            assert_eq original "$(cat "$sandbox/admin")" "admin bytes preserved"
+        elif [ -e "$sandbox/admin" ]; then fail "created dangling referent"; else ok; fi
+    done
+    for mode in hardlink linked-directory; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/admin"
+        echo original > "$sandbox/admin/rule"
+        if [ "$mode" = hardlink ]; then
+            mkdir "$sandbox/rules"
+            ln "$sandbox/admin/rule" "$sandbox/rules/rule"
+        else
+            ln -s "$sandbox/admin" "$sandbox/rules"
+        fi
+        sed -i "s|/etc/udev/rules.d/60-cros-ec.rules|$sandbox/rules/rule|g" "$sandbox/install-caller-sandbox.sh"
+        _run_ec_tools_install "$sandbox"
+        assert_eq 1 "$(cat "$sandbox/tools-install-rc.txt")" "$mode refused"
+        assert_not_contains "tee $sandbox/rules/rule" "$(cat "$sandbox/caller.log")" "$mode never written"
+        assert_eq original "$(cat "$sandbox/admin/rule")" "$mode leaves administrator file unchanged"
+    done
+}
+
+test_ec_tools_install_udev_failure_qualified_banner() {
+    # P1b udev honesty: when the best-effort udev activation steps
+    # fail (udevadm stub rc 1), the tools install must WARN per
+    # failed step, omit the unconditional "Configured udev access"
+    # success claim, qualify the final banner -- and still return
+    # rc 0 (the deployed rule is the durable change; old PR74 head
+    # semantics). The id stub keeps the plugdev-membership branch
+    # deterministic (testuser unresolved) on any host; the sudo
+    # stub in the caller sandbox no-ops install/mkdir/tee/chmod, so
+    # no host path is written.
+    local sandbox="/tmp/rollback-test-ec-udev-fail"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    cat > "$sandbox/stub/udevadm" << 'EOF'
+#!/usr/bin/env bash
+printf 'udevadm %s\n' "$*" >> "${STUB_CALL_LOG:?}"
+printf 'stub: udevadm forced failure\n' >&2
+exit 1
+EOF
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    [ "$_a" = "testuser" ] && exit 1
+done
+exec /usr/bin/id "$@"
+EOF
+    chmod +x "$sandbox/stub/udevadm" "$sandbox/stub/id"
+    # log_section banners go to stderr only (not the log file), so
+    # capture the run's combined output for the banner asserts.
+    local install_out=""
+    install_out="$(_run_ec_tools_install "$sandbox" 2>&1)" || true
+
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "P1b EC udev-fail install: rc 0 (tools deployed; udev degradation is warn-only)"
+    assert_contains "udevadm control --reload-rules failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: reload failure warned with rc"
+    assert_contains "udevadm trigger --subsystem-match=misc failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: trigger failure warned with rc (later steps still attempted)"
+    assert_contains "udevadm control --reload-rules" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: reload-rules attempted"
+    assert_contains "udevadm trigger --subsystem-match=misc" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: trigger attempted"
+    assert_contains "udev rule installed; see warnings above" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: qualified udev line logged"
+    assert_not_contains "Configured udev access for /dev/cros_ec." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "P1b EC udev-fail install: NO unconditional udev success claim"
+    assert_contains "c640-ec-control installed successfully (udev rules may apply on next boot)!" "$install_out" \
+        "P1b EC udev-fail install: final banner qualified"
+    assert_not_contains "installed successfully!" "$install_out" \
+        "P1b EC udev-fail install: NO unqualified success banner"
+}
+
+test_ec_tools_install_udev_groupadd_and_dry_banner() {
+    # Stage D item 3 (P3): groupadd failure must warn with its rc and
+    # re-probe (still-absent plugdev qualifies the banner), a skipped
+    # membership for a nonexistent user must qualify the banner, and
+    # a DRY_RUN install must print a dry-qualified line instead of
+    # the plain success banner. rc stays 0 for udev warnings. The
+    # /dev/cros_ec existence check is repointed at a sandbox file so
+    # the host's device/dir state cannot mask (or fake) the warning
+    # under test; udevadm keeps the caller-sandbox exit-0 stub.
+    local sandbox="/tmp/rollback-test-ec-udev-group-dry"
+    local install_out=""
+
+    # groupadd-fail phase: getent always absent, groupadd stub rc 1.
+    # get_real_user is overridden to root (membership branch skipped)
+    # so the groupadd warnings are the only ones that can set
+    # udev_warned.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/dev"
+    : > "$sandbox/dev/cros_ec"
+    sed -i "s|/dev/cros_ec|$sandbox/dev/cros_ec|g" "$sandbox/install-caller-sandbox.sh"
+    cat > "$sandbox/stub/getent" << 'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    cat > "$sandbox/stub/groupadd" << 'EOF'
+#!/usr/bin/env bash
+printf 'stub: groupadd forced failure\n' >&2
+exit 1
+EOF
+    chmod +x "$sandbox/stub/getent" "$sandbox/stub/groupadd"
+    install_out="$(
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+                STUB_DIR="$2/stub"
+            source "$2/install-caller-sandbox.sh"
+            get_real_user() { echo "root"; }
+            rc=0; install_ec_tools || rc=$?
+            printf "%s\n" "$rc" > "$2/tools-install-rc.txt"
+        ' 2>&1
+    )" || true
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D udev groupadd-fail: rc 0 (udev degradation is warn-only)"
+    assert_contains "groupadd plugdev failed (rc=1)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: groupadd failure warned with rc (no silent ||true)"
+    assert_contains "plugdev group is still absent" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: still-absent re-probe warned"
+    assert_contains "groupadd plugdev" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: groupadd attempted"
+    assert_contains "c640-ec-control installed successfully (udev rules may apply on next boot)!" "$install_out" \
+        "Stage D udev groupadd-fail: final banner qualified"
+    assert_not_contains "installed successfully!" "$install_out" \
+        "Stage D udev groupadd-fail: NO unqualified success banner"
+    assert_contains "You can now run:" "$install_out" \
+        "Stage D udev groupadd-fail: real-run trailing hints still printed"
+    assert_not_contains "Configured udev access for" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev groupadd-fail: NO unconditional udev success claim"
+
+    # Nonexistent-user-only phase: getent present (groupadd skipped),
+    # udevadm succeeding, /dev/cros_ec present -- the skipped
+    # membership warning alone must qualify the banner.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/dev"
+    : > "$sandbox/dev/cros_ec"
+    sed -i "s|/dev/cros_ec|$sandbox/dev/cros_ec|g" "$sandbox/install-caller-sandbox.sh"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$sandbox/stub/getent"
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+for _a in "$@"; do
+    [ "$_a" = "testuser" ] && exit 1
+done
+exec /usr/bin/id "$@"
+EOF
+    chmod +x "$sandbox/stub/getent" "$sandbox/stub/id"
+    install_out="$(_run_ec_tools_install "$sandbox" 2>&1)" || true
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D udev nonexistent-user: rc 0 (udev degradation is warn-only)"
+    assert_contains "User 'testuser' does not exist; skipping plugdev membership." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: skipped membership warned"
+    assert_not_contains "groupadd plugdev failed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: groupadd path not involved (getent present)"
+    assert_contains "udev rule installed; see warnings above" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: qualified udev line logged"
+    assert_not_contains "Configured udev access for" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Stage D udev nonexistent-user: NO unconditional udev success claim"
+    assert_contains "c640-ec-control installed successfully (udev rules may apply on next boot)!" "$install_out" \
+        "Stage D udev nonexistent-user: final banner qualified"
+    assert_not_contains "installed successfully!" "$install_out" \
+        "Stage D udev nonexistent-user: NO unqualified success banner"
+
+    # DRY_RUN phase: the final banner must be dry-qualified, never
+    # the plain success banner.
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    install_out="$(
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/caller.log" \
+                STUB_DIR="$2/stub" DRY_RUN=1
+            source "$2/install-caller-sandbox.sh"
+            get_real_user() { echo "testuser"; }
+            rc=0; install_ec_tools || rc=$?
+            printf "%s\n" "$rc" > "$2/tools-install-rc.txt"
+        ' 2>&1
+    )" || true
+    assert_eq "0" "$(cat "$sandbox/tools-install-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Stage D udev dry: rc 0"
+    assert_contains "Would install c640-ec-control (dry run; nothing was installed)" "$install_out" \
+        "Stage D udev dry: dry-qualified banner line printed"
+    assert_not_contains "c640-ec-control installed successfully!" "$install_out" \
+        "Stage D udev dry: NO plain success banner in a dry run"
+    assert_not_contains "You can now run:" "$install_out" \
+        "Stage D udev dry: NO trailing run hints in a dry run (nothing was installed)"
+}
+
 test_uninstall_ownership_ec_reactivation_files_done_refuses() {
     # R73-03C live quiescence, files-done entry: plant all stage
     # markers + the service record with the binary already removed
@@ -28637,6 +32814,431 @@ test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains() {
     _ec_trust_seams_clear
 }
 
+test_ec_unit_identity_unreadable_privilege() {
+    local sandbox="/tmp/rollback-test-ec-identity-0600" result
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/stub"
+    printf 'private unit\n' > "$sandbox/unit"
+    chmod 600 "$sandbox/unit"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/bin/sh
+printf 'called\n' >> "$IDENTITY_TEST_LOG"
+printf 'privileged-proof\n'
+EOF
+    chmod 755 "$sandbox/stub/sudo"
+    result="$(env PATH="$sandbox/stub:$PATH" IDENTITY_TEST_LOG="$sandbox/sudo.log" bash -c 'source "$1/lib/backup.sh"; function [ { if builtin [ "$1" = ! ] && builtin [ "$2" = -r ]; then return 0; fi; builtin [ "$@"; }; DRY_RUN=0; manifest_unit_identity "$2/unit"' _ "$REPO_ROOT" "$sandbox")"
+    assert_eq privileged-proof "$result" "0600 identity: actual run uses privileged probe"
+    assert_eq 1 "$(wc -l < "$sandbox/sudo.log")" "0600 identity: sudo invoked once"
+    result="$(env PATH="$sandbox/stub:$PATH" IDENTITY_TEST_LOG="$sandbox/sudo.log" bash -c 'source "$1/lib/backup.sh"; function [ { if builtin [ "$1" = ! ] && builtin [ "$2" = -r ]; then return 0; fi; builtin [ "$@"; }; DRY_RUN=1; manifest_unit_identity "$2/unit"' _ "$REPO_ROOT" "$sandbox")"
+    assert_not_contains privileged-proof "$result" "0600 identity: dry run uses unprivileged probe"
+    assert_eq 1 "$(wc -l < "$sandbox/sudo.log")" "0600 identity: dry run does not invoke sudo"
+}
+
+test_uninstall_ownership_ec_masked_original_stage8_retry() {
+    local sandbox="/tmp/rollback-test-own-ec-masked-retry"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$(dirname "$target")" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    ln -s /dev/null "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 0 0
+    python3 - "$mp" "$target" "$backup" << 'PY2'
+import json,sys
+p,t,b=sys.argv[1:]; d=json.load(open(p)); d['records'].append({'target':t,'component':'ec','was_existing':True,'backup':b}); json.dump(d,open(p,'w'))
+PY2
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "masked original: Stage 8 failure retained"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = /dev/null ]; then ok; else fail "masked original: mask restored"; fi
+    assert_eq 0 "$(manifest_count "$mp" services)" "masked original: service goal recorded durably"
+    assert_eq 0 "$(grep -c '^disable c640-battery-limit.service$\|^stop c640-battery-limit.service$' "$sandbox/caller.log" || true)" "masked original: no post-restore disable or stop"
+    local evidence
+    evidence="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a.get("evidence", "") for a in d["actions"] if a.get("name")=="uninstall-service-restored"),""))' "$mp")"
+    assert_contains 'v1:0:0:mask:' "$evidence" "masked original: durable mask evidence"
+    rm -f "$sandbox/remove-action-fail-on"
+    : > "$sandbox/mask-wrong-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "masked original: wrong enabled observation refused"
+    assert_eq 5 "$(manifest_count "$mp" actions)" "masked original: refusal retains markers"
+    rm -f "$sandbox/mask-wrong-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "masked original: healed retry succeeds"
+    assert_eq 0 "$(manifest_count "$mp" actions)" "masked original: markers drained"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = /dev/null ]; then ok; else fail "masked original: mask remains"; fi
+    _ec_trust_seams_clear
+}
+
+test_ec_enable_original_state_preflight() {
+    local sandbox="/tmp/rollback-test-ec-enable-preflight" state
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local mp="$sandbox/manifest/install-manifest.json"
+    for state in static alias linked local absent error; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        printf '%s\n' "$state" > "$sandbox/state"
+        if [ "$state" = local ]; then
+            mkdir -p "$(dirname "$target")"
+            printf '[Unit]\n' > "$target"
+        fi
+        # Once deployment starts, the state probes see the new disabled
+        # unit. Only a pre-deployment check can detect the original state.
+        cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+state="$(cat "$STUB_DIR/../state")"
+if grep -q 'install -D.*c640-battery-limit.service' "$STUB_CALL_LOG"; then
+    state=deployed
+fi
+case "$1:$state" in
+    is-enabled:static|is-enabled:alias) echo "$state"; exit 0 ;;
+    is-enabled:linked) echo linked; exit 1 ;;
+    is-enabled:deployed) echo disabled; exit 1 ;;
+    is-enabled:*) echo not-found; exit 4 ;;
+    cat:absent|cat:local) echo "No files found for $2." >&2; exit 1 ;;
+    cat:error) echo "Connection timed out" >&2; exit 1 ;;
+    cat:*) echo '[Unit]'; exit 0 ;;
+    is-active:*) echo inactive; exit 3 ;;
+    *) exit 0 ;;
+esac
+EOF
+        _run_ec_enable_install "$sandbox" ""
+        if [ "$state" = absent ]; then
+            assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "confirmed absent: fresh deployment succeeds"
+            assert_contains "enable --now c640-battery-limit.service" "$(cat "$sandbox/caller.log")" "confirmed absent: service enabled"
+        else
+            assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "$state: original state refused"
+            assert_not_contains "install -D" "$(cat "$sandbox/caller.log")" "$state: neither hook nor unit deployed"
+            assert_eq 0 "$(manifest_count "$mp" records)" "$state: no file records"
+            assert_eq 0 "$(manifest_count "$mp" actions)" "$state: no reset authorization"
+        fi
+    done
+}
+
+test_ec_enable_vendor_original_refuses() {
+    local sandbox="/tmp/rollback-test-ec-vendor" state mp
+    mp="$sandbox/manifest/install-manifest.json"
+    for state in enabled disabled; do
+        _setup_ec_enable_install_sandbox "$sandbox"
+        cat > "$sandbox/stub/systemctl" << EOF
+#!/usr/bin/env bash
+case "\$*" in
+    *"--global cat"*) exit 1 ;;
+    *cat*) echo '[Unit]'; exit 0 ;;
+    *is-enabled*) echo $state; [ "$state" = enabled ]; exit \$? ;;
+    *is-active*) if [ "$state" = enabled ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;
+    *) exit 0 ;;
+esac
+EOF
+        _run_ec_enable_install "$sandbox" ""
+        assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "vendor $state: install refused"
+        assert_not_contains 'install -D' "$(cat "$sandbox/caller.log")" "vendor $state: no deployment"
+        assert_eq 0 "$(manifest_count "$mp" records)" "vendor $state: no file records"
+        assert_eq 0 "$(manifest_count "$mp" actions)" "vendor $state: no reset authorization"
+    done
+}
+
+test_ec_enable_masked_original_refuses() {
+    local sandbox="/tmp/rollback-test-ec-enable-masked"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    sed -i 's/echo disabled; exit 1/echo masked; exit 1/' "$sandbox/stub/systemctl"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" "masked install: refuses before deployment"
+    assert_not_contains 'enable --now c640-battery-limit.service' "$(cat "$sandbox/caller.log")" "masked install: no enable dispatched"
+    assert_eq 0 "$(manifest_count "$sandbox/manifest/install-manifest.json" actions)" "masked install: no reset authorization"
+}
+
+test_uninstall_ownership_ec_same_byte_original_stage8_retry() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-samebyte-retry"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: cleanup retry converges with original active"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R74-13 same-byte run2: original is not stopped"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: all markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: service record drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_same_byte_symlink_stage8_retry() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-symlink-retry"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$(dirname "$target")/original.service"
+    ln -s original.service "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = original.service ]; then ok; else fail "R74-13 original relative symlink restored"; fi
+    rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: cleanup retry converges with original active"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "R74-13 same-byte run2: original is not stopped"
+    assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: all markers drained"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run2: service record drained"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_symlink_referent_replacement_refused() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-symlink-replaced"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$(dirname "$target")/original.service"
+    ln -s original.service "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    if [ -L "$target" ] && [ "$(readlink "$target")" = original.service ]; then ok; else fail "R74-13 original relative symlink restored"; fi
+    rm -f "$sandbox/remove-action-fail-on" "$(dirname "$target")/original.service"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$(dirname "$target")/original.service"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "R74-13 replaced symlink referent refused"
+    assert_eq "5" "$(manifest_count "$mp" actions)" "R74-13 replaced referent retains markers"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" || true)" "R74-13 replaced referent not stopped"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_same_byte_redeployment_refused() {
+    # R74-13: original service unit may legitimately be byte-identical
+    # to the project unit. Stage 5 must back it up, Stage 7 must restore
+    # and verify it, and a Stage 8 consume failure must retry using the
+    # durable original identity rather than byte inequality.
+    local sandbox="/tmp/rollback-test-own-ec-samebyte-redeploy"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+    local backup="$sandbox/backups/20260101_000000000000$target"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc/systemd/system" "$(dirname "$backup")"
+    _setup_ec_control_stub "$sandbox"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    cp "$target" "$backup"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+    python3 - "$mp" "$target" "$backup" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _setup_ec_remove_action_fail_stub "$sandbox" uninstall-files-rolled-back
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/remove-action-fail-on"
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: Stage 8 marker consume failure retained"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: restore identity evidence retained with markers"
+    assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "R74-13 same-byte run1: original identity retained in restore marker"
+    assert_eq "$(file_hex "$REPO_ROOT/ec/systemd/c640-battery-limit.service")" \
+        "$(file_hex "$target")" "R74-13 same-byte run1: original bytes restored"
+    rm -f "$sandbox/remove-action-fail-on"
+    rm -f "$target"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "R74-13 redeployed same-byte unit refused"
+    assert_eq "5" "$(manifest_count "$mp" actions)" "R74-13 redeployed unit retains markers"
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" || true)" "R74-13 redeployed unit not stopped"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_stage7_enable_goal_verified() {
+    # R74-14: successful enable/start verbs are not proof of the
+    # original goal. Incorrect and unknown is-enabled outcomes must
+    # retain the service record and markers; a healed retry restores it.
+    local variant sandbox mp target backup
+    for variant in wrong unknown; do
+        sandbox="/tmp/rollback-test-own-ec-enabled-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/systemd/system/c640-battery-limit.service"
+        backup="$sandbox/backups/20260101_000000000000$target"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$(dirname "$target")" "$(dirname "$backup")"
+        _setup_ec_control_stub "$sandbox"
+        cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$target"
+        cp "$target" "$backup"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full" ec 1 1
+        python3 - "$mp" "$target" "$backup" << 'PY'
+import json,sys
+mp,target,backup=sys.argv[1:4]; d=json.load(open(mp))
+d["records"].append({"target":target,"component":"ec","was_existing":True,"backup":backup})
+json.dump(d,open(mp,"w"),indent=2)
+PY
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/daemon-active-on"
+        : > "$sandbox/daemon-enabled-on"
+        : > "$sandbox/force-enabled-$variant-after-verb-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: restore goal rejected despite successful verbs"
+        assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: original service goal retained"
+        assert_contains "is-enabled verdict:" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "R74-14 $variant: enabled mismatch/unknown reported"
+        assert_eq "0" "$(manifest_names "$mp" actions name 2> /dev/null | grep -c uninstall-service-restored || true)" \
+            "R74-14 $variant: no terminal restore marker written"
+        rm -f "$sandbox/force-enabled-$variant-after-verb-on" "$sandbox/daemon-enabled-wrong-on" "$sandbox/daemon-enabled-unknown-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: healed retry restores and converges"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "R74-14 $variant: service record consumed only after verified retry"
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_restored_consume_fail_retry_converges() {
     # R73-03B terminal stage: a REAL Stage 7 success (foreign-unit
     # fixture, orig 1/1, staged-toggle) followed by a forced
@@ -28775,6 +33377,384 @@ PY
     _ec_trust_seams_clear
 }
 
+test_uninstall_ownership_ec_restored_src_missing_not_exempt() {
+    # Final-review E/E' cmp guard: svc_owned=1, files_done +
+    # reset_done + restored retained, orig 1/1, daemon active, the
+    # on-disk unit is the byte-identical project copy, and only the
+    # sandbox checkout SRC copy is removed. cmp then exits 2
+    # (uncomparable) -- that must NOT count as "differs": the
+    # exemption must not fire, the run refuses rc 1 before any
+    # mutation (manifest byte-identical, markers/service/file
+    # records retained, zero ec executions, zero stop/disable
+    # verbs), and DRY_RUN previews the same refusal. Pre-fixer the
+    # `[ ! -e dst ] || ! cmp -s dst src` predicate counted the
+    # missing src as not-project and would exempt/drain under the
+    # active daemon. The dst-absent E precedent (still exempts) is
+    # covered by the restored-planted sub-variant above. A
+    # dst-present-unreadable (chmod 000) variant is intentionally
+    # not added: the targeted runner runs as root via sudo, and
+    # root still reads a 000 file, so the unreadable seam would be
+    # defeated and the variant would only re-test byte-identical.
+    local sandbox="/tmp/rollback-test-own-ec-restored-srcmissing"
+    local mp="$sandbox/manifest/install-manifest.json"
+    local before
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 0 1 "uninstall-quiesced,uninstall-reset-done,uninstall-daemon-reload,uninstall-files-rolled-back,uninstall-service-restored" ec 1 1
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    # dst stays the byte-identical project copy planted by
+    # _setup_ec_control_stub; only the sandbox SRC copy (the
+    # CROS_ENABLEMENT_EC_UNIT_SRC seam) and the rolled-back binary
+    # are removed. Never the repo file.
+    rm -f "$sandbox/ec/c640-ec-control" "$sandbox/ec/c640-battery-limit.service.src"
+    if [ ! -e "$sandbox/ec/c640-battery-limit.service.src" ]; then ok; else fail "Final-review EC restored-srcmissing: sandbox src copy removal broken"; fi
+    if cmp -s "$sandbox/etc/systemd/system/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-battery-limit.service"; then ok; else fail "Final-review EC restored-srcmissing: dst must be the byte-identical project copy"; fi
+    export STUB_EC_BATTERY_RC=0
+    : > "$sandbox/daemon-active-on"
+    : > "$sandbox/daemon-enabled-on"
+    rm -f "$sandbox/ec-marker" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on"
+    before="$(file_hex "$mp")"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: rc 1 refusal (missing src never exempts)"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Final-review EC restored-srcmissing: manifest byte-identical (refusal before any mutation)"
+    assert_eq "uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored" \
+        "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: all stage markers retained (no consume/drain)"
+    assert_eq "1" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: service record retained"
+    assert_eq "1" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing: file record retained (no rollback)"
+    if [ -e "$sandbox/etc/ec.conf" ]; then ok; else fail "Final-review EC restored-srcmissing: tracked file RETAINED"; fi
+    assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Final-review EC restored-srcmissing: zero ec executions"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Final-review EC restored-srcmissing: ec binary must NEVER execute"; fi
+    assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Final-review EC restored-srcmissing: zero stop verbs"
+    assert_eq "0" "$(grep -c 'disable' "$sandbox/caller.log" 2> /dev/null || true)" \
+        "Final-review EC restored-srcmissing: zero disable verbs"
+    assert_contains "active again" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: reactivation refusal logged"
+    assert_contains "sudo systemctl stop c640-battery-limit.service" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: stop-the-service guidance logged"
+    assert_not_contains "on-disk unit is not the project unit" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: exemption did NOT fire"
+    assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: incomplete uninstall logged explicitly"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing: no success claim"
+    if cmp -s "$sandbox/etc/systemd/system/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-battery-limit.service"; then ok; else fail "Final-review EC restored-srcmissing: dst project bytes untouched by the refusal"; fi
+
+    # DRY_RUN mirror: same refusal preview, no exemption skip,
+    # manifest byte-identical.
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+        "Final-review EC restored-srcmissing dry: preview rc 0"
+    assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing dry: would-refuse preview logged"
+    assert_not_contains "Would skip the reactivation refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+        "Final-review EC restored-srcmissing dry: no exemption skip preview"
+    assert_eq "$before" "$(file_hex "$mp")" \
+        "Final-review EC restored-srcmissing dry: manifest byte-identical"
+    if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Final-review EC restored-srcmissing dry: ec binary must NEVER execute"; fi
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains() {
+    # Stage C P1 (organic, F1-parameterized over every Stage 8
+    # window): a REAL Stage 7 restore (foreign-unit fixture,
+    # staged-toggle) writes uninstall-service-restored and
+    # CONSUMES the service record, then Stage 8 cleanup fails
+    # transiently on exactly one consume (via the
+    # _setup_ec_remove_action_fail_stub writer knob): the FIRST
+    # consume (uninstall-files-rolled-back) and each LATER stage
+    # consume (uninstall-reset-done, uninstall-quiesced,
+    # uninstall-daemon-reload, uninstall-service-restored). Run 1
+    # must be rc 1 with the not-yet-consumed markers retained
+    # (per-window expectations below) and ZERO service records.
+    # The retry (svc_owned=0, restored retained, restored
+    # original legitimately active for orig 1/1) must drain rc 0
+    # via the evidence-based exemption (restored retained + no
+    # reset authorization + binary record consumed + unit not
+    # the project copy) with ZERO stop/disable/enable/start
+    # verbs and the original still enabled+active at the end --
+    # pre-fixer (files_done+restored predicate) every later
+    # window had already consumed files_done, so the auth-only
+    # gate refused those retries forever ("stop first"), and
+    # stopping the original by hand then let Stage 7 log
+    # goal-reached on the absent record without re-starting it.
+    # Orig 1/1 runs for every window; orig 1/0 spots the
+    # files window (kept) and the restored window. A DRY_RUN
+    # between the runs previews the exemption identically
+    # (the W4/W5 shapes included).
+    local combo variant fail_marker sandbox mp before
+    local orig_enabled="" orig_active="" expect_retained=""
+    for combo in "uninstall-files-rolled-back:11" "uninstall-files-rolled-back:10" "uninstall-reset-done:11" "uninstall-quiesced:11" "uninstall-daemon-reload:11" "uninstall-service-restored:11" "uninstall-service-restored:10"; do
+        fail_marker="${combo%:*}"
+        variant="${combo##*:}"
+        sandbox="/tmp/rollback-test-own-ec-stage8fail-${fail_marker#uninstall-}-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        if [ "$variant" = "11" ]; then
+            orig_enabled="1"
+            orig_active="1"
+        else
+            orig_enabled="1"
+            orig_active="0"
+        fi
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full" ec "$orig_enabled" "$orig_active"
+        _add_ec_foreign_unit_record "$sandbox"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        _setup_ec_remove_action_fail_stub "$sandbox" "$fail_marker"
+        case "$fail_marker" in
+            uninstall-files-rolled-back)
+                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-files-rolled-back uninstall-service-restored"
+                ;;
+            uninstall-reset-done)
+                expect_retained="uninstall-quiesced uninstall-reset-done uninstall-daemon-reload uninstall-service-restored"
+                ;;
+            uninstall-quiesced)
+                expect_retained="uninstall-quiesced uninstall-daemon-reload uninstall-service-restored"
+                ;;
+            uninstall-daemon-reload)
+                expect_retained="uninstall-daemon-reload uninstall-service-restored"
+                ;;
+            uninstall-service-restored)
+                expect_retained="uninstall-service-restored"
+                ;;
+            *)
+                expect_retained="MISSING"
+                ;;
+        esac
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/remove-action-fail-on"
+        rm -f "$sandbox/ec-marker" "$sandbox/daemon-active-on" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: rc 1 (Stage 8 consume of $fail_marker failed)"
+        assert_eq "$expect_retained" \
+            "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: not-yet-consumed markers retained (restored durable)"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: service record ALREADY CONSUMED by Stage 7 (svc_owned=0 on retry)"
+        assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run1: battery reset executed exactly once"
+        assert_contains "Failed to consume the ec $fail_marker marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run1: Stage 8 consume failure logged"
+        assert_eq "FOREIGN-ORIGINAL-UNIT" \
+            "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run1: foreign unit bytes in place"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run1: incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run1: no success claim"
+        if [ "$variant" = "11" ]; then
+            assert_contains "start c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                "Stage C P1 stage8-fail($combo) run1: post-restore start ran against the foreign unit"
+            if [ -e "$sandbox/daemon-started-on" ]; then ok; else fail "Stage C P1 stage8-fail($combo) run1: restored original must read active after run1"; fi
+        else
+            assert_contains "stop c640-battery-limit.service" "$(cat "$sandbox/caller.log" 2> /dev/null || echo "")" \
+                "Stage C P1 stage8-fail($combo) run1: post-restore stop ran for the active=0 original"
+            if [ ! -e "$sandbox/daemon-started-on" ]; then ok; else fail "Stage C P1 stage8-fail($combo) run1: restored original must read inactive after run1"; fi
+        fi
+
+        # Heal the writer knob. DRY_RUN first: the exemption must
+        # preview identically (skip line, no refusal, manifest
+        # byte-identical) even though the restored original is active.
+        rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+        before="$(file_hex "$mp")"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        _run_ec_ownership_uninstall_dryrun "$sandbox"
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) dry: preview rc 0"
+        assert_contains "Would skip the auth-only not-inactive refusal" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) dry: evidence exemption preview logged"
+        assert_not_contains "Would REFUSE to continue the EC uninstall" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) dry: NO refusal preview (exemption honored identically)"
+        assert_eq "$before" "$(file_hex "$mp")" \
+            "Stage C P1 stage8-fail($combo) dry: manifest byte-identical"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C P1 stage8-fail($combo) dry: ec binary must NEVER execute"; fi
+
+        # Run 2 (healed): the cleanup retry must drain WITHOUT the
+        # auth gate firing: zero stop/disable (and zero
+        # enable/start -- Stage 7 sees the absent record and has
+        # nothing to redo), zero ec executions, all markers drained.
+        rm -f "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: rc 0 (cleanup retry drains via evidence exemption)"
+        assert_contains "the Stage 7-verified restore and the Stage 5 rollback already completed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run2: evidence exemption logged on the retry"
+        assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO stop verbs (restored original never stopped)"
+        assert_eq "0" "$(grep -c 'disable' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO disable verbs"
+        assert_eq "0" "$(grep -c 'enable c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO enable verbs (absent-record goal already reached)"
+        assert_eq "0" "$(grep -c 'start c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: ZERO start verbs"
+        assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: zero ec executions (no re-reset)"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C P1 stage8-fail($combo) run2: ec binary must NEVER execute"; fi
+        assert_eq "1" "$(grep -c '^daemon-reload$' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C P1 stage8-fail($combo) run2: daemon-reload retried exactly once"
+        assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: all markers drained"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: service records drained"
+        assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: file records drained"
+        assert_eq "FOREIGN-ORIGINAL-UNIT" \
+            "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+            "Stage C P1 stage8-fail($combo) run2: foreign unit bytes untouched by the retry"
+        assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C P1 stage8-fail($combo) run2: success line"
+        # The restored original must still be in its original state:
+        # enabled in both variants; active exactly for orig 1/1 (the
+        # pre-fix brick forced the operator to stop it and left it
+        # stopped). Probe through the stub's own state model.
+        local probe_out=""
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-enabled c640-battery-limit.service 2> /dev/null || true)"
+        assert_eq "enabled" "$probe_out" \
+            "Stage C P1 stage8-fail($combo) run2: original still ENABLED at end"
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-active c640-battery-limit.service 2> /dev/null || true)"
+        if [ "$variant" = "11" ]; then
+            assert_eq "active" "$probe_out" \
+                "Stage C P1 stage8-fail($combo) run2: original still ACTIVE at end (never stopped)"
+        else
+            assert_eq "inactive" "$probe_out" \
+                "Stage C P1 stage8-fail($combo) run2: original still INACTIVE at end"
+        fi
+        _ec_trust_seams_clear
+    done
+}
+
+test_uninstall_ownership_ec_stage8_battery_remnant_consume_fail_retry_drains() {
+    # W6/W7 (battery-full / battery-full-pending Stage 8 consume
+    # failure), orig 1/1: trace with the CURRENT order first. The
+    # UNGATED remove-action stub cannot model this window: it
+    # trips Stage 3's REQUIRED auth consume (reset-done recorded,
+    # then rc 1 before any rollback with the service record
+    # retained), so a from-the-start battery-remove fault never
+    # reaches Stage 8 and its retry converges via the owned
+    # reset-done entry -- the normal drain/no-op case (Stage 3
+    # also empties both battery remnants before Stage 5 in every
+    # organic run, so at Stage 8 they are normally absent
+    # targets). The Stage 8-GATED stub
+    # (_setup_ec_remove_action_fail_stub_stage8) models the
+    # remaining shape: a writer/lock fault that appears only at
+    # Stage 8 cleanup. With restored consumed LAST, run 1 fails
+    # on the battery remnant with uninstall-service-restored
+    # still retained and the service record already consumed;
+    # the healed retry (fault present run1, healed run2) must
+    # drain rc 0 via the evidence exemption with ZERO
+    # stop/disable/enable/start verbs, markers drained, and the
+    # original still enabled+active. (Pre-fixer order consumed
+    # restored BEFORE the battery remnants, leaving no markers
+    # at all on the retry -- a Stage 2 probe refusal shape.)
+    local variant sandbox mp
+    for variant in battery-full battery-full-pending; do
+        sandbox="/tmp/rollback-test-own-ec-stage8batt-$variant"
+        mp="$sandbox/manifest/install-manifest.json"
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$sandbox/etc"
+        printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        _add_ec_target_records "$sandbox" 1 1 "battery-full,battery-full-pending" ec 1 1
+        _add_ec_foreign_unit_record "$sandbox"
+        _ec_trust_seams "$sandbox"
+        _setup_ec_systemctl_stub "$sandbox" staged-toggle
+        _setup_ec_remove_action_fail_stub_stage8 "$sandbox" "$variant"
+        export STUB_EC_BATTERY_RC=0
+        : > "$sandbox/remove-action-fail-on"
+        rm -f "$sandbox/ec-marker" "$sandbox/daemon-active-on" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: rc 1 (Stage 8-only $variant consume failed)"
+        assert_eq "uninstall-service-restored" \
+            "$(manifest_names "$mp" actions name 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: only the restored marker retained (restored consumed last; Stage 3 already consumed both battery auths)"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: service record already consumed by Stage 7"
+        assert_eq "1" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: battery reset executed exactly once (Stage 3 consume passed the Stage 8 gate)"
+        assert_contains "Failed to consume the ec $variant marker" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run1: Stage 8 battery-remnant failure logged"
+        assert_eq "FOREIGN-ORIGINAL-UNIT" \
+            "$(cat "$sandbox/etc/systemd/system/c640-battery-limit.service" 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run1: foreign unit bytes in place"
+        assert_contains "$UNINSTALL_INCOMPLETE_MSG" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run1: incomplete uninstall logged explicitly"
+        assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run1: no success claim"
+
+        rm -f "$sandbox/remove-action-fail-on" "$sandbox/ec-marker"
+        : > "$sandbox/caller.log"
+        : > "$sandbox/log.txt"
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+
+        assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: rc 0 (healed retry drains via evidence exemption)"
+        assert_contains "the Stage 7-verified restore and the Stage 5 rollback already completed" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run2: evidence exemption logged on the retry"
+        assert_eq "0" "$(grep -c 'stop c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO stop verbs"
+        assert_eq "0" "$(grep -c 'disable' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO disable verbs"
+        assert_eq "0" "$(grep -c 'enable c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO enable verbs"
+        assert_eq "0" "$(grep -c 'start c640-battery-limit\.service' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: ZERO start verbs"
+        assert_eq "0" "$(grep -c '^ec-control battery-full' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: zero ec executions (no re-reset)"
+        if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "Stage C W6/W7 stage8-batt($variant) run2: ec binary must NEVER execute"; fi
+        assert_eq "1" "$(grep -c '^daemon-reload$' "$sandbox/caller.log" 2> /dev/null || true)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: daemon-reload retried exactly once"
+        assert_eq "0" "$(manifest_count "$mp" actions 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: all markers drained"
+        assert_eq "0" "$(manifest_count "$mp" services 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: service records drained"
+        assert_eq "0" "$(manifest_count "$mp" records 2> /dev/null || echo MISSING)" \
+            "Stage C W6/W7 stage8-batt($variant) run2: file records drained"
+        assert_contains "EC utilities removed." "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
+            "Stage C W6/W7 stage8-batt($variant) run2: success line"
+        local probe_out=""
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-enabled c640-battery-limit.service 2> /dev/null || true)"
+        assert_eq "enabled" "$probe_out" \
+            "Stage C W6/W7 stage8-batt($variant) run2: original still ENABLED at end"
+        probe_out="$(STUB_CALL_LOG="$sandbox/probe.log" "$sandbox/stub/systemctl" is-active c640-battery-limit.service 2> /dev/null || true)"
+        assert_eq "active" "$probe_out" \
+            "Stage C W6/W7 stage8-batt($variant) run2: original still ACTIVE at end (never stopped)"
+        _ec_trust_seams_clear
+    done
+}
+
 test_uninstall_ownership_ec_restored_crash_window_goal_verified() {
     # R73-03B crash window (verbs -> marker): files_done planted with
     # NO uninstall-service-restored marker, the daemon active, the
@@ -28810,6 +33790,14 @@ PY
     : > "$sandbox/daemon-active-on"
     : > "$sandbox/daemon-enabled-on"
     rm -f "$sandbox/ec-marker" "$sandbox/daemon-started-on" "$sandbox/daemon-enabled-state-on" "$sandbox/daemon-disabled-on"
+    : > "$sandbox/caller.log"
+    : > "$sandbox/log.txt"
+    before="$(file_hex "$mp")"
+    touch "$sandbox/stub/wrong-process"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "foreign live process blocks restored exemption"
+    assert_eq "$before" "$(file_hex "$mp")" "foreign process retains recovery evidence"
+    rm "$sandbox/stub/wrong-process"
     : > "$sandbox/caller.log"
     : > "$sandbox/log.txt"
     run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
@@ -29194,6 +34182,27 @@ test_ec_systemd259_absent_unit_probes() {
     _run_ec_absent259_probes "$sandbox"
     assert_eq "0" "$(cat "$sandbox/probe-trust-rc.txt" 2> /dev/null || echo MISSING)" \
         "259 EC probes trust control: show-ok => trusted rc 0"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_absent_259_enabled_refuses() {
+    local sandbox="/tmp/rollback-test-own-ec-absent259-enabled"
+    setup_caller_uninstall_sandbox "$sandbox" ec
+    mkdir -p "$sandbox/etc"
+    printf 'EC_CONF\n' > "$sandbox/etc/ec.conf"
+    _setup_ec_control_stub "$sandbox"
+    _write_ownership_manifest "$sandbox" ec tracked
+    _add_ec_target_records "$sandbox" 1 1 "battery-full"
+    _ec_trust_seams "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" show-absent-259
+    rm -f "$sandbox/etc/systemd/system/c640-battery-limit.service" "$sandbox"/daemon-*-on
+    : > "$sandbox/daemon-absent259-on"
+    : > "$sandbox/daemon-enabled-on"
+    : > "$sandbox/caller.log"
+    run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+    assert_eq "1" "$(cat "$sandbox/uninstall-rc.txt")" "259 absent enabled: refuses incorrect enabled goal"
+    assert_eq "1" "$(manifest_count "$sandbox/manifest/install-manifest.json" services)" "259 absent enabled: original service goal retained"
+    assert_not_contains "EC utilities removed." "$(cat "$sandbox/log.txt")" "259 absent enabled: no success claim"
     _ec_trust_seams_clear
 }
 
@@ -33939,9 +38948,220 @@ test_plugdev_added_writer_stub_contract() {
     assert_eq "1" "$(cat "$sandbox/add.rc")" "stub-contract: add writer still refused"
 }
 
+test_review_keyd_duplicate_records() {
+    local sandbox=/tmp/rollback-test-review-keyd actual proven pending records rc before
+    proven='{"name":"keyd","component":"keyboard","was_enabled":true,"was_active":false,"project_mutated":true,"scope":"system"}'
+    pending='{"name":"keyd.service","component":"keyboard","was_enabled":true,"was_active":false,"project_mutated":false,"attempt_pending":true,"pending_pre_state":"present:1:0","scope":"system"}'
+    for records in "[$proven,$pending]" "[$pending,$proven]" \
+        "[$proven,${pending/keyboard/power}]" "[$proven,${pending/keyd.service/keyd}]" \
+        "[${proven/keyd/keyd.service},${pending/keyboard/power}]"; do
+        setup_keyd_uninstall_sandbox "$sandbox"
+        write_keyd_manifest "$sandbox" "$records"
+        run_sandboxed "$sandbox" 'source "$2/install-keyboard-sandbox.sh"; manifest_load' || fail "duplicate keyd manifest must validate"
+        actual="$(run_sandboxed "$sandbox" 'source "$2/install-keyboard-sandbox.sh"; _keyd_managed_by_us')"
+        assert_eq 0 "$actual" 'duplicate keyd records cannot authorize disable'
+        before="$(manifest_names "$sandbox/manifest/install-manifest.json" services name)"
+        : > "$sandbox/systemctl.log"
+        rc=0
+        run_keyd_uninstall "$sandbox" || rc=$?
+        assert_eq 1 "$rc" 'conflicting keyd restore fails closed'
+        assert_eq "$before" "$(manifest_names "$sandbox/manifest/install-manifest.json" services name)" 'both conflicting keyd records retained'
+        if grep -Eq '(^| )(disable|enable|start|stop|restart) .*keyd' "$sandbox/systemctl.log"; then
+            fail "keyd conflict ran a service mutation"
+        else
+            ok
+        fi
+    done
+}
+
+test_review_ec_undo_without_marker() {
+    local sandbox=/tmp/rollback-test-review-undo mp
+    mp="$sandbox/manifest/install-manifest.json"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    python3 - "$mp" << 'PY'
+import json,sys
+p=sys.argv[1]; d=json.load(open(p)); d.setdefault('services', [])
+d.setdefault('actions',[]).append({'component':'ec','name':'battery-full','installed_at':'2026-01-01 00:00:00'})
+json.dump(d,open(p,'w'))
+PY
+    cat > "$sandbox/stub/python3" << 'PY'
+#!/usr/bin/env bash
+if [ "$1" = -c ] && [ "${5:-}" = battery-full-pending ]; then
+    /usr/bin/python3 "$@" || exit $?
+    touch "${STUB_CALL_LOG}.intent-fault"
+    exit 1
+fi
+exec /usr/bin/python3 "$@"
+PY
+    _run_ec_enable_install "$sandbox" ""
+    [ -f "$sandbox/caller.log.intent-fault" ] || fail "intent writer fault was exercised"
+    assert_eq 1 "$(cat "$sandbox/enable-rc.txt")" 'intent failure aborts'
+    assert_eq battery-full "$(manifest_names "$mp" actions name)" 'failed intent removed and prior authorization retained'
+}
+
+test_ec_hook_interrupted_reset() {
+    local sandbox=/tmp/rollback-test-hook-interrupted target mode
+    target="$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    mode="$sandbox/bat0/charge_behaviour"
+    _setup_ec_enable_install_sandbox "$sandbox"
+    sed -i '2i case "$1" in cp|mkdir|install) echo "$*" >> "$STUB_CALL_LOG"; exec "$@" ;; esac' "$sandbox/stub/sudo"
+    mkdir -p "$(dirname "$target")"
+    echo original > "$target"
+    chmod 710 "$target"
+    cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$sandbox/ec/systemd/"
+    _run_ec_enable_install "$sandbox" ""
+    assert_eq 0 "$(cat "$sandbox/enable-rc.txt")" "hook install"
+    _setup_real_ec_installed_layout "$sandbox"
+    _setup_ec_systemctl_stub "$sandbox" staged-toggle
+    _repoint_real_ec_paths "$sandbox"
+    _add_real_ec_records "$sandbox" 1 0 ""
+    _real_ec_trust_seams "$sandbox"
+    _real_ec_set_behaviour "$sandbox" '[auto] inhibit-charge'
+    echo 95 > "$sandbox/bat0/capacity"
+    C640_CONTROL_BIN="$sandbox/bin/c640-ec-control" C640_BAT0_DIR="$sandbox/bat0" \
+        C640_AC_DIR="$sandbox/ac" C640_ECTOOL=none "$target" post
+    assert_eq inhibit-charge "$(cat "$mode")" "installed hook enforces limit"
+    _run_ec_ownership_uninstall_dryrun "$sandbox"
+    assert_contains "Would disable the EC resume hook" "$(cat "$sandbox/log.txt")" "preview hook disable"
+    assert_eq 755 "$(stat -c %a "$target")" "preview leaves hook executable"
+    # Hold the same shared lock as a running evaluation.
+    (
+        flock -s 9
+        _run_real_ec_uninstall "$sandbox" ectool
+    ) 9< "$target"
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "busy hook aborts uninstall"
+    assert_contains 'Cannot disable the EC resume hook' "$(cat "$sandbox/log.txt")" "busy hook diagnosed"
+    assert_eq inhibit-charge "$(cat "$mode")" "busy hook blocks reset"
+    sed -i '/manifest_add_action "ec" "uninstall-daemon-reload"/s/manifest_add_action .* ||/false ||/' "$sandbox/install-caller-sandbox.sh"
+    _run_real_ec_uninstall "$sandbox" ectool
+    assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "interrupted before file removal"
+    assert_eq auto "$(cat "$mode")" "reset completed"
+    assert_eq 644 "$(stat -c %a "$target")" "installed hook quiesced"
+    # Even a shell that started before chmod must recheck before dispatch.
+    C640_CONTROL_BIN="$sandbox/bin/c640-ec-control" C640_BAT0_DIR="$sandbox/bat0" \
+        C640_AC_DIR="$sandbox/ac" C640_ECTOOL=none bash "$target" post
+    assert_eq auto "$(cat "$mode")" "resume leaves reset intact"
+    sed -i 's/false || marker_rc=/manifest_add_action "ec" "uninstall-daemon-reload" || marker_rc=/' "$sandbox/install-caller-sandbox.sh"
+    _run_real_ec_uninstall "$sandbox" ectool
+    assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "retry completes"
+    assert_eq auto "$(cat "$mode")" "retry leaves charging automatic"
+    assert_eq original "$(cat "$target")" "original hook restored"
+    assert_eq 710 "$(stat -c %a "$target")" "original permissions restored"
+    _ec_trust_seams_clear
+}
+
+test_uninstall_ownership_ec_hook_quiesce() {
+    local sandbox="/tmp/rollback-test-ec-hook-quiesce" target mode action
+    target="$sandbox/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    for mode in owned legacy foreign replaced undispatched dangling; do
+        setup_caller_uninstall_sandbox "$sandbox" ec
+        mkdir -p "$(dirname "$target")"
+        cp "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" "$target"
+        mkdir -p "$sandbox/ec/systemd"
+        cp "$target" "$sandbox/ec/systemd/"
+        if [ "$mode" = replaced ]; then echo replacement > "$target"; fi
+        chmod 700 "$target"
+        if [ "$mode" = dangling ]; then
+            mv "$target" "$target.saved"
+            ln -s "$target.missing" "$target"
+        fi
+        sed -i "s|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$target|g" "$sandbox/install-caller-sandbox.sh"
+        _setup_ec_control_stub "$sandbox"
+        _write_ownership_manifest "$sandbox" ec tracked
+        action=battery-full
+        if [ "$mode" = undispatched ]; then action=""; fi
+        _add_ec_target_records "$sandbox" 1 1 "$action"
+        python3 - "$sandbox/manifest/install-manifest.json" "$target" "$mode" << 'PYCODE'
+import json, sys
+p, target, mode = sys.argv[1:]
+d = json.load(open(p))
+if mode != 'foreign':
+    import pathlib
+    backup = pathlib.Path(p).parent.parent / 'backups' / '20260101_000000000000' / target.lstrip('/')
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text('original hook')
+    backup.chmod(0o755)
+    d['records'].append({'target': target, 'component': 'ec', 'was_existing': True, 'backup': str(backup)})
+if mode == 'undispatched':
+    d['services'][0]['activation_undispatched'] = True
+json.dump(d, open(p, 'w'))
+PYCODE
+        _ec_trust_seams "$sandbox"
+        if [ "$mode" = legacy ]; then
+            # Exact origin/main hook (unbounded battery-eval).
+            cat > "$target" << 'MAINHOOK'
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
+# /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
+#
+# HP Pro c640 (Google Dratini) — Instant battery charge control re-evaluation on resume.
+#
+# Why: During S3 deep sleep, userspace polling is frozen. While the ChromeOS EC keeps
+# its hardware state across S3, re-evaluating immediately upon resume ensures zero-window
+# protection if the AC state changed or if charge control requires re-assertion.
+
+case "$1" in
+    post)
+        if [ -x "/usr/local/bin/c640-ec-control" ]; then
+            /usr/local/bin/c640-ec-control battery-eval 90 > /dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0
+MAINHOOK
+            _run_ec_ownership_uninstall_dryrun "$sandbox" > "$sandbox/preview" 2>&1
+            if grep -q 'requires a reboot' "$sandbox/preview" && ! grep -q 'Would record the staged' "$sandbox/preview"; then ok; else fail "legacy preview must defer reset"; fi
+            assert_eq 700 "$(stat -c %a "$target")" "legacy preview preserves mode"
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            assert_eq 600 "$(stat -c %a "$target")" "legacy disabled before reboot"
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            if [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "legacy retry skipped drain"; fi
+            assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "legacy retry requires reboot"
+            sed -i 's/boot = uuid.UUID(f.read().strip()).bytes/boot = uuid.uuid4().bytes/' "$sandbox/install-caller-sandbox.sh"
+            _run_ec_ownership_uninstall_dryrun "$sandbox" > "$sandbox/preview" 2>&1
+            if ! grep -q 'requires a reboot' "$sandbox/preview" && grep -q 'Would record the staged' "$sandbox/preview"; then ok; else fail "legacy preview after reboot"; fi
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "legacy retry after simulated reboot"
+            if [ -e "$sandbox/ec-marker" ]; then ok; else fail "legacy retry missing reset"; fi
+            _ec_trust_seams_clear
+            continue
+        fi
+        if [ "$mode" = owned ]; then sudo chown 0:0 "$target"; fi
+        export STUB_EC_BATTERY_RC=1
+        run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+        assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "EC hook $mode abort"
+        if [ "$mode" = owned ]; then
+            if [ ! -x "$target" ] && [ -e "$sandbox/ec-marker" ]; then ok; else fail "owned hook disabled before failed reset"; fi
+            export STUB_EC_BATTERY_RC=0
+            # Interrupt after restoring the hook but before files-done.
+            sed -i '/manifest_add_action "ec" "uninstall-files-rolled-back"/s/manifest_add_action .* ||/false ||/' "$sandbox/install-caller-sandbox.sh"
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            assert_eq 1 "$(cat "$sandbox/uninstall-rc.txt")" "EC hook files marker failure"
+            assert_eq "original hook" "$(cat "$target")" "EC hook restored before marker failure"
+            sed -i 's/false || files_marker_rc=/manifest_add_action "ec" "uninstall-files-rolled-back" || files_marker_rc=/' "$sandbox/install-caller-sandbox.sh"
+            run_ownership_uninstall "$sandbox" ec uninstall_ec_tools 0 debian 0 removed 0
+            assert_eq 0 "$(cat "$sandbox/uninstall-rc.txt")" "EC hook retry succeeds"
+            assert_eq "original hook" "$(cat "$target")" "EC hook retry restores original"
+            if [ -x "$target" ]; then ok; else fail "restored hook executable"; fi
+        elif [ "$mode" = dangling ]; then
+            if [ -L "$target" ] && [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "dangling hook rejected before reset"; fi
+        else
+            if [ -x "$target" ] && [ ! -e "$sandbox/ec-marker" ]; then ok; else fail "EC hook $mode untouched without reset"; fi
+        fi
+        unset STUB_EC_BATTERY_RC
+        _ec_trust_seams_clear
+    done
+}
+
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
+test_review_keyd_duplicate_records
+test_review_ec_undo_without_marker
+test_uninstall_ownership_ec_hook_quiesce
+test_ec_hook_interrupted_reset
 test_restore_existing
 test_remove_new_file
 test_double_install
@@ -33982,6 +39202,7 @@ test_manifest_add_service_scope_coexistence
 test_manifest_add_service_cat_query_error_vs_absent
 test_manifest_add_service_owner_binding_capture
 test_manifest_add_service_state_query_classify
+test_manifest_add_service_record_absent_project_mutated_provenance
 test_manifest_service_owner_validator
 test_manifest_service_owner_probe
 test_group_remove_keeps_record_on_failure
@@ -34102,6 +39323,7 @@ test_rollback_systemctl_failure_retry_consumes_record
 test_rollback_enable_failure_keeps_record
 test_rollback_disable_failure_keeps_record
 test_rollback_absent_unit_disabled_inactive_goal_achieved
+test_rollback_masked_unit_promoted_record_consumed_and_stays_masked
 test_rollback_absent_unit_disable_goal_stop_generic_keeps_record
 test_rollback_absent_unit_disable_was_active_keeps_record
 test_rollback_absent_unit_enable_was_enabled_keeps_record
@@ -34154,8 +39376,19 @@ test_ec_control_provably_reports_results
 test_ec_control_symlink_lib_resolution
 test_uninstall_ownership_ec_absent_and_corrupt
 test_uninstall_ownership_ec_reset_failure_retains_then_retry_succeeds
+test_uninstall_ownership_ec_real_binary_happy_path_order
+test_uninstall_ownership_ec_real_outcome_retry
+test_uninstall_ownership_ec_real_rc2_retained_then_healed
+test_uninstall_ownership_ec_real_rc1_retained_then_healed
+test_uninstall_ownership_ec_real_tools_only_never_executes
+test_uninstall_ownership_ec_real_reactivation_between_runs
+test_uninstall_ownership_ec_real_tampered_binary_refused
+test_uninstall_ownership_ec_real_symlink_sibling_poison_refused
+test_uninstall_ownership_ec_undispatched_reprobe
+test_uninstall_ownership_ec_legacy_hook_uncertainty
 test_uninstall_ownership_ec_standard_install_no_reset
 test_uninstall_ownership_ec_service_record_disable_failure_retains
+test_uninstall_ownership_ec_detail_flatten_bound
 test_uninstall_ownership_ec_unit_absent_pre_disable_exempt_rollback_goal_achieved
 test_uninstall_ownership_ec_other_unit_not_exist_not_exempt
 test_uninstall_ownership_ec_no_action_skips_resets
@@ -34167,6 +39400,13 @@ test_uninstall_ownership_ec_effective_unit_mismatch_refuses
 test_uninstall_ownership_ec_effective_unit_absent_waives_unit_cmp
 test_uninstall_ownership_ec_effective_unit_dryrun_refuses_preview
 test_ec_enable_battery_install_intent
+test_ec_restored_script_inode
+test_ec_enable_hook_retry
+test_ec_enable_process_checks
+test_ec_enable_dispatch_failures
+test_ec_enable_prior_evidence_and_interruption
+test_ec_enable_intent_post_rename_failure
+test_ec_enable_missing_sources_refuse
 test_ec_enable_battery_install_scope_coexistence
 test_ec_enable_cat_query_error_blocks_enable
 test_ec_enable_cat_confirmed_absent_refuses_expected_record
@@ -34174,7 +39414,33 @@ test_ec_enable_state_query_error_blocks_enable
 test_ec_enable_enabled_runtime_blocks_enable
 test_power_install_enabled_runtime_service_record_failure_refuses_enable
 test_power_install_enable_failure_no_success_banner
+test_power_postinst_flip_absent_baseline_promotes_and_uninstall_disables
+test_power_partial_postinst_flip_unpromoted_absent_consumed_without_verbs
+test_power_pkg_failure_before_mutation_admin_state_untouched
+test_power_missing_profile_preflight
+test_power_aborted_package_preparation
+test_power_single_enable_begin_post_rename_cleanup
+test_power_conflicting_service_records
+test_power_config_deploy_failure_refuses_enables
+test_power_present_disabled_promoted_uninstall_restores
+test_power_enable_failure_no_diff_unpromoted_then_heal_promotes
+test_power_unknown_and_nixos_distro_refused_before_capture
+test_power_capture_refusal_before_packages_attempts_both
+test_power_promoted_absent_rollback_generic_error_then_exact_absent
+test_power_attempt_retry_rebaselines_admin_absent
+test_power_attempt_retry_rebaselines_admin_present
+test_power_pending_after_postmutation_probe_failure_retained
+test_power_pending_after_promotion_write_failure_aborts
+test_power_pending_after_enable_probe_failure_blocks_retry
+test_power_pending_after_interruption_and_autoclear
+test_power_attempt_journal_compat_seeds
 test_uninstall_ownership_ec_pending_only_reset
+test_uninstall_ownership_ec_auth_only_active_daemon_refuses_quiesce
+test_uninstall_ownership_ec_authonly_toctou_reprobe_refuses
+test_uninstall_ownership_ec_tools_only_active_daemon_refuses_quiesce
+test_uninstall_ownership_ec_restored_without_files_done_not_exempt
+test_ec_legacy_restored_activity
+test_uninstall_ownership_ec_restored_evidence_negative_controls
 test_uninstall_ownership_ec_partial_rollback_start_fail_retry
 test_uninstall_ownership_ec_original_active_ordering
 test_uninstall_ownership_ec_legacy_svc_owned_explicit_reset
@@ -34185,17 +39451,34 @@ test_uninstall_ownership_ec_reset_done_entry_tampered
 test_uninstall_ownership_ec_files_failure_no_postrestore_retry
 test_ec_uninstall_pending_gate_install_refused
 test_ec_uninstall_pending_gate_auth_markers_do_not_gate
+test_ec_tools_udev_links
+test_ec_tools_install_udev_failure_qualified_banner
+test_ec_tools_install_udev_groupadd_and_dry_banner
 test_uninstall_ownership_ec_reactivation_files_done_refuses
 test_uninstall_ownership_ec_reactivation_reset_done_pre_files
 test_uninstall_ownership_ec_reactivation_quiesced_only
 test_uninstall_ownership_ec_unknown_quiescence_refuses
 test_uninstall_ownership_ec_reactivation_preflight_untrusted_retains
 test_uninstall_ownership_ec_restored_consume_fail_retry_converges
+test_ec_unit_identity_unreadable_privilege
+test_uninstall_ownership_ec_masked_original_stage8_retry
+test_ec_enable_original_state_preflight
+test_ec_enable_masked_original_refuses
+test_ec_enable_vendor_original_refuses
+test_uninstall_ownership_ec_same_byte_original_stage8_retry
+test_uninstall_ownership_ec_same_byte_symlink_stage8_retry
+test_uninstall_ownership_ec_symlink_referent_replacement_refused
+test_uninstall_ownership_ec_same_byte_redeployment_refused
+test_uninstall_ownership_ec_stage7_enable_goal_verified
+test_uninstall_ownership_ec_restored_src_missing_not_exempt
+test_uninstall_ownership_ec_stage8_files_consume_fail_retry_drains
+test_uninstall_ownership_ec_stage8_battery_remnant_consume_fail_retry_drains
 test_uninstall_ownership_ec_restored_crash_window_goal_verified
 test_uninstall_ownership_ec_transitional_quiescence_refuses
 test_uninstall_ownership_ec_unit_absent_exemption_reverify_refuses
 test_ec_systemd259_absent_unit_probes
 test_uninstall_ownership_ec_absent_259_uninstall_completes
+test_uninstall_ownership_ec_absent_259_enabled_refuses
 test_backup_restore_entrypoint_ec_reset_done_routes_staged
 test_backup_restore_entrypoint_ec_reload_failure_refuses_generic
 test_backup_restore_entrypoint_all_default_routes_then_generic
