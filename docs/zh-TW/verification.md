@@ -64,9 +64,9 @@
 | keyd 選項 B | 🟢 | **2026-10-31 已安裝**（keyd 2.5.0-5，執行檔 `/usr/bin/keyd.rvaiya`），使用 `overloadt2(meta, capslock, 200)`。虛擬 uinput 測試（19:45:37，`keyboard/tests/keyd-dualrole-uinput.py`）PASS：輕點 Search→只有 `CAPSLOCK`（不送 `META`、無防護）、10 組 Search+頂排→`F1`-`F10`（現行測試現已預期 `[meta:M]` 圖層的 `LEFTCTRL` 組合鍵防護）、10 個頂排單按→各自媒體鍵、純長按 Search→乾淨的 `LEFTMETA` 放開且**沒有 `LEFTCTRL` 防護**。語法僅在 CI 以 keyd 2.6.0 驗證（`keyd check`）；行為只在本機以 2.5.0-5 驗證，其它版本未驗證（上游 2.6.x 對 `overloadt2` 有已知差異）。實體按鍵被動擷取（`18:14:47-18:15:18`）：單獨長按放開為乾淨 `LEFTMETA`（畫面確認 GNOME 總覽開啟）、輕點只送 `CAPSLOCK`、單按亮度/靜音/音量確實改變亮度與音量、Search+Back 送出 `F1`。journal 顯示 `match 0001:0001 (AT Translated Set 2 keyboard)` 與 `ignoring 0000:0006 (Video Bus)` |
 | hwdb DMI 命中（真實 modalias） | 🟢 | `udevadm test /sys/class/input/event2` 透過 `evdev:atkbd:` 查詢套用 `KEYBOARD_KEY_*`，即使韌體多了 `br0.0:efr0.0` 欄位仍命中；非 `atkbd` 查詢印 `No entry found from hwdb` 屬正常 |
 | 鍵盤背光 udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` 於 2026-10-31 安裝；`TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` 為 `-rw-rw---- root plugdev`，`udevadm trigger --subsystem-match=leds` 後一般使用者可直接寫入，無需 sudo |
-| 鍵盤背光 daemon | 🟢 | 已安裝至 `/usr/local/bin/`；2026-10-31：`--test-blank` 2→0、`--test-unblank` 0→2，state 檔 `0600` 且會清除；`gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2，使用者 journal **零 sudo 呼叫**。寫入鏈由單元測試驗證：單次 gsd-power `Properties.Set`、UPower 降級附 `[WARN]`、強制 legacy sysfs 路徑、存 0、覆寫非 0 現值、ScreenSaver active 延後還原、日誌出現在 stderr。Phase 6 新增後端重新探測（`RECOVERED`）、寫入+驗證 `set_brightness()` rc、即時讀數優先的 `save_state`、驗證後才消耗的暫存機制、三態延後與喚醒 handoff——第二十輪最後 stage HEAD 的 push 前本機執行為 1027 個 daemon 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」）；2026-11-22 為舊 hook 歷史；第二十輪 nonblocking bounded verifier 與 pointer/per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume、locked defer 與 unlocked restore（見真實 S3 驗收） |
+| 鍵盤背光 daemon | 🟢 | 已安裝至 `/usr/local/bin/`；2026-10-31：`--test-blank` 2→0、`--test-unblank` 0→2，state 檔 `0600` 且會清除；`gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2，使用者 journal **零 sudo 呼叫**。寫入鏈由單元測試驗證：單次 gsd-power `Properties.Set`、UPower 降級附 `[WARN]`、強制 legacy sysfs 路徑、存 0、覆寫非 0 現值、ScreenSaver active 延後還原、日誌出現在 stderr。Phase 6 新增後端重新探測（`RECOVERED`）、寫入+驗證 `set_brightness()` rc、即時讀數優先的 `save_state`、驗證後才消耗的暫存機制、三態延後與喚醒 handoff——第二十輪最後 stage HEAD 的 push 前本機執行為 1027 個 daemon 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見文末 Issue #69 stage5-final addendum）；2026-11-22 為舊 hook 歷史；第二十輪 nonblocking bounded verifier 與 pointer/per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume、locked defer 與 unlocked restore（見真實 S3 驗收） |
 | 鍵盤背光 user service | 🟢 | `/etc/systemd/user/`，全域啟用且 **uid 1000 的服務為 active**（`systemctl --global is-enabled`、`systemctl --user is-active` 皆正常）；`StandardError=journal` 讓 daemon 日誌可由 `journalctl --user -u c640-kbd-backlight-sync.service` 查看 |
-| 鍵盤背光 sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`；2026-10-31 直接呼叫：`pre suspend` 存下 6、模擬 0 → `post suspend` 還原 6、state 清除。現已改為**純 handoff 寫入者**（不查 D-Bus／不寫 LED／不刪 state；`0600` + chown + fd 釘住的 inline `python3` `os.rename` 發布與每輪 token／inode 綁定、三欄 root commit marker 與單一 fd byte-exact payload 檢查；`C640_KBD_HANDOFF_DIR`）；第二十輪最後 stage HEAD 的 push 前本機執行為 450 個 hook 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見下方「現況與測試總數」；以 push 出去的 SHA 的 CI 為準）。hook 現在只對單一 active local graphical session 寫 handoff（0 或多個候選在 root journal fail closed），且絕不建立／chmod／chown runtime dir。root 的 `/run/c640-kbd-backlight/state` 只是**本次開機第一次 suspend 的單次診斷快照**——first-wins、不被消耗、也從不用於還原。2026-11-22 的 freeze/thaw 結果為舊 hook 的歷史證據；第二十輪的 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume、locked defer 與 unlocked restore（見真實 S3 驗收）。 |
+| 鍵盤背光 sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`；2026-10-31 直接呼叫：`pre suspend` 存下 6、模擬 0 → `post suspend` 還原 6、state 清除。現已改為**純 handoff 寫入者**（不查 D-Bus／不寫 LED／不刪 state；`0600` + chown + fd 釘住的 inline `python3` `os.rename` 發布與每輪 token／inode 綁定、三欄 root commit marker 與單一 fd byte-exact payload 檢查；`C640_KBD_HANDOFF_DIR`）；第二十輪最後 stage HEAD 的 push 前本機執行為 450 個 hook 案例全過、0 失敗（**當時的歷史紀錄**；現行總數見文末 Issue #69 stage5-final addendum；以 push 出去的 SHA 的 CI 為準）。hook 現在只對單一 active local graphical session 寫 handoff（0 或多個候選在 root journal fail closed），且絕不建立／chmod／chown runtime dir。root 的 `/run/c640-kbd-backlight/state` 只是**本次開機第一次 suspend 的單次診斷快照**——first-wins、不被消耗、也從不用於還原。2026-11-22 的 freeze/thaw 結果為舊 hook 的歷史證據；第二十輪的 nonblocking bounded verifier 與 pointer／per-cycle generation-owned cleanup 已於 2026-12-04 通過真實 suspend/resume、locked defer 與 unlocked restore（見真實 S3 驗收）。 |
 
 #### 真實 S3 驗收 — 2026-11-22 為歷史紀錄；2026-12-04 最終驗收已完成（本機 merge blocker 已清除）
 
@@ -520,15 +520,15 @@ rollback **2508 通過、0 失敗**；keyd self-test **34 個案例**、
 `/sys/class/leds/chromeos::kbd_backlight` 存在（`max=100`、目前 `30`），且使用者 daemon
 正在執行。安裝的 `/usr/local/bin/c640-kbd-backlight-sync` 對應舊 commit `a03e4a0`，
 **早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察）**——所以 CI 文件中「installed 與 repo byte-identical」的
-說法在本機**不成立**。使用者回報螢幕變黑時鍵盤背光仍維持 `30`。工作假說是已知
-**Tier 2** 限制，而非本輪 regression：daemon 只把 `ScreenSaver.ActiveChanged` 當 blank
-觸發，但 Wayland 在 `idle-dim=true`／`idle-brightness=30` 下可能讓螢幕黑掉而
-ScreenSaver 仍 inactive；Tier 2 brightness signal／IdleMonitor 路徑未實作（預設關閉）。
-現行 HEAD 的真實 S3／lock-unlock **仍 pending**（已授權，排在本輪 push 後）；
-2026-11-22 紀錄仍是舊 hook 的歷史證據。第二十輪的 nonblocking bounded verifier 與
-pointer／generation-owned cleanup 也未經硬體驗證：沒有觀察到任何針對它們的真實
-HP c640 suspend/resume、locked defer 或 unlocked restore。真實 S3 是 **merge
-blocker、不是 push blocker**。
+說法在本機**不成立**。使用者當時回報螢幕變黑時鍵盤背光仍維持 `30`。當時的工作假說是
+daemon 只把 `ScreenSaver.ActiveChanged` 當 blank 觸發，但 Wayland 在
+`idle-dim=true`／`idle-brightness=30` 下可能讓螢幕黑掉而 ScreenSaver 仍 inactive——而非當輪
+regression。當時現行 HEAD 的真實 S3／lock-unlock **仍 pending**（已授權，排在本輪 push 後）。
+當時，本輪也尚未經硬體驗證，真實 S3 當時是 merge blocker（不是 push blocker）；
+2026-11-22 紀錄仍是舊 hook 的歷史證據。**現況：**該 dim 路徑現已實作（issue #69 階段 1–3）為
+idle-dim following，自階段 5b 起預設啟用（以 drop-in
+`Environment=C640_KBD_ENABLE_IDLE_DIM=0` 停用）；已於 2026-12-12 在本機以 opt-in
+完成實機驗證（階段 5a，見本文文末的階段 5a 輪次）。
 
 #### 第二十次 re-review — 修復摘要（2026-11-27）
 
@@ -1168,7 +1168,126 @@ debugfs）；`--test-suspend` 另外需要 `rtcwake`（於 sudo 特權環境中�
   與 version-record ownership、root-only txn snapshots 及 generation-bound
   cycle-begin fence；**現行 HEAD 沒有真實 S3、locked defer 或 unlocked
   restore — merge blocker、不是 push blocker**；2026-11-22 對較舊 hook 而言
-  仍是歷史結果）
+  仍是歷史結果），
+  2026-12-12（issue #69 鍵盤背光 idle-dim following——分支
+  `fix/kbd-backlight-tier2-dim-69`：四個 stage commit `c5a5f97` fix(keyboard):
+  verify backlight writes against physical sysfs value (#69)、`bb78c65`
+  feat(keyboard): track idle-dim as sampler observer (#69)、`c8c897c`
+  feat(keyboard): correct idle-dim brightness when gsd desyncs (#69)、`ac2c703`
+  feat(keyboard): converge suspend handoff and bound dim freeze (#69)，外加本文件
+  同步（含 daemon `--check` 的 `ttl_ticks=` 顯示欄位）；daemon 1708 通過／sleep-hook
+  579 通過、0 失敗——本機 stub 套件，非真機證據；
+  idle-dim following 已實作但 opt-in `C640_KBD_ENABLE_IDLE_DIM=1`，預設仍為 `0`，
+  待階段 5 真機驗證後翻轉——不宣稱預設啟用或真機已驗證）
 * **OS / 核心**：Ubuntu 26.04 LTS；2026-10-31 鍵盤/背光 session 為 `7.0.0-38-generic`，2026-08 證據包為 `7.0.0-29-generic`
 * **韌體**：MrChromebox `2606.1`
 * **硬體**：HP Pro c640 Chromebook（`dratini`/`hatch`）
+
+### Issue #69 階段 5a 實機驗證 — 2026-12-12（retry2，HEAD `283fb00`）
+
+本輪接在上方「最近驗證時間」的階段 4 輪次之後，僅就 opt-in 驗證而言取代其
+「pending stage 5」待辦；階段 4 輪次原文不改。預設仍為 `0`，翻轉預設屬階段 5b，
+本輪未做。
+
+* **環境：**本機（HP Pro c640 `Dratini`，以本文既有記載為準）、GNOME Wayland、
+  `idle-dim=true`、`idle-delay=300`、`idle-brightness=30`。daemon 以
+  drop-in `C640_KBD_ENABLE_IDLE_DIM=1` 運行（opt-in 驗證，非預設）。
+* **迭代史（誠實記錄）：**第一次嘗試抓到 gsettings schema 錯誤（`46f516e` 修正）；
+  第二次抓到 dim-entry 競態（`283fb00` 修正）；此為第三次（`stage5-retry2`，
+  HEAD `283fb00`）結果。
+* **方法與限制：**`ResetIdletime` 不可用（須設 `MUTTER_DEBUG_RESET_IDLETIME`），
+  故以 evdev uinput `REL_X`/`REL_Y` 滑鼠事件注入重置 idletime；Shift 單鍵不行。
+  喚醒協議先注入 mouse（idletime 315440→3 ms、ScreenSaver 仍 `true`）後呼叫
+  `SetActive(false)`；此僅在 IdleMonitor 重置與 ScreenSaver inactive 訊號層等價於
+  真人打密碼解鎖，認證／登入畫面流程未涵蓋。
+* **週期一（dim → blank → 喚醒）：**有效起點約 02:44:05–06（±1 s）。此前
+  02:37:56–02:44:06 期間 idletime 跌回 `<5000 ms` 共 36 次，皆 `prev < 10000 ms`，
+  無一符合正式 RESET 判準（`prev≥10000 ms` 跌回 `<5000 ms`），故正式 RESET 為 0 次。
+  evdev 實證僅直接覆蓋 02:43:22–43 子窗的實體 BT Mouse／keyd 活動，其餘為
+  CSV 型態推論。02:46:36 journal 記 `entered: threshold=150s idletime=150093ms
+  pre_dim=50` 及 entry 修正 log（`captured dimmed value 30, using last-user
+  pre_dim 50`）；CSV dim 檔為 `50 dim`、鍵盤 sysfs 為 30（gsd 先寫、daemon 未
+  corrective）、last-user 維持 50。02:49:16 時 ScreenSaver 為 `true`、鍵盤 sysfs
+  為 0，journal 記 `saved brightness 50`。喚醒後 journal 記
+  `restoring brightness 50`；其後 40 秒窗內的 8 個 5 s 取樣點（首末跨度 35 s）
+  及窗末快照皆為 50——此為取樣證據，非連續監測。dim 檔經 `50 exit` 後，`ABSENT`
+  首見於 02:49:34 列，消失時刻僅能界定在前後取樣區間。journal 另有一條
+  `[WARN] discarding invalid saved brightness ''`（02:49:24）與 ScreenSaver
+  handler 重複觸發行；結果良性，但在此揭露，handler 競態未深究。
+* **週期二（dim → mouse undim）：**dim 記 `50 dim`（02:52:43 同秒 CSV 列仍為
+  `dim=ABSENT`；journal 條目行顯示亮度已 30（`captured dimmed value 30`、
+  `entered … pre_dim=50`）；次 tick 才見 `50 dim`，次序解析度不足）。mouse undim
+  後取樣點皆為 50；dim 檔 `ABSENT` 首見於 02:52:58 列，
+  消失時刻同樣僅能界定在前後取樣區間，與週期一寫法相同。
+* **還原路徑（分開寫）：**週期一的 daemon `restoring brightness 50` 已由 journal
+  證明；gsd／daemon 誰先寫未驗證。週期二依 code 路徑與無 corrective log 推論
+  gsd 先行，非直接 gsd log 證據。
+* **明確未驗證：**daemon dim corrective、exit restore corrective（真機未觸發，
+  單元測試覆蓋）、suspend 真機（未做）、真人密碼解鎖全路徑、其他 `pre_dim`
+  數值與場景（單機各一輪）。
+* **journal 摘錄範圍限制：**journal 證據為提取的 15 行，full 與 filtered 相同，
+  且擷取窗未記錄，故「無 corrective」以該摘錄＋`phys == target` 邏輯為據。
+
+### Issue #69 階段 5b — idle-dim 預設啟用 — 2026-12-12（本 commit）
+
+* **變更：**本 commit 將 `C640_KBD_ENABLE_IDLE_DIM` 預設由 `0` 翻轉為 `1`
+  （daemon source 時預設、`print_help` 文字，以及 service unit 的 drop-in
+  註解——現改為記錄 opt-out 停用方式）。其餘行為不變：evaluator、corrective
+  路徑與 unknown-TTL freeze 均未更動，`C640_KBD_ENABLE_IDLEMONITOR` 預設
+  仍為 `0`。停用方式：在
+  `/etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf` 加一支
+  drop-in `Environment=C640_KBD_ENABLE_IDLE_DIM=0`，再重啟使用者 service。
+* **依據與取代關係：**2026-12-12 在本機以 opt-in 完成實機驗證（上方階段 5a
+  輪次）。該輪次「預設仍為 `0`」的寫法在當時正確，僅就此點由本次翻轉
+  取代；階段 4 輪次與階段 5a 輪次其餘原文不改。
+* **測試：**daemon 套件 1723 通過／sleep-hook 套件 579 通過、0 失敗
+  （本機 stub 套件；daemon 數含新增的階段 5b 預設案例——子行程以未設
+  `C640_KBD_ENABLE_IDLE_DIM` 執行 `--check`，斷言 `Idle dim enabled: 1`）。
+  安裝與新預設的真機再驗證不在本輪，review 通過後執行。
+
+### Issue #69 stage5-final 真機再驗證 — 2026-12-12（撰寫當下 HEAD：`f1c94f2` enforcer＋本 commit）
+
+* **取代範圍（僅此兩點）：**本 addendum 僅取代階段 5b 輪次結尾「安裝與真機再驗證未做」一點，
+  以及階段 5a 輪次的 opt-in 證據點（現行已驗證狀態為預設啟用安裝態）；
+  階段 4、5a、5b 原文不改。
+* **階段 5b 以來的變更：**`f1c94f2` 新增 blank enforcer（sampler 每 tick 在 ScreenSaver 明確
+  `active` 且 sysfs-first 實體亮度非 0 時 arm `guard_blank`，後者在 +0.25s／+1.0s 重新驗證後才強制寫 0），
+  且 guard 的實體讀取改為 sysfs-first。本 commit 將 dim entry 捕獲同樣改為 sysfs-first
+  （`_dim_physical_brightness`，僅在 sysfs 無數值可讀時才 fallback 到 `get_brightness` 鏈），
+  避免 stale UPower cache=0 在實體 LED 亮燈時毒化 `pre_dim`；entry 修正規則本身不變
+  （捕獲值等於 idle 目標值、且 last-user 為不同的有效值時才改採 last-user）。
+  新增 IDIM-R8(i)/(ii) 兩案鎖定兩個方向，IDIM-3/5c/5f/6/7/8 的 entry fixture 現亦同步將假 sysfs 設為
+  其斷言原本假設的即時值（斷言數值不變）。
+* **歷史預設啟用安裝態（於 `4843a4b` 核對）：**當時的 daemon（含該版的 entry sysfs-first 修正；
+  md5 `ff79af42139d74d3de2bbbb6aea30610`）已安裝至 `/usr/local/bin/c640-kbd-backlight-sync` 並與 `4843a4b` 的 repo 檔一致，非後續整合版本
+  （在驗證 HEAD `f1c94f2` 時已安裝 md5 為 `3385bde924e61034039ff1b0dada7fbf`）；測試用 drop-in 已移除
+  （service `Environment=` 為空、無 `override.conf`），`systemctl --global is-enabled` 與 `--user is-enabled` 皆為 `enabled`，
+  無 env 的 `--check` 顯示 `Idle dim enabled: 1`，使用者 service 為 `active` 且 journal 顯示 `IdleDim=1`。
+* **主週期（t0 03:56:55 +0800）：**mouse 注入使 idletime 由 9798→658 ms；blank 前正式 RESET 次數為 0
+  （正式判準：`prev>=10000 ms` 跌回 `<5000 ms`；等待段單調遞增，`<5000` 列僅 t0 列與喚醒後首列）。
+  03:59:29 journal 記 `idle-dim entry: captured dimmed value 30, using last-user pre_dim 50` 與
+  `idle-dim entered: threshold=150s idletime=153934ms pre_dim=50`；CSV 首見 `50 dim` 於 epoch 1797019170.8。
+  blank 列 epoch 1797019325.8 為 `ss=true`、鍵盤 sysfs 0，journal 記 `saved brightness 50`。
+* **外部寫回：**epoch 1797019335.851（距 blank +10.09s），目前使用者（uid 1000、`plugdev`、無 sudo）執行
+  `printf '50\n' > /sys/class/leds/chromeos::kbd_backlight/brightness`（pre 0 → post 50，rc=0）。
+  CSV 中唯一的鍵盤 50 且 `ss=true` 列為 epoch 1797019336.0（該列 gsd 0／UPower 50）。
+* **關回（雙口徑並陳）：**journal 秒級口徑：04:02:17 `blank enforcer` arm 加上 guard 的 `+0.25s forcing 0`
+  （含 UPower 強制行），距寫回約 1.15–2.15s。CSV 取樣口徑：寫後 +0.10s 列仍為 50，首個回 0 列為
+  epoch 1797019340.952（summary 精度下距寫回 +5.10s）；故回到 0 為「≤ 約 5.1s（取樣上界）」，
+  且「≤12s 斷言」在兩種口徑下皆成立。回 0 後的 4 列首末跨度 15.002s——此為取樣證據，非連續監測。
+* **喚醒（一處順序偏差，據實記錄）：**mouse 注入後 idletime 為 349ms，但 ScreenSaver 已為 `false`
+  （mouse 活動本身即解 blank，與本輪基線及 retry2 的順序不同），故該窄斷言「注入後 ss 仍 true」
+  為偏差而非 PASS；其後的 `SetActive(false)` 回 rc=0。journal 隨後於 04:02:42 記
+  `restoring brightness 50` 與 `idle-dim exiting`／`idle-dim exited`；喚醒後 8 列 CSV 全為 50、`last=50`；
+  dim 檔首見 `ABSENT` 於 epoch 1797019368.7，故其消失時刻僅能界定在前一列（epoch 1797019363.7，仍為
+  `50 exit`）之後、該首見 ABSENT 列之前。
+* **污染披露（保留）：**另一套件（頂層 PID 267389，`.r70p7-full.sh`）在 3 分鐘前置輪詢（03:53:10–03:56:16）
+  結束時仍在運行且繼續進行；其 log mtime 04:02:17.231 與 enforcer journal 行同秒，該 log 尾行記錄
+  `FULLSUITE2_EXIT=1`。本流程寫回在 epoch／CSV／journal 三方面皆有獨立證據，但與該套件結束同秒，
+  故不宣稱環境乾淨或子秒因果順序。
+* **未驗證與揭露的暫態：**dim corrective、exit restore corrective（本輪未觸發）、suspend 真機、
+  真人密碼解鎖全路徑、其他 `pre_dim` 值與場景仍未驗證；基線期 enforcer 暫態（03:56:44–46；
+  全 journal `blank enforcer` 共 2 行：該次 1 行＋主窗 1 行）與兩處 `discarding invalid saved brightness ''`
+  WARN，在此一併揭露，結果皆為良性。
+* **測試（本輪重跑，本 commit 修正之後）：**daemon 套件 1764 通過／sleep-hook 套件 579 通過、0 失敗
+  （本機 stub 套件）。階段 5b 輪次的 1723 為 `59c7a82` 時期數字，不回改。

@@ -21,7 +21,7 @@ Lake-U platform):
 | **GPU / Integrated Graphics** | Intel UHD Graphics 620 | `i915` | ⚠️ **Driver bound** | Display works out of the box; **VA-API 4K 60fps decode not measured**. |
 | **Webcam** | 720p HD Camera (with privacy shutter) | `uvcvideo` | ⚠️ **Driver bound** | Standard USB UVC camera; **capture not tested**. |
 | **Dual Type-C Output** | 2x USB-C 3.2 Gen 1 (PD + DP) | `typec` / `xhci_pci` | ⚠️ **Charging works** | PD charging nodes present; **DP 1.2 display output not verified**. |
-| **Keyboard Top-Row Keys & Backlight Sync** | ChromeOS Top-Row + `chromeos::kbd_backlight` | `udev hwdb` / `keyd` + `c640-kbd-backlight-sync` (user service + system-sleep) + `61-chromeos-kbd-backlight.rules` | 🟢 **Top-row + dual-role + backlight verified (2026-10-31)** | Top-row hwdb maps AT scancodes `0x3b`-`0x44` inferred from post-hwdb `EVIOCGKEY` against the standard AT table (not the ChromeOS action scancodes); `check-top-row-hwdb.py` confirmed all 11 `EVIOCGKEYCODE` entries on the real keyboard (kernel map only — raw `MSC_SCAN` was not captured; confirm with `--scan` after stopping keyd), and a real-key passive capture confirmed the presses reach the desktop as post-hwdb `EV_KEY`. keyd dual-role Search: virtual uinput test PASS for tap CapsLock (no Meta/guard), **lone hold** Super with no `LEFTCTRL` guard, Super+TopRow F1–F10 (all ten; the `[meta:M]` layer's `LEFTCTRL` chord guard is expected here) and each top-row key alone; real-key passive capture confirmed lone hold → GNOME overview and single presses → brightness/volume/mute. Backlight auto-off/restore on screen blank verified (`ScreenSaver.ActiveChanged` 2→0→2, no sudo) and sleep hook publishes S3 handoff files (thawed user daemon performs the restore) verified; sysfs `0660 root:plugdev`. A full S3 freeze/thaw was observed 2026-11-22 (`rtcwake` + `systemctl suspend`) with the **old hook** — historical evidence only; **the current HEAD (new selector/root boundary) is pending on the target machine**, and a manual lid-close cycle remains a supplementary to-test. **keyd version scope:** syntax validated in CI with 2.6.0 (`keyd check` only); tap/hold/guard behaviour validated on the device with 2.5.0-5 only; other versions unverified (upstream 2.6.x has known `overloadt2` behaviour differences). On the local host the installed daemon matches `a03e4a0`, which predates all four nineteenth-re-review fixes (observed at the time of the read-only audit), and the backlight stays at 30 when the screen blacks out — a known Tier 2 limitation, not a regression; see the real-machine observation below. |
+| **Keyboard Top-Row Keys & Backlight Sync** | ChromeOS Top-Row + `chromeos::kbd_backlight` | `udev hwdb` / `keyd` + `c640-kbd-backlight-sync` (user service + system-sleep) + `61-chromeos-kbd-backlight.rules` | 🟢 **Top-row + dual-role + backlight verified (2026-10-31)** | Top-row hwdb maps AT scancodes `0x3b`-`0x44` inferred from post-hwdb `EVIOCGKEY` against the standard AT table (not the ChromeOS action scancodes); `check-top-row-hwdb.py` confirmed all 11 `EVIOCGKEYCODE` entries on the real keyboard (kernel map only — raw `MSC_SCAN` was not captured; confirm with `--scan` after stopping keyd), and a real-key passive capture confirmed the presses reach the desktop as post-hwdb `EV_KEY`. keyd dual-role Search: virtual uinput test PASS for tap CapsLock (no Meta/guard), **lone hold** Super with no `LEFTCTRL` guard, Super+TopRow F1–F10 (all ten; the `[meta:M]` layer's `LEFTCTRL` chord guard is expected here) and each top-row key alone; real-key passive capture confirmed lone hold → GNOME overview and single presses → brightness/volume/mute. Backlight auto-off/restore on screen blank verified (`ScreenSaver.ActiveChanged` 2→0→2, no sudo) and sleep hook publishes S3 handoff files (thawed user daemon performs the restore) verified; sysfs `0660 root:plugdev`. A full S3 freeze/thaw was observed 2026-11-22 (`rtcwake` + `systemctl suspend`) with the **old hook** — historical evidence only; the later idle-dim changes have not been tested through real S3, and a manual lid-close cycle remains a supplementary to-test. **keyd version scope:** syntax validated in CI with 2.6.0 (`keyd check` only); tap/hold/guard behaviour validated on the device with 2.5.0-5 only; other versions unverified (upstream 2.6.x has known `overloadt2` behaviour differences). On the local host the installed daemon at that read-only audit matched `a03e4a0`, which predates all four nineteenth-re-review fixes (observed at the time of the read-only audit). Idle-dim following covering that audit-time observation (backlight staying at 30 when the screen blacks out) is now implemented (issue #69 stages 1–3), enabled by default since stage 5b (opt-out via drop-in `C640_KBD_ENABLE_IDLE_DIM=0`); verified opt-in on this machine on 2026-12-12 (stage 5a) — see [verification.md](verification.md) and the real-machine observation below. |
 | **Standby / Sleep** | S0ix Modern Standby + ACPI S3 | `s2idle` + `deep` | 🟢 **S3 lid cycle verified** | S3 `deep` default; real lid-close cycle tested 2026-08-18. **Key/fingerprint wake untested**; panel stays dark on lid open until a keypress (see [TROUBLESHOOTING.md §15](TROUBLESHOOTING.md)). |
 
 ### Sleep-hook handoff support scope
@@ -72,12 +72,9 @@ The root system-sleep hook publishes S3 handoff files only under these condition
    component is still protected by the same guard.
 
 > [!IMPORTANT]
-> **Real S3 status:** the 2026-11-22 full freeze/thaw result below is historical evidence
-> from the old hook. The new `Session.User` selector, root write boundary and the
-> 19th-re-review payload/login1 fixes have only been validated by the local contract check,
-> stub suites and CI — **they have NOT been re-run on real S3 on the HP Pro c640 with this
-> HEAD** (pending on the target machine; authorised and scheduled after this push).
-> See the checklist in [verification.md §3](verification.md).
+> **Real S3 status:** the 2026-11-22 result used the old hook. A later version passed
+> real S3 on 2026-12-04; the subsequent idle-dim changes have not been tested through
+> real S3. See [verification.md §3](verification.md).
 
 #### Real-machine observation (read-only, 2026-11-26)
 
@@ -88,12 +85,15 @@ coreboot `MrChromebox-2606.1`, hostname `ubuntu-c640` and kernel `7.0.0-44`;
 daemon is running. However `/usr/local/bin/c640-kbd-backlight-sync` matches old commit
 `a03e4a0` — **predates all four nineteenth-re-review fixes (observed at the time of the
 read-only audit)** — so CI's "installed == repo" byte-identical assertion is **not a local
-fact**. The user reported the keyboard backlight
-staying at `30` when the screen goes black: the working hypothesis is the known **Tier 2**
-limitation (only `ScreenSaver.ActiveChanged` is a blank trigger; Wayland `idle-dim=true` /
-`idle-brightness=30` can blank the screen while ScreenSaver stays inactive; IdleMonitor /
-brightness-signal support is not implemented and is off by default), **not a regression**
-from this round. Real S3 / lock-unlock on HEAD remains pending.
+fact**. The user reported at the time that the keyboard backlight stayed at `30` when the
+screen went black: the working hypothesis then was that the daemon only treated
+`ScreenSaver.ActiveChanged` as a blank trigger, while Wayland `idle-dim=true` /
+`idle-brightness=30` can blank the screen while ScreenSaver stays inactive — **not a
+regression** from that round, and at that time real S3 / lock-unlock on HEAD was still
+pending. **Current status:** that dim path is now implemented (issue #69 stages 1–3) as
+idle-dim following, enabled by default since stage 5b (opt-out via a drop-in
+`Environment=C640_KBD_ENABLE_IDLE_DIM=0`); it was verified opt-in on this machine
+on 2026-12-12 (stage 5a — see [verification.md](verification.md)).
 
 #### Upgrade window (17th ↔ 19th re-review)
 

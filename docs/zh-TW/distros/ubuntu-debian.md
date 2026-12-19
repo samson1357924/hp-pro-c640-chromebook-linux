@@ -173,6 +173,9 @@ sudo sed -i '/pam_fprintd\.so/d' /etc/pam.d/common-auth
 > `MrChromebox-2606.1`、hostname `ubuntu-c640`、kernel `7.0.0-44`；
 > `/sys/class/leds/chromeos::kbd_backlight` 為 `max=100`／目前 `30`、daemon 執行中）安裝的
 > `/usr/local/bin/c640-kbd-backlight-sync` 仍對應 `a03e4a0`，**早於第十九次 re-review 四項
-> fix（唯讀稽核時點的觀察）**——CI 的 byte-identical 檢查不是本機事實。螢幕黑掉時背光仍亮是已知 **Tier 2**
-> 限制（idle-dim／idle-brightness 搭配 ScreenSaver 仍 inactive；IdleMonitor 未實作），
-> 非本輪 regression；現行 HEAD 的真實 S3／lock-unlock 仍 pending。
+> fix（唯讀稽核時點的觀察）**——CI 的 byte-identical 檢查不是本機事實。當時螢幕黑掉時背光仍亮是已知限制
+> （idle-dim／idle-brightness 搭配 ScreenSaver 仍 inactive），非本輪 regression，
+> 且當時現行 HEAD 的真實 S3／lock-unlock 仍 pending。涵蓋該觀察的 idle-dim following 現已實作
+> （issue #69 階段 1–3），自階段 5b 起預設啟用（以 drop-in
+> `Environment=C640_KBD_ENABLE_IDLE_DIM=0` 停用）；已於 2026-12-12 在本機以 opt-in
+> 驗證（階段 5a，見 [verification.md](../verification.md)）。

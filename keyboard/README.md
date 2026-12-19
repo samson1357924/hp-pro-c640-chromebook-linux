@@ -612,10 +612,13 @@ The earlier "gsd/LED and the same cache all agree" third clause has been removed
 retry defer without writing (the staged value is rolled back); `handle_blank()` leaves
 the LED on after the save succeeded; `--test-blank` exits 1 with
 `simulated blank: failed to set 0`; the guard logs `WRITE_LOCK unavailable` and skips.
-`C640_KBD_SELF_WRITE_SENTINEL` is reserved for the optional **Tier 2 brightness-signal**
-path (write `value:gen` under `WRITE_LOCK` before `set_brightness` so a self-write is
-not mistaken for user intent); **Tier 2 is NOT implemented** — the sentinel is only
-created/cleared by tests and never consulted by Tier 1.
+`C640_KBD_SELF_WRITE_SENTINEL` is written by the idle-dim corrective path itself
+(issue #69 stages 1–3): under `WRITE_LOCK`, before the corrective `set_brightness()`,
+it publishes `<value>:<gen>`, where the value may be the dim target or, on the
+pending-restore (exit) path, the `pre_dim` value being restored. There is currently
+**no production reader** of the sentinel: the protection against sampling a self-write
+as user intent comes from the sampler freeze during dim/exit, not from the sentinel.
+The sentinel is audit-only, reserved for future self-write recognition.
 
 Adoption, restore and `verify_restore_applied()` share a result-code contract:
 `0 = RC_DONE` (write verified, `STATE`/`restore-pending` consumed), `1 = RC_FAIL` (bad
@@ -674,8 +677,85 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 # To disable: sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
 ```
 
+**Idle-dim following** (enabled by default since stage 5b; opt out with a
+drop-in `Environment=C640_KBD_ENABLE_IDLE_DIM=0`; verified opt-in on the local
+HP c640 on 2026-12-12 — see [verification.md](../docs/verification.md)).
+There is no
+subscribeable brightness signal, so the 5s sampler polls the same inputs gsd-power
+uses (`org.gnome.settings-daemon.plugins.power idle-dim` and
+`org.gnome.desktop.session idle-delay`, session active state, the IDLE
+inhibitor, ScreenSaver tristate and Mutter `GetIdletime`): the dim threshold is
+`idle-delay/2` following the gsd formula (`idle-delay 0` → 60s; a threshold below 10s
+is treated as nodim), and any failed or unparsable query degrades to `unknown` and
+makes no idle-dim corrective LED write (with no dim record it falls through to
+the normal last-user sampling, as before). On entering dim the sampler freezes
+last-user and records `pre_dim` with `phase=dim` (the entry tick itself never
+corrects the LED — it still writes the dim-state file). The entry capture is
+sysfs-first (`_dim_physical_brightness`, with the generic `get_brightness()`
+chain only as fallback when sysfs yields no numeric value), so a stale
+UPower cache of 0 cannot poison `pre_dim` while the physical LED is lit. If
+the entry capture
+already reads the dim target (`idle-brightness` of max), the sampler instead
+records the sampler's last recorded brightness (the last-user value) as
+`pre_dim` when a valid last-user value differing from the dim target exists. While
+dimmed it corrects a missed gsd write through the single `set_brightness()` chain
+so the LED sits at `min(pre_dim, idle-brightness)` (writing the self-write sentinel
+under `WRITE_LOCK` first). On the undim edge the phase flips to `exit` and the sampler
+stays frozen while a pending restore is verified/corrected back to `pre_dim`
+(exit writes still require ScreenSaver explicitly inactive); a manual value at or
+above `pre_dim` is kept. A stored dim record under a persistent `unknown` verdict
+freezes the sampler only for `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` consecutive ticks
+(default 120; invalid values fall back to 120) before the record is dropped. A
+suspend published mid-dim by the root hook (which publishes the live, possibly
+dimmed, sysfs value) is converged at daemon adopt time against the dim record
+only when `0 < val < pre_dim`, in which case it is raised to `pre_dim`;
+`val=0` keeps the existing Branch A handling, and equal or higher values are
+kept unchanged.
+
+**Blank enforcer:** independent of idle-dim following, the sampler also
+enforces blank=off on every tick: only when the ScreenSaver tristate is
+explicitly `active`, a valid saved restore value exists, and the sysfs-first physical brightness
+(`_dim_physical_brightness`) is non-zero does it log
+`blank enforcer: ss active but LED=...; arming guard` and arm `guard_blank`,
+which checks the saved value under the state lock and revalidates
+ScreenSaver/generation/epoch before writing 0 at +0.25s/+1.0s. If no valid state is
+available, the LED is left unchanged so its brightness is not lost.
+It is not gated by `C640_KBD_ENABLE_IDLE_DIM`, bumps no
+generation, and touches neither the STATE file nor the idle-dim file, so a
+stale UPower cache of 0 cannot mask a lit LED while the screen is blank.
+
+```bash
+# Idle-dim following is on by default; disable it via drop-in (opt-out):
+sudo mkdir -p /etc/systemd/user/c640-kbd-backlight-sync.service.d
+echo -e "[Service]\nEnvironment=C640_KBD_ENABLE_IDLE_DIM=0" | sudo tee /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf > /dev/null
+sudo systemctl daemon-reload
+sudo systemctl --global daemon-reload 2> /dev/null || true
+systemctl --user daemon-reload 2> /dev/null || true
+systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
+# To re-enable: sudo rm /etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf && daemon-reload
+# Combining with IdleMonitor: put both Environment= lines in the same override.conf.
+```
+
+**Combination matrix:** idle-dim alone covers the GNOME Wayland dim → blank path
+(gsd dims at `idle-delay/2`, the normal blank trigger still blanks afterwards, and
+`compute_save_brightness` selects `pre_dim` over the dimmed live value when saving
+a new STATE; an already-valid STATE still wins first-wins and is not overwritten);
+IdleMonitor alone is the fallback for environments without a ScreenSaver service,
+where Mutter IdleMonitor is available; with both on, the existing arbitration
+still applies — `compute_save_brightness` selects `pre_dim` when a new STATE is
+saved while idle-dim is on, but a valid existing STATE is first-wins and is not
+overwritten, idle-dim exit corrective writes require explicit ScreenSaver
+`inactive` (the separate pre-existing `C640_KBD_RESUME_ALLOW_UNKNOWN=1` opt-in
+remains the exception to the general restore tristate gate), and the sampler
+freeze spans dim/exit so neither path samples the dimmed LED as user intent.
+
 **Wayland/X11 compatibility:** primary path is `org.gnome.ScreenSaver` (GNOME Wayland
-native, event-driven, no polling). `IdleMonitor` is optional. On lid-close S3 the
+native, event-driven, no polling). `IdleMonitor` is optional. Idle-dim following is a
+third trigger path (enabled by default since stage 5b): where GNOME/gsettings/Mutter are available it polls the
+gsd dim inputs (see above) and degrades to `unknown` — making no idle-dim
+corrective LED write — when they are unavailable or unparsable; without them
+(e.g. X11/non-GNOME) it stays inert and the
+ScreenSaver/IdleMonitor paths apply. On lid-close S3 the
 `system-sleep` hook only publishes handoff files; the thawed user daemon performs the
 restore, so the user service must be running.
 
@@ -683,7 +763,8 @@ restore, so the user service must be running.
 `StandardError=journal`, so they are visible in the user journal (including
 `backends probed: gsd=... upower=...`, `RECOVERED (0 -> 1)`, `saved brightness`,
 `replacing invalid saved brightness with N`,
-`restoring brightness`, `restore verify (gen=...): ... not completed`,
+`restoring brightness`, `blank enforcer: ss active but LED=...; arming guard`,
+`restore verify (gen=...): ... not completed`,
 `suspend handoff adoption deferred`, `restore deferred: ScreenSaver ...`,
 `resume deferred:`, `unblank: restore deferred`, `ignoring blank-side suspend handoff 0`,
 `blank: brightness NOT saved`, `blank: deferred save attempt N failed`,
@@ -705,7 +786,12 @@ ScreenSaver polling (checked after each probe; worst case ≈ budget + one query
 default 10s);
 `C640_KBD_RESUME_ALLOW_UNKNOWN=1` opts in to restoring on an unknown answer;
 `C640_KBD_GUARD_EVIDENCE_TTL` caps the age (seconds, default 6) of LED/gsd guard
-evidence before a guard re-probes. All physical writes are serialized by
+evidence before a guard re-probes;
+`C640_KBD_ENABLE_IDLE_DIM=0` disables idle-dim following (default `1` since
+stage 5b; verified opt-in on this machine on 2026-12-12, stage 5a);
+`C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` bounds the consecutive `unknown`-verdict
+sampler freeze while a dim record exists (default 120 ticks; non-numeric, `<1` or
+>10-digit values fall back to 120). All physical writes are serialized by
 `C640_KBD_WRITE_LOCK` (default `$STATE_DIR/c640-kbd-backlight.write.lock`).
 
 **Test-only environment overrides** (no system files are touched): the daemon
@@ -716,7 +802,8 @@ accepts `C640_KBD_SYSFS_BRIGHTNESS` / `C640_KBD_SYSFS_MAX` for a fake LED node a
 `C640_KBD_WRITE_LOCK`, `C640_KBD_RESTORE_GEN_FILE`,
 `C640_KBD_RESTORE_RETRY_EPOCH`, `C640_KBD_GUARD_WRITTEN_GEN` and
 `C640_KBD_SELF_WRITE_SENTINEL` for the write-lock / generation / retry-epoch /
-guard-marker / reserved Tier-2 sentinel paths. The sleep hook accepts
+guard-marker / self-write sentinel paths (the sentinel is written by the idle-dim
+corrective path; see the sentinel note above). The sleep hook accepts
 `C640_KBD_SLEEP_SYSFS`, `C640_KBD_SLEEP_STATE_DIR`, `C640_KBD_HANDOFF_DIR` and
 `C640_KBD_RUN_USER_ROOT`; an explicit `C640_KBD_HANDOFF_DIR` bypasses loginctl
 selection and uid pinning, and the daemon uses the same value only for its
@@ -725,7 +812,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 1240 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 1780 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -767,7 +854,7 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1240 cases (1189 + 48 R27-T + 3 R29)
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1780 cases
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
 sudo bash tests/rollback-test.sh                       # 8275 cases (root)
@@ -945,7 +1032,7 @@ Environment: Ubuntu 26.04 LTS, kernel `7.0.0-38-generic`, `keyd 2.5.0-5`
 | LED node permissions | 🟢 | `-rw-rw---- root plugdev` on `chromeos::kbd_backlight/brightness` after `udevadm trigger --subsystem-match=leds`; user write succeeds without sudo |
 | Daemon blank/unblank | 🟢 | `--test-blank` 2 → 0, `--test-unblank` 0 → 2, state file `0600` and removed |
 | Daemon event path | 🟢 | `gdbus emit ... ScreenSaver.ActiveChanged true/false` → brightness 2 → 0 → 2 with **no `sudo` calls** in the user journal |
-| Sleep hook | 🟢 | **2026-10-31 OLD hook behaviour (historical only; no longer valid):** `pre suspend` saved 6, simulated 0, `post suspend` restored 6, state file removed (hook invoked directly in that session). The hook is now a **pure handoff writer** that never writes brightness or deletes state; a full real S3 freeze/thaw cycle was observed on 2026-11-22 with the **old hook** (historical only); the twentieth-round nonblocking bounded verifier and pointer/per-cycle generation-owned cleanup passed real suspend/resume on 2026-12-04 — Branch A locked defer + Branch B unlocked restore, 30/30/30 in sync with flag/state consumed — see Real S3 acceptance in [verification.md](../docs/verification.md). On this host the installed daemon at the time of the read-only audit matched `a03e4a0` (historical installed version, predating all four nineteenth-re-review fixes); the current install is `c840c01` (md5-identical binaries); the backlight staying on when the screen blacks out is a known Tier 2 limitation, not a regression |
+| Sleep hook | 🟢 | **2026-10-31 OLD hook behaviour (historical only; no longer valid):** `pre suspend` saved 6, simulated 0, `post suspend` restored 6, state file removed (hook invoked directly in that session). The hook is now a **pure handoff writer** that never writes brightness or deletes state; a full real S3 freeze/thaw cycle was observed on 2026-11-22 with the **old hook** (historical only); the twentieth-round nonblocking bounded verifier and pointer/per-cycle generation-owned cleanup passed real suspend/resume on 2026-12-04 — Branch A locked defer + Branch B unlocked restore, 30/30/30 in sync with flag/state consumed — see Real S3 acceptance in [verification.md](../docs/verification.md). On this host the installed daemon at the time of the read-only audit matched `a03e4a0` (historical installed version, predating all four nineteenth-re-review fixes); the install at the 2026-12-04 S3 test matched `c840c01`; when idle-dim following is enabled, a mid-dim suspend handoff is converged by the daemon adopt path against the dim record (stage 3) only when `0 < val < pre_dim` (raised to `pre_dim`; `val=0` keeps the existing Branch A handling and equal or higher values are kept unchanged), and with the flag off the previous behaviour is unchanged — idle-dim following is implemented, enabled by default since stage 5b (opt-out via drop-in `C640_KBD_ENABLE_IDLE_DIM=0`), and was verified opt-in on this machine on 2026-12-12 (stage 5a; see [verification.md](../docs/verification.md)) |
 | `--check` | 🟢 | all green, including "backlight node writable by group plugdev (mode 660)" |
 
 **History (fixed 2026-10-31):** the earlier passive captures at `12:49`, `13:25`
