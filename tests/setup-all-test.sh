@@ -247,7 +247,13 @@ test_dry_previews() {
 test_owned_previews() {
     local component manifest="$SANDBOX/manifest/install-manifest.json" rc
     local preview_bin="$SANDBOX/preview-bin" scenario tool log
-    mkdir "$preview_bin" || exit 1
+    local preview_root="$SANDBOX/previews" installer hook="$SANDBOX/previews/resume-hook"
+    mkdir -p "$preview_bin" "$preview_root/ec" || exit 1
+    cp -R "$REPO_ROOT/lib" "$preview_root/" || exit 1
+    # Keep the real hook checks, but point the test copy at a private destination.
+    sed 's|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$ROOT_DIR/resume-hook|g' \
+        "$REPO_ROOT/ec/install-ec.sh" > "$preview_root/ec/install-ec.sh" || exit 1
+    grep -Fq 'local sleep_dst="$ROOT_DIR/resume-hook"' "$preview_root/ec/install-ec.sh" || exit 1
     cat > "$preview_bin/systemctl" << 'EOF_PROBE'
 #!/usr/bin/env bash
 printf '%s\n' "${0##*/} $*" >> "$PREVIEW_CALLS"
@@ -262,8 +268,18 @@ EOF_PROBE
     for tool in sudo service modprobe udevadm alsactl ectool c640-ec; do
         ln -s systemctl "$preview_bin/$tool" || exit 1
     done
-    for scenario in audio power ec-inactive ec-active ec-unknown; do
+    for scenario in audio power ec-inactive ec-active ec-unknown ec-hook; do
         component="${scenario%%-*}"
+        installer="$REPO_ROOT/$component/install-$component.sh"
+        if [ "$component" = ec ]; then
+            installer="$preview_root/ec/install-ec.sh"
+            if [ "$scenario" = ec-hook ]; then
+                printf 'unowned\n' > "$hook"
+                chmod +x "$hook" || exit 1
+            else
+                [[ ! -e "$hook" && ! -L "$hook" ]] || exit 1
+            fi
+        fi
         log="$SANDBOX/$scenario.preview"
         : > "$SANDBOX/calls"
         printf 'managed\n' > "$SANDBOX/managed"
@@ -276,9 +292,15 @@ EOF_MANIFEST
         PATH="$preview_bin:$PATH" PREVIEW_CALLS="$SANDBOX/calls" PREVIEW_CASE="$scenario" TMPDIR="$SANDBOX" \
             LOG_FILE="$log" CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" \
             CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/" \
-            "$REAL_BASH" "$REPO_ROOT/$component/install-$component.sh" --uninstall --dry-run > "$SANDBOX/out" 2>&1 || rc=$?
+            "$REAL_BASH" "$installer" --uninstall --dry-run > "$SANDBOX/out" 2>&1 || rc=$?
         assert_eq 0 "$rc" "$scenario: preview succeeds"
-        if [ "$component" = ec ]; then
+        if [ "$scenario" = ec-hook ]; then
+            assert_eq "" "$(cat "$SANDBOX/calls")" "ec-hook: refused before daemon probe"
+            assert_contains "Would REFUSE uninstall. Cannot establish ownership of the executable EC resume hook" "$(cat "$log")" "ec-hook: refusal logged"
+            assert_not_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "ec-hook: no staged preview"
+            assert_eq unowned "$(cat "$hook")" "ec-hook: contents unchanged"
+            if [ -x "$hook" ]; then ok; else fail "ec-hook: executable bit removed"; fi
+        elif [ "$component" = ec ]; then
             assert_eq "systemctl is-active c640-battery-limit.service" "$(cat "$SANDBOX/calls")" "$scenario: only daemon probe"
             if [ "$scenario" = ec-inactive ]; then
                 assert_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "$scenario: staged preview logged"
