@@ -138,10 +138,27 @@ jobs:
               sys.exit(1)
           hatch_hdmi = assignments[0][1]
 
+          # Strip comments outside quoted strings, preserving escaped quotes.
+          def uncomment(line):
+              quote = None
+              escaped = False
+              for pos, char in enumerate(line):
+                  if escaped:
+                      escaped = False
+                  elif char == "\\":
+                      escaped = True
+                  elif char == quote:
+                      quote = None
+                  elif not quote and char in ("'", '"'):
+                      quote = char
+                  elif not quote and char == "#":
+                      return line[:pos]
+              return line
+
           for path in sorted(ucm_root.rglob("*.conf")):
               profile = path.relative_to(ucm_root)
               rel_path = path.relative_to("repo")
-              lines = path.read_text(encoding="utf-8").splitlines()
+              lines = [uncomment(line) for line in path.read_text(encoding="utf-8").splitlines()]
               for i, line in enumerate(lines):
                   idx = i + 1
                   m = re.match(r'^\s*SectionDevice\."([^"]+)"', line)
@@ -154,7 +171,7 @@ jobs:
                               print(f"::error file={rel_path},line={idx}::Invalid SectionDevice name '{dev_name}' (Must be one of {VALID_DEVICES})")
                               errors += 1
 
-                  if line.lstrip().startswith("#"):
+                  if not line.strip():
                       continue
                   # Only the currently used dotted, single-line form is
                   # supported; fail closed on compound Include syntax.
@@ -165,8 +182,8 @@ jobs:
                       errors += 1
                       continue
                   if (path not in (platform, codecs)
-                          and re.search(r'\bDefine\b(?!\.[A-Za-z0-9_])|\bDefine\.(?:hdmi|rt5682s|max98373|max98390|rt1011|rt1015|rt1015p|rt1019p)\b', line)):
-                      print(f"::error file={rel_path},line={idx}::Unexpected HDMI, optional codec or compound definition")
+                          and re.search(r'\bDefineRegex\b|\bDefine\b(?!\.[A-Za-z0-9_])|\bDefine\.(?:hdmi|rt5682s|max98373|max98390|rt1011|rt1015|rt1015p|rt1019p)\b', line)):
+                      print(f"::error file={rel_path},line={idx}::Unexpected DefineRegex, HDMI, optional codec or compound definition")
                       errors += 1
                   for inc in re.finditer(r'\bInclude\.[^.]+\.File\b', line):
                       value = re.match(r'\s+"([^"]+)"', line[inc.end():])

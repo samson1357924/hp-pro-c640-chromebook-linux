@@ -57,7 +57,13 @@ with tempfile.TemporaryDirectory() as temp:
     assert guard in original
     profile.write_text(original.replace(guard, 'Empty "$${var:max98357a}"'))
     check(False)
-    for addition in ('Define.hdmi missing', 'Define.max98373 yes', 'Define\n{ rt5682s yes }',
+    profile.write_text(original + '\nComment "a#b" # Define.hdmi and Include\n')
+    check(True)
+    for addition in ('DefineRegex.max98373 { String "yes" Regex "^yes$" }',
+                     'DefineRegex.hdmi { String "missing" Regex "^missing$" }',
+                     'DefineRegex { hdmi { String "missing" Regex "^missing$" } }',
+                     'Comment "a#b" Define.hdmi missing',
+                     'Define.hdmi missing', 'Define.max98373 yes', 'Define\n{ rt5682s yes }',
                      'Include.extra.File "/missing.conf"', 'Include.extra {\n File "/missing.conf"\n}', 'Include { extra { File "/missing.conf" } }'):
         profile.write_text(original + '\n' + addition + '\n')
         check(False)

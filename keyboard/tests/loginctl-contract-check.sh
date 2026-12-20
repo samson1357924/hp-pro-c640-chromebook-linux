@@ -105,21 +105,21 @@ printf 'seats: %s\n' "$(printf '%s' "$_seats" | tr '\n' ' ')"
 while IFS= read -r seat; do
     [ -n "$seat" ] || continue
     seats=$((seats + 1))
-    if ! seat_props="$(loginctl show-seat "$seat" -p ActiveSession)"; then
+    if ! seat_props="$(loginctl show-seat "$seat" -p ActiveSession --all)"; then
         echo "FAIL: show-seat $seat query failed"
         bad=$((bad + 1))
         continue
     fi
-    active="$(_session_prop "$seat_props" ActiveSession)"
+    if [[ ! "$seat_props" =~ ^ActiveSession=[[:alnum:]]*$ ]]; then
+        echo "FAIL: missing or malformed ActiveSession for $seat"
+        bad=$((bad + 1))
+        bad_seats=$((bad_seats + 1))
+        continue
+    fi
+    active="${seat_props#ActiveSession=}"
     case "$active" in
         '')
             printf '  seat %s is idle\n' "$seat"
-            ;;
-        *[!A-Za-z0-9]*)
-            bad=$((bad + 1))
-            bad_seats=$((bad_seats + 1))
-            printf 'FAIL: seat %s ActiveSession=<%s> is not an alphanumeric session id\n' \
-                "$seat" "$active"
             ;;
         *)
             active_seats=$((active_seats + 1))
@@ -131,6 +131,12 @@ while IFS= read -r seat; do
             ;;
     esac
 done <<< "$_seats"
+
+# Hosted CI may have no active seat. Never skip a failed query or schema check.
+if [[ ${1:-} == --allow-idle && $bad == 0 && $active_seats == 0 ]]; then
+    echo "SKIP: no active seat on this runner"
+    exit 0
+fi
 
 if [ "$sessions" -eq 0 ] || [ "$with_user" -eq 0 ] || [ "$compared" -eq 0 ] \
     || [ "$active_seats" -eq 0 ]; then
