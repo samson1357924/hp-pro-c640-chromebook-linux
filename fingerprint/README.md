@@ -67,7 +67,8 @@ chmod +x install-fingerprint.sh
 Only remote packages need a temporary download directory. If its creation
 fails, the installer stops before downloading, installing packages, falling
 back to source or configuring PAM. The seed ownership record, udev rules and
-sleep hook may already be in place. Check free space and write access in
+sleep hook may already be in place. The installer may also have created the
+`plugdev` group or added the user to it. Check free space and write access in
 `$TMPDIR` (normally `/tmp`) and retry. To abandon installation and roll back
 tracked changes, run `./install-fingerprint.sh --uninstall` from this directory.
 

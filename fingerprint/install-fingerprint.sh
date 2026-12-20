@@ -2703,7 +2703,7 @@ log_prebuilt_rc3_guidance() {
     local post_class="${PREBUILT_POST_CLASS:-unknown}" post_evra="${PREBUILT_POST_EVRA:-}" post_arch="${PREBUILT_POST_ARCH:-}"
     case "${PREBUILT_FAILURE_CAUSE:-}" in
         download-dir-failed)
-            log_error "Remote prebuilt install stopped (rc=3). No download, package transaction, source fallback or PAM configuration was attempted. Check temporary directory permissions and free space before retrying. The seed ownership record, udev rules and sleep hook may remain. If abandoning installation, run ./install-fingerprint.sh --uninstall from the fingerprint directory to roll back tracked changes."
+            log_error "Remote prebuilt install stopped (rc=3). No download, package transaction, source fallback or PAM configuration was attempted. Check temporary directory permissions and free space before retrying. The seed ownership record, udev rules and sleep hook may remain. The installer may also have created the plugdev group or added the user to it. If abandoning installation, run ./install-fingerprint.sh --uninstall from the fingerprint directory to roll back tracked changes."
             return 0
             ;;
         dep-failed)

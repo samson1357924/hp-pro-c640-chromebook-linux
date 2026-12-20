@@ -55,7 +55,8 @@ chmod +x install-fingerprint.sh
 
 只有從遠端下載套件時才需要暫存下載目錄。若無法建立該目錄，安裝程式會在下載、
 安裝套件、改用原始碼編譯或設定 PAM 前停止。此時可能已記錄加密種子的擁有權，
-也可能已設定 udev 規則與休眠 hook。請檢查 `$TMPDIR`（通常是 `/tmp`）的可用空間
+也可能已設定 udev 規則與休眠 hook、建立 `plugdev` 群組或將使用者加入該群組。
+請檢查 `$TMPDIR`（通常是 `/tmp`）的可用空間
 與寫入權限後重試。若決定放棄安裝，請在此目錄執行 `./install-fingerprint.sh --uninstall`
 以還原已追蹤的變更。
 

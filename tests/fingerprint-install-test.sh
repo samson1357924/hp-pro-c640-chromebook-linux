@@ -9111,6 +9111,7 @@ EOF
             assert_eq "1" "$(cat "$s/fn.rc")" "$label: caller failure"
             assert_contains "Remote prebuilt install stopped (rc=3)" "$(run_log "$s")" "$label: download failure guidance"
             assert_contains "seed ownership record, udev rules and sleep hook may remain" "$(run_log "$s")" "$label: prior changes explained"
+            assert_contains "created the plugdev group or added the user to it" "$(run_log "$s")" "$label: prior group changes explained"
             assert_contains "./install-fingerprint.sh --uninstall" "$(run_log "$s")" "$label: rollback guidance"
             assert_eq "udev" "$(cat "$s/body.log")" "$label: no cleanup, recursive removal, fallback or PAM"
             for forbidden in "curl " "wget " install_packages "dpkg -i" apt-get; do
