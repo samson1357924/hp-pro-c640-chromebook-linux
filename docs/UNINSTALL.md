@@ -948,8 +948,13 @@ above).` instead:
   > hostname `ubuntu-c640`, kernel `7.0.0-44`; LED node present, `max=100` / current `30`),
   > but `/usr/local/bin/c640-kbd-backlight-sync` still matches `a03e4a0`, which predates
   > all four nineteenth-re-review fixes (observed at the time of the read-only audit).
-  > The backlight staying on when the screen blacks out is a known **Tier 2** limitation,
-  > not a regression; real S3 / lock-unlock on HEAD remains pending.
+  > At that time the backlight staying on when the screen blacks out was a known
+  > limitation of the then-current daemon (not a regression); idle-dim following
+  > covering that observation is now implemented (issue #69 stages 1–3) and
+  > enabled by default since stage 5b (opt-out via drop-in
+  > `Environment=C640_KBD_ENABLE_IDLE_DIM=0`); verified opt-in on this machine
+  > on 2026-12-12 (stage 5a — see [verification.md](verification.md)). Real S3 /
+  > lock-unlock on that HEAD was pending at that time.
 
 * **Remove only the power management tweaks** (logind config, suspend
   helpers, TLP config, thermald service enablement):

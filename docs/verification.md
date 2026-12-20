@@ -67,9 +67,9 @@ diagnostic bundle.
 | keyd backspace-delete (2026-12-10) | 🟢 local live (keyd 2.5.0-5); CI green at 0829326 (relevant jobs) | Default search: [meta:M] backspace = delete in cros.conf (Search+Backspace); opt-in alt: [alt:A] in cros-alt-backspace-delete.conf ([alt:A]=leftalt, i.e. LeftAlt+Backspace). Live uinput PASS both variants 2026-12-10 on keyd 2.5.0-5 (positive chords); machine restored to search (byte-identical /etc/keyd/cros.conf, keyd active); drift guard 22 + dualrole uinput self-test 88 PASS (updated by the PR #54 review fix). Syntax is checked in CI with keyd 2.6.0 (`keyd check`) only; behaviour is verified on this device with 2.5.0-5 only. The live uinput test asserts mutual exclusion (added in the PR #54 review fix). The "CI green at 0829326" result is time-anchored: the CI of follow-up fix commits is authoritative (this document's convention). |
 | hwdb DMI match (real modalias) | 🟢 | `udevadm test /sys/class/input/event2` applies `KEYBOARD_KEY_*` via the `evdev:atkbd:` lookup even with the firmware's extra `br0.0:efr0.0` fields; non-`atkbd` lookups printing `No entry found from hwdb` is expected |
 | kbd backlight udev rule | 🟢 | `61-chromeos-kbd-backlight.rules` installed 2026-10-31; `TAG+="uaccess"` + `RUN+=chgrp plugdev` / `RUN+=chmod 0660` → `ls -l .../brightness` = `-rw-rw---- root plugdev`, user write succeeds without sudo after `udevadm trigger --subsystem-match=leds` |
-| kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — local pre-push runs on the final twentieth-round stage HEAD report 1027 daemon cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below); the 2026-11-22 real S3 result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/per-cycle generation-owned cleanup passed real HP c640 suspend/resume, locked defer and unlocked restore on 2026-12-04 (see Real S3 acceptance below) |
+| kbd backlight daemon | 🟢 | Installed to `/usr/local/bin/`; 2026-10-31: `--test-blank` 2→0, `--test-unblank` 0→2, state file `0600` and removed; `gdbus emit ... ScreenSaver.ActiveChanged true/false` → 2→0→2 with **zero sudo calls** in the user journal. Write chain verified by unit tests: one gsd-power `Properties.Set`, UPower fallback with `[WARN]`, forced-legacy sysfs path, 0 saved, non-zero current overwritten, ScreenSaver-active deferral, and log lines visible on stderr. Phase 6 adds back-end re-probe (`RECOVERED`), write+verify `set_brightness()` rc, live-over-cache `save_state`, consume-after-verify staging, tristate defer and resume handoff — local pre-push runs on the final twentieth-round stage HEAD report 1027 daemon cases passed / 0 failed (**historical at that point**; current totals are in the Issue #69 stage5-final addendum at the end of this document); the 2026-11-22 real S3 result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/per-cycle generation-owned cleanup passed real HP c640 suspend/resume, locked defer and unlocked restore on 2026-12-04 (see Real S3 acceptance below) |
 | kbd backlight user service | 🟢 | `/etc/systemd/user/`, globally enabled and **active for uid 1000** (`systemctl --global is-enabled`, `systemctl --user is-active` both OK); `StandardError=journal` makes daemon log lines visible in `journalctl --user -u c640-kbd-backlight-sync.service` |
-| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (**historical at that point**; current totals are in "Current status and unit-test totals" below; the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup have now passed real suspend/resume, locked defer and unlocked restore on 2026-12-04 (see Real S3 acceptance above). |
+| kbd backlight sleep hook | 🟢 | `/usr/lib/systemd/system-sleep/`; 2026-10-31 direct call: `pre suspend` saved 6, simulated 0 → `post suspend` restored 6, state removed. Now a **pure handoff writer** (no D-Bus/LED/state deletion; `0600` + chown + fd-pinned inline-`python3` `os.rename` publication with per-cycle token/inode binding, a three-column root commitment marker and a single-fd byte-exact payload check; `C640_KBD_HANDOFF_DIR`); local pre-push runs on the final twentieth-round stage HEAD report 450 hook cases passed / 0 failed (**historical at that point**; current totals are in the Issue #69 stage5-final addendum at the end of this document; the pushed SHA's CI is authoritative). The hook now hands off only for a single active local graphical session (0 or multiple candidates fail closed in the root journal) and never creates/chmods/chowns the runtime dir. The root `/run/c640-kbd-backlight/state` is a **single-shot diagnostic snapshot of the first suspend in a boot** — first-wins, not consumed and never used for restore. The 2026-11-22 freeze/thaw result is historical (old hook); the twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup have now passed real suspend/resume, locked defer and unlocked restore on 2026-12-04 (see Real S3 acceptance above). |
 
 #### Real S3 acceptance — 2026-11-22 record historical; final acceptance DONE 2026-12-04 (merge blocker cleared on this machine)
 
@@ -632,16 +632,18 @@ daemon is running. The installed `/usr/local/bin/c640-kbd-backlight-sync` matche
 commit `a03e4a0` — **predates all four nineteenth-re-review fixes (observed at the time of
 the read-only audit)** — so the CI wording that the installed binary is byte-identical to the
 repo does **not** hold on this host. The user
-reported that the keyboard backlight stays at `30` when the screen goes black. The working
-hypothesis is a known **Tier 2** limitation, not a regression from this round: the daemon
-treats only `ScreenSaver.ActiveChanged` as a blank trigger, while Wayland with
-`idle-dim=true` / `idle-brightness=30` can blank the screen with ScreenSaver still inactive;
-the Tier 2 brightness-signal / IdleMonitor path is not implemented (default off). A real S3
-cycle / lock-unlock on this HEAD is **still pending** (authorised, scheduled after this
-push); the 2026-11-22 record remains historical evidence from the old hook. The
-twentieth-round nonblocking bounded verifier and pointer/generation-owned cleanup are
-also untested on hardware: no real HP c640 suspend/resume, locked defer or unlocked
-restore has been observed for them. Real S3 is a **merge blocker, not a push blocker**.
+reported at the time that the keyboard backlight stayed at `30` when the screen went black.
+The working hypothesis then was that the daemon treated only `ScreenSaver.ActiveChanged`
+as a blank trigger, while Wayland with `idle-dim=true` / `idle-brightness=30` can blank
+the screen with ScreenSaver still inactive — not a regression from that round. A real S3
+cycle / lock-unlock on that HEAD was **still pending at that time** (authorised, scheduled
+after that push). At the time, the then-current round was also untested on hardware and
+real S3 was a merge blocker; the 2026-11-22 record remains historical evidence from the
+old hook.
+**Current status:** that dim path is now implemented (issue #69 stages 1–3) as idle-dim
+following, enabled by default since stage 5b (opt-out via a drop-in
+`Environment=C640_KBD_ENABLE_IDLE_DIM=0`); it was verified opt-in on this machine on
+2026-12-12 (stage 5a — see the stage 5a round at the end of this document).
 
 #### Twentieth re-review — hardening summary (2026-11-27)
 
@@ -1389,8 +1391,186 @@ for the full exit-code, threshold, environment seam, and privilege model.
   witness with version-record ownership, root-only txn snapshots and a
   generation-bound cycle-begin fence; **no real S3, locked defer or unlocked
   restore on this HEAD — merge blocker, not push blocker**; 2026-11-22 remains
-  historical for an older hook)
+  historical for an older hook),
+  2026-12-12 (issue #69 keyboard backlight idle-dim following — branch
+  `fix/kbd-backlight-tier2-dim-69`: four stage commits `c5a5f97` fix(keyboard):
+  verify backlight writes against physical sysfs value (#69), `bb78c65`
+  feat(keyboard): track idle-dim as sampler observer (#69), `c8c897c`
+  feat(keyboard): correct idle-dim brightness when gsd desyncs (#69), `ac2c703`
+  feat(keyboard): converge suspend handoff and bound dim freeze (#69), plus this
+  documentation sync (including the daemon `--check` `ttl_ticks=` display field);
+  daemon 1708 passed / sleep-hook 579 passed, 0 failed — local
+  stub suites, not real-hardware evidence; idle-dim following is implemented but
+  opt-in `C640_KBD_ENABLE_IDLE_DIM=1`, default remains `0` pending stage-5
+  real-machine verification — no claim of default enablement or on-device
+  verification)
 * **OS / kernel**: Ubuntu 26.04 LTS; `7.0.0-38-generic` for the 2026-10-31
   keyboard/backlight session, `7.0.0-29-generic` for the 2026-08 evidence bundle
 * **Firmware**: MrChromebox `2606.1`
 * **Hardware**: HP Pro c640 Chromebook (`dratini`/`hatch`)
+
+### Issue #69 stage 5a real-machine verification — 2026-12-12 (retry2, HEAD `283fb00`)
+
+This round follows the stage-4 entry in "Last Verified" above and supersedes its
+"pending stage-5" todo for opt-in verification only. The stage-4 entry is unchanged.
+The default remains `0`; flipping the default is stage 5b and was not done here.
+
+* **Environment:** this machine (HP Pro c640 `Dratini`, as recorded above), GNOME
+  on Wayland, `idle-dim=true`, `idle-delay=300`, `idle-brightness=30`.
+  The daemon ran with the drop-in `C640_KBD_ENABLE_IDLE_DIM=1` (opt-in verification,
+  not the default).
+* **Iteration history (honest record):** attempt 1 hit a gsettings schema error
+  (fixed by `46f516e`); attempt 2 hit the dim-entry race (fixed by `283fb00`);
+  this round is attempt 3 (`stage5-retry2`, HEAD `283fb00`).
+* **Method and limits:** `ResetIdletime` is unavailable (`MUTTER_DEBUG_RESET_IDLETIME`
+  must be set), so activity was injected with evdev uinput `REL_X`/`REL_Y` mouse
+  events; a lone Shift keypress does not reset idletime. The wake protocol injects
+  mouse activity first (idletime 315440→3 ms, ScreenSaver still `true`), then calls
+  `SetActive(false)`. This is equivalent to a real password unlock only at the
+  IdleMonitor-reset and ScreenSaver-inactive signal level; the authentication /
+  login-screen flow was not covered.
+* **Cycle 1 (dim → blank → wake):** the effective clean start is about
+  02:44:05–06 (±1 s). Before that, from 02:37:56 to 02:44:06, idletime fell below
+  5000 ms 36 times, all with `prev < 10000 ms`; none met the formal RESET criterion
+  (`prev≥10000 ms` falling to `<5000 ms`), so the formal RESET count is 0. The
+  evdev evidence directly covers only the 02:43:22–43 sub-window (physical BT
+  mouse / keyd activity); the rest is inferred from the CSV pattern. At 02:46:36
+  the journal logged `entered: threshold=150s idletime=150093ms pre_dim=50` plus the
+  entry-fix line (`captured dimmed value 30, using last-user pre_dim 50`); the CSV
+  dim file was `50 dim`, keyboard sysfs was 30 (gsd wrote first; the daemon did not
+  corrective-write), and last-user stayed 50. At 02:49:16 ScreenSaver was `true`,
+  keyboard sysfs was 0, and the journal logged `saved brightness 50`. After wake
+  the journal logged `restoring brightness 50`; in the following 40 s window the
+  8 samples at 5 s intervals (first-to-last span 35 s) and the window-end snapshot
+  were all 50. This is sampled evidence, not continuous monitoring. After `50 exit`,
+  the dim file was first seen `ABSENT` in the 02:49:34 row; the disappearance time
+  can only be bounded to the interval between the neighbouring samples. The journal
+  also contains one `[WARN] discarding invalid saved brightness ''` line at 02:49:24
+  and duplicate ScreenSaver-handler trigger lines; the outcome was benign, the
+  lines are disclosed here, and the handler race was not investigated further.
+* **Cycle 2 (dim → mouse undim):** dim recorded `50 dim` (at 02:52:43 the CSV row
+  in the same second still showed `dim=ABSENT`; the journal entry lines show
+  brightness already at 30 (`captured dimmed value 30`, `entered … pre_dim=50`);
+  `50 dim` appears at the next tick, so the ordering resolution is insufficient).
+  After the mouse undim every sample point
+  was 50; the dim file was first seen `ABSENT` in the 02:52:58 row, with the
+  disappearance bounded to the interval between the neighbouring samples, as in
+  cycle 1.
+* **Restore path (kept separate):** cycle 1 daemon `restoring brightness 50` is
+  proven by the journal; which of gsd/daemon wrote first is not verified. Cycle 2
+  gsd-first is inferred from the code path and the absence of a corrective log, not
+  from direct gsd log evidence.
+* **Not verified:** daemon dim corrective and exit-restore corrective (not triggered
+  on this machine; covered by unit tests), real-machine suspend (not done), the full
+  real password-unlock path, and other `pre_dim` values/scenarios (one cycle each
+  on this single machine).
+* **Journal excerpt limit:** the journal evidence is a 15-line extract; the full
+  and filtered extracts are identical and the capture window was not recorded, so
+  "no corrective" rests on that extract plus the `phys == target` logic.
+
+### Issue #69 stage 5b — idle-dim enabled by default — 2026-12-12 (this commit)
+
+* **Change:** this commit flips the `C640_KBD_ENABLE_IDLE_DIM` default from
+  `0` to `1` (the daemon's source-time default, its `print_help` text, and
+  the service unit's drop-in comment, which now documents the opt-out). No
+  other behaviour changes: the evaluator, the corrective paths and the
+  unknown-TTL freeze are untouched, and `C640_KBD_ENABLE_IDLEMONITOR` still
+  defaults to `0`. To opt out, add a drop-in
+  `Environment=C640_KBD_ENABLE_IDLE_DIM=0` under
+  `/etc/systemd/user/c640-kbd-backlight-sync.service.d/override.conf` and
+  restart the user service.
+* **Basis and supersession:** the opt-in real-machine verification of
+  2026-12-12 (stage 5a round above). That round's "the default remains `0`"
+  wording was accurate when written and is superseded by this flip only;
+  the stage-4 entry and the rest of the stage-5a round are unchanged.
+* **Tests:** daemon suite 1723 passed / sleep-hook suite 579 passed,
+  0 failed (local stub suites; the daemon count includes the new stage-5b
+  default case, which runs `--check` in a child process with
+  `C640_KBD_ENABLE_IDLE_DIM` unset and asserts `Idle dim enabled: 1`).
+  Installation and real-machine re-verification of the new default were not
+  done in this round; they follow review.
+
+### Issue #69 stage5-final real-machine re-verification — 2026-12-12 (HEAD at time of writing: `f1c94f2` enforcer + this commit)
+
+* **Supersession (narrow):** this addendum supersedes only the stage-5b
+  round's closing point that installation and real-machine re-verification
+  of the new default were not done, and the stage-5a round's opt-in-only
+  evidence point (the default-enabled install is now the verified state).
+  The stage-4, stage-5a and stage-5b texts above are unchanged.
+* **Changes since stage 5b:** `f1c94f2` adds the blank enforcer (on every
+  sampler tick, an explicit ScreenSaver `active` plus a sysfs-first
+  physical brightness that is non-zero arms `guard_blank`, which
+  revalidates at +0.25s/+1.0s before forcing 0) and makes the guard's
+  physical read sysfs-first. This commit makes the dim-entry capture
+  sysfs-first the same way (`_dim_physical_brightness`, falling back to
+  the `get_brightness` chain only when sysfs yields no numeric value), so
+  a stale UPower cache of 0 can no longer poison `pre_dim` when the
+  physical LED is lit; the entry correction rule itself is unchanged
+  (capture == idle target and a differing valid last-user then wins).
+  New IDIM-R8(i)/(ii) cases pin both directions, and the IDIM-3/5c/5f/6/7/8
+  entry fixtures now also set the fake sysfs value to the live value their
+  assertions already assumed (assertion values unchanged).
+* **Historical installed default-enabled state (checked at `4843a4b`):**
+  the daemon at that revision (including its entry sysfs-first fix; md5 `ff79af42139d74d3de2bbbb6aea30610`)
+  was installed to
+  `/usr/local/bin/c640-kbd-backlight-sync` matching the repo file at `4843a4b`, not the later integrated changes (at
+  the `f1c94f2` verification HEAD the installed md5 was
+  `3385bde924e61034039ff1b0dada7fbf`); the test drop-in was removed
+  (service `Environment=` empty, no `override.conf`),
+  `systemctl --global is-enabled` and `--user is-enabled` both report
+  `enabled`, `--check` with no env override reports
+  `Idle dim enabled: 1`, and the user service is `active` with journal
+  `IdleDim=1`.
+* **Main cycle (t0 03:56:55 +0800):** mouse injection took idletime
+  9798→658 ms; the formal RESET count before blank was 0 (formal criterion:
+  `prev>=10000 ms` falling to `<5000 ms`; the wait segment is monotonic,
+  and the only sub-5000 rows are the t0 row and the first post-wake row).
+  At 03:59:29 the journal logged `idle-dim entry: captured dimmed value
+  30, using last-user pre_dim 50` and `idle-dim entered:
+  threshold=150s idletime=153934ms pre_dim=50`; the CSV first showed
+  `50 dim` at epoch 1797019170.8. The blank row at epoch 1797019325.8 had
+  `ss=true`, keyboard sysfs 0, and the journal logged `saved brightness 50`.
+* **External write-back:** at epoch 1797019335.851 (blank +10.09s) the
+  current user (uid 1000, `plugdev`, no sudo) ran
+  `printf '50\n' > /sys/class/leds/chromeos::kbd_backlight/brightness`
+  (pre 0 → post 50, rc=0). The only CSV row with keyboard 50 while
+  `ss=true` is epoch 1797019336.0 (gsd 0 / UPower 50 on that row).
+* **Forced back off (two clocks, stated separately):** journal
+  second-resolution: 04:02:17 `blank enforcer` arming plus the guard's
+  `+0.25s forcing 0` (and its UPower forcing line), about 1.15–2.15s
+  after the write-back. CSV sampling clock: the +0.10s row still read
+  50 and the first row back at 0 is epoch 1797019340.952 (write-back
+  +5.10s at summary precision), so the return to 0 is ≤ about 5.1s as a
+  sampling upper bound and the ≤12s assertion holds on both clocks. The
+  four 0 rows after that span 15.002s from first to last — sampling
+  evidence, not continuous monitoring.
+* **Wake (one ordering deviation, recorded as such):** after the mouse
+  injection idletime was 349ms but ScreenSaver was already `false` (the
+  mouse activity itself unblanked, unlike the baseline/retry2 order in
+  this run's baseline and in stage 5a), so that narrow "still active"
+  assertion is a deviation, not a PASS; the subsequent
+  `SetActive(false)` returned rc=0. The journal then logged
+  `restoring brightness 50` at 04:02:42 with `idle-dim exiting` /
+  `idle-dim exited`; all 8 post-wake CSV rows were 50 with `last=50`;
+  the dim file was first seen `ABSENT` at epoch 1797019368.7, so its
+  disappearance is bounded to the interval after the previous row
+  (epoch 1797019363.7, still `50 exit`) and up to that first ABSENT row.
+* **Contamination disclosure (retained):** another suite (top-level
+  PID 267389, `.r70p7-full.sh`) was still running after a 3-minute
+  pre-check poll (03:53:10–03:56:16) and continued; its log mtime
+  04:02:17.231 falls in the same second as the enforcer journal lines
+  and its tail records `FULLSUITE2_EXIT=1`. This round's write-back has
+  independent epoch/CSV/journal evidence, but because it shares that
+  second with the other suite's end, no clean-environment or
+  sub-second causal-order claim is made.
+* **Not verified / disclosed transients:** dim corrective and exit-restore
+  corrective (not triggered this round), real-machine suspend, the full
+  real password-unlock path, and other `pre_dim` values/scenarios remain
+  unverified; a baseline-period enforcer transient at 03:56:44–46
+  (the whole journal contains 2 `blank enforcer` lines: that one and
+  the 1 in the main window) and two `discarding invalid saved
+  brightness ''` WARN lines are disclosed here with benign outcomes.
+* **Tests (rerun this round, after this commit's fix):** daemon suite
+  1764 passed / sleep-hook suite 579 passed, 0 failed (local stub
+  suites). The stage-5b round's 1723 remains the `59c7a82`-era count
+  and is not retroactively changed.

@@ -682,8 +682,11 @@ probe 判定；無法還原的 journal 會讓整個操作以 rc 1 fail closed，
   > `HP` board、coreboot `MrChromebox-2606.1`、hostname `ubuntu-c640`、kernel
   > `7.0.0-44`；LED 節點存在、`max=100`／目前 `30`），但
   > `/usr/local/bin/c640-kbd-backlight-sync` 仍對應 `a03e4a0`（早於第十九次 re-review 四項 fix（唯讀稽核時點的觀察））。
-  > 螢幕黑掉時背光仍亮是已知 **Tier 2** 限制，非本輪 regression；現行 HEAD 的真實
-  > S3／lock-unlock 仍 pending。
+  > 當時螢幕黑掉時背光仍亮是當時 daemon 的已知限制，非本輪 regression；涵蓋該觀察的
+  > idle-dim following 現已實作（issue #69 階段 1–3），自階段 5b 起預設啟用
+  > （以 drop-in `Environment=C640_KBD_ENABLE_IDLE_DIM=0` 停用）；已於 2026-12-12
+  > 在本機以 opt-in 驗證（階段 5a，見 [verification.md](verification.md)）。
+  > 當時現行 HEAD 的真實 S3／lock-unlock 仍 pending。
 
 * **僅移除電源管理調校**（logind 設定、休眠輔助、TLP 設定、thermald 服務啟用）：
 

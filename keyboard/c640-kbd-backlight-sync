@@ -239,10 +239,22 @@ WRITE_LOCK="${C640_KBD_WRITE_LOCK:-$STATE_DIR/c640-kbd-backlight.write.lock}"
 # Cleared by bump_restore_gen() under WRITE_LOCK, so only the guards of the
 # CURRENT generation can write (and only one of the two delays does).
 GUARD_WRITTEN_GEN_FILE="${C640_KBD_GUARD_WRITTEN_GEN:-$STATE_DIR/c640-kbd-backlight.guard-written-gen}"
-# Reserved for the optional brightness-signal Tier 2 (value:gen written under
-# WRITE_LOCK before set_brightness so a self-write is not read as user intent).
-# Tier 1 does not use it; reset_case() clears it so the file cannot leak.
+# Self-write sentinel ("<value>:<gen>", written under WRITE_LOCK before a
+# Stage 2 corrective set_brightness()).  There is currently NO production
+# reader of this file: the sampler freeze (not the sentinel) is what keeps a
+# corrective write from being sampled as user intent.  The sentinel is
+# reserved/audit-only -- written so a future brightness-signal consumer can
+# recognise its own writes; this stage does not read it back.
 SELF_WRITE_SENTINEL="${C640_KBD_SELF_WRITE_SENTINEL:-$STATE_DIR/c640-kbd-backlight.self-write}"
+# Idle-dim state (Stages 1-2): while gsd-power is in its idle-dim phase the
+# sampler freezes last-user and this file holds "<pre_dim> <phase>" on a
+# single line (phase is "dim" or the pending-restore "exit"; a legacy bare
+# pre_dim number is read as phase=dim).  pre_dim feeds the daemon's own
+# save_state/blank saves (see the idle-dim section for the root
+# system-sleep-hook exclusion).  Stage 2 additionally corrects the physical
+# LED through set_brightness() when gsd-power's own dim/undim write missed.
+# The env override is for tests.
+IDLE_DIM_FILE="${C640_KBD_IDLE_DIM_FILE:-$STATE_DIR/c640-kbd-backlight.idle-dim}"
 LAST_USER_FILE="$STATE_DIR/c640-kbd-backlight.last-user"
 # Sidecar metadata for LAST_USER_FILE: how the value was recorded and when.
 # A "manual0" record means the sampler saw two consecutive on-screen zeros,
@@ -291,7 +303,26 @@ RETRY_EPOCH_UNHEALTHY_FILE="${C640_KBD_RETRY_EPOCH_UNHEALTHY:-${RESTORE_RETRY_EP
 
 # Optional: enable IdleMonitor polling via env (0=off default, 1=on)
 C640_KBD_ENABLE_IDLEMONITOR="${C640_KBD_ENABLE_IDLEMONITOR:-0}"
-# Force the legacy sysfs/ectool write path (A/B comparison, no D-Bus at all).
+# Optional: track gsd-power idle-dim via env (1=on default since stage 5b,
+# 0=off opt-out).  Stage 1 freezes the sampler's last-user during dim and
+# saves the pre-dim brightness for the daemon's save_state path (the root
+# sleep hook bypasses it; see the idle-dim section).  Stage 2 also corrects
+# a missed gsd dim or undim write through set_brightness() while the
+# sampler stays frozen.
+C640_KBD_ENABLE_IDLE_DIM="${C640_KBD_ENABLE_IDLE_DIM:-1}"
+# Stage 3: bound the sampler freeze while the idle-dim verdict stays
+# "unknown" (consecutive ticks, not mtime).  Non-numeric, <1 or >10-digit
+# values fall back to 120 at source time; the sampler re-sanitizes at use
+# time because tests assign this variable after sourcing.
+C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS="${C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS:-120}"
+case "$C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS" in
+    '' | *[!0-9]*) C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=120 ;;
+esac
+if [ "${#C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS}" -gt 10 ] \
+    || [ "$((10#$C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS))" -lt 1 ]; then
+    C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=120
+fi
+# Force the legacy brightness backend. Session ownership checks still apply.
 C640_KBD_FORCE_LEGACY="${C640_KBD_FORCE_LEGACY:-0}"
 # Verbose monitor/debug logging (0=off default).
 C640_KBD_DEBUG="${C640_KBD_DEBUG:-0}"
@@ -342,6 +373,14 @@ last_user_brightness=""
 # Consecutive on-screen zero readings; two are required before a 0 is treated
 # as user intent rather than gsd-power's transient blank-side write.
 _C640_ZERO_STREAK=0
+# Consecutive unknown idle probes while protecting dim state or user metadata.
+_C640_IDLE_DIM_UNKNOWN_TICKS=0
+# Latest _dim_evaluate() verdict and its witnesses.  The sampler calls
+# _dim_evaluate() directly (not via $(_dim_tristate)) so threshold/idletime
+# survive for the edge logs without a second round of queries.
+_C640_IDLE_DIM_STATE=""
+_C640_IDLE_DIM_THRESHOLD_S=""
+_C640_IDLE_DIM_IDLETIME_MS=""
 log() {
     echo "[c640-kbd-backlight-sync] $*" >&2
 }
@@ -416,13 +455,13 @@ parse_first_int() {
 
 gsd_kbd_present() {
     local intro
-    intro="$(timeout 3 gdbus introspect --session --dest org.gnome.SettingsDaemon.Power --object-path "$GSD_PATH" 2> /dev/null || true)"
+    intro="$(timeout "${kbd_probe_timeout:-3}" gdbus introspect --session --dest org.gnome.SettingsDaemon.Power --object-path "$GSD_PATH" 2> /dev/null || true)"
     grep -q "Brightness" <<< "$intro"
 }
 
 upower_kbd_present() {
     local intro
-    intro="$(timeout 3 gdbus introspect --system --dest org.freedesktop.UPower --object-path "$UP_PATH" 2> /dev/null || true)"
+    intro="$(timeout "${kbd_probe_timeout:-3}" gdbus introspect --system --dest org.freedesktop.UPower --object-path "$UP_PATH" 2> /dev/null || true)"
     grep -q "SetBrightness" <<< "$intro"
 }
 
@@ -498,28 +537,32 @@ backend_runtime_failed() {
 
 upower_get_raw() {
     local out
-    out="$(timeout 3 gdbus call --system --dest org.freedesktop.UPower --object-path "$UP_PATH" --method "$UP_IFACE.GetBrightness" 2> /dev/null)" || return 1
+    out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --system --dest org.freedesktop.UPower --object-path "$UP_PATH" --method "$UP_IFACE.GetBrightness" 2> /dev/null)" || return 1
     parse_first_int "$out"
 }
 
 upower_set_raw() {
-    timeout 3 gdbus call --system --dest org.freedesktop.UPower --object-path "$UP_PATH" --method "$UP_IFACE.SetBrightness" "$1" > /dev/null 2>&1
+    timeout "${kbd_probe_timeout:-3}" gdbus call --system --dest org.freedesktop.UPower --object-path "$UP_PATH" --method "$UP_IFACE.SetBrightness" "$1" > /dev/null 2>&1
 }
 
 gsd_get_pct() {
     local out
-    out="$(timeout 3 gdbus call --session --dest org.gnome.SettingsDaemon.Power --object-path "$GSD_PATH" --method "$DBUS_PROPS.Get" "$GSD_IFACE" Brightness 2> /dev/null)" || return 1
+    out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.gnome.SettingsDaemon.Power --object-path "$GSD_PATH" --method "$DBUS_PROPS.Get" "$GSD_IFACE" Brightness 2> /dev/null)" || return 1
     parse_first_int "$out"
 }
 
 gsd_set_pct() {
-    timeout 3 gdbus call --session --dest org.gnome.SettingsDaemon.Power --object-path "$GSD_PATH" --method "$DBUS_PROPS.Set" "$GSD_IFACE" Brightness "<int32 $1>" > /dev/null 2>&1
+    timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.gnome.SettingsDaemon.Power --object-path "$GSD_PATH" --method "$DBUS_PROPS.Set" "$GSD_IFACE" Brightness "<int32 $1>" > /dev/null 2>&1
 }
 
 get_max() {
     local m
     m="$(cat "$SYSFS_MAX" 2> /dev/null || echo "")"
-    if [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -gt 0 ]; then
+    # Bound to 10 digits before any arithmetic caller sees the value: an
+    # 11+ digit (or non-numeric) max_brightness is garbage, not a huge LED,
+    # and must take the same fallback-100 path as other invalid values
+    # instead of overflowing callers' arithmetic.
+    if [[ "$m" =~ ^[0-9]{1,10}$ ]] && [ "$m" -gt 0 ]; then
         echo "$m"
     else
         echo 100
@@ -542,12 +585,12 @@ ectool_get_raw() {
             pct="$(sudo -n /usr/local/bin/ectool pwmgetkblight 2> /dev/null | grep -o '[0-9][0-9]*' | head -n1 || echo "")"
         fi
     fi
-    if [[ "$pct" =~ ^[0-9]+$ ]]; then
+    if [[ "$pct" =~ ^[0-9]{1,3}$ ]] && [ "$pct" -le 100 ]; then
         max="$(get_max)"
         if ! [[ "$max" =~ ^[0-9]+$ ]] || [ "$max" -eq 0 ]; then
             max=100
         fi
-        echo $((pct * max / 100))
+        echo $((10#$pct * 10#$max / 100))
     else
         log_warn_once "ectool-read" "ectool pwmgetkblight unavailable or failed (sudo -n attempted)"
         echo ""
@@ -559,18 +602,22 @@ ectool_get_raw() {
 ectool_set_pct() {
     local pct="$1"
     if command -v ectool > /dev/null 2>&1; then
+        _writer_authorized || return 1
         if ectool pwmsetkblight "$pct" > /dev/null 2>&1; then
             return 0
         fi
+        _writer_authorized || return 1
         if sudo -n ectool pwmsetkblight "$pct" > /dev/null 2>&1; then
             return 0
         fi
         log_warn_once "ectool-set" "ectool pwmsetkblight $pct failed even with sudo -n"
         return 1
     elif [ -x /usr/local/bin/ectool ]; then
+        _writer_authorized || return 1
         if /usr/local/bin/ectool pwmsetkblight "$pct" > /dev/null 2>&1; then
             return 0
         fi
+        _writer_authorized || return 1
         if sudo -n /usr/local/bin/ectool pwmsetkblight "$pct" > /dev/null 2>&1; then
             return 0
         fi
@@ -581,10 +628,8 @@ ectool_set_pct() {
     return 1
 }
 
-# Returns 0 only when the write is confirmed.  A readable sysfs that does not
-# show the target value is NOT a success even when echo/tee returned 0: only a
-# successful ectool rescue can turn that into a success.  When sysfs cannot be
-# read back at all, the write syscall result is trusted.
+# Try sysfs and then ectool. The caller applies verify_brightness to every
+# accepted write before reporting success.
 legacy_set_brightness() {
     local val="$1"
     local max="$2"
@@ -597,6 +642,7 @@ legacy_set_brightness() {
         return 0
     fi
     local write_ok=0
+    _writer_authorized || return 1
     if [ -w "$SYSFS_BRIGHTNESS" ]; then
         if echo "$val" > "$SYSFS_BRIGHTNESS" 2> /dev/null; then
             write_ok=1
@@ -613,7 +659,7 @@ legacy_set_brightness() {
     local cur
     cur="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null || echo "-1")"
     if [[ "$cur" =~ ^[0-9]+$ ]]; then
-        if [ "$cur" -eq "$val" ]; then
+        if [ "$(_normalize_uint "$cur")" = "$val" ]; then
             return 0
         fi
         log_warn_once "sysfs-verify" "sysfs verify mismatch ($cur != $val); falling back to ectool"
@@ -634,63 +680,112 @@ legacy_set_brightness() {
 
 # --- Read / write chain ---------------------------------------------------
 
+# sysfs measures the LED. A present but malformed value is not permission
+# to substitute a possibly stale UPower cache.
 get_brightness() {
-    local raw=""
-    if [ "$C640_KBD_FORCE_LEGACY" != "1" ]; then
-        ensure_backends
-        if [ "$HAVE_UPOWER_KBD" = "1" ]; then
-            raw="$(upower_get_raw || echo "")"
-            if [[ "$raw" =~ ^[0-9]+$ ]]; then
-                echo "$raw"
-                return 0
-            fi
-            log_warn_once "upower-get" "UPower GetBrightness failed; falling back to sysfs/ectool"
-            backend_runtime_failed upower "GetBrightness failure"
-        fi
-    fi
+    local raw="" max
     if [ -f "$SYSFS_BRIGHTNESS" ]; then
-        local sys
-        sys="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null || echo "")"
-        if [[ "$sys" =~ ^[0-9]+$ ]]; then
-            echo "$sys"
-            return 0
+        raw="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null)" || return 1
+    else
+        if [ "$C640_KBD_FORCE_LEGACY" != "1" ]; then
+            ensure_backends
+            if [ "$HAVE_UPOWER_KBD" = "1" ]; then
+                raw="$(upower_get_raw || echo "")"
+                if [ -z "$raw" ]; then
+                    log_warn_once "upower-get" "UPower GetBrightness failed; falling back to ectool"
+                    backend_runtime_failed upower "GetBrightness failure"
+                fi
+            fi
         fi
+        [ -n "$raw" ] || raw="$(ectool_get_raw)"
     fi
-    ectool_get_raw
+    [[ "$raw" =~ ^[0-9]{1,10}$ ]] || return 1
+    max="$(get_max)"
+    [ "$((10#$raw))" -le "$((10#$max))" ] || return 1
+    printf '%s\n' "$((10#$raw))"
 }
 
-# Verify a written value through any available readback path.  This
+_normalize_uint() {
+    local v="$1"
+    while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do
+        v="${v#0}"
+    done
+    printf '%s' "$v"
+}
+
+# Verify a written value through every available readback path.  This
 # deliberately does NOT consult HAVE_GSD_KBD/HAVE_UPOWER_KBD: the Phase 1
 # backend re-probe caches those for write routing, while a verifier may still
 # be readable (or may have just disappeared) independently of that cache.
-# rc 0 = at least one verifier matches, 1 = every readable verifier disagrees,
-# 2 = no readback path at all.
+# Authority order: sysfs (the physical LED) > UPower (a cache).  Both
+# readable sources are always read -- there is no early return on a UPower
+# hit -- so a UPower cache equal to $want can no longer mask a physical LED
+# at a different value, and a stale UPower value cannot mask a correct LED
+# either.  FORCE_LEGACY=1 reads only sysfs and makes no D-Bus query at all.
+# gsd pct and ectool are not verifiers: the gsd cache is the target itself
+# on the gsd path (and known to lag on repair paths), and ectool has no
+# readback contract.
+# rc 0 = every readable verifier equals $want; 1 = sysfs != $want, or
+# sysfs == $want but another readable verifier != $want (without a readable
+# sysfs, UPower alone decides); 2 = no readback path at all.  A non-numeric
+# $want short-circuits to rc 1 up front (fail-closed; unreachable on the
+# production path, which passes through set_brightness's clamp).  Only
+# mutually disagreeing readable sources emit a verify-mismatch WARN here:
+# unanimous sources that are merely != $want are reported by the callers'
+# contextual WARNs, so verify must not double-log them.  want/sysfs/UPower
+# values are normalized (leading zeros stripped; all-zero becomes "0") and
+# compared as strings, so oversized (> int64) values are handled by string
+# comparison instead of overflowing bash arithmetic comparison.
 verify_brightness() {
     local want="$1"
     local found=0
-    local raw
+    local has_sysfs=0
+    local has_upower=0
+    local sysfs_val=""
+    local upower_val=""
+    if ! [[ "$want" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    want="$(_normalize_uint "$want")"
     if [ "$C640_KBD_FORCE_LEGACY" != "1" ]; then
-        raw="$(upower_get_raw 2> /dev/null || echo "")"
-        if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        upower_val="$(upower_get_raw 2> /dev/null || echo "")"
+        if [[ "$upower_val" =~ ^[0-9]+$ ]]; then
+            has_upower=1
             found=1
-            if [ "$raw" -eq "$want" ]; then
-                return 0
-            fi
+            upower_val="$(_normalize_uint "$upower_val")"
         fi
     fi
     if [ -f "$SYSFS_BRIGHTNESS" ]; then
-        raw="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null || echo "")"
-        if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        sysfs_val="$(cat "$SYSFS_BRIGHTNESS" 2> /dev/null || echo "")"
+        if [[ "$sysfs_val" =~ ^[0-9]{1,10}$ ]]; then
+            has_sysfs=1
             found=1
-            if [ "$raw" -eq "$want" ]; then
-                return 0
-            fi
+            sysfs_val="$(_normalize_uint "$sysfs_val")"
+        else
+            return 1
         fi
     fi
-    if [ "$found" -eq 1 ]; then
+    if [ "$found" -eq 0 ]; then
+        return 2
+    fi
+    if [ "$has_sysfs" -eq 1 ] && [ "$has_upower" -eq 1 ] \
+        && [ "$sysfs_val" != "$upower_val" ]; then
+        log_warn_once "verify-mismatch" "verify_brightness mismatch: sysfs=$sysfs_val upower=$upower_val want=$want"
+    fi
+    if [ "$has_sysfs" -eq 1 ]; then
+        if [ "$sysfs_val" != "$want" ]; then
+            return 1
+        fi
+        if [ "$has_upower" -eq 1 ] && [ "$upower_val" != "$want" ]; then
+            return 1
+        fi
+        return 0
+    fi
+    # No readable sysfs: degrade to the UPower cache alone.
+    if [ "$upower_val" != "$want" ]; then
         return 1
     fi
-    return 2
+    return 0
 }
 
 # rc 0 = at least one backend accepted the write and a readback (where
@@ -726,6 +821,7 @@ set_brightness() {
         if [[ "$gpct" =~ ^[0-9]+$ ]]; then
             local pct
             pct=$((val * 100 / max))
+            _writer_authorized || return 1
             if gsd_set_pct "$pct"; then
                 if verify_brightness "$val"; then vrc=0; else vrc=$?; fi
                 case "$vrc" in
@@ -741,9 +837,14 @@ set_brightness() {
                 # pct.  Re-setting the same property would short-circuit
                 # again, so force the hardware via UPower -- then VERIFY it,
                 # otherwise a "gsd fake success" would be mistaken for a
-                # completed restore.
+                # completed restore.  A second rc 1 cause is sysfs already
+                # at the target while the UPower cache lags behind
+                # (sysfs == want but UPower != want); the UPower repair is
+                # still the correct remedy there, as it updates the stale
+                # cache (and the re-verify then passes).
                 if [ "$HAVE_UPOWER_KBD" = "1" ]; then
                     log_warn "gsd cache already at pct=$pct but brightness readback mismatch (expected $val); forcing hardware via UPower"
+                    _writer_authorized || return 1
                     if upower_set_raw "$val"; then
                         if verify_brightness "$val"; then vrc=0; else vrc=$?; fi
                         if [ "$vrc" -eq 0 ]; then
@@ -773,6 +874,7 @@ set_brightness() {
     #    so its cache may stay out of sync -> warn once.  The write itself is
     #    not enough: read it back before declaring success.
     if [ "$HAVE_UPOWER_KBD" = "1" ]; then
+        _writer_authorized || return 1
         if upower_set_raw "$val"; then
             log_warn_once "upower-direct" "wrote UPower directly (raw=$val); gsd-power cache may be out of sync"
             if verify_brightness "$val"; then vrc=0; else vrc=$?; fi
@@ -790,14 +892,17 @@ set_brightness() {
         fi
     fi
 
-    # 3) Legacy sysfs / sudo tee / ectool fallback.  It performs its own
-    #    readback for sysfs; ectool has no readback path and is authoritative
-    #    when its set command succeeds.
+    # 3) Legacy writes must pass the same readback check, including ectool.
     if [ "$HAVE_GSD_KBD" != "1" ] && [ "$HAVE_UPOWER_KBD" != "1" ]; then
         log_warn_once "no-dbus-backend" "gsd-power and UPower keyboard backends unavailable; using legacy sysfs/ectool path"
     fi
     legacy_set_brightness "$val" "$max" || return 1
-    return 0
+    if verify_brightness "$val"; then return 0; else vrc=$?; fi
+    if [ "$vrc" -eq 2 ]; then
+        log_warn_once "verify-unavailable" "legacy write accepted but no brightness readback available"
+        return 0
+    fi
+    return 1
 }
 
 # --- ScreenSaver state helpers -------------------------------------------
@@ -809,7 +914,7 @@ set_brightness() {
 screensaver_tristate() {
     local out
     if command -v gdbus > /dev/null 2>&1; then
-        out="$(timeout 3 gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive 2> /dev/null || true)"
+        out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.GetActive 2> /dev/null || true)"
         if grep -qw "true" <<< "$out"; then
             echo "active"
             return 0
@@ -818,7 +923,7 @@ screensaver_tristate() {
             echo "inactive"
             return 0
         fi
-        out="$(timeout 3 gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /org/freedesktop/ScreenSaver --method org.freedesktop.ScreenSaver.GetActive 2> /dev/null || true)"
+        out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /org/freedesktop/ScreenSaver --method org.freedesktop.ScreenSaver.GetActive 2> /dev/null || true)"
         if grep -qw "true" <<< "$out"; then
             echo "active"
             return 0
@@ -831,7 +936,7 @@ screensaver_tristate() {
         return 0
     fi
     if command -v busctl > /dev/null 2>&1; then
-        out="$(timeout 3 busctl --user get-property org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver Active 2> /dev/null || true)"
+        out="$(timeout "${kbd_probe_timeout:-3}" busctl --user get-property org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver Active 2> /dev/null || true)"
         if grep -qw "true" <<< "$out"; then
             echo "active"
             return 0
@@ -840,7 +945,7 @@ screensaver_tristate() {
             echo "inactive"
             return 0
         fi
-        out="$(timeout 3 busctl --user get-property org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver Active 2> /dev/null || true)"
+        out="$(timeout "${kbd_probe_timeout:-3}" busctl --user get-property org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver Active 2> /dev/null || true)"
         if grep -qw "true" <<< "$out"; then
             echo "active"
             return 0
@@ -985,10 +1090,590 @@ current_restore_gen() {
     /bin/cat "$RESTORE_GEN_FILE" 2> /dev/null || echo ""
 }
 
+# --- Idle-dim observer + corrective writer (Stages 1-2) ---------------------
+# gsd-power itself dims the keyboard to idle-brightness once idle time passes
+# idle-delay/2 (idle-delay 0 -> 60s) while
+# org.gnome.settings-daemon.plugins.power idle-dim is true, the session is
+# active, no IDLE inhibitor is held and the screen is not yet blank.  There is
+# no subscribeable brightness signal, so the sampler POLLS the same inputs
+# (gsettings is re-read every tick).
+# Stage 1 freezes last-user during dim and records pre_dim in IDLE_DIM_FILE.
+# Stage 2 keeps that freeze but also corrects the physical LED through the
+# single set_brightness() chain when gsd-power's own dim or undim write did
+# not land (its cache can desync from sysfs): during dim it ensures the LED
+# is at min(pre_dim, idle-brightness), and on undim it restores a still-
+# dimmed LED to pre_dim before sampling resumes.  The entry tick itself
+# never corrects (it only creates the state file).  The pre_dim preference
+# covers ONLY the daemon's own save_state/blank storage path (handle_blank
+# and PrepareForSleep's save_state); the root system-sleep hook still
+# publishes the live sysfs value directly without going through this path,
+# and the daemon converges it at adopt time against the dim record
+# (Stage 3, see _adopt_suspend_handoff_locked).
+#
+# The LED is shared across sessions, whereas WRITE_LOCK is per user.
+# A user manager need not inherit a session ID. The built-in keyboard
+# belongs to seat0. Resolve its unique active session from logind and
+# cross-check owner, seat, session type and any inherited ID. Never use
+# a failed GNOME SessionManager probe as authorization on GNOME.
+_legacy_foreground() {
+    local id props key value user="" active="" seat="" remote="" type="" class="" desktop=""
+    local inherited="${XDG_CURRENT_DESKTOP:-}"
+    [[ "${inherited^^}" != *GNOME* ]] || return 1
+    id="$(timeout 1 loginctl show-seat seat0 -p ActiveSession --value 2> /dev/null)" || return 1
+    [[ "$id" =~ ^[a-zA-Z0-9_]+$ ]] && [ "${XDG_SESSION_ID:-$id}" = "$id" ] || return 1
+    props="$(timeout 1 loginctl show-session "$id" -p User -p Active -p Seat -p Remote -p Type -p Class -p Desktop 2> /dev/null)" || return 1
+    while IFS='=' read -r key value; do
+        case "$key" in
+            User) user="$value" ;;
+            Active) active="$value" ;;
+            Seat) seat="$value" ;;
+            Remote) remote="$value" ;;
+            Type) type="$value" ;;
+            Class) class="$value" ;;
+            Desktop) desktop="$value" ;;
+        esac
+    done <<< "$props"
+    [ "$user:$active:$seat:$remote" = "$UID:yes:seat0:no" ] || return 1
+    [[ "$type" = x11 || "$type" = wayland ]] && [[ "$class" = user || "$class" = user-early ]] || return 1
+    desktop="${desktop:-${XDG_CURRENT_DESKTOP:-}}"
+    [[ -n "$desktop" && "${desktop^^}" != *GNOME* ]]
+}
+
+_session_status() {
+    local out
+    out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method "$DBUS_PROPS.Get" org.gnome.SessionManager SessionIsActive 2> /dev/null)" || out=""
+    case "$out" in
+        '(<true>,)') echo active ;;
+        '(<false>,)') echo inactive ;;
+        *)
+            if _legacy_foreground; then
+                echo legacy
+            else
+                echo unknown
+            fi
+            ;;
+    esac
+}
+
+_session_foreground() {
+    case "$(_session_status)" in
+        active | legacy) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# A background session or an explicit blank freezes recovery indefinitely.
+# Only a foreground session can prove dim/nodim or expire an idle probe.
+_dim_evaluate() {
+    local idle_dim_raw idle_delay_raw idle_delay threshold_s
+    local out inhibited idletime dim_re
+    _C640_IDLE_DIM_STATE="unknown"
+    _C640_IDLE_DIM_THRESHOLD_S=""
+    _C640_IDLE_DIM_IDLETIME_MS=""
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" != "1" ]; then
+        _C640_IDLE_DIM_STATE="disabled"
+        return 0
+    fi
+    case "$(_session_status)" in
+        inactive)
+            _C640_IDLE_DIM_STATE=background
+            return 0
+            ;;
+        legacy)
+            _C640_IDLE_DIM_STATE=disabled
+            return 0
+            ;;
+        active) ;;
+        *) return 0 ;;
+    esac
+    # Save/adopt may run after the screen has already locked. Only for
+    # this read-only check, query activity behind the blank.
+    if [ "${1:-}" != capture ]; then
+        case "$(screensaver_tristate)" in
+            active)
+                _C640_IDLE_DIM_STATE=blank
+                return 0
+                ;;
+            inactive) ;;
+            *) return 0 ;;
+        esac
+    fi
+    command -v gsettings > /dev/null 2>&1 || return 0
+
+    idle_dim_raw="$(timeout "${kbd_probe_timeout:-3}" gsettings get org.gnome.settings-daemon.plugins.power idle-dim 2> /dev/null)" || return 0
+    case "$idle_dim_raw" in
+        true) ;;
+        false)
+            _C640_IDLE_DIM_STATE="nodim"
+            return 0
+            ;;
+        *) return 0 ;;
+    esac
+
+    idle_delay_raw="$(timeout "${kbd_probe_timeout:-3}" gsettings get org.gnome.desktop.session idle-delay 2> /dev/null)" || return 0
+    # Anchored parse (this function only): real gsettings prints exactly
+    # "uint32 N"; anything else is unparsable -> unknown, not a loose int.
+    dim_re='^uint32 ([0-9]+)$'
+    if [[ "$idle_delay_raw" =~ $dim_re ]]; then
+        idle_delay="${BASH_REMATCH[1]}"
+    else
+        return 0
+    fi
+    # Bound the digits before arithmetic so 10# cannot wrap (same lesson as
+    # the generation/epoch parsers).
+    [ "${#idle_delay}" -le 10 ] || return 0
+    if [ "$((10#$idle_delay))" -eq 0 ]; then
+        threshold_s=60
+    else
+        threshold_s=$((10#$idle_delay / 2))
+    fi
+    _C640_IDLE_DIM_THRESHOLD_S="$threshold_s"
+    if [ "$threshold_s" -lt 10 ]; then
+        _C640_IDLE_DIM_STATE="nodim"
+        return 0
+    fi
+
+    out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.gnome.SessionManager --object-path /org/gnome/SessionManager --method "$DBUS_PROPS.Get" org.gnome.SessionManager InhibitedActions 2> /dev/null)" || return 0
+    dim_re='^\(<uint32 ([0-9]+)>,\)$'
+    if [[ "$out" =~ $dim_re ]]; then
+        inhibited="${BASH_REMATCH[1]}"
+    else
+        return 0
+    fi
+    [ "${#inhibited}" -le 10 ] || return 0
+    # InhibitedActions bit 3 (value 8) is the IDLE inhibitor: gsd-power must
+    # not start the idle-dim countdown while it is held.
+    if [ $((10#$inhibited & 8)) -ne 0 ]; then
+        _C640_IDLE_DIM_STATE="nodim"
+        return 0
+    fi
+
+    out="$(timeout "${kbd_probe_timeout:-3}" gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime 2> /dev/null)" || return 0
+    # Anchored parse: GetIdletime replies "(uint64 N,)" (the uint64 tag is
+    # optional in the anchor for other Mutter builds).
+    dim_re='^\((uint64 )?([0-9]+),\)$'
+    if [[ "$out" =~ $dim_re ]]; then
+        idletime="${BASH_REMATCH[2]}"
+    else
+        return 0
+    fi
+    [ "${#idletime}" -le 18 ] || return 0
+    _C640_IDLE_DIM_IDLETIME_MS="$idletime"
+    if [ "$((10#$idletime))" -ge $((threshold_s * 1000)) ]; then
+        _C640_IDLE_DIM_STATE="dim"
+    else
+        _C640_IDLE_DIM_STATE="nodim"
+    fi
+    return 0
+}
+
+# Echo-only wrapper for callers that need just the verdict word (the globals
+# set by _dim_evaluate are lost through the command substitution).
+_dim_tristate() {
+    _dim_evaluate
+    printf '%s' "$_C640_IDLE_DIM_STATE"
+}
+
+# Print "<pre_dim> <phase>" for the dim state file, or nothing when the
+# file is absent, unreadable, a symlink or not exactly one valid record.
+# Stage 2 format is "<pre_dim> <phase>" with phase dim|exit; a legacy
+# Stage 1 bare-number file is still accepted and reads as phase=dim
+# (downward compatibility for a file left by an older daemon).
+_read_idle_dim_record() {
+    local v dim_re path="${1:-$IDLE_DIM_FILE}"
+    # Readers in other processes can see an interrupted phase flip.
+    # Only trust a backup paired with its transaction proof.
+    if [ "$#" = 0 ] && [ -f "$IDLE_DIM_FILE.rollback" ] && _dim_backup_valid print; then
+        return 0
+    fi
+    [ -f "$path" ] && [ ! -L "$path" ] || return 0
+    v="$(cat "$path" 2> /dev/null || echo "")"
+    if [[ "$v" == *$'\n'* ]]; then
+        return 0
+    fi
+    # pre_dim is bounded to 10 digits (the get_max()/generation lesson): an
+    # over-long value is not a plausible LED raw brightness and must read as
+    # NO record rather than feed unchecked arithmetic downstream.
+    if _is_brightness_value "$v" && [ "${#v}" -le 10 ]; then
+        printf '%s %s' "$v" "dim"
+        return 0
+    fi
+    dim_re='^([0-9]+) (dim|exit)$'
+    if [[ "$v" =~ $dim_re ]] && [ "${#BASH_REMATCH[1]}" -le 10 ]; then
+        printf '%s %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    fi
+}
+
+# Print the saved pre-dim brightness, or nothing when there is no valid
+# dim state record (see _read_idle_dim_record for the accepted formats).
+_read_idle_dim_pre_dim() {
+    local rec
+    rec="$(_read_idle_dim_record)"
+    [ -n "$rec" ] || return 0
+    printf '%s' "${rec%% *}"
+}
+
+# Print the saved dim phase ("dim" or "exit"; a legacy bare-number file
+# reads as "dim"), or nothing when there is no valid record.
+_read_idle_dim_phase() {
+    local rec
+    rec="$(_read_idle_dim_record)"
+    [ -n "$rec" ] || return 0
+    printf '%s' "${rec##* }"
+}
+
+# The sampler alone commits or rolls back phase flips. An orphan
+# .previous has no authority. Bind its exact inode and parsed contents
+# to the pending transaction before replacing the primary.
+_dim_backup_valid() {
+    local path="$IDLE_DIM_FILE.previous" record inode
+    [ -f "$IDLE_DIM_FILE.rollback" ] && [ ! -L "$IDLE_DIM_FILE.rollback" ] || return 1
+    record="$(_read_idle_dim_record "$path")"
+    [ -n "$record" ] || return 1
+    inode="$(stat -c %d:%i "$path")" || return 1
+    [ "$(cat "$IDLE_DIM_FILE.rollback")" = "$inode:$record" ] || return 1
+    # Commit can unlink the backup immediately. Return the verified
+    # snapshot instead of opening the old path a second time.
+    if [ "${1:-}" = print ]; then printf '%s' "$record"; fi
+}
+
+_recover_dim_phase() {
+    local path="$IDLE_DIM_FILE.previous"
+    [ -e "$IDLE_DIM_FILE.rollback" ] || return 0
+    if _dim_backup_valid; then
+        if ! [ "$path" -ef "$IDLE_DIM_FILE" ]; then
+            mv -Tf -- "$path" "$IDLE_DIM_FILE" || {
+                log_warn "cannot recover dim state from $path; retrying next tick"
+                return 1
+            }
+        fi
+    elif [ -e "$path" ]; then
+        log_warn_once dim-rollback "unverified dim backup; retaining both files"
+        return 1
+    fi
+    rm -f -- "$IDLE_DIM_FILE.rollback" "$path"
+}
+
+_write_pending_dim_backup() {
+    local previous="$IDLE_DIM_FILE.previous" record inode
+    _recover_dim_phase || return 1
+    rm -f -- "$previous" || return 1
+    record="$(_read_idle_dim_record)"
+    [ -n "$record" ] || return 0
+    ln -T -- "$IDLE_DIM_FILE" "$previous" || return 1
+    inode="$(stat -c %d:%i "$previous")" || return 1
+    _atomic_publish_text "$inode:$record" "$IDLE_DIM_FILE.rollback" && _dim_backup_valid
+}
+
+_write_idle_dim_state() {
+    local v="${1:-}" phase="${2:-}"
+    _is_brightness_value "$v" || return 1
+    [ "${#v}" -le 10 ] || return 1
+    case "$phase" in
+        dim | exit) ;;
+        *) return 1 ;;
+    esac
+    _write_pending_dim_backup || return 1
+    if _atomic_publish_text "$v $phase" "$IDLE_DIM_FILE" keep-on-mismatch; then
+        rm -f -- "$IDLE_DIM_FILE.rollback" "$IDLE_DIM_FILE.previous"
+        return $?
+    fi
+    _recover_dim_phase || return 1
+    return 1
+}
+
+# Backwards-compatible entry helper: publish a fresh dim record (an
+# explicit phase may be passed as $2, defaulting to "dim").
+_write_idle_dim_pre_dim() {
+    _write_idle_dim_state "${1:-}" "${2:-dim}"
+}
+
+# Print gsd-power's idle-brightness percentage.  Anchored parse of the
+# real gsettings reply: a bare unsigned decimal, optionally prefixed by
+# "int32 ".  Anything else (query failure, garbled reply, value outside
+# 0..100) returns 1 so the caller can skip this tick's correction.
+_idle_brightness_pct() {
+    local raw pct dim_re
+    command -v gsettings > /dev/null 2>&1 || return 1
+    raw="$(timeout "${kbd_probe_timeout:-3}" gsettings get org.gnome.settings-daemon.plugins.power idle-brightness 2> /dev/null)" || return 1
+    dim_re='^(int32 )?([0-9]+)$'
+    [[ "$raw" =~ $dim_re ]] || return 1
+    pct="${BASH_REMATCH[2]}"
+    [ "${#pct}" -le 10 ] || return 1
+    pct=$((10#$pct))
+    [ "$pct" -le 100 ] || return 1
+    printf '%s' "$pct"
+}
+
+# Physical reads use the same validated sysfs-first chain as save/restore.
+_dim_physical_brightness() {
+    get_brightness
+}
+
+# Dim corrective target: min(pre_dim, idle-brightness% of max).  All inputs
+# are caller-validated (pre_dim: dim record reader, <=10 digits; idle_pct:
+# _idle_brightness_pct, 0..100; max: get_max(), <=10 digits or fallback 100),
+# so plain arithmetic cannot overflow here.  Kept as a helper so the unit
+# tests can pin the formula independently of the D-Bus stub conversion
+# model (see IDIM-9o).
+_idle_dim_target() {
+    local pre_dim="$1" idle_pct="$2" max="$3" idle_abs
+    idle_abs=$((10#$idle_pct * 10#$max / 100))
+    if [ "$idle_abs" -lt "$((10#$pre_dim))" ]; then
+        printf '%s' "$idle_abs"
+    else
+        printf '%s' "$((10#$pre_dim))"
+    fi
+}
+
+# Only use an observation from this generation, with provenance and
+# timestamp taken from the same atomic metadata snapshot as the value.
+_fresh_user_brightness() {
+    local v="" src="" ts="" gen="" line now ttl="${1:-$C640_KBD_LAST_USER_TTL}"
+    while IFS= read -r line; do
+        case "$line" in
+            value=*) v="${line#value=}" ;;
+            source=*) src="${line#source=}" ;;
+            ts=*) ts="${line#ts=}" ;;
+            restore=*) gen="${line#restore=}" ;;
+        esac
+    done < "$LAST_USER_META_FILE" 2> /dev/null || return 1
+    [[ "$ts" =~ ^[0-9]{1,10}$ && "$v" =~ ^[0-9]{1,10}$ ]] || return 1
+    now="$(date +%s)" || return 1
+    [ "$now" -ge "$ts" ] && [ "$((now - 10#$ts))" -le "$ttl" ] || return 1
+    [ "${gen:-0}" = "$(_dim_generation)" ] && [ "$v" -le "$(get_max)" ] || return 1
+    case "$src:$v" in
+        manual0:0 | nonzero:[1-9]*) printf '%s' "$v" ;;
+        *) return 1 ;;
+    esac
+}
+
+_dim_generation() {
+    local genfile="$RESTORE_GEN_FILE" gen
+    if [ -L "$genfile" ]; then
+        # Includes a dangling symlink (-e false but -L true): present-but-
+        # invalid, never the absent fresh channel.
+        log_warn_once "idle-dim-gen" "idle-dim corrective skipped: restore generation unreadable (gen file is a symlink)"
+        return 1
+    elif [ -f "$genfile" ]; then
+        gen="$(current_restore_gen)"
+        if _restore_gen_file_has_trailing_content "$genfile" || ! [[ "$gen" =~ ^[0-9]{1,10}$ ]]; then
+            log_warn_once "idle-dim-gen" "idle-dim corrective skipped: restore generation unreadable (gen='$gen')"
+            return 1
+        fi
+    elif [ -e "$genfile" ]; then
+        log_warn_once "idle-dim-gen" "idle-dim corrective skipped: restore generation unreadable (gen file is not a regular file)"
+        return 1
+    else
+        # Genuinely absent (fresh login, no restore yet): gen 0, exactly as
+        # bump_restore_gen() treats the absent channel.
+        gen=0
+    fi
+    printf '%s' "$gen"
+}
+
+# These witnesses are local to one sampler tick and its nested calls.
+_capture_dim_evidence() {
+    dim_started="$(_monotonic_ms || true)"
+    dim_epoch="$(_read_retry_epoch)"
+    dim_gen="$(_dim_generation || true)"
+    dim_sysfs=0
+    [ ! -f "$SYSFS_BRIGHTNESS" ] || dim_sysfs=1
+}
+
+# Re-probe all volatile inputs after waiting for WRITE_LOCK. The initial
+# generation, epoch and clock stamp precede the first slow decision probe.
+_dim_commit_valid() {
+    local val="$1" snapshot="$2" expected="$3" pre="$4" pct now physical
+    [ -n "$dim_gen" ] && [ -n "$dim_started" ] || return 1
+    pct="$(_idle_brightness_pct)" || return 1
+    if [ "$expected" = dim ]; then
+        [ "$(_idle_dim_target "$pre" "$pct" "$(get_max)")" = "$val" ] || return 1
+    else
+        _needs_undim "$pre" "$snapshot" "$pct" || return 1
+    fi
+    _dim_evaluate
+    [ "$_C640_IDLE_DIM_STATE" = "$expected" ] || return 1
+    [ "$(screensaver_tristate)" = inactive ] && [ "$(_session_status)" = active ] || return 1
+    [ "$dim_sysfs" = 0 ] || [ -f "$SYSFS_BRIGHTNESS" ] || return 1
+    physical="$(_dim_physical_brightness)" || return 1
+    if [ "$physical" != "$snapshot" ]; then
+        log_warn_once idle-dim-reverify "idle-dim corrective skipped: physical brightness changed under WRITE_LOCK (snapshot=$snapshot now=$physical)"
+        return 1
+    fi
+    now="$(_monotonic_ms)" || return 1
+    [ "$now" -ge "$dim_started" ] && [ "$((now - dim_started))" -le "$((C640_KBD_GUARD_EVIDENCE_TTL * 1000))" ] || return 1
+    _coordination_writable && _epoch_is_current "$dim_epoch" && [ "$dim_gen" = "$(_dim_generation)" ]
+}
+
+# Called after backend preparation and again before *each* fallback.
+# The corrective caller supplies local witnesses through Bash dynamic
+# scope. Other writers need only the ordinary ownership check here.
+_writer_authorized() {
+    if [ -z "${dim_write_phase:-}" ]; then
+        _session_foreground
+        return
+    fi
+    _dim_commit_valid "$dim_write_target" "$dim_write_snapshot" "$dim_write_phase" "$dim_write_pre" || return 1
+    if ! _atomic_publish_text "$dim_write_target:$dim_gen" "$SELF_WRITE_SENTINEL"; then
+        log_warn_once "idle-dim-sentinel" "idle-dim corrective skipped: cannot publish self-write sentinel for $dim_write_target"
+        return 1
+    fi
+}
+
+_dim_corrective_write() {
+    local val="$1" rc=0
+    local dim_write_target="$1" dim_write_snapshot="$2" dim_write_phase="$3" dim_write_pre="$4"
+    _coordination_writable && _epoch_is_current "$dim_epoch" || return 1
+    ensure_backends
+    _acquire_write_lock || return 1
+    # Probe failures defer to a fresh tick. Do not hold WRITE_LOCK for
+    # a chain of full three-second D-Bus timeouts.
+    local kbd_probe_timeout=0.3
+    if set_brightness "$val"; then rc=0; else rc=$?; fi
+    _release_write_lock
+    if [ "$rc" -ne 0 ]; then
+        log_warn_once "idle-dim-set" "idle-dim corrective write of $val failed (rc=$rc)"
+    fi
+    return "$rc"
+}
+
+# Dim-phase correction for one tick (the caller keeps the sampler frozen
+# either way).  Ensure the physical LED sits at
+# min(pre_dim, idle-brightness% of max): a missing or out-of-range
+# idle-brightness, an unreadable physical value, or an already-correct
+# LED all skip the write this tick without unfreezing anything.
+_idle_dim_corrective_in_dim() {
+    local pre_dim="$1" idle_pct="" max target phys
+    if ! idle_pct="$(_idle_brightness_pct)"; then
+        log_warn_once "idle-dim-brightness" "idle-dim corrective skipped: idle-brightness unreadable or out of range; freezing sampler"
+        return 0
+    fi
+    max="$(get_max)"
+    target="$(_idle_dim_target "$pre_dim" "$idle_pct" "$max")"
+    if ! phys="$(_dim_physical_brightness)"; then
+        log_warn_once "idle-dim-physical-read" "idle-dim corrective skipped: physical brightness unreadable; retaining dim state"
+        return 0
+    fi
+    _note_deferred_light "$phys" || return 0
+    if [ "$phys" -eq "$target" ]; then
+        return 0
+    fi
+    if _dim_corrective_write "$target" "$phys" dim "$pre_dim"; then
+        # The corrective helper released WRITE_LOCK before this state update.
+        _note_deferred_light "$target" || return 0
+        log "idle-dim corrective: sysfs=$phys target=$target pre_dim=$pre_dim"
+    fi
+    return 0
+}
+
+# A lower value alone is ambiguous. Repair an exact nonzero idle target
+# or a missed write for which gsd still requests pre_dim. Preserve manual
+# off and other deliberate changes, including when the target rounds to 0.
+_needs_undim() {
+    local pre="$1" phys="$2" pct="$3" max gpct
+    [ "$phys" -lt "$pre" ] || return 1
+    max="$(get_max)"
+    gpct="$(gsd_get_pct 2> /dev/null || true)"
+    local target
+    target="$(_idle_dim_target "$pre" "$pct" "$max")"
+    if [ "$phys" -gt 0 ] && [ "$phys" = "$target" ]; then
+        return 0
+    fi
+    # A failed unblank can leave both the LED and gsd at the blank
+    # level. Neither reading proves a new manual off in that case.
+    if [ "$phys" = 0 ] && _deferred_blank_zero; then
+        return 0
+    fi
+    # A deferred restore may leave the LED below the target while gsd
+    # still reports the idle percentage. A matching new manual level wins.
+    if [ "$phys" -lt "$target" ] && [ "$gpct" = "$pct" ] && _deferred_dim_current; then
+        return 0
+    fi
+    [ "$gpct" != 0 ] && [ "$gpct" = "$((10#$pre * 100 / 10#$max))" ]
+}
+
+# A persistent relight re-arms at most once every six sampler ticks.
+# Seeing a dark LED or a new unblank immediately resets the cooldown.
+_blank_periodic_enforce() {
+    local ss phys
+    ss="$(screensaver_tristate)"
+    if [ "$ss" != active ]; then
+        _C640_BLANK_COOLDOWN=0
+        return 0
+    fi
+    if ! phys="$(_dim_physical_brightness)"; then
+        return 0
+    fi
+    if [ "$phys" = "0" ]; then
+        _C640_BLANK_COOLDOWN=0
+        return 0
+    fi
+    if [ "${_C640_BLANK_COOLDOWN:-0}" -gt 0 ]; then
+        _C640_BLANK_COOLDOWN=$((_C640_BLANK_COOLDOWN - 1))
+        return 0
+    fi
+    _state_file_valid_under_lock || return 0
+    _C640_BLANK_COOLDOWN=5
+    log_warn_once blank-enforcer "blank enforcer: ss active but LED=$phys; arming guard"
+    guard_blank require-state || true
+    return 0
+}
+
+# The blank monitor runs in another process. Record only a suspected
+# first dim while the idle provider is unavailable. This is a save hint,
+# never authority to write. Only a fresh user observation can create
+# this proof. While sampling is frozen allow up to ten minutes from that
+# observation, subject also to the unknown tick limit and live checks.
+_note_uncertain_entry() {
+    local pre pct target
+    pre="$(_fresh_user_brightness 2> /dev/null)" || return 0
+    pct="$(_idle_brightness_pct)" || return 0
+    target="$(_idle_dim_target "$pre" "$pct" "$(get_max)")"
+    [ "$target" -lt "$pre" ] && [ "$(get_brightness)" = "$target" ] || return 0
+    [ "$(_session_status)" = active ] && _epoch_is_current "$dim_epoch" || return 0
+    _atomic_publish_text "$dim_gen:$dim_epoch:$pre:$target" "$IDLE_DIM_FILE.uncertain" || true
+}
+
+_uncertain_entry_pre() {
+    local live="$1" pre gen epoch pct
+    [ -f "$IDLE_DIM_FILE.uncertain" ] && [ ! -L "$IDLE_DIM_FILE.uncertain" ] || return 1
+    pre="$(_fresh_user_brightness 600 2> /dev/null)" || return 1
+    pct="$(_idle_brightness_pct)" || return 1
+    [ "$live" = "$(_idle_dim_target "$pre" "$pct" "$(get_max)")" ] || return 1
+    [ "$(_session_status)" = active ] || return 1
+    gen="$(_dim_generation)" || return 1
+    epoch="$(_read_retry_epoch)"
+    [ "$epoch" != "$EPOCH_INVALID" ] || return 1
+    [ "$(cat "$IDLE_DIM_FILE.uncertain" 2> /dev/null)" = "$gen:$epoch:$pre:$live" ] || return 1
+    printf '%s' "$pre"
+}
+
+# Opting out terminates all idle-dim ownership. STATE and PENDING
+# remain owned by ordinary blank/unblank and resume transactions.
+_clear_dim_recovery() {
+    local marker
+    rm -f -- "$IDLE_DIM_FILE" "$IDLE_DIM_FILE".{rollback,previous,deferred,deferred-gen,uncertain} || return 1
+    for marker in "$IDLE_DIM_FILE".transfer.*; do
+        [ ! -d "$marker" ] || rmdir -- "$marker" || return 1
+    done
+}
+
 # One sampler tick, kept separate from the infinite loop so it is unit
 # testable. Only observations made while the screen is ON count as user
 # intent; a blank-side transient 0 is ignored.
 sample_brightness_once() {
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" != 1 ]; then
+        _clear_dim_recovery || return 0
+    else
+        _recover_dim_phase || return 0
+    fi
+    if ! _session_foreground; then
+        rm -f -- "$IDLE_DIM_FILE.uncertain" 2> /dev/null || true
+        _C640_IDLE_DIM_UNKNOWN_TICKS=0
+        _C640_ZERO_STREAK=0
+        return 0
+    fi
     # Convergence path for systems without a working dbus-monitor: a stray
     # resume flag left by the sleep hook is picked up by the sampler too.
     # handle_resume serialises itself with RESUME_LOCK, so racing with the
@@ -998,16 +1683,298 @@ sample_brightness_once() {
     # legacy fixed name is only the pointer-less fallback.
     _resolve_handoff_paths
     if [ -f "$HANDOFF_RESUME_PATH" ]; then
-        # A DEFER (rc=2) keeps the flag for the next 5s tick; it is not a
+        # A DEFER (rc=2) keeps the flag for the next sampler tick; it is not a
         # sampler failure.  `|| true` is required under set -e.
         handle_resume || true
     fi
+    # Blank enforcement and session ownership also apply with idle dim off.
+    _blank_periodic_enforce
+    local dim_started="" dim_epoch="" dim_gen="" dim_sysfs=0
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ]; then
+        _capture_dim_evidence
+        _reconcile_dim_transfers || return 0
+    fi
+    _dim_evaluate
+    case "$_C640_IDLE_DIM_STATE" in
+        nodim | disabled | background) rm -f -- "$IDLE_DIM_FILE.uncertain" 2> /dev/null || true ;;
+    esac
+    local dim_pre_dim dim_phase dim_record entry_val dim_ss dim_phys unknown_ttl
+    local entry_pre_dim entry_idle_pct entry_idle_max entry_idle_abs entry_last_user
+    dim_pre_dim=""
+    dim_phase=""
+    entry_pre_dim=""
+    entry_idle_pct=""
+    entry_idle_max=""
+    entry_idle_abs=""
+    entry_last_user=""
+    if [ "$_C640_IDLE_DIM_STATE" != "disabled" ]; then
+        dim_record="$(_read_idle_dim_record)"
+        if [ -n "$dim_record" ]; then
+            dim_pre_dim="${dim_record%% *}"
+            dim_phase="${dim_record##* }"
+        fi
+    fi
+    # A retry can be deferred before the first dim sample, or after a
+    # failed restore left us looking at 0. The pinned STATE is the saved
+    # intent for this generation, even if the sampler already captured 0.
+    local deferred_pre=""
+    if [ -n "$dim_gen" ] && [ -f "$IDLE_DIM_FILE.deferred" ] && _deferred_dim_current; then
+        deferred_pre="$(cat "$IDLE_DIM_FILE.deferred" 2> /dev/null || true)"
+        [[ "$deferred_pre" =~ ^[0-9]{1,10}$ ]] || return 0
+        if [ -n "$dim_pre_dim" ] && [ "$dim_pre_dim" != "$deferred_pre" ]; then
+            _session_foreground && _deferred_dim_current || return 0
+            _write_idle_dim_state "$deferred_pre" "$dim_phase" || return 0
+            dim_pre_dim="$deferred_pre"
+        fi
+    fi
+    # Stage 3 unknown TTL: only CONSECUTIVE unknown verdicts count.  Any
+    # other verdict (dim/nodim/disabled included) resets the streak here,
+    # before whichever branch returns or falls through.
+    if [ "$_C640_IDLE_DIM_STATE" != "unknown" ]; then
+        _C640_IDLE_DIM_UNKNOWN_TICKS=0
+    fi
+    case "$_C640_IDLE_DIM_STATE" in
+        background | blank)
+            _C640_ZERO_STREAK=0
+            return 0
+            ;;
+        dim)
+            if [ -n "$dim_pre_dim" ]; then
+                if [ "$dim_phase" = "exit" ]; then
+                    # The user idled again during the pending exit: this is
+                    # a new dim round on the original pre_dim.  Flip the
+                    # phase back to dim (never overwriting pre_dim), then
+                    # apply the normal in-dim correction below.
+                    # Reachability note: on the idletime timeline alone this
+                    # exit->dim same-tick path is almost unreachable -- user
+                    # activity (which caused the exit) resets idletime, so a
+                    # fresh dim verdict needs a full threshold of new idle.
+                    # It is really reachable only via a guard flip (inhibitor
+                    # / session / idle-setting change) or a restart that
+                    # left an exit-phase file behind; IDIM-9j exercises it as
+                    # an artificial jump test, not as a timeline scenario.
+                    if ! _write_idle_dim_state "$dim_pre_dim" "dim"; then
+                        log_warn_once "idle-dim-reenter" "idle-dim re-entry during exit pending but phase=dim publish failed (pre_dim=$dim_pre_dim); freezing sampler"
+                        _C640_ZERO_STREAK=0
+                        return 0
+                    fi
+                    dim_phase="dim"
+                    log "idle-dim re-entered during exit pending: threshold=${_C640_IDLE_DIM_THRESHOLD_S:-?}s idletime=${_C640_IDLE_DIM_IDLETIME_MS:-?}ms pre_dim=$dim_pre_dim (phase=exit->dim)"
+                fi
+                # Continuing dim (or a restart during dim): preserve the
+                # original pre_dim, correct a missed gsd dim write if the
+                # physical LED is off target, and stay frozen.
+                _idle_dim_corrective_in_dim "$dim_pre_dim"
+                _C640_ZERO_STREAK=0
+                return 0
+            fi
+            # Entry edge: capture the brightness visible right now and
+            # create the state file.  The entry tick itself never corrects
+            # the LED; correction starts on the following tick.
+            # gsd-first race: gsd-power dims at idle-delay/2 on the same
+            # timeline the sampler polls (5s), so by this tick gsd may
+            # ALREADY have lowered the LED to idle-brightness -- and a
+            # capture taken then reads the dim target, not the user's
+            # value, poisoning pre_dim (and every save/restore from it).
+            # When the capture is exactly that target
+            # (idle-brightness% of max, via the validated
+            # _idle_brightness_pct()/get_max() inputs; <=10-digit max and
+            # <=100 pct, so the product cannot overflow) and the
+            # last-user record holds a valid, <=10-digit value different
+            # from the target, record last-user as pre_dim instead.  Every
+            # other case keeps the capture: a capture != target means gsd
+            # has not dimmed yet (or its target sits above the current
+            # value), so the capture IS the true pre-dim, and
+            # last-user == target means the user was already there.
+            # Only fresh metadata in this restore generation may break a tie.
+            entry_val="$(_dim_physical_brightness 2> /dev/null || echo "")"
+            entry_pre_dim="$entry_val"
+            if [ -n "$deferred_pre" ]; then
+                _deferred_dim_current || return 0
+                _note_deferred_light "$entry_val" || return 0
+                entry_pre_dim="$deferred_pre"
+            elif ! entry_idle_pct="$(_idle_brightness_pct)"; then
+                # The live reading could already be the GNOME dim target.
+                _C640_ZERO_STREAK=0
+                return 0
+            elif _is_brightness_value "$entry_val"; then
+                entry_idle_max="$(get_max)"
+                entry_idle_abs=$((10#$entry_idle_pct * 10#$entry_idle_max / 100))
+                entry_last_user="$(_fresh_user_brightness 2> /dev/null || _uncertain_entry_pre "$entry_val" || true)"
+                if [ "$(_normalize_uint "$entry_val")" = "$entry_idle_abs" ] \
+                    && _is_brightness_value "$entry_last_user" \
+                    && [ "${#entry_last_user}" -le 10 ] \
+                    && [ "$(_normalize_uint "$entry_last_user")" != "$entry_idle_abs" ]; then
+                    entry_pre_dim="$entry_last_user"
+                    log "idle-dim entry: captured dimmed value $entry_idle_abs, using last-user pre_dim $entry_last_user"
+                fi
+            fi
+            [ "$(screensaver_tristate)" = inactive ] && [ "$(_session_status)" = active ] || return 0
+            if _is_brightness_value "$entry_pre_dim" && _write_idle_dim_pre_dim "$entry_pre_dim"; then
+                log "idle-dim entered: threshold=${_C640_IDLE_DIM_THRESHOLD_S}s idletime=${_C640_IDLE_DIM_IDLETIME_MS}ms pre_dim=$entry_pre_dim (sampler frozen)"
+                # L2: a successful publish clears the capture-failure
+                # warn-once marker so a later, distinct failure warns again.
+                rm -f "$IDLE_DIM_FILE.uncertain" "$STATE_DIR/.warned.idle-dim-capture" 2> /dev/null || true
+                _C640_ZERO_STREAK=0
+                return 0
+            fi
+            # Fail closed: freeze THIS tick exactly like a successful entry.
+            # Falling through would sample the (possibly already dimmed)
+            # live value into last-user and poison it.  No permanent lock:
+            # the next tick re-evaluates from scratch -- still dim with no
+            # state file retries the entry.
+            log_warn_once "idle-dim-capture" "idle-dim entered but pre_dim capture/publish failed (value='$entry_val'); freezing sampler this tick"
+            _C640_ZERO_STREAK=0
+            return 0
+            ;;
+        unknown)
+            # Protect the first dimmed reading on a transient provider outage
+            # even before a record exists. Beyond the TTL, sampling resumes.
+            if ! _session_foreground || [ "$(screensaver_tristate)" != inactive ]; then
+                _C640_ZERO_STREAK=0
+                return 0
+            fi
+            if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ] || [ -f "$LAST_USER_META_FILE" ]; then
+                _C640_IDLE_DIM_UNKNOWN_TICKS=$((_C640_IDLE_DIM_UNKNOWN_TICKS + 1))
+                # Re-sanitize at use time: tests (and a changed env) assign
+                # this after sourcing, bypassing the source-time sanitize.
+                unknown_ttl="${C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS:-120}"
+                case "$unknown_ttl" in
+                    '' | *[!0-9]*) unknown_ttl=120 ;;
+                esac
+                if [ "${#unknown_ttl}" -gt 10 ]; then
+                    unknown_ttl=120
+                else
+                    unknown_ttl=$((10#$unknown_ttl))
+                    if [ "$unknown_ttl" -lt 1 ]; then
+                        unknown_ttl=120
+                    fi
+                fi
+                if [ "$_C640_IDLE_DIM_UNKNOWN_TICKS" -lt "$unknown_ttl" ]; then
+                    _C640_ZERO_STREAK=0
+                    if [ -z "$dim_pre_dim" ]; then _note_uncertain_entry; fi
+                    log_debug "idle-dim unknown; retaining pre_dim='$dim_pre_dim' phase='$dim_phase' and freezing sampler"
+                    return 0
+                fi
+                rm -f -- "$IDLE_DIM_FILE.uncertain" 2> /dev/null || true
+                if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                    rm -f "$IDLE_DIM_FILE" 2> /dev/null || true
+                    if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                        log_warn_once "idle-dim-ttl-rm" "idle-dim unknown TTL reached but $IDLE_DIM_FILE could not be removed; retrying next tick"
+                        _C640_ZERO_STREAK=0
+                        return 0
+                    fi
+                    log_warn "idle-dim unknown TTL exhausted: ticks=$_C640_IDLE_DIM_UNKNOWN_TICKS ttl=$unknown_ttl pre_dim=${dim_pre_dim:-none} phase=${dim_phase:-none}; removing dim state and freezing this tick"
+                    _C640_IDLE_DIM_UNKNOWN_TICKS=0
+                    _C640_ZERO_STREAK=0
+                    return 0
+                fi
+            else
+                _C640_IDLE_DIM_UNKNOWN_TICKS=0
+            fi
+            ;;
+        nodim)
+            # A short dim can finish before the sampler has even seen it.
+            # Preserve a corroborated wake change even if the retry
+            # captured the dim before the first sampler observation.
+            if [ -z "$dim_pre_dim" ] && _deferred_dim_current; then
+                dim_phys="$(get_brightness)" || return 0
+                if _capture_user_choice exit "$deferred_pre" "$dim_phys"; then
+                    _deferred_dim_current && _write_idle_dim_state "$deferred_pre" exit || return 0
+                else
+                    schedule_restore_retries "$dim_gen" 0
+                fi
+                return 0
+            fi
+            if [ -n "$dim_pre_dim" ] && [ "$dim_phase" = "dim" ]; then
+                # Undim edge (Stage 2): do not delete the state and sample
+                # on this tick.  Phase flips to exit and the sampler stays
+                # frozen; the next nodim tick verifies the physical LED
+                # was actually restored before sampling resumes.
+                if [ -n "$deferred_pre" ]; then
+                    _note_deferred_light "$(get_brightness 2> /dev/null || true)" || return 0
+                fi
+                if ! _write_idle_dim_state "$dim_pre_dim" "exit"; then
+                    log_warn_once "idle-dim-exit-publish" "idle-dim undim edge but phase=exit publish failed (pre_dim=$dim_pre_dim); freezing sampler"
+                    _C640_ZERO_STREAK=0
+                    return 0
+                fi
+                log "idle-dim exiting: threshold=${_C640_IDLE_DIM_THRESHOLD_S:-?}s idletime=${_C640_IDLE_DIM_IDLETIME_MS:-?}ms pre_dim=$dim_pre_dim (phase=dim->exit, restore pending, sampler frozen)"
+                _C640_ZERO_STREAK=0
+                return 0
+            fi
+            if [ -n "$dim_pre_dim" ] && [ "$dim_phase" = "exit" ]; then
+                # Pending exit, second tick: decide from fresh ScreenSaver
+                # evidence whether blank/restore machinery owns the LED.
+                dim_ss="$(screensaver_tristate)"
+                case "$dim_ss" in
+                    active | unknown)
+                        _C640_ZERO_STREAK=0
+                        return 0
+                        ;;
+                    inactive)
+                        if ! dim_phys="$(_dim_physical_brightness)"; then
+                            log_warn_once "idle-dim-restore-read" "idle-dim restore corrective skipped: physical brightness unreadable; retaining exit pending"
+                            _C640_ZERO_STREAK=0
+                            return 0
+                        fi
+                        local exit_pct
+                        exit_pct="$(_idle_brightness_pct)" || return 0
+                        if _needs_undim "$dim_pre_dim" "$dim_phys" "$exit_pct"; then
+                            if ! _dim_corrective_write "$dim_pre_dim" "$dim_phys" nodim "$dim_pre_dim"; then
+                                _C640_ZERO_STREAK=0
+                                return 0
+                            fi
+                            log "idle-dim restore corrective: sysfs=$dim_phys pre_dim=$dim_pre_dim"
+                            dim_phys="$dim_pre_dim"
+                        elif [ "$dim_phys" = 0 ] && [ "$dim_pre_dim" != 0 ] \
+                            && [ "$(_idle_dim_target "$dim_pre_dim" "$exit_pct" "$(get_max)")" = 0 ]; then
+                            # An off LED at a zero idle target can mean either
+                            # a manual off or missed undim. Never light it
+                            # from that alone or overwrite the recovery copy.
+                            log_warn_once idle-zero "ambiguous zero idle target; keeping exit pending until brightness changes"
+                            _C640_ZERO_STREAK=0
+                            return 0
+                        fi
+                        if [ "$dim_phys" = "$dim_pre_dim" ]; then
+                            verify_brightness "$dim_pre_dim" || return 0
+                        fi
+                        _session_foreground || return 0
+                        _finish_deferred_dim_restore "$dim_pre_dim" "$dim_phys" || return 0
+                        rm -f "$IDLE_DIM_FILE" 2> /dev/null || true
+                        if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                            log_warn_once "idle-dim-clear" "idle-dim exited but $IDLE_DIM_FILE could not be removed; retrying next tick"
+                            _C640_ZERO_STREAK=0
+                            return 0
+                        fi
+                        log "idle-dim exited: threshold=${_C640_IDLE_DIM_THRESHOLD_S:-?}s idletime=${_C640_IDLE_DIM_IDLETIME_MS:-?}ms pre_dim=$dim_pre_dim (sampler resumed)"
+                        # Fall through: sampling resumes on this tick and
+                        # records the already-verified physical value.
+                        ;;
+                esac
+            elif [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                # No valid record (corrupt content with no usable pre_dim):
+                # keep the Stage 1 stale cleanup and fall through to
+                # sampling -- but a FAILED removal freezes the tick like
+                # every other retained-record path above, instead of
+                # falling through and sampling over an unremovable file.
+                rm -f "$IDLE_DIM_FILE" 2> /dev/null || true
+                if [ -e "$IDLE_DIM_FILE" ] || [ -L "$IDLE_DIM_FILE" ]; then
+                    log_warn_once "idle-dim-clear" "idle-dim exited but $IDLE_DIM_FILE could not be removed; retrying next tick"
+                    _C640_ZERO_STREAK=0
+                    return 0
+                fi
+            fi
+            ;;
+        disabled) : ;;
+    esac
     if [ "$(screensaver_is_active)" = "true" ]; then
         _C640_ZERO_STREAK=0
         return 0
     fi
     local b pct
-    b="$(get_brightness)"
+    b="$(_dim_physical_brightness || true)"
+    _session_foreground || return 0
     if [[ "$b" =~ ^[0-9]+$ ]] && [ "$b" -ne 0 ]; then
         _C640_ZERO_STREAK=0
         last_user_brightness="$b"
@@ -1030,6 +1997,7 @@ sample_brightness_once() {
             log_debug "sampler: on-screen 0 with unconfirmed gsd pct='$pct'; not recording manual off"
             return 0
         fi
+        _session_foreground || return 0
         _C640_ZERO_STREAK=$((_C640_ZERO_STREAK + 1))
         if [ "$_C640_ZERO_STREAK" -ge 2 ]; then
             last_user_brightness=0
@@ -1042,6 +2010,7 @@ sample_brightness_once() {
 brightness_sampler_loop() {
     log "brightness sampler started (interval 5s)"
     _C640_ZERO_STREAK=0
+    _C640_IDLE_DIM_UNKNOWN_TICKS=0
     while true; do
         sample_brightness_once
         sleep 5
@@ -1052,11 +2021,42 @@ brightness_sampler_loop() {
 # from the brightness the user currently sees so the first blank after a
 # restart saves the real value (including 0) instead of an old one.
 seed_last_user_from_current() {
-    if [ "$(screensaver_is_active)" = "true" ]; then
-        return 0
+    local cur pre pct dim_gen dim_epoch
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" != 1 ]; then
+        _clear_dim_recovery || return 0
+    else
+        _recover_dim_phase || return 0
     fi
-    local cur
-    cur="$(get_brightness)"
+    _session_foreground && [ "$(screensaver_tristate)" = inactive ] || return 0
+    _dim_evaluate
+    case "$_C640_IDLE_DIM_STATE" in
+        nodim | disabled) ;;
+        *) return 0 ;;
+    esac
+    cur="$(_dim_physical_brightness || true)"
+    [ -n "$cur" ] || return 0
+    if [ "$_C640_IDLE_DIM_STATE" = nodim ]; then
+        # Let the sampler resolve any deferred restore against the
+        # observed wake value before deleting its phase information.
+        _reconcile_dim_transfers || return 0
+        dim_gen="$(_dim_generation)" || return 0
+        dim_epoch="$(_read_retry_epoch)"
+        if _deferred_dim_current; then return 0; fi
+        # The entry mtime says nothing about a long dim. For this same
+        # login, retain exact target evidence through restart. A manual
+        # choice of that same value is indistinguishable.
+        pre="$(_read_idle_dim_pre_dim)"
+        if [ -n "$pre" ]; then
+            pct="$(_idle_brightness_pct)" || return 0
+            if [ "$cur" = "$(_idle_dim_target "$pre" "$pct" "$(get_max)")" ]; then
+                return 0
+            fi
+        fi
+    fi
+    [ "$(screensaver_tristate)" = inactive ] && _session_foreground || return 0
+    if [ "$_C640_IDLE_DIM_STATE" = nodim ]; then
+        rm -f "$IDLE_DIM_FILE" 2> /dev/null || true
+    fi
     if [[ "$cur" =~ ^[0-9]+$ ]]; then
         last_user_brightness="$cur"
         # A restart seed normally records what the user currently sees.  When
@@ -1073,6 +2073,41 @@ seed_last_user_from_current() {
 
 # --- State save / restore -------------------------------------------------
 
+# A manual change may race an exit tick with blank or suspend. Require
+# a non-target physical level and a corroborating gsd percentage.
+_exit_user_choice() {
+    local pre="$1" live="$2" saved="${3:-}" phase="${4:-}" pct max gpct
+    [[ "$live" =~ ^[0-9]{1,10}$ ]] || return 1
+    pct="$(_idle_brightness_pct)" || return 1
+    max="$(get_max)"
+    [ "$live" -le "$max" ] || return 1
+    if [ "$live" = "$(_idle_dim_target "$pre" "$pct" "$max")" ]; then
+        # Only a new save may carry an ambiguous wake zero forward.
+        # Do not claim this proves a user change for sampler retirement.
+        [ "$phase" = exit ] && [ "$live" = 0 ] || return 1
+    fi
+    # Locked resume may already have blanked gsd. Accept the independently
+    # committed pre-sleep handoff and STATE when both saw this same level.
+    if [ "$live" != 0 ] && [ "$saved" = "$live" ]; then return 0; fi
+    if [ "$live" = 0 ] && _deferred_blank_zero; then return 1; fi
+    gpct="$(gsd_get_pct 2> /dev/null)" || return 1
+    [ "$gpct" = "$((10#$live * 100 / 10#$max))" ] && _session_foreground
+}
+
+# A wake and manual adjustment may both precede the next sampler tick.
+# Confirm activity independently when the recorded phase is still dim.
+_capture_user_choice() {
+    local phase="$1" pre="$2" live="$3" saved="${4:-}"
+    _exit_user_choice "$pre" "$live" "$saved" "$phase" || return 1
+    if [ "$phase" = dim ]; then
+        # Two pre-sleep observers agreed before the lock could reset gsd.
+        [ "$live" = "$saved" ] && [ "$live" != 0 ] && return 0
+        _dim_evaluate capture
+        [ "$_C640_IDLE_DIM_STATE" = nodim ] || return 1
+    fi
+    _session_foreground
+}
+
 # Pure value-selection helper: print the brightness that save_state should
 # persist and return 1 when no usable value exists.  The selection logic is
 # copied verbatim from the old save_state (including the "only an explicit
@@ -1081,8 +2116,31 @@ seed_last_user_from_current() {
 # sample the user-visible brightness BEFORE writing 0.  Writing 0 changes the
 # live reading, so recomputing after the write would lose the real value.
 compute_save_brightness() {
-    local live cache curr src age pct
-    # A current valid non-zero reading wins: the sampler only runs every 5s,
+    local live cache curr src age pct pre_dim record
+    # Idle-dim observer: while gsd-power has dimmed the LED, the live reading
+    # may still be dimmed. Unless an exit-phase user choice is confirmed, pre_dim wins
+    # over every live/cache source below, so a blank arriving during dim (via
+    # save_state from handle_blank/PrepareForSleep) persists the pre-dim
+    # value instead of the dimmed one.  This covers ONLY that daemon-internal
+    # save_state path: the root system-sleep hook still publishes the live
+    # sysfs value directly without passing through here, so a suspend
+    # published mid-dim still carries the dimmed value -- the daemon
+    # converges it at adopt time against the dim record (Stage 3, see
+    # _adopt_suspend_handoff_locked).
+    # Gated on the feature switch so a stale file cannot outlive an opt-out.
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = "1" ]; then
+        record="$(_read_idle_dim_record)"
+        pre_dim="${record%% *}"
+        if _is_brightness_value "$pre_dim"; then
+            if live="$(get_brightness)" && _capture_user_choice "${record##* }" "$pre_dim" "$live"; then
+                printf '%s\n' "$live"
+                return 0
+            fi
+            printf '%s\n' "$pre_dim"
+            return 0
+        fi
+    fi
+    # A current valid non-zero reading wins: sampling is periodic,
     # so a brightness change made just before a blank must not be lost to a
     # stale cache.  The cache is used for blank-side zeros (firmware already
     # off) and unreadable hardware.  An explicit manual off stays in force
@@ -1093,6 +2151,10 @@ compute_save_brightness() {
     # so HAVE_GSD_KBD is accurate for the gsd pct check below.
     ensure_backends
     live="$(get_brightness 2> /dev/null || echo "")"
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ] && pre_dim="$(_uncertain_entry_pre "$live")"; then
+        printf '%s\n' "$pre_dim"
+        return 0
+    fi
     cache="$(read_last_user_brightness)"
     src="$(last_user_cache_source)"
     curr=""
@@ -1170,6 +2232,27 @@ _state_file_valid() {
     _is_brightness_value "$saved"
 }
 
+# Locked wrapper around _state_file_valid() for callers that do not already
+# hold STATE_LOCK (e.g. the sampler's exit+active check): takes STATE_LOCK
+# (fd 205, non-blocking) itself and applies the exact _state_file_valid
+# grammar.  An open/flock failure reads as invalid (fail-closed: the caller
+# keeps the dim record frozen and retries next tick).  Never call this while
+# already holding STATE_LOCK on another fd.
+_state_file_valid_under_lock() {
+    local rc=1
+    if ! exec 205> "$STATE_LOCK"; then
+        return 1
+    fi
+    if ! flock -n 205; then
+        exec 205>&-
+        return 1
+    fi
+    if _state_file_valid; then rc=0; fi
+    flock -u 205 2> /dev/null || true
+    exec 205>&-
+    return "$rc"
+}
+
 # Atomically publish a validated value.  CALLER MUST HOLD STATE_LOCK.
 # No first-wins shortcut here -- the caller decides when to call it.
 # rc: 0 = verified on disk; 2 = invalid value / mktemp or write failure.
@@ -1208,16 +2291,42 @@ _publish_state_file() {
 # nor replaced by a second (blank-side) sample.
 save_state() {
     local val="${1:-}"
+    _session_foreground || return 2
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ] && [ ! -f "$RESTORE_PENDING_FILE" ]; then
+        # A new blank can beat the next sampler tick after a failed pin.
+        _reconcile_dim_transfers || return 1
+    fi
     if [ -z "$val" ]; then
         val="$(compute_save_brightness)" || return 2
     fi
     _is_brightness_value "$val" || return 2
     (
         flock -w "$C640_KBD_SAVE_LOCK_WAIT" 200 || exit 1
+        _session_foreground || exit 2
         # First-wins applies ONLY to a VALID existing copy.  An empty,
         # non-numeric or corrupt file is not a copy: self-heal it with the
         # value sampled before the LED was switched off (finding #1).
         if _state_file_valid; then
+            # A new blank may supersede only the exact file whose previous
+            # restore was deferred. A replacement inode (even of the same
+            # value), a new generation or an in-flight writer wins as usual.
+            if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ] && [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ] \
+                && [ ! -f "$RESTORE_PENDING_FILE" ]; then
+                local dim_gen dim_epoch saved record
+                dim_gen="$(_dim_generation)" || exit 1
+                dim_epoch="$(_read_retry_epoch)"
+                saved="$(cat "$STATE_FILE")"
+                record="$(_read_idle_dim_record)"
+                # A retry may precede the first dim capture. Require
+                # fresh activity as for a dim record in this case.
+                [ -n "$record" ] || record="$saved dim"
+                if [ "$saved" != "$val" ] && [ "${record%% *}" = "$saved" ] \
+                    && _deferred_dim_current && _capture_user_choice "${record##* }" "$saved" "$val" \
+                    && _deferred_dim_current; then
+                    _publish_state_file "$val" || exit 2
+                    rm -f -- "$IDLE_DIM_FILE.deferred" "$IDLE_DIM_FILE.deferred-gen"
+                fi
+            fi
             exit 0
         fi
         if [ -f "$STATE_FILE" ]; then
@@ -1269,8 +2378,12 @@ _clear_guard_markers() {
 # readback uses the bash `read` builtin, so a PATH-level `cat` stub cannot fake
 # success.  A mismatching destination is REMOVED, so every generation gate
 # fails closed on the next read instead of trusting an unverifiable value.
+# Optional $3="keep-on-mismatch" (dim state file only): a readback mismatch
+# returns 1 without deleting the destination. The dim caller owns rollback.
+# Generation/other callers must not
+# pass it -- their fail-closed invalidation is load-bearing.
 _atomic_publish_text() {
-    local value="$1" dest="$2" dir tmp got rc=0
+    local value="$1" dest="$2" keep_on_mismatch="${3:-}" dir tmp got rc=0
     dir="${dest%/*}"
     [ "$dir" != "$dest" ] || dir="."
     if [ ! -d "$dir" ]; then
@@ -1303,8 +2416,12 @@ _atomic_publish_text() {
         got=""
         IFS= read -r got 2> /dev/null < "$dest" || true
         if [ "$got" != "$value" ]; then
-            log_warn "readback mismatch for $dest ('$got' != '$value'); invalidating destination"
-            rm -f -- "$dest" 2> /dev/null || true
+            if [ "$keep_on_mismatch" = "keep-on-mismatch" ]; then
+                log_warn "readback mismatch for $dest ('$got' != '$value'); leaving rollback to caller"
+            else
+                log_warn "readback mismatch for $dest ('$got' != '$value'); invalidating destination"
+                rm -f -- "$dest" 2> /dev/null || true
+            fi
             rc=1
         fi
     fi
@@ -1736,7 +2853,8 @@ finalize_restore() {
 # the STATE/PENDING check is then done under a short STATE_LOCK critical section.
 verify_restore_applied() {
     local saved="$1" gen="$2"
-    local cur
+    local cur vrc=0
+    verify_brightness "$saved" || vrc=$?
     cur="$(get_brightness 2> /dev/null || echo "")"
     if ! exec 208> "$STATE_LOCK"; then
         log_warn "restore verify (gen=$gen): cannot open state lock $STATE_LOCK"
@@ -1751,7 +2869,7 @@ verify_restore_applied() {
     if [ -f "$RESTORE_PENDING_FILE" ] || [ -f "$STATE_FILE" ]; then
         log_warn "restore verify (gen=$gen): rc=0 but STATE/PENDING still exists; not completed"
         rc="$RC_DEFER"
-    elif [[ "$cur" =~ ^[0-9]+$ ]] && [ "$((10#$cur))" -ne "$((10#$saved))" ]; then
+    elif [ "$vrc" -eq 1 ] || { [[ "$cur" =~ ^[0-9]+$ ]] && [ "$(_normalize_uint "$cur")" != "$(_normalize_uint "$saved")" ]; }; then
         log_warn "restore verify (gen=$gen): brightness readback $cur != $saved; not completed"
         rc="$RC_FAIL"
         # Do NOT re-seed STATE_FILE here: the mismatch may be a deliberate
@@ -1768,6 +2886,138 @@ verify_restore_applied() {
     flock -u 208 2> /dev/null || true
     exec 208>&-
     return "$rc"
+}
+
+# Check again before releasing PENDING. The LED may change between the
+# backend's successful return and the restore transaction completing.
+_write_staged_restore() {
+    local vrc=0
+    set_brightness "$1" || return 1
+    verify_brightness "$1" || vrc=$?
+    if [ "$vrc" -eq 1 ]; then
+        log_warn "restore: brightness readback changed before finalize (expected $1)"
+        return 1
+    fi
+    return 0
+}
+
+_restore_worker_allowed() {
+    _dim_evaluate
+    case "$_C640_IDLE_DIM_STATE" in
+        background | blank | dim) return 1 ;;
+    esac
+    [ "$(screensaver_tristate)" = inactive ] && _session_foreground
+}
+
+# Record the retry request before taking STATE_LOCK. A temporary lock,
+# hardlink or sidecar failure must not let exit retire an unfinished
+# restore. mkdir publishes the request atomically and independently of
+# the hardlink/rename channel. Match the exact file identity again under
+# lock before retrying, including mtime with subsecond resolution.
+_dim_transfer_key() {
+    local id
+    [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 1
+    id="$(TZ=UTC stat -c '%d.%i.%y' "$STATE_FILE")" || return 1
+    printf '%s.transfer.%s.%s.%s' "$IDLE_DIM_FILE" "$1" "$2" "$id"
+}
+
+_request_dim_transfer() {
+    local key initial marker
+    key="$(_dim_transfer_key "$1" "$2")" || return 1
+    initial="$(get_brightness 2> /dev/null || echo unknown)"
+    marker="$key.${initial:-unknown}"
+    if ! mkdir -p -- "$marker"; then
+        log_warn "cannot persist deferred dim transfer request"
+    fi
+    if _mark_deferred_dim_restore "$1" "$2" "$key" "$initial"; then
+        rmdir -- "$marker" 2> /dev/null || true
+    else
+        log_warn "restore transfer incomplete; sampler will retry under STATE_LOCK"
+    fi
+}
+
+_reconcile_dim_transfers() {
+    local marker key dim_gen dim_epoch
+    for marker in "$IDLE_DIM_FILE".transfer.*; do
+        [ -d "$marker" ] || continue
+        dim_gen="$(_dim_generation)" || return 1
+        dim_epoch="$(_read_retry_epoch)"
+        [ "$dim_epoch" != "$EPOCH_INVALID" ] || return 1
+        [ ! -f "$RESTORE_PENDING_FILE" ] || return 1
+        key="$(_dim_transfer_key "$dim_gen" "$dim_epoch" || true)"
+        if [ -n "$key" ] && [ "${marker%.*}" = "$key" ]; then
+            _mark_deferred_dim_restore "$dim_gen" "$dim_epoch" "$key" "${marker##*.}" || return 1
+        fi
+        rmdir -- "$marker" 2> /dev/null || true
+    done
+}
+
+# A blocked retry hands off this exact STATE inode to the sampler. Pinning
+# the inode prevents reuse if a new blank saves the same value. Generation
+# and epoch must also match, and PENDING always belongs to its own writer.
+_mark_deferred_dim_restore() {
+    local gen="$1" epoch="$2" key="$3" initial="$4"
+    (
+        flock -w 1 202 || exit 1
+        _epoch_is_current "$epoch" && [ "$gen" = "$(current_restore_gen)" ] || exit 1
+        _state_file_valid && [ ! -f "$RESTORE_PENDING_FILE" ] || exit 1
+        # Another retry in this generation must not resurrect a stale zero.
+        local dim_gen="$gen" dim_epoch="$epoch"
+        if _deferred_dim_current; then exit 0; fi
+        [ "$key" = "$(_dim_transfer_key "$gen" "$epoch")" ] || exit 1
+        if ! [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ]; then
+            ln -fT -- "$STATE_FILE" "$IDLE_DIM_FILE.deferred" || exit 1
+        fi
+        _atomic_publish_text "$gen:$epoch:${initial:-unknown}" "$IDLE_DIM_FILE.deferred-gen"
+    ) 202> "$STATE_LOCK"
+}
+
+_deferred_dim_current() {
+    local pin
+    [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ] || return 1
+    pin="$(cat "$IDLE_DIM_FILE.deferred-gen" 2> /dev/null)" || return 1
+    [ "${pin%:*}" = "$dim_gen:$dim_epoch" ] \
+        && _epoch_is_current "$dim_epoch" && [ "$(current_restore_gen)" = "$dim_gen" ]
+}
+
+# A nonzero observation breaks continuity with an inherited blank zero.
+# Never invalidate a replacement restore's evidence, even for the same
+# brightness value. Call only after releasing WRITE_LOCK.
+_note_deferred_light() {
+    local level="$1"
+    [ -n "$level" ] && [ "$level" != 0 ] && [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ] || return 0
+    [ "$(cat "$IDLE_DIM_FILE.deferred-gen" 2> /dev/null)" = "$dim_gen:$dim_epoch:0" ] || return 0
+    (
+        flock -w 1 202 || exit 1
+        _deferred_dim_current && [ ! -f "$RESTORE_PENDING_FILE" ] || exit 0
+        [ "$(cat "$IDLE_DIM_FILE.deferred-gen")" = "$dim_gen:$dim_epoch:0" ] || exit 0
+        _atomic_publish_text "$dim_gen:$dim_epoch:$level" "$IDLE_DIM_FILE.deferred-gen"
+    ) 202> "$STATE_LOCK"
+}
+
+_deferred_blank_zero() {
+    local dim_gen dim_epoch
+    [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ] || return 1
+    dim_gen="$(_dim_generation)" || return 1
+    dim_epoch="$(_read_retry_epoch)"
+    _deferred_dim_current && [ "$(cat "$IDLE_DIM_FILE.deferred-gen")" = "$dim_gen:$dim_epoch:0" ] \
+        && [ "$(_fresh_user_brightness 2> /dev/null || true)" != 0 ]
+}
+
+_finish_deferred_dim_restore() {
+    [ -f "$IDLE_DIM_FILE.deferred" ] || return 0
+    (
+        flock -w 1 202 || exit 1
+        [ ! -f "$RESTORE_PENDING_FILE" ] || exit 1
+        if _deferred_dim_current; then
+            [ "$(screensaver_tristate)" = inactive ] && _session_foreground || exit 1
+            [ "$(cat "$STATE_FILE")" = "$1" ] || exit 1
+            [ "$2" = "$1" ] || _exit_user_choice "$1" "$2" || exit 1
+            verify_brightness "$2" || exit 1
+            rm -f -- "$STATE_FILE" || exit 1
+        fi
+        rm -f -- "$IDLE_DIM_FILE.deferred" "$IDLE_DIM_FILE.deferred-gen"
+    ) 202> "$STATE_LOCK"
 }
 
 schedule_restore_retries() {
@@ -1813,6 +3063,16 @@ schedule_restore_retries() {
                 log_debug "restore retry +${delay}s (gen=$gen): epoch superseded after probe; retry cancelled"
                 exit 0
             fi
+            # A dim retry transfers ownership of this specific STATE to
+            # the sampler. The session gate applies even on probe failure.
+            _dim_evaluate
+            [ "$(screensaver_tristate)" = "inactive" ] || exit 0
+            if [ "$_C640_IDLE_DIM_STATE" = "dim" ]; then
+                _request_dim_transfer "$gen" "$epoch" || log_warn "restore transfer no longer has a valid STATE"
+                log "restore retry +${delay}s (gen=$gen): idle-dim dim; retry blocked before staging"
+                exit 0
+            fi
+            _session_foreground || exit 0
             if ! exec 202> "$STATE_LOCK"; then
                 exit 0
             fi
@@ -1872,7 +3132,9 @@ schedule_restore_retries() {
                 finalize_restore "$saved" "$RC_DEFER" "$gen" || true
                 exit 0
             fi
-            if set_brightness "$saved"; then rc=0; else rc=$?; fi
+            if ! _restore_worker_allowed; then
+                rc="$RC_DEFER"
+            elif _write_staged_restore "$saved"; then rc=0; else rc=$?; fi
             # finalize/verify MUST follow the release: WRITE_LOCK -> STATE_LOCK
             # would invert the global lock order.
             _release_write_lock
@@ -1880,12 +3142,16 @@ schedule_restore_retries() {
             # create a retry storm.  The state file is left in place for the
             # next unblank event.
             finalize_restore "$saved" "$rc" "$gen" || true
+            if [ "$rc" = "$RC_DEFER" ] && [ "$_C640_IDLE_DIM_STATE" = dim ]; then
+                _request_dim_transfer "$gen" "$epoch" || log_warn "restore transfer no longer has a valid STATE"
+            fi
             exit 0
         ) &
     done
 }
 
 restore_state() {
+    _session_foreground || return "$RC_DEFER"
     # Normal callers never pass an argument: the ScreenSaver check below is
     # fail-closed for every restore path.  The ONLY bypass is the explicit
     # C640_KBD_RESUME_ALLOW_UNKNOWN=1 resume opt-in (force=1), which must also
@@ -1979,7 +3245,13 @@ restore_state() {
         finalize_restore "$saved" "$RC_DEFER" "$gen" || true
         return "$RC_DEFER"
     fi
-    if set_brightness "$saved"; then rc=0; else rc=$?; fi
+    ss="$(screensaver_tristate)"
+    if [ "$ss" != inactive ] && ! { [ "$ss" = unknown ] && [ "$force" = 1 ] && [ "$C640_KBD_RESUME_ALLOW_UNKNOWN" = 1 ]; }; then
+        _release_write_lock
+        finalize_restore "$saved" "$RC_DEFER" "$gen" || true
+        return "$RC_DEFER"
+    fi
+    if _write_staged_restore "$saved"; then rc=0; else rc=$?; fi
     # Release BEFORE finalize/verify (both take STATE_LOCK): WRITE_LOCK is the
     # innermost lock and must never wait on an outer one.
     _release_write_lock
@@ -2015,7 +3287,7 @@ _adopt_suspend_handoff_locked() {
         log "suspend handoff adoption deferred: restore in progress (staged value pending)"
         return 2
     fi
-    local raw val val_raw committed existing tmp lu src age token tok_epoch begin_raw begin_owner adopted resume_raw
+    local raw val val_raw committed existing tmp lu src age token tok_epoch begin_raw begin_owner adopted resume_raw stage3_pre_dim stage3_pre_val
     # Strict per-cycle wire format: "<token> <value> published".  The legacy
     # bare-integer handoff is REJECTED: without a token there is nothing to
     # cross-check against a resume flag or an already-adopted cycle.
@@ -2212,6 +3484,42 @@ _adopt_suspend_handoff_locked() {
             fi
             rm -f "$HANDOFF_SUSPEND_PATH" 2> /dev/null || true
             return 0
+        fi
+    fi
+    # Stage 3 suspend-handoff convergence (adopt side, guarded): every
+    # token/commit/pair/freshness/replay check above already ran against
+    # the ORIGINAL files, so only the local value changes here.  The root
+    # hook publishes the live (possibly idle-dimmed) LED value; when idle-dim
+    # is enabled, converge an idle level to pre_dim while preserving
+    # a confirmed manual choice during pending exit.  Equal values do not trigger (nothing to
+    # converge) and a higher value is kept (treated as a manual brighten
+    # after the dim).  The dim file is deliberately NOT deleted: the
+    # sampler's exit-pending flow finishes it naturally.
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = "1" ]; then
+        local stage3_record
+        stage3_record="$(_read_idle_dim_record)"
+        stage3_pre_dim="${stage3_record%% *}"
+        if [ -z "$stage3_record" ]; then
+            stage3_pre_dim="$(_uncertain_entry_pre "$val" || true)"
+        fi
+        if _is_brightness_value "$stage3_pre_dim" && [ "${#stage3_pre_dim}" -le 10 ]; then
+            stage3_pre_val=$((10#$stage3_pre_dim))
+            local idle_pct adjust=0 phase="${stage3_record##* }"
+            if [ "$val" -gt 0 ]; then
+                # Preserve corroborated manual changes during pending exit.
+                if ! _capture_user_choice "$phase" "$stage3_pre_val" "$val" "$existing"; then
+                    adjust=1
+                fi
+            elif [ "$phase" = dim ] && idle_pct="$(_idle_brightness_pct)" \
+                && [ "$(_idle_dim_target "$stage3_pre_val" "$idle_pct" "$(get_max)")" = 0 ] \
+                && [ "$(_fresh_user_brightness 2> /dev/null || true)" != 0 ]; then
+                adjust=1
+            fi
+            if [ "$adjust" = 1 ] && [ "$val" -lt "$stage3_pre_val" ]; then
+                log "suspend handoff $val adjusted to idle-dim pre_dim $stage3_pre_val"
+                val_raw="$stage3_pre_val"
+                val="$stage3_pre_val"
+            fi
         fi
     fi
     if [ -n "$existing" ] && [ "$existing" != "$val" ]; then
@@ -2491,6 +3799,12 @@ _restore_local_state_locked() {
                     exec 207>&-
                     return "$RC_DEFER"
                 fi
+                if ! verify_brightness "$saved" || ! _session_foreground; then
+                    log "resume: convergence lacks verified brightness or foreground session; keeping state"
+                    flock -u 207 2> /dev/null || true
+                    exec 207>&-
+                    return "$RC_DEFER"
+                fi
                 # Safe convergence: firmware already shows the saved value and
                 # STATE_FILE is unchanged, so consume it WITHOUT any write.
                 # Bump the generation BEFORE consuming anything: without the
@@ -2595,7 +3909,7 @@ startup_resume_handoff() {
 # --- Blank / unblank guards ----------------------------------------------
 
 guard_blank() {
-    local delay captured_gen captured_epoch
+    local delay captured_gen captured_epoch require_state="${1:-}"
     # A blank guard started in generation N must never force 0 after a newer
     # resume cycle (N+1) has restored the user's brightness.  The epoch also
     # covers a cycle whose generation publish FAILED (no gen bump to detect).
@@ -2630,9 +3944,19 @@ guard_blank() {
                 exit 0
             fi
             local cur
-            cur="$(get_brightness)"
+            # Sysfs-first (via _dim_physical_brightness): sysfs is the
+            # physical LED, authoritative over any cache, so a stale
+            # UPower value of 0 must not mask a lit LED here (the old
+            # UPower-first get_brightness() read missed exactly that
+            # desync).  UPower is a fallback when the sysfs node is absent.
+            cur="$(_dim_physical_brightness 2> /dev/null || echo "")"
             if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -ne 0 ]; then
-                log_warn "blank guard +${delay}s: brightness=$cur while ScreenSaver active; forcing 0"
+                log_warn_once blank-force "blank guard +${delay}s: brightness=$cur while ScreenSaver active; forcing 0"
+                # Release STATE_LOCK before waiting for WRITE_LOCK; restore
+                # publishes its generation under WRITE_LOCK before consuming state.
+                if [ "$require_state" = require-state ] && ! _state_file_valid_under_lock; then
+                    exit 0
+                fi
                 if ! _acquire_write_lock; then
                     log_warn "blank guard +${delay}s: WRITE_LOCK unavailable; not forcing 0"
                     exit 0
@@ -2651,11 +3975,20 @@ guard_blank() {
                     _release_write_lock
                     exit 0
                 fi
+                # A retry may consume state without changing generation.
+                if [ "$require_state" = require-state ] && [ ! -f "$STATE_FILE" ]; then
+                    _release_write_lock
+                    exit 0
+                fi
+                if [ "$(screensaver_tristate)" != active ] || ! _session_foreground; then
+                    _release_write_lock
+                    exit 0
+                fi
                 local grc=0
                 if set_brightness 0; then grc=0; else grc=$?; fi
                 _release_write_lock
                 if [ "$grc" -ne 0 ]; then
-                    log_warn "blank guard +${delay}s: failed to force 0 (rc=$grc)"
+                    log_warn_once blank-failed "blank guard +${delay}s: failed to force 0 (rc=$grc)"
                 fi
             fi
         ) &
@@ -2720,6 +4053,14 @@ guard_unblank() {
                 log "unblank guard +${delay}s: retry epoch superseded after probe; guard cancelled"
                 exit 0
             fi
+            # A blocked guard leaves the LED to the sampler. Session
+            # ownership is checked separately before writing.
+            _dim_evaluate
+            [ "$(screensaver_tristate)" = "inactive" ] || exit 0
+            if [ "$_C640_IDLE_DIM_STATE" = "dim" ]; then
+                log "unblank guard +${delay}s: idle-dim dim; guard cancelled before evidence"
+                exit 0
+            fi
             local lu lu_gen rec gpct raw gsd_positive=0 gsd_changed=0 write_it=0
             # ONE read of the meta record: value and its generation stamp must
             # come from the same snapshot, otherwise a sampler rewrite between
@@ -2730,7 +4071,7 @@ guard_unblank() {
             lu_gen="${rec##* }"
             [ "$lu" = "-" ] && lu=""
             [ "$lu_gen" = "-" ] && lu_gen=""
-            raw="$(get_brightness)"
+            raw="$(get_brightness || echo "")"
             if [ "$HAVE_GSD_KBD" = "1" ]; then
                 gpct="$(gsd_get_pct || echo "")"
                 if [[ "$gpct" =~ ^[0-9]+$ ]]; then
@@ -2773,12 +4114,8 @@ guard_unblank() {
                 exit 0
             fi
             if [ "$write_it" -eq 1 ]; then
-                # Slow D-Bus reads must NOT happen under WRITE_LOCK: bump and
-                # restore wait up to 5s for this lock, and a multi-second
-                # gdbus timeout here widens that degradation window.  Re-read
-                # the LED here, then keep the lock only for cheap local checks
-                # plus the physical write.  The gsd/ScreenSaver witnesses have
-                # a TTL because both the probe and the lock wait can be slow.
+                # Check for stale evidence after lock contention, then
+                # confirm the session and physical mismatch before writing.
                 local raw_now now age_ms=0 attempts=0 grc=0 stale=0 clock_bad=0
                 while :; do
                     raw_now="$(get_brightness 2> /dev/null || echo "")"
@@ -2822,6 +4159,15 @@ guard_unblank() {
                             log "unblank guard +${delay}s: evidence aged ${age_ms}ms > TTL $((C640_KBD_GUARD_EVIDENCE_TTL * 1000))ms; re-probing ($attempts)"
                         fi
                         if [ "$(screensaver_tristate)" != "inactive" ]; then
+                            exit 0
+                        fi
+                        # Stage 3: re-evaluate the dim predicate beside the
+                        # ScreenSaver re-verification (WRITE_LOCK was already
+                        # released above); only "dim" blocks, "unknown" passes.
+                        _dim_evaluate
+                        [ "$(screensaver_tristate)" = "inactive" ] || exit 0
+                        if [ "$_C640_IDLE_DIM_STATE" = "dim" ]; then
+                            log "unblank guard +${delay}s: idle-dim dim during evidence re-probe; guard cancelled"
                             exit 0
                         fi
                         if ! _epoch_is_current "$captured_epoch"; then
@@ -2877,6 +4223,16 @@ guard_unblank() {
                         _release_write_lock
                         exit 0
                     fi
+                    if ! _restore_worker_allowed \
+                        || [ -z "$raw" ] || [ "$raw_now" != "$raw" ] \
+                        || [ "$(gsd_get_pct 2> /dev/null)" != "$want_pct" ] \
+                        || [ "$(get_brightness 2> /dev/null)" != "$raw" ] \
+                        || ! now="$(_monotonic_ms)" || [ "$now" -lt "$ev_at" ] \
+                        || [ "$((now - ev_at))" -gt "$((C640_KBD_GUARD_EVIDENCE_TTL * 1000))" ] \
+                        || [ "$(current_restore_gen)" != "$restore_gen_now" ] || ! _epoch_is_current "$captured_epoch"; then
+                        _release_write_lock
+                        exit 0
+                    fi
                     if set_brightness "$saved"; then grc=0; else grc=$?; fi
                     if [ "$grc" -eq 0 ] && [ -n "$restore_gen_now" ]; then
                         # Publish the marker while still holding the lock so the
@@ -2901,6 +4257,7 @@ guard_unblank() {
 }
 
 handle_blank() {
+    _session_foreground || return 0
     local captured="" src=0 attempt
     # Sample BEFORE writing 0: the write changes the live reading, so a
     # recomputation afterwards could capture the (meaningless) blank-side 0
@@ -2929,6 +4286,7 @@ handle_blank() {
         done
     fi
     if [ "$src" -ne 0 ]; then
+        _session_foreground || return 0
         # No copy of the new brightness exists.  Keep the LED ON rather than
         # going dark with nothing to restore on unblank, and leave the value
         # in the last-user cache so a later blank/save can still pick it up.
@@ -3359,14 +4717,22 @@ _prepare_for_sleep_true_cleanup() {
     fi
 }
 
+# PrepareForSleep is broadcast system-wide. Keep an inactive user's
+# recovery state and handoff untouched, including across a slow capture.
+_prepare_local_sleep() {
+    _session_foreground || return 0
+    save_state || log_warn "prepare-for-sleep: save_state failed (rc=$?)"
+    _session_foreground || return 0
+    _prepare_for_sleep_true_cleanup
+}
+
 monitor_login1() {
     dbus-monitor --system "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'" 2> /dev/null | while IFS= read -r line; do
         log_debug "login1: $line"
         case "$line" in
             *boolean\ true*)
                 log "PrepareForSleep true -> saving"
-                save_state || log_warn "prepare-for-sleep: save_state failed (rc=$?)"
-                _prepare_for_sleep_true_cleanup
+                _prepare_local_sleep
                 ;;
             *boolean\ false*)
                 _resolve_handoff_paths
@@ -3451,7 +4817,10 @@ print_help() {
     echo ""
     echo "Env:"
     echo "  C640_KBD_ENABLE_IDLEMONITOR=1  Enable Mutter IdleMonitor polling"
-    echo "  C640_KBD_FORCE_LEGACY=1        Force sysfs/ectool path (no D-Bus)"
+    echo "  C640_KBD_ENABLE_IDLE_DIM=1     Track/correct gsd-power idle-dim (default on)"
+    echo "  C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS=N Consecutive unknown ticks before the idle-dim freeze expires (default 120; invalid/<1/>10-digit values fall back to 120)"
+    echo "  C640_KBD_IDLE_DIM_FILE=PATH    Override idle-dim pre-dim file (tests)"
+    echo "  C640_KBD_FORCE_LEGACY=1        Force sysfs/ectool brightness backend"
     echo "  C640_KBD_DEBUG=1               Verbose monitor/debug logging"
     echo "  C640_KBD_SYSFS_BRIGHTNESS=PATH Override sysfs brightness path"
     echo "  C640_KBD_SYSFS_MAX=PATH        Override sysfs max_brightness path"
@@ -3489,6 +4858,31 @@ check_status() {
     echo "Daemon running: $(pgrep -f "[c]640-kbd-backlight-sync" > /dev/null && echo yes || echo no)"
     echo "ScreenSaver available: $(is_screensaver_available && echo yes || echo no)"
     echo "IdleMonitor enabled: $C640_KBD_ENABLE_IDLEMONITOR"
+    _dim_evaluate
+    local idle_dim_active="no" idle_dim_pre_dim="" idle_dim_phase="" idle_dim_record=""
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" = "1" ]; then
+        if [ -f "$IDLE_DIM_FILE" ]; then
+            idle_dim_active="yes"
+        fi
+        idle_dim_record="$(_read_idle_dim_record)"
+        if [ -n "$idle_dim_record" ]; then
+            idle_dim_pre_dim="${idle_dim_record%% *}"
+            idle_dim_phase="${idle_dim_record##* }"
+        fi
+    fi
+    local idle_dim_ttl_ticks="${C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS:-120}"
+    case "$idle_dim_ttl_ticks" in
+        '' | *[!0-9]*) idle_dim_ttl_ticks=120 ;;
+    esac
+    if [ "${#idle_dim_ttl_ticks}" -gt 10 ]; then
+        idle_dim_ttl_ticks=120
+    else
+        idle_dim_ttl_ticks=$((10#$idle_dim_ttl_ticks))
+        if [ "$idle_dim_ttl_ticks" -lt 1 ]; then
+            idle_dim_ttl_ticks=120
+        fi
+    fi
+    echo "Idle dim enabled: $C640_KBD_ENABLE_IDLE_DIM state=$_C640_IDLE_DIM_STATE threshold=${_C640_IDLE_DIM_THRESHOLD_S:-n/a} idletime=${_C640_IDLE_DIM_IDLETIME_MS:-n/a} active=$idle_dim_active pre_dim=$idle_dim_pre_dim phase=$idle_dim_phase ttl_ticks=$idle_dim_ttl_ticks"
     ensure_backends
     echo "gsd-power keyboard backend: $([ "$HAVE_GSD_KBD" = "1" ] && echo yes || echo no)"
     echo "UPower keyboard backend: $([ "$HAVE_UPOWER_KBD" = "1" ] && echo yes || echo no)"
@@ -3597,15 +4991,17 @@ main() {
     # brightness writer fail closed until a later restart proves writability.
     _ensure_retry_epoch || true
 
-    log "starting; SYSFS=$SYSFS_BRIGHTNESS STATE=$STATE_FILE IdleMonitor=$C640_KBD_ENABLE_IDLEMONITOR Legacy=$C640_KBD_FORCE_LEGACY"
+    log "starting; SYSFS=$SYSFS_BRIGHTNESS STATE=$STATE_FILE IdleMonitor=$C640_KBD_ENABLE_IDLEMONITOR IdleDim=$C640_KBD_ENABLE_IDLE_DIM Legacy=$C640_KBD_FORCE_LEGACY"
 
-    # If the daemon was restarted during suspend (or dbus-monitor died), the
-    # hook's resume flag is still on disk.  Pick it up in the background so a
-    # missed PrepareForSleep(false) still converges (Phase 4b).
-    startup_resume_handoff &
-
-    # Discard any last-user value persisted by a previous daemon run.
+    # The runtime directory is per boot. Also bind retained records to the
+    # graphical login when the user manager survives logout.
+    local session="${XDG_SESSION_ID:-${WAYLAND_DISPLAY:-${DISPLAY:-unknown}}}"
+    if [ "$C640_KBD_ENABLE_IDLE_DIM" != 1 ] || [ "$(cat "$IDLE_DIM_FILE.session" 2> /dev/null || true)" != "$session" ]; then
+        _clear_dim_recovery || return 1
+    fi
+    _atomic_publish_text "$session" "$IDLE_DIM_FILE.session" || true
     seed_last_user_from_current
+    startup_resume_handoff &
 
     # Always-on sampler for the last user-visible brightness (0 = explicit off).
     brightness_sampler_loop &
