@@ -153,7 +153,7 @@ new_case() {
     LAST_OUT="$(cat "$CASE_DIR/out.txt" 2> /dev/null || true)"
 }
 
-SUCCESS_BANNER="Complete setup finished successfully!"
+SUCCESS_BANNER="All setup commands completed."
 
 test_uninstall_prep_failure_continues() {
     CASE_DIR="$SANDBOX/uninstall-prep-failure"
@@ -187,6 +187,7 @@ test_all_pass() {
     assert_file_exists "$CASE_DIR/power.log" "all-pass: power ran"
     assert_file_exists "$CASE_DIR/check.log" "all-pass: check ran"
     assert_contains "$SUCCESS_BANNER" "$LAST_OUT" "all-pass: success banner printed"
+    assert_contains "Check any fingerprint activation warnings before enrolling" "$LAST_OUT" "all-pass: summary qualifies fingerprint activation"
     assert_not_contains "WITH FAILURES" "$LAST_OUT" "all-pass: no WITH FAILURES summary"
 }
 

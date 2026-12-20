@@ -757,7 +757,7 @@ case "$*" in
                 fi
                 ;;
             config-files)
-                printf 'deinstall ok config-files' > "${STUB_PKG_STATUS_FILE:?}"
+                printf '%s' "${STUB_APT_REMOVE_STATUS:-deinstall ok config-files}" > "${STUB_PKG_STATUS_FILE:?}"
                 if [ ! -f "${STUB_PKG_VERSION_FILE:?}" ]; then
                     printf '%s' "${STUB_PKG_VERSION:-1.94.10-2}" > "$STUB_PKG_VERSION_FILE"
                 fi
@@ -3066,6 +3066,36 @@ EOF
     assert_absent "$s/ninja-install.called" "real-mount file: ninja install never invoked"
     assert_eq "MANUAL-SO-DIRECT" "$(cat "$s/usrlocal/lib/libfprint-2.so")" "real-mount file: .so intact after namespace exit"
     assert_contains "itself a mountpoint" "$(run_log "$s")" "real-mount file: candidate mountpoint reason logged"
+
+    # A bind alias has its own rollback scope. The second leaf is a
+    # mountpoint on only one spelling, despite identical parent inodes.
+    FP_NO_MOUNTINFO_REWRITE=1 setup_case_sandbox "src-mount-lib64-bind"
+    s="$CASE_SANDBOX"
+    setup_source_fixture "$s" valid
+    mkdir -p "$s/usrlocal/lib" "$s/usrlocal/lib64"
+    printf 'FIRST\n' > "$s/usrlocal/lib/libfprint-2.so.1"
+    printf 'SECOND\n' > "$s/usrlocal/lib/libfprint-2.so.2"
+    printf 'MOUNTED\n' > "$s/backing.so"
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    ns_rc=0
+    unshare -m bash -c '
+        mount --bind "$1/usrlocal/lib" "$1/usrlocal/lib64" || exit 98
+        mount --bind "$1/backing.so" "$1/usrlocal/lib64/libfprint-2.so.2" || exit 99
+        bash "$1/run.sh" "$2" "$1" > "$1/run.stdout" 2>&1
+        printf "%s\n" "$?" > "$1/run.rc"
+    ' _ "$s" "$REPO_ROOT" > "$s/ns.out" 2>&1 || ns_rc=$?
+    assert_eq "0" "$ns_rc" "lib64 bind: both mounts succeeded"
+    assert_eq "1" "$(cat "$s/run.rc" 2> /dev/null || echo MISSING)" "lib64 bind: preflight refused"
+    assert_contains "different canonical path" "$(run_log "$s")" "lib64 bind: distinct rollback scope refused"
+    assert_contains "lib64/libfprint-2.so.2 is itself a mountpoint" "$(run_log "$s")" "lib64 bind: mounted leaf detected"
+    assert_absent "$s/ninja-install.called" "lib64 bind: no install"
+    assert_absent "$s/manifest/install-manifest.json" "lib64 bind: no manifest records"
+    assert_eq "" "$(ls -A "$s/backups")" "lib64 bind: no backup or staged plan"
+    assert_not_contains "sudo rm -rf -- $s/usrlocal" "$(calls_log "$s")" "lib64 bind: no removal"
+    assert_eq "FIRST" "$(cat "$s/usrlocal/lib/libfprint-2.so.1")" "lib64 bind: earlier file preserved"
+    assert_eq "SECOND" "$(cat "$s/usrlocal/lib/libfprint-2.so.2")" "lib64 bind: second file preserved"
+    assert_eq "MOUNTED" "$(cat "$s/backing.so")" "lib64 bind: backing file preserved"
 }
 
 test_source_nested_ordinary_tree_proceeds_rollback_restores() {
@@ -6714,7 +6744,14 @@ EOF
         assert_contains "activation unverified" "$(run_log "$s")" "R73-02 activation ($mode): activation-unverified warning logged"
         assert_contains "systemctl restart fprintd" "$(calls_log "$s")" "R73-02 activation ($mode): fprintd restart attempted"
         assert_contains "fprintd-list" "$(calls_log "$s")" "R73-02 activation ($mode): fprintd-list probe ran"
-        assert_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R73-02 activation ($mode): success banner still printed (install rc contract unchanged)"
+        assert_not_contains "Fingerprint setup completed successfully" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R73-02 activation ($mode): no unverified success banner"
+        assert_not_contains "fprintd-enroll" "$(cat "$s/run.stdout" 2> /dev/null || echo '')" "R73-02 activation ($mode): no enrollment instructions"
+        if [ "$restart_rc" -ne 0 ]; then
+            assert_contains "fprintd restart failed" "$(run_log "$s")" "R73-02 activation ($mode): restart failure logged"
+        fi
+        if [ "$list_rc" -ne 0 ]; then
+            assert_contains "fprintd-list failed" "$(run_log "$s")" "R73-02 activation ($mode): list failure logged"
+        fi
         if [ ! -e "$s/fp/crfpmoc.key" ]; then ok; else fail "R73-02 activation ($mode): installer itself never creates the seed"; fi
     done
 }
@@ -8172,7 +8209,7 @@ test_setup_dryrun_all_no_success_banner() {
     local setup_text=""
     setup_text="$(cat "$REPO_ROOT/setup.sh")"
     assert_contains 'log_dryrun "Dry-run preview complete; no setup was performed"' "$setup_text" "setup dry banner: dry-run gate line present"
-    assert_contains 'log_success "Complete setup finished successfully' "$setup_text" "setup dry banner: success line present (else-gated, proven below)"
+    assert_contains 'log_success "All setup commands completed.' "$setup_text" "setup dry banner: success line present (else-gated, proven below)"
     assert_contains 'log_dryrun "Dry-run preview complete; no fingerprint setup was performed"' \
         "$(cat "$REPO_ROOT/fingerprint/install-fingerprint.sh")" "setup dry banner: fingerprint child dry banner gated"
     local gate_rc=0
@@ -8181,7 +8218,7 @@ import sys
 text = open(sys.argv[1]).read()
 dry = text.index('log_dryrun "Dry-run preview complete; no setup was performed"')
 else_idx = text.index("else", dry)
-success = text.index('log_success "Complete setup finished successfully')
+success = text.index('log_success "All setup commands completed.')
 sys.exit(0 if dry < else_idx < success else 1)
 PY
     assert_eq "0" "$gate_rc" "setup dry banner: success statement gated in the post-dry else branch"
@@ -8500,6 +8537,26 @@ EOF
     assert_not_contains "source" "$(cat "$s/body.log")" "R72-15 cleanup requery unknown: source build NEVER invoked"
     assert_not_contains "pam" "$(cat "$s/body.log")" "R72-15 cleanup requery unknown: PAM configuration NEVER invoked"
     assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "R72-15 cleanup requery unknown: no prebuilt success log"
+}
+
+test_cleanup_config_files_noop_message() {
+    setup_case_sandbox "cleanup-config-files-noop"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" deb
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+snapshot_prebuilt_package_state deb || true
+printf 'deinstall ok config-files' > "$STUB_PKG_STATUS_FILE"
+printf '1.94.10-1' > "$STUB_PKG_VERSION_FILE"
+printf 'amd64' > "$STUB_PKG_ARCH_FILE"
+report_failed_prebuilt_cleanup
+EOF
+    run_snippet "$s"
+    assert_contains "Cleanup skipped: libfprint-crfpmoc is already removed (configuration files remain)" "$(run_log "$s")" "config files no-op: skip reason"
+    assert_contains "the package was already removed (configuration files remain) at cleanup time" "$(run_log "$s")" "config files no-op: failure summary"
+    assert_not_contains "config-files-only (absent)" "$(run_log "$s")" "config files no-op: no misleading absence claim"
+    assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "config files no-op: no removal"
 }
 
 test_cleanup_direct_precand_and_identity_gates() {
@@ -8917,10 +8974,406 @@ EOF
     assert_contains "pam" "$(cat "$s/body.log")" "dl unavail absent control: PAM configuration invoked after fallback"
 }
 
+test_issue71_flat_and_lib64_conflicts() {
+    setup_case_sandbox "issue71-local-paths"
+    local s="$CASE_SANDBOX" path
+    setup_source_fixture "$s" valid
+    for path in lib/pkgconfig/libfprint-2.pc lib/girepository-1.0/FPrint-2.0.typelib \
+        lib64/pkgconfig/libfprint-2.pc lib64/girepository-1.0/FPrint-2.0.typelib lib64/libfprint-2.so.2; do
+        mkdir -p "$s/usrlocal/$(dirname "$path")"
+        printf 'local artifact %s\n' "$path" > "$s/usrlocal/$path"
+    done
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+export CRFPMOC_DIR="$SANDBOX/crfpmoc"
+install_fp_from_source
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "issue71 paths: default refuses"
+    assert_absent "$s/ninja-install.called" "issue71 paths: no install before consent"
+    for path in lib/pkgconfig/libfprint-2.pc lib/girepository-1.0/FPrint-2.0.typelib \
+        lib64/pkgconfig/libfprint-2.pc lib64/girepository-1.0/FPrint-2.0.typelib lib64/libfprint-2.so.2; do
+        assert_present "$s/usrlocal/$path" "issue71 paths: preserved $path"
+        assert_contains "$s/usrlocal/$path" "$(run_log "$s")" "issue71 paths: conflict listed $path"
+    done
+    write_runner_header "$s"
+    append_optin_source_snippet "$s"
+    run_snippet "$s"
+    for path in lib/pkgconfig/libfprint-2.pc lib/girepository-1.0/FPrint-2.0.typelib \
+        lib64/pkgconfig/libfprint-2.pc lib64/girepository-1.0/FPrint-2.0.typelib lib64/libfprint-2.so.2; do
+        assert_absent "$s/usrlocal/$path" "issue71 paths: opt-in removed $path"
+        if manifest_record_backup_ok "$s" "$s/usrlocal/$path"; then ok; else fail "issue71 paths: backup record $path"; fi
+    done
+}
+
+test_issue71_lib64_alias_deduplicated() {
+    setup_case_sandbox "issue71-lib64-alias"
+    local s="$CASE_SANDBOX"
+    mkdir -p "$s/usrlocal/lib/pkgconfig" "$s/usrlocal/lib/girepository-1.0"
+    ln -s lib "$s/usrlocal/lib64"
+    printf 'metadata\n' > "$s/usrlocal/lib/pkgconfig/libfprint-2.pc"
+    printf 'type\n' > "$s/usrlocal/lib/girepository-1.0/FPrint-2.0.typelib"
+    printf 'library\n' > "$s/usrlocal/lib/libfprint-2.so.2.0"
+    ln -s libfprint-2.so.2.0 "$s/usrlocal/lib/libfprint-2.so.2"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+CLEAN_LOCAL_LIBFPRINT=1
+preflight_local_libfprint_conflicts
+printf '%s\n' "${LOCAL_LIBFPRINT_CONFLICTS[@]}" > "$SANDBOX/conflicts"
+EOF
+    run_snippet "$s"
+    assert_eq "0" "$(cat "$s/run.rc")" "issue71 alias: preflight succeeds"
+    assert_eq "4" "$(wc -l < "$s/conflicts" | tr -d ' ')" "issue71 alias: each artifact once including both sonames"
+    assert_not_contains "$s/usrlocal/lib64/" "$(cat "$s/conflicts")" "issue71 alias: duplicate alias paths omitted"
+    assert_contains "$s/usrlocal/lib/libfprint-2.so.2" "$(cat "$s/conflicts")" "issue71 alias: soname symlink retained"
+    assert_contains "$s/usrlocal/lib/libfprint-2.so.2.0" "$(cat "$s/conflicts")" "issue71 alias: library retained"
+}
+
+test_issue71_lib64_alias_control_character() {
+    setup_case_sandbox "issue71-lib64-newline"
+    local s="$CASE_SANDBOX" target=$'lib\n'
+    mkdir -p "$s/usrlocal/lib" "$s/usrlocal/$target"
+    ln -s "$target" "$s/usrlocal/lib64"
+    printf 'FIRST\n' > "$s/usrlocal/lib/libfprint-2.so"
+    printf 'SECOND\n' > "$s/usrlocal/lib64/libfprint-2.so"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+CLEAN_LOCAL_LIBFPRINT=1
+preflight_local_libfprint_conflicts
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/run.rc")" "issue71 alias: reject ambiguous canonical parent"
+    assert_contains "canonical parent contains control characters" "$(run_log "$s")" "issue71 alias: trailing newline detected"
+}
+
+test_issue71_tempdir_failure() {
+    setup_case_sandbox "issue71-mktemp-failure"
+    local s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+RELEASE_REPO=example/repo
+RELEASE_TAG=latest
+PKG_BASE=1.94.10
+mktemp() { if [ "$*" = '-d -t crfpmoc-pkg-XXXXXX' ]; then return 1; fi; command mktemp "$@"; }
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+printf '%s\n' "$PREBUILT_FAILURE_CAUSE" > "$SANDBOX/cause"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "3" "$(cat "$s/fn.rc")" "issue71 mktemp: rc 3"
+    assert_eq "download-dir-failed" "$(cat "$s/cause")" "issue71 mktemp: specific cause"
+    assert_contains "Failed to create a secure temporary download directory" "$(run_log "$s")" "issue71 mktemp: error logged"
+    assert_not_contains "curl " "$(calls_log "$s")" "issue71 mktemp: no curl"
+    assert_not_contains "wget " "$(calls_log "$s")" "issue71 mktemp: no wget"
+}
+
+test_issue71_tempdir_body_failure() {
+    local mode outcome s label forbidden
+    for mode in auto prebuilt; do
+        for outcome in failed file symlink; do
+            label="issue71-mktemp-$mode-$outcome"
+            setup_case_sandbox "$label"
+            s="$CASE_SANDBOX"
+            touch "$s/invalid-file"
+            ln -s "$s" "$s/invalid-symlink"
+            write_runner_header "$s"
+            printf 'INSTALL_MODE=%s\noutcome=%s\n' "$mode" "$outcome" >> "$s/run.sh"
+            cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+ROOT_DIR="$SANDBOX"
+RELEASE_REPO=example/repo
+RELEASE_TAG=latest
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { echo udev >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { echo pam >> "$SANDBOX/body.log"; }
+install_fp_from_source() { echo source >> "$SANDBOX/body.log"; }
+cleanup_failed_prebuilt_package() { echo cleanup >> "$SANDBOX/body.log"; }
+mktemp() {
+    if [ "$*" = '-d -t crfpmoc-pkg-XXXXXX' ]; then
+        [ "$outcome" != failed ] || return 1
+        printf '%s\n' "$SANDBOX/invalid-$outcome"
+    else
+        command mktemp "$@"
+    fi
+}
+rm() {
+    if [ "$1" = -rf ]; then echo rm >> "$SANDBOX/body.log"; return 1; fi
+    command rm "$@"
+}
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+            run_snippet "$s"
+            assert_eq "1" "$(cat "$s/fn.rc")" "$label: caller failure"
+            assert_contains "Remote prebuilt install stopped (rc=3)" "$(run_log "$s")" "$label: download failure guidance"
+            assert_contains "seed ownership record, udev rules and sleep hook may remain" "$(run_log "$s")" "$label: prior changes explained"
+            assert_contains "created the plugdev group or added the user to it" "$(run_log "$s")" "$label: prior group changes explained"
+            assert_contains "./install-fingerprint.sh --uninstall" "$(run_log "$s")" "$label: rollback guidance"
+            assert_eq "udev" "$(cat "$s/body.log")" "$label: no cleanup, recursive removal, fallback or PAM"
+            for forbidden in "curl " "wget " install_packages "dpkg -i" apt-get; do
+                assert_not_contains "$forbidden" "$(calls_log "$s")" "$label: no $forbidden"
+            done
+        done
+    done
+}
+
+test_issue71_suse_success() {
+    setup_case_sandbox "issue71-suse-success"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=suse
+export STUB_DNF_EFFECT=installed
+export STUB_RPM_Q=libfprint-crfpmoc-1.94.10-2.fc42.x86_64
+rc=0
+try_install_prebuilt_package || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_try_prebuilt "$s"
+    assert_eq "0" "$(cat "$s/fn.rc")" "issue71 suse: success rc"
+    assert_contains "zypper --non-interactive install" "$(calls_log "$s")" "issue71 suse: install invoked"
+    if manifest_package_record_ok "$s"; then ok; else fail "issue71 suse: package ownership"; fi
+}
+
+test_issue71_suse_cleanup() {
+    # SUSE cleanup-success symmetry of the deb absent+half case:
+    # absent snapshot, wrong-version partial (rc 2), zypper remove
+    # succeeds and the final query proves absent => verified-absence
+    # guidance, no fallback/PAM.
+    setup_case_sandbox "issue71-suse-cleanup"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=suse
+export STUB_DNF_EFFECT=installed
+export STUB_RPM_Q="libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+export STUB_DNF_RC=0
+export STUB_DNF_REMOVE_EFFECT=removed
+export STUB_DNF_REMOVE_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "suse rc2 cleanup ok: body rc 1 (no fallback)"
+    assert_contains "zypper remove libfprint-crfpmoc" "$(calls_log "$s")" "suse rc2 cleanup ok: removal attempted"
+    assert_absent "$s/rpm.q" "suse rc2 cleanup ok: package files removed"
+    assert_contains "absence verified" "$(run_log "$s")" "suse rc2 cleanup ok: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "suse rc2 cleanup ok: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "suse rc2 cleanup ok: PAM configuration NEVER invoked"
+    assert_not_contains "Prebuilt package installed successfully" "$(run_log "$s")" "suse rc2 cleanup ok: no prebuilt success log"
+}
+
+test_issue71_arch_cleanup_success() {
+    # Arch rc2 cleanup success: absent snapshot, pacman -U
+    # records a WRONG version (partial mutation => rc 2), pacman -R
+    # removes it => verified absence, no
+    # fallback/PAM.
+    setup_case_sandbox "issue71-arch-cleanup-success"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" arch
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=arch
+export STUB_PACMAN_EFFECT=installed
+export STUB_PACMAN_VERSION=1.94.10-1
+export STUB_PACMAN_RC=0
+export STUB_PACMAN_REMOVE_EFFECT=removed
+export STUB_PACMAN_REMOVE_RC=0
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "arch rc2 cleanup succeeds: body rc 1 (no fallback)"
+    assert_contains "pacman -R" "$(calls_log "$s")" "arch rc2 cleanup succeeds: removal attempted"
+    assert_absent "$s/pacman.q" "arch cleanup: package removed"
+    assert_contains "absence verified" "$(run_log "$s")" "arch rc2 cleanup succeeds: verified-absence guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "arch rc2 cleanup succeeds: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "arch rc2 cleanup succeeds: PAM configuration NEVER invoked"
+}
+
+test_issue71_suse_cleanup_failure() {
+    # SUSE rc2 symmetry (cleanup fails): absent snapshot, zypper
+    # install records a WRONG version (partial mutation => rc 2),
+    # zypper remove leaves it unchanged => cleanup rc 1 guidance, no
+    # verified-absence claim, no fallback/PAM.
+    setup_case_sandbox "issue71-suse-cleanup-failure"
+    local s="$CASE_SANDBOX"
+    setup_prebuilt_fixture "$s" rpm
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=suse
+export STUB_DNF_EFFECT=installed
+export STUB_RPM_Q="libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+export STUB_DNF_RC=0
+export STUB_DNF_REMOVE_EFFECT=unchanged
+export STUB_DNF_REMOVE_RC=1
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { printf 'udev\n' >> "$SANDBOX/body.log"; }
+configure_service_and_pam() { printf 'pam\n' >> "$SANDBOX/body.log"; }
+install_fp_from_source() { printf 'source\n' >> "$SANDBOX/body.log"; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+
+    assert_eq "1" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "suse rc2 cleanup fails: body rc 1 (no fallback)"
+    assert_contains "zypper remove libfprint-crfpmoc" "$(calls_log "$s")" "suse rc2 cleanup fails: removal attempted"
+    assert_eq "libfprint-crfpmoc-1.94.10-1.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "suse rc2 cleanup fails: partial package still present"
+    assert_not_contains "absence verified" "$(run_log "$s")" "suse rc2 cleanup fails: no verified-absence claim"
+    assert_contains "still present" "$(run_log "$s")" "suse rc2 cleanup fails: still-present guidance logged"
+    assert_not_contains "source" "$(cat "$s/body.log")" "suse rc2 cleanup fails: source build NEVER invoked"
+    assert_not_contains "pam" "$(cat "$s/body.log")" "suse rc2 cleanup fails: PAM configuration NEVER invoked"
+}
+
+test_issue71_deb_cleanup_query_allowlist() {
+    local state expected s idx=0
+    for state in 'purge ok not-installed' 'deinstall ok config-files' 'deinstall ok not-installed' \
+        'unknown ok not-installed' 'purge ok config-files' 'unknown ok config-files'; do
+        idx=$((idx + 1))
+        setup_case_sandbox "issue71-deb-query-$idx"
+        s="$CASE_SANDBOX"
+        seed_deb_pkg "$s" "$state" "1.94.10-2" amd64
+        write_runner_header "$s"
+        cat >> "$s/run.sh" << 'EOF'
+rc=0
+query_prebuilt_package_state deb cleanup || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+        run_snippet "$s"
+        case "$state" in
+            'purge ok not-installed' | 'deinstall ok config-files') expected=1 ;;
+            *) expected=2 ;;
+        esac
+        assert_eq "$expected" "$(cat "$s/fn.rc")" "issue71 fresh cleanup query $state"
+    done
+    setup_case_sandbox "issue71-deb-query-no-record"
+    s="$CASE_SANDBOX"
+    write_runner_header "$s"
+    cat >> "$s/run.sh" << 'EOF'
+rc=0
+query_prebuilt_package_state deb cleanup || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+    run_snippet "$s"
+    assert_eq "1" "$(cat "$s/fn.rc")" "issue71 fresh cleanup query: missing record is absent"
+}
+
+test_issue71_deb_cleanup_ambiguous_snapshot() {
+    local state s
+    for state in 'deinstall ok not-installed' 'purge ok config-files'; do
+        setup_case_sandbox "issue71-deb-ambiguous-${state##* }"
+        s="$CASE_SANDBOX"
+        seed_deb_pkg "$s" "$state" "1.94.10-2" amd64
+        write_runner_header "$s"
+        cat >> "$s/run.sh" << 'EOF'
+rc=0
+snapshot_prebuilt_package_state deb || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/snap.rc"
+rc=0
+cleanup_failed_prebuilt_package deb || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+        run_snippet "$s"
+        assert_eq "1" "$(cat "$s/snap.rc")" "$state: general snapshot sees no binaries"
+        assert_eq "3" "$(cat "$s/fn.rc")" "$state: cleanup requires manual review even if unchanged"
+        assert_contains "Cannot verify cleanup" "$(run_log "$s")" "$state: no claim of clean state"
+        assert_not_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "$state: no removal"
+    done
+}
+
+test_issue71_deb_cleanup_state_allowlist() {
+    local state s idx=0 remove_rc
+    for state in 'purge ok not-installed' 'deinstall ok config-files' 'deinstall ok not-installed' \
+        'unknown ok not-installed' 'purge ok config-files' 'unknown ok config-files' 'deinstall ok config-files:failed'; do
+        remove_rc=0
+        if [[ "$state" == *:failed ]]; then
+            state="${state%:failed}"
+            remove_rc=1
+        fi
+        idx=$((idx + 1))
+        setup_case_sandbox "issue71-deb-cleanup-$idx"
+        s="$CASE_SANDBOX"
+        setup_prebuilt_fixture "$s" deb
+        write_runner_header "$s"
+        printf 'export STUB_APT_REMOVE_STATUS=%q STUB_APT_REMOVE_RC=%s\n' "$state" "$remove_rc" >> "$s/run.sh"
+        cat >> "$s/run.sh" << 'EOF'
+DISTRO_FAMILY=debian
+export STUB_DPKG_EFFECT=half STUB_APT_REMOVE_EFFECT=config-files
+check_dmi_board() { return 0; }
+check_cros_fp_device() { return 0; }
+configure_udev_and_sleep_hook() { return 0; }
+configure_service_and_pam() { return 0; }
+INSTALL_MODE=auto
+rc=0
+_install_fp_body || rc=$?
+printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
+EOF
+        run_snippet "$s"
+        assert_eq "1" "$(cat "$s/fn.rc")" "issue71 cleanup $state: overall install failed"
+        assert_contains "remove libfprint-crfpmoc" "$(calls_log "$s")" "issue71 cleanup $state: removal attempted"
+        case "$state" in
+            'deinstall ok config-files')
+                assert_not_contains "absence verified" "$(run_log "$s")" "config files: no full absence claim"
+                assert_contains "binaries were removed, but configuration files remain" "$(run_log "$s")" "config files: accurate summary"
+                if [ "$remove_rc" = 1 ]; then
+                    assert_contains "removal command failed (rc=1)" "$(run_log "$s")" "config files: removal error retained"
+                    assert_contains "inspect/repair manually" "$(run_log "$s")" "config files: rc4 manual guidance"
+                else
+                    assert_contains "re-run with --source explicitly" "$(run_log "$s")" "config files: rc0 guidance"
+                fi
+                ;;
+            'purge ok not-installed')
+                assert_contains "absence verified" "$(run_log "$s")" "issue71 cleanup $state: clean state verified"
+                ;;
+            *)
+                assert_not_contains "absence verified" "$(run_log "$s")" "issue71 cleanup $state: no verified absence"
+                assert_contains "no clean state was verified" "$(run_log "$s")" "issue71 cleanup $state: unknown outcome explained"
+                ;;
+        esac
+    done
+}
+
 # ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 
+test_issue71_flat_and_lib64_conflicts
+test_issue71_lib64_alias_deduplicated
+test_issue71_lib64_alias_control_character
+test_issue71_tempdir_failure
+test_issue71_tempdir_body_failure
+test_issue71_deb_cleanup_ambiguous_snapshot
+test_issue71_suse_success
+test_issue71_suse_cleanup
+test_issue71_suse_cleanup_failure
+test_issue71_arch_cleanup_success
+test_issue71_deb_cleanup_state_allowlist
+test_issue71_deb_cleanup_query_allowlist
 test_source_refuses_without_optin
 test_source_optin_ninja_failure_rollback_restores
 test_source_optin_happy
@@ -9104,6 +9557,7 @@ test_prebuilt_precand_unknown_rc3
 test_prebuilt_deb_repair_fail_absent_stops
 test_prebuilt_deb_dep_introduced_changed_no_cleanup_rc3
 test_auto_absent_half_cleanup_requery_unknown_no_remove
+test_cleanup_config_files_noop_message
 test_cleanup_direct_precand_and_identity_gates
 test_prebuilt_deb_repair_postdpkg_absent_not_candidate_rc3
 test_prebuilt_deb_repair_postdpkg_wrong_evra_not_candidate_rc3

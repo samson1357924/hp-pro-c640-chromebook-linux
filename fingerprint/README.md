@@ -64,6 +64,27 @@ chmod +x install-fingerprint.sh
 ./install-fingerprint.sh --source
 ```
 
+Only remote packages need a temporary download directory. If its creation
+fails, the installer stops before downloading, installing packages, falling
+back to source or configuring PAM. The seed ownership record, udev rules and
+sleep hook may already be in place. The installer may also have created the
+`plugdev` group or added the user to it. Check free space and write access in
+`$TMPDIR` (normally `/tmp`) and retry. To abandon installation and roll back
+tracked changes, run `./install-fingerprint.sh --uninstall` from this directory.
+
+On Debian, cleanup after a failed package installation accepts only a missing
+package record, `deinstall ok config-files` (configuration files remain) or
+`purge ok not-installed` as evidence that the binaries are gone. This check
+applies both before and after attempted removal. Other `config-files` or
+`not-installed` states require manual review even if unchanged since the
+initial package query.
+
+**If you see “Fingerprint activation unverified”**, the driver and PAM steps
+finished, but the service restart or device check failed. These checks alone
+do not change the installer's exit status. Before enrolling, inspect
+`journalctl -u fprintd.service -b`, check that `/dev/cros_fp` exists, then run
+`sudo systemctl restart fprintd.service` and `fprintd-list "$USER"`.
+
 **Supported Options**:
 
 * `./install-fingerprint.sh --install` (or `-i`): Default hybrid installation.
@@ -71,10 +92,15 @@ chmod +x install-fingerprint.sh
 * `./install-fingerprint.sh --clean-local-libfprint`: Applies when a source
   install runs — with `--source`, or when the hybrid install falls back to
   source (directly, or via `setup.sh --fingerprint`/`--all`): clean
-  pre-existing `/usr/local` libfprint artifacts. A source install refuses to
-  delete them unless this flag is given; with it, each conflict is backed up
-  (rollback-restorable) and removed before install, while invalid or
-  unrestorable conflicts are refused untouched (nothing is deleted). A conflict
+  pre-existing `/usr/local` libfprint artifacts. The check covers
+  `libfprint-2.so*`, `pkgconfig/libfprint-2.pc` and
+  `girepository-1.0/FPrint-2.0.typelib` under `/usr/local/lib`,
+  `/usr/local/lib64` and `/usr/local/lib/<multiarch>`, plus the GIR file and
+  headers. Without this flag the installer refuses to delete conflicts. With
+  it, the installer backs up and removes each conflict before installation.
+  It checks every path before merging symlink aliases. If a bind mount exposes
+  the same directory entry under different canonical paths, or any conflict
+  is invalid or unrestorable, the installer refuses to delete anything. A conflict
   appearing during the build is refused before any install-plan records are
   created (late refusal leaves no plan records). The flag is CLI-only (a
   `CLEAN_LOCAL_LIBFPRINT` environment variable is ignored), and the direct

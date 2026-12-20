@@ -53,6 +53,23 @@ chmod +x install-fingerprint.sh
 ./install-fingerprint.sh --source
 ```
 
+只有從遠端下載套件時才需要暫存下載目錄。若無法建立該目錄，安裝程式會在下載、
+安裝套件、改用原始碼編譯或設定 PAM 前停止。此時可能已記錄加密種子的擁有權，
+也可能已設定 udev 規則與休眠 hook、建立 `plugdev` 群組或將使用者加入該群組。
+請檢查 `$TMPDIR`（通常是 `/tmp`）的可用空間
+與寫入權限後重試。若決定放棄安裝，請在此目錄執行 `./install-fingerprint.sh --uninstall`
+以還原已追蹤的變更。
+
+在 Debian 上，安裝套件失敗後執行清理時，僅在查無套件紀錄，或狀態為
+`deinstall ok config-files`（仍保留設定檔）、`purge ok not-installed` 時，
+才會確認套件的執行檔已移除。嘗試移除套件前後都會進行這項檢查。其他
+`config-files` 或 `not-installed` 狀態即使與初次查詢時相同，仍需手動確認。
+
+**若看到「Fingerprint activation unverified」**，表示驅動程式安裝與 PAM
+設定已完成，但服務重啟或裝置檢查失敗。這兩項檢查失敗本身不會改變安裝程式的結束碼。
+註冊指紋前，請查看 `journalctl -u fprintd.service -b` 並確認 `/dev/cros_fp` 存在，
+再執行 `sudo systemctl restart fprintd.service` 和 `fprintd-list "$USER"`。
+
 **支援的 CLI 參數**：
 
 * `./install-fingerprint.sh --install`（或 `-i`）：預設混合安裝模式。
@@ -60,8 +77,13 @@ chmod +x install-fingerprint.sh
 * `./install-fingerprint.sh --clean-local-libfprint`：適用於實際執行源碼安裝的情況——
   使用 `--source` 時，或混合安裝 fallback 至源碼編譯時（直接執行安裝腳本，或透過
   `setup.sh --fingerprint`/`--all`）；用於清理既有的 `/usr/local` libfprint 檔案。
-  未給此旗標時源碼安裝會拒絕刪除它們，給予時則先備份（可 rollback 還原）再移除後安裝；
-  無效或無法還原的衝突檔案則會被拒絕且不予更動（不會刪除任何檔案）。建置期間才出現的
+  除了 GIR 檔案和標頭檔，也會檢查 `/usr/local/lib`、`/usr/local/lib64`
+  和 `/usr/local/lib/<multiarch>` 下的 `libfprint-2.so*`、
+  `pkgconfig/libfprint-2.pc` 與 `girepository-1.0/FPrint-2.0.typelib`。
+  未給此旗標時，安裝程式會拒絕刪除衝突檔案。給予時，則先備份再移除，然後安裝。
+  安裝程式會逐一檢查路徑，再合併指向同一目錄項目的符號連結別名。若綁定掛載
+  （bind mount）讓同一目錄項目具有不同的正規路徑，或有無效或無法還原的衝突檔案，
+  安裝程式就會拒絕刪除任何檔案。建置期間才出現的
   衝突，會在建立任何安裝計畫紀錄前被拒絕（晚期拒絕不會留下計畫紀錄）。此旗標僅適用於
   CLI（環境變數 `CLEAN_LOCAL_LIBFPRINT` 會被忽略），直接執行安裝腳本時若搭配
   `--check`、`--uninstall` 或 `--prebuilt`，腳本會警告並忽略此旗標。
