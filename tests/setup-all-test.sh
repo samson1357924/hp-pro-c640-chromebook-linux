@@ -8,7 +8,9 @@
 #
 # Hermetic: a sandbox copy of the real setup.sh plus the real libs it
 # sources (logger/distro/backup/syscheck) is run against stub component
-# installers. The real repo setup.sh is never executed. LOG_FILE,
+# installers. Separate dry previews run real audio, power and EC installers
+# with sandbox records and stubbed privileged tools and daemon probes.
+# The real repo setup.sh is never executed. LOG_FILE,
 # TMPDIR and the manifest/backup dirs are all redirected into the
 # sandbox (lib/logger.sh honours LOG_FILE; lib/backup.sh honours
 # CROS_ENABLEMENT_MANIFEST_DIR / CROS_ENABLEMENT_BACKUP_DIR), so nothing
@@ -193,15 +195,16 @@ run_action_case() {
 test_dry_previews() {
     run_action_case "preview-help" --help
     assert_contains "without changing managed files. The run log is still written." "$LAST_OUT" "dry-run help explains logging"
-    local script mode report="$SANDBOX/scripts/sysreport.sh" audio="$SANDBOX/audio/install-audio.sh"
+    local script mode actual_mode report="$SANDBOX/scripts/sysreport.sh" audio="$SANDBOX/audio/install-audio.sh"
     for mode in executable readable; do
         if [ "$mode" = readable ]; then chmod -x "$report"; fi
         run_action_case "report-$mode" --sysreport --dry-run
         assert_eq 0 "$LAST_RC" "dry report ($mode): success"
         assert_contains "no report was created" "$LAST_OUT" "dry report: preview"
         if [ -e "$CASE_DIR/sysreport.log" ]; then fail "dry report: script invoked"; else ok; fi
+        if [ -x "$report" ]; then actual_mode=executable; else actual_mode=readable; fi
+        assert_eq "$mode" "$actual_mode" "dry report: mode preserved"
     done
-    if [ -x "$report" ]; then fail "dry report: mode changed"; else ok; fi
     mv "$report" "$report.saved"
     run_action_case missing-report --dry-run --sysreport
     assert_eq 1 "$LAST_RC" "dry report: missing script fails"
@@ -243,7 +246,26 @@ test_dry_previews() {
 
 test_owned_previews() {
     local component manifest="$SANDBOX/manifest/install-manifest.json" rc
-    for component in audio power ec; do
+    local preview_bin="$SANDBOX/preview-bin" scenario tool log
+    mkdir "$preview_bin" || exit 1
+    cat > "$preview_bin/systemctl" << 'EOF_PROBE'
+#!/usr/bin/env bash
+printf '%s\n' "${0##*/} $*" >> "$PREVIEW_CALLS"
+[[ ${0##*/} == systemctl && $# == 2 && $1 == is-active && $2 == c640-battery-limit.service ]] || exit 99
+case "$PREVIEW_CASE" in
+    ec-inactive) echo inactive; exit 3 ;;
+    ec-active) echo active; exit 0 ;;
+    *) echo "Cannot connect to bus" >&2; exit 1 ;;
+esac
+EOF_PROBE
+    chmod +x "$preview_bin/systemctl" || exit 1
+    for tool in sudo service modprobe udevadm alsactl ectool c640-ec; do
+        ln -s systemctl "$preview_bin/$tool" || exit 1
+    done
+    for scenario in audio power ec-inactive ec-active ec-unknown; do
+        component="${scenario%%-*}"
+        log="$SANDBOX/$scenario.preview"
+        : > "$SANDBOX/calls"
         printf 'managed\n' > "$SANDBOX/managed"
         printf 'backup\n' > "$SANDBOX/backups/original"
         cat > "$manifest" << EOF_MANIFEST
@@ -251,21 +273,28 @@ test_owned_previews() {
 EOF_MANIFEST
         cp "$manifest" "$manifest.before"
         rc=0
-        LOG_FILE="$SANDBOX/$component.preview" CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" \
+        PATH="$preview_bin:$PATH" PREVIEW_CALLS="$SANDBOX/calls" PREVIEW_CASE="$scenario" TMPDIR="$SANDBOX" \
+            LOG_FILE="$log" CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" \
             CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/" \
             "$REAL_BASH" "$REPO_ROOT/$component/install-$component.sh" --uninstall --dry-run > "$SANDBOX/out" 2>&1 || rc=$?
-        assert_eq 0 "$rc" "$component: preview succeeds"
+        assert_eq 0 "$rc" "$scenario: preview succeeds"
         if [ "$component" = ec ]; then
-            # EC returns after describing its staged uninstall markers.
-            assert_contains "Would record the staged ec uninstall markers" "$(cat "$SANDBOX/ec.preview")" "ec: staged preview logged"
+            assert_eq "systemctl is-active c640-battery-limit.service" "$(cat "$SANDBOX/calls")" "$scenario: only daemon probe"
+            if [ "$scenario" = ec-inactive ]; then
+                assert_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "$scenario: staged preview logged"
+            else
+                assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$log")" "$scenario: refusal logged"
+                assert_not_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "$scenario: no staged preview"
+            fi
             assert_not_contains "EC utilities removed" "$(cat "$SANDBOX/out")" "ec: no removal claim"
         else
-            assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$SANDBOX/$component.preview")" "$component: preview logged"
+            assert_eq "" "$(cat "$SANDBOX/calls")" "$scenario: no host commands"
+            assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$log")" "$scenario: preview logged"
         fi
-        assert_not_contains "[SUCCESS]" "$(cat "$SANDBOX/$component.preview")" "$component: no removal success"
-        if cmp -s "$manifest" "$manifest.before"; then ok; else fail "$component: manifest changed"; fi
-        assert_eq managed "$(cat "$SANDBOX/managed")" "$component: target unchanged"
-        assert_eq backup "$(cat "$SANDBOX/backups/original")" "$component: backup unchanged"
+        assert_not_contains "[SUCCESS]" "$(cat "$log")" "$scenario: no removal success"
+        if cmp -s "$manifest" "$manifest.before"; then ok; else fail "$scenario: manifest changed"; fi
+        assert_eq managed "$(cat "$SANDBOX/managed")" "$scenario: target unchanged"
+        assert_eq backup "$(cat "$SANDBOX/backups/original")" "$scenario: backup unchanged"
     done
 }
 
