@@ -14,9 +14,15 @@ Thank you for your interest in improving hardware support for the HP Pro c640 Ch
 
   ```bash
   cd fingerprint/tests
-  gcc -Wall -Wextra -O2 test-crfpmoc-unit.c $(pkg-config --cflags --libs glib-2.0) -o test-crfpmoc-unit
+  gcc -Wall -Wextra -O2 -DHAVE_UDEV=1 -I../driver -I. \
+    test-crfpmoc-unit.c ../driver/crfpmoc-proto.c \
+    $(pkg-config --cflags --libs glib-2.0 gio-2.0 gudev-1.0) -o test-crfpmoc-unit
   ./test-crfpmoc-unit
   ```
+
+* **Open state-machine regression**: CI builds the pinned upstream libfprint
+  overlay and runs `bash fingerprint/tests/test-crfpmoc-open-ssm.sh <build-dir>`.
+  The harness intercepts device I/O and uses emulation; it does not test hardware.
 
 * **Protocol Modifications**: When editing ChromeOS EC Host Command structures
   in `fingerprint/driver/crfpmoc.h` or `crfpmoc.c`, ensure all fields sent to

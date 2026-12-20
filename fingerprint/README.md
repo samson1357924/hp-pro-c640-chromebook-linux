@@ -189,14 +189,17 @@ fprintd-delete "$USER"
 > GNOME/gdm#1071).
 
 > [!NOTE]
-> **Suspend/resume handling**: the installer ships a system-sleep hook
-> (`systemd/fprintd-sleep.sh` → `/usr/lib/systemd/system-sleep/`) that stops
-> fprintd before sleep, and the audited `crfpmoc` driver retries the device
-> open with a bounded budget right after wake (the ChromeOS EC/FPMCU channel
-> can be briefly unusable for ~2 s after S3). Without these, the first
-> lock-screen unlock after resume shows no fingerprint prompt (see
-> [TROUBLESHOOTING.md §13](../docs/TROUBLESHOOTING.md) and
-> GNOME/gnome-shell#7791).
+> **Suspend/resume handling**: the installer installs `systemd/fprintd-sleep.sh`
+> to stop fprintd before sleep and log the stop result and post-resume event
+> to the system journal. The current source driver retries selected transient
+> open failures up to eight times at 500 ms intervals; cancellation and permanent
+> errors end the attempt. Open queries the device and sets its event mask;
+> `FP_CONTEXT` runs later during verification or enrollment. These measures do
+> not guarantee a fingerprint prompt on the first unlock after S3; see
+> [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83). Use the password when needed.
+> Prebuilt release packages
+> may contain an older driver; inspect their version or use `--source` to build
+> the current source. The installed hook and driver may therefore differ in age.
 
 > [!NOTE]
 > **Initial Login vs Lock Screen (GNOME Keyring)**:

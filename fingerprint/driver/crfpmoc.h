@@ -402,6 +402,7 @@ enum crfpmoc_ec_status {
 enum {
   OPEN_GET_PROTO_INFO, /* Query protocol info (max in/out sizes) */
   OPEN_GET_FP_INFO,    /* Query fingerprint sensor info */
+  OPEN_SET_EVENT_MASK, /* Subscribe to fingerprint events before reporting ready */
   OPEN_STATES,
 };
 

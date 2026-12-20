@@ -86,6 +86,33 @@ ec_result_to_fp_error (int ec_result)
   return FP_DEVICE_ERROR_PROTO;
 }
 
+static void
+set_ioctl_error (CrfpMocEcTransfer *transfer,
+                 int                saved_errno,
+                 const char        *operation,
+                 GError           **error)
+{
+  GQuark domain = G_IO_ERROR;
+  int code = g_io_error_from_errno (saved_errno);
+
+  /* GIO folds EIO into FAILED alongside unrelated permanent errors.
+   * Distinguish these for open retries without changing other actions. */
+  if (transfer->opening)
+    {
+      if (saved_errno == EIO)
+        {
+          domain = G_FILE_ERROR;
+          code = G_FILE_ERROR_IO;
+        }
+      else if (saved_errno == ENOTTY)
+        code = G_IO_ERROR_NOT_SUPPORTED;
+      else if (saved_errno == EPROTO)
+        code = G_IO_ERROR_INVALID_DATA;
+    }
+
+  g_set_error (error, domain, code, "%s failed: %s", operation, g_strerror (saved_errno));
+}
+
 static int
 do_ioctl_xcmd (CrfpMocEcTransfer                 *transfer,
                struct crfpmoc_cros_ec_command_v2 *s_cmd,
@@ -99,11 +126,7 @@ do_ioctl_xcmd (CrfpMocEcTransfer                 *transfer,
 
   if (r < 0)
     {
-      g_set_error (error,
-                   G_IO_ERROR,
-                   g_io_error_from_errno (errno),
-                   "ioctl failed: %s",
-                   g_strerror (errno));
+      set_ioctl_error (transfer, errno, "ioctl", error);
       return -1;
     }
 
@@ -192,11 +215,7 @@ eventmask_thread_func (GTask        *task,
 
   if (r < 0)
     {
-      g_set_error (&error,
-                   G_IO_ERROR,
-                   g_io_error_from_errno (errno),
-                   "ioctl failed: %s",
-                   g_strerror (errno));
+      set_ioctl_error (transfer, errno, "Fingerprint event mask ioctl", &error);
 
       g_task_return_error (task, g_steal_pointer (&error));
       return;
@@ -291,6 +310,7 @@ submit_to_task (CrfpMocEcTransfer        *transfer,
   cd->callback = callback;
   cd->user_data = user_data;
 
+  transfer->opening = fpi_device_get_current_action (transfer->device) == FPI_DEVICE_ACTION_OPEN;
   task = g_task_new (G_OBJECT (transfer->device), cancellable, submit_cb_wrapper, cd);
   g_task_set_task_data (task, transfer, (GDestroyNotify) crfpmoc_ec_transfer_free);
   g_task_run_in_thread (task, thread_func);

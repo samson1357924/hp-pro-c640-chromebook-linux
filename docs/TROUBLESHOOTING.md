@@ -104,7 +104,7 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
      sensor/context bring-up — or the seed stored in `/var/lib/fprint/crfpmoc.key`
      — changes. The `user_id` is **not stored inside the template**, so such
      templates can never be recovered by a driver change. Re-establishing the
-     context on every open is the *correct* fix (it mirrors how Chromium's `biod`
+     context during verification or enrollment is the *correct* fix (it mirrors how Chromium's `biod`
      calls `SetContext` before every template upload), but it means templates
      from the broken build must be re-enrolled. (Note: the current crfpmoc driver
      sends a zero context, so the binding is effectively seed + per-template
@@ -830,33 +830,31 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
 * **Manual recovery (if you are on an older install)**: press `Esc` to cancel
   the failed unlock round, then unlock again — the fresh workers re-claim
   cleanly. Or run `sudo systemctl restart fprintd` before unlocking.
-* **Residual issue after the PAM fix (FPMCU open fails right after resume)**:
-  even with the claim race gone, the *first* unlock attempt after resume can
-  still fail: the claim succeeds but the crfpmoc **device open fails
-  instantly** (the EC/FPMCU channel is not ready in the first ~2 s after S3
-  wake), `pam_fprintd` errors and the shell shows no fingerprint prompt (no
-  `already claimed` line is logged in this case — confirmed with
-  `G_MESSAGES_DEBUG=fprintd`, 2026-08-19: `claiming the device: 0` without
-  `claimed device 0`). Two complementary fixes ship with this project:
-  1. **Driver-level open retry (the real fix, since 2026-08-19)**: the
-     audited `crfpmoc` driver retries the open SSM with a bounded budget
-     (`CRFPMOC_OPEN_MAX_RETRIES` × 500 ms) when the EC channel reports I/O or
-     EC errors right after wake. A healthy open completes on the first
-     attempt with **zero added latency**; only a failed open waits.
-  2. **System-sleep hook hygiene**: `fingerprint/systemd/fprintd-sleep.sh`
-     stops fprintd before sleep so resume always gets a fresh daemon.
+* **Intermittent missing prompt after S3**: [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83)
+  records a missing first prompt even with the PAM configuration above. A running
+  fprintd alone does not establish that Claim, open, or VerifyStart succeeded;
+  the cause of that observation remains unconfirmed. Use the password when the
+  prompt is absent.
+* **Current source behavior**: the sleep hook attempts to stop fprintd before
+  sleep, logs success or failure, and logs the post-resume event without delay.
+  The driver retries selected transient open errors at most eight times with
+  500 ms between attempts; cancellation and permanent errors stop retries.
+  Open performs device queries and event-mask setup. The `FP_CONTEXT` handshake
+  occurs later during verification or enrollment, not during open. Neither the
+  hook nor retries guarantee the first prompt. A prebuilt release can contain an
+  older driver; check its version or build the current source with `--source`.
 
-  Verify after a lid cycle:
+  Compare the normal lock screen and first unlock after S3 using system journal
+  timestamps. Hook messages are in the systemd sleep service journal, not
+  necessarily the fprintd unit:
 
   ```bash
-  journalctl -b -e -u fprintd | grep -E "claim|open|retry"
-  # expect: "claimed device 0" on the FIRST post-resume claim
-  #         (plus "retrying" lines only if the EC channel needed a moment)
+  journalctl -b | grep -E 'fprintd-sleep:|fprintd|gdm'
   ```
 
-  *(If it still fails, temporarily install
-  `Environment=G_MESSAGES_DEBUG=fprintd` in a fprintd.service drop-in and
-  repeat the lid cycle to capture the driver error.)*
+  Record whether the first prompt appeared and whether password fallback worked.
+  If investigating, correlate Claim/open and VerifyStart results with GDM/PAM
+  and driver diagnostics; do not collect fingerprints, passwords or keys.
 
 ### 15. Screen stays dark after lid-open resume (until a key/click)
 

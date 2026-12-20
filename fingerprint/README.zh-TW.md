@@ -164,10 +164,13 @@ fprintd-delete "$USER"
 > [TROUBLESHOOTING.md §13](../docs/TROUBLESHOOTING.md) 與 GNOME/gdm#1071）。
 
 > [!NOTE]
-> **休眠喚醒處理**：安裝程式內建 system-sleep hook（`systemd/fprintd-sleep.sh` →
-> `/usr/lib/systemd/system-sleep/`），在休眠前主動停止 fprintd；同時加固後的
-> `crfpmoc` 驅動在喚醒後提供有限次數的開啟重試預算（因 S3 喚醒後 EC/FPMCU 通道需要約 2 秒穩定）。
-> 如此可保證喚醒後的第一次解鎖必定能正常感應指紋。
+> **休眠喚醒處理**：安裝程式安裝 `systemd/fprintd-sleep.sh`，休眠前停止
+> fprintd，並將停止結果與喚醒事件記錄到 system journal。目前原始碼驅動對特定暫時性
+> open 錯誤最多重試 8 次，每次間隔 500 毫秒；取消與永久錯誤會結束嘗試。open 負責
+> 查詢裝置並設定事件遮罩；`FP_CONTEXT` 是後續驗證或註冊時才執行。這些措施無法保證
+> S3 後首次解鎖一定顯示指紋提示，請參見 [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83)；
+> 必要時使用密碼。預編譯 release 可能含較舊驅動；請確認版本，或使用 `--source`
+> 編譯目前原始碼。安裝的 hook 與驅動版本可能不同。
 
 > [!NOTE]
 > **冷開機登入 vs 鎖定畫面（GNOME Keyring 機制）**：
