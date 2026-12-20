@@ -117,6 +117,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test packaging lint failure handling
+        run: bash fingerprint/packaging/test-check-lint.sh
+
       - name: Arch Linux PKGBUILD Lint (namcap)
         uses: docker://archlinux:base-devel@sha256:aecf5b39bd3139a951090dfb3d940f9317e4c5fca038c65fb49ac03910f7133e
         with:
@@ -136,12 +139,7 @@ jobs:
             su builder -c '
               cd fingerprint/packaging &&
               echo \"=== Checking PKGBUILD with namcap ===\" &&
-              namcap_output=$(namcap PKGBUILD || true) &&
-              printf \"%s\n\" \"$namcap_output\" &&
-              if printf \"%s\n\" \"$namcap_output\" | grep -qE \"(^|[ :])E: \"; then
-                echo \"namcap found errors (E: lines above)\";
-                exit 1;
-              fi
+              bash check-lint.sh namcap PKGBUILD
             '
             "
 
@@ -155,12 +153,7 @@ jobs:
             echo \"=== Validating RPM Spec syntax ===\" &&
             rpmspec -q --srpm libfprint-crfpmoc.spec &&
             echo \"=== Running rpmlint on spec file ===\" &&
-            rpmlint_output=$(rpmlint libfprint-crfpmoc.spec || true) &&
-            printf \"%s\n\" \"$rpmlint_output\" &&
-            if printf \"%s\n\" \"$rpmlint_output\" | grep -qE \"(^|[ :])E: \"; then
-              echo \"rpmlint found errors (E: lines above)\";
-              exit 1;
-            fi
+            bash check-lint.sh rpmlint libfprint-crfpmoc.spec
             "
 
       - name: Validate Debian Packaging Script & Control Metadata

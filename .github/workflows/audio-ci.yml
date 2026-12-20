@@ -33,63 +33,181 @@ jobs:
         with:
           path: repo
 
-      - name: Run UCM2 Validator (Tabs, Syntax, SectionDevice Names)
+      # The overlay intentionally ships only the eight Dratini files. Read
+      # the original codec data for other boards without installing it.
+      - name: Check out the reference named in audio/ucm/README.md
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WeirdTreeThing/alsa-ucm-conf-cros
+          ref: a46dd193ab81ed71c4465453f5297f21e413769f
+          path: upstream
+          persist-credentials: false
+
+      - name: Test UCM validation failures
+        run: python3 repo/audio/tests/test-ucm-validator.py
+
+      - name: Validate UCM2 device names and Include targets
         run: |
           python3 - << 'EOF'
-          import os, sys, re
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
 
           VALID_DEVICES = {'Speaker', 'Line', 'Mic', 'Headphones', 'Headset', 'Handset', 'Bluetooth', 'Earpiece', 'SPDIF', 'HDMI', 'USB', 'Direct'}
-          ucm_root = "repo/audio/ucm/ucm2"
-          sys_ucm = "/usr/share/alsa/ucm2"
+          ucm_root = Path("repo/audio/ucm/ucm2")
+          sys_ucm = Path("/usr/share/alsa/ucm2")
+          upstream = Path("upstream/ucm2")
+          card = Path("conf.d/sof-rt5682")
           errors = 0
+          # Parse the installer's literal manifest, so a repository-only file
+          # cannot make a dependency appear installed.
+          installer = Path("repo/audio/install-audio.sh").read_text(encoding="utf-8")
+          manifest_match = re.search(r"(?ms)^UCM_FILES=\(\n(.*?)^\)", installer)
+          if not manifest_match:
+              sys.exit("::error::Cannot read UCM_FILES installer manifest")
+          entries = [line for line in manifest_match.group(1).splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")]
+          if any(not re.fullmatch(r'\s*"[A-Za-z0-9_./-]+"\s*', line) for line in entries):
+              sys.exit("::error::Unsupported UCM_FILES manifest entry")
+          manifest = {line.strip().strip('"') for line in entries}
+          for entry in manifest:
+              if not (ucm_root / entry).is_file():
+                  print(f"::error::Missing installed UCM file: {entry}")
+                  errors += 1
+          # Pin the probes that make the upstream-only branches unreachable on
+          # Dratini. Changes require deliberate revalidation of that assumption.
+          codecs = ucm_root / "platforms/intel-sof/codecs.conf"
+          if not codecs.is_file() or hashlib.sha256(codecs.read_bytes()).hexdigest() != "a7e041fdec02e7157ef1d1cf166be33fb10e4ec571e9dadd65bafc43ec57c7f4":
+              sys.exit("::error::Codec probes changed; revalidate Dratini guards")
 
-          print(f"[CI] Scanning UCM files in {ucm_root} (with system fallback {sys_ucm})...")
+          # Only these non-Dratini codec branches may use reference data.
+          # Match the whole condition and include, so a typo, a change of
+          # guard or an unconditional copy cannot borrow the upstream file.
+          amps = {"max98373", "max98390", "rt1011", "rt1015"}
+          optional = {
+              (card / "sof-rt5682.conf", "init"): amps | {"rt5682s"},
+              (card / "HiFi.conf", "headset"): {"rt5682s"},
+              (card / "HiFi.conf", "speaker"): amps | {"rt1015p", "rt1019p"},
+          }
 
-          for root, _, files in os.walk(ucm_root):
-              for f in files:
-                  if not f.endswith(".conf"):
+          def reference_only(profile, lines, i, target):
+              match = re.fullmatch(r"/codecs/(\w+)/(init|speaker|headset)\.conf", target)
+              if not match:
+                  return False
+              codec, role = match.groups()
+              if codec not in optional.get((profile, role), set()):
+                  return False
+              key = f"{codec}-init" if role == "init" else role
+              block = [
+                  f"If.{codec} {{", "Condition {", "Type String",
+                  'Empty "$${var:' + codec + '}"', "}",
+                  f'False.Include.{key}.File "{target}"', "}",
+              ]
+              return ([line.strip() for line in lines[i-5:i+2]] == block
+                      and (upstream / target[1:]).is_file())
+
+          # Only the two base ALSA helpers come from the distribution.
+          # A host copy must never mask a missing vendored Dratini file.
+          system_helpers = {"common/pcm/split.conf", "codecs/hda/hdmi.conf"}
+          for required in (card / "sof-rt5682.conf", card / "HiFi.conf"):
+              if str(required) not in manifest or not (ucm_root / required).is_file():
+                  print(f"::error::Missing UCM card profile: {required}")
+                  errors += 1
+
+          # Resolve the dynamic HDMI include from the Hatch branch only.
+          # Other boards also define hdmi, sometimes with the same value.
+          platform = ucm_root / "platforms/intel-sof/platform.conf"
+          # Pin the full set of board branches so stray HDMI overrides cannot
+          # change the effective value outside the validated Hatch block.
+          if not platform.is_file() or hashlib.sha256(platform.read_bytes()).hexdigest() != "f6930d357763eceb60642c5849f86c489b8463387149c0180e04bd27e206f4dc":
+              sys.exit("::error::Platform definitions changed; revalidate HDMI selection")
+          text = platform.read_text(encoding="utf-8")
+          cml = re.findall(r"(?ms)^If\.cml[ \t]*\{(.*?)^\}[ \t]*$", text)
+          branch = [line.strip() for line in cml[0].splitlines() if line.strip()] if len(cml) == 1 else []
+          guard = [
+              "Condition {", "Type RegexMatch", 'Regex "^Google_(Hatch|Puff)$"',
+              'String "$${sys:class/dmi/id/product_family}"', "}", "True {",
+          ]
+          body = branch[len(guard):-1]
+          assignments = [line.split() for line in body if line.startswith("Define.hdmi")]
+          if (branch[:len(guard)] != guard or branch[-1:] != ["}"]
+                  or not all(line.startswith("Define.") for line in body)
+                  or assignments != [["Define.hdmi", "hdmi234"]]):
+              print(f"::error file={platform.relative_to('repo')}::Expected one Hatch If.cml branch with Define.hdmi hdmi234, found {assignments}")
+              sys.exit(1)
+          hatch_hdmi = assignments[0][1]
+
+          # Strip comments outside quoted strings, preserving escaped quotes.
+          def uncomment(line):
+              quote = None
+              escaped = False
+              for pos, char in enumerate(line):
+                  if escaped:
+                      escaped = False
+                  elif char == "\\":
+                      escaped = True
+                  elif char == quote:
+                      quote = None
+                  elif not quote and char in ("'", '"'):
+                      quote = char
+                  elif not quote and char == "#":
+                      return line[:pos]
+              return line
+
+          for path in sorted(ucm_root.rglob("*.conf")):
+              profile = path.relative_to(ucm_root)
+              rel_path = path.relative_to("repo")
+              lines = [uncomment(line) for line in path.read_text(encoding="utf-8").splitlines()]
+              for i, line in enumerate(lines):
+                  idx = i + 1
+                  m = re.match(r'^\s*SectionDevice\."([^"]+)"', line)
+                  if m:
+                      dev_name = m.group(1)
+                      if not dev_name.startswith("$"):
+                          base_match = re.match(r"^([a-zA-Z]+)", dev_name)
+                          base = base_match.group(1) if base_match else dev_name
+                          if base not in VALID_DEVICES:
+                              print(f"::error file={rel_path},line={idx}::Invalid SectionDevice name '{dev_name}' (Must be one of {VALID_DEVICES})")
+                              errors += 1
+
+                  if not line.strip():
                       continue
-                  fpath = os.path.join(root, f)
-                  rel_path = os.path.relpath(fpath, "repo")
-                  with open(fpath, "r", encoding="utf-8", errors="replace") as fp:
-                      lines = fp.readlines()
-
-                  for idx, line in enumerate(lines, start=1):
-                      # 1. Check SectionDevice naming
-                      m = re.match(r'^\s*SectionDevice\."([^"]+)"', line)
-                      if m:
-                          dev_name = m.group(1)
-                          if not dev_name.startswith("$"):
-                              base_match = re.match(r"^([a-zA-Z]+)", dev_name)
-                              base = base_match.group(1) if base_match else dev_name
-                              if base not in VALID_DEVICES:
-                                  print(f"::error file={rel_path},line={idx}::Invalid SectionDevice name '{dev_name}' (Must be one of {VALID_DEVICES})")
-                                  errors += 1
-
-          # 2. Check Include paths
-          for root, _, files in os.walk(ucm_root):
-              for f in files:
-                  if not f.endswith(".conf"):
+                  # Only the currently used dotted, single-line form is
+                  # supported; fail closed on compound Include syntax.
+                  tokens = list(re.finditer(r'\bInclude\b', line))
+                  supported = list(re.finditer(r'\bInclude\.[^.\s]+\.File\b', line))
+                  if len(tokens) != len(supported):
+                      print(f"::error file={rel_path},line={idx}::Unsupported Include syntax")
+                      errors += 1
                       continue
-                  fpath = os.path.join(root, f)
-                  rel_path = os.path.relpath(fpath, "repo")
-                  with open(fpath, "r", encoding="utf-8") as fp:
-                      for idx, line in enumerate(fp, start=1):
-                          inc = re.search(r'Include\.[^.]+\.File\s+"([^"]+)"', line)
-                          if inc:
-                              inc_target = inc.group(1)
-                              if "$" in inc_target:
-                                  continue
-                              if inc_target.startswith("/"):
-                                  target_local = os.path.join(ucm_root, inc_target.lstrip("/"))
-                                  target_sys = os.path.join(sys_ucm, inc_target.lstrip("/"))
-                                  found = os.path.exists(target_local) or os.path.exists(target_sys)
-                              else:
-                                  target_local = os.path.join(root, inc_target)
-                                  target_sys = os.path.join(sys_ucm, os.path.relpath(root, ucm_root), inc_target)
-                                  found = os.path.exists(target_local) or os.path.exists(target_sys)
-                              if not found:
-                                  print(f"::warning file={rel_path},line={idx}::Referenced Include file not found in local or system tree: {inc_target}")
+                  if (path not in (platform, codecs)
+                          and re.search(r'\bDefineRegex\b|\bDefine\b(?!\.[A-Za-z0-9_])|\bDefine\.(?:hdmi|rt5682s|max98373|max98390|rt1011|rt1015|rt1015p|rt1019p)\b', line)):
+                      print(f"::error file={rel_path},line={idx}::Unexpected DefineRegex, HDMI, optional codec or compound definition")
+                      errors += 1
+                  for inc in re.finditer(r'\bInclude\.[^.]+\.File\b', line):
+                      value = re.match(r'\s+"([^"]+)"', line[inc.end():])
+                      if not value:
+                          print(f"::error file={rel_path},line={idx}::Expected a quoted Include path")
+                          errors += 1
+                          continue
+                      target = value.group(1)
+                      if target == "/codecs/hda/${var:hdmi}.conf" and profile == card / "HiFi.conf":
+                          target = f"/codecs/hda/{hatch_hdmi}.conf"
+                      relative = Path(target[1:]) if target.startswith("/") else profile.parent / target
+                      if relative.is_absolute() or ".." in relative.parts:
+                          print(f"::error file={rel_path},line={idx}::Invalid UCM Include path: {target}")
+                          errors += 1
+                          continue
+                      if str(relative) in manifest and (ucm_root / relative).is_file():
+                          continue
+                      if str(relative) in system_helpers and (sys_ucm / relative).is_file():
+                          continue
+                      if reference_only(profile, lines, i, target):
+                          print(f"[CI] Non-Dratini conditional Include verified upstream only (not installed): {target}")
+                          continue
+                      print(f"::error file={rel_path},line={idx}::Include target unavailable or conditional guard does not match: {target}")
+                      errors += 1
 
           if errors > 0:
               print(f"\n[CI FAILURE] Total {errors} UCM error(s) found.")
