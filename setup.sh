@@ -64,7 +64,7 @@ show_help() {
     echo "  --check, -c          Run full hardware diagnostic check"
     echo "  --sysreport          Generate best-effort pattern-redacted diagnostic archive (not guaranteed anonymization; fail-closed: non-zero exit, no archive on definite failure, unverifiable post-rename outcome reported as unverified and may leave archive; review before sharing)"
     echo "  --uninstall          Uninstall all installed components and restore configs"
-    echo "  --dry-run, -n        Preview all actions without modifying the system"
+    echo "  --dry-run, -n        Preview actions without changing managed files. The run log is still written."
     echo "  --help, -h           Show this help message"
     echo ""
 }

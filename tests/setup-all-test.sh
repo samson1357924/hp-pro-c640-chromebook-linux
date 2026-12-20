@@ -191,6 +191,8 @@ run_action_case() {
 }
 
 test_dry_previews() {
+    run_action_case "preview-help" --help
+    assert_contains "without changing managed files. The run log is still written." "$LAST_OUT" "dry-run help explains logging"
     local script mode report="$SANDBOX/scripts/sysreport.sh" audio="$SANDBOX/audio/install-audio.sh"
     for mode in executable readable; do
         if [ "$mode" = readable ]; then chmod -x "$report"; fi
@@ -241,7 +243,7 @@ test_dry_previews() {
 
 test_owned_previews() {
     local component manifest="$SANDBOX/manifest/install-manifest.json" rc
-    for component in audio power; do
+    for component in audio power ec; do
         printf 'managed\n' > "$SANDBOX/managed"
         printf 'backup\n' > "$SANDBOX/backups/original"
         cat > "$manifest" << EOF_MANIFEST
@@ -253,7 +255,13 @@ EOF_MANIFEST
             CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/" \
             "$REAL_BASH" "$REPO_ROOT/$component/install-$component.sh" --uninstall --dry-run > "$SANDBOX/out" 2>&1 || rc=$?
         assert_eq 0 "$rc" "$component: preview succeeds"
-        assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$SANDBOX/$component.preview")" "$component: preview logged"
+        if [ "$component" = ec ]; then
+            # EC returns after describing its staged uninstall markers.
+            assert_contains "Would record the staged ec uninstall markers" "$(cat "$SANDBOX/ec.preview")" "ec: staged preview logged"
+            assert_not_contains "EC utilities removed" "$(cat "$SANDBOX/out")" "ec: no removal claim"
+        else
+            assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$SANDBOX/$component.preview")" "$component: preview logged"
+        fi
         assert_not_contains "[SUCCESS]" "$(cat "$SANDBOX/$component.preview")" "$component: no removal success"
         if cmp -s "$manifest" "$manifest.before"; then ok; else fail "$component: manifest changed"; fi
         assert_eq managed "$(cat "$SANDBOX/managed")" "$component: target unchanged"
