@@ -13859,8 +13859,10 @@ test_uninstall_dryrun_keyd_ownership_messages() {
         fi
         local after
         after="$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex() if __import__("os").path.exists(sys.argv[1]) else "ABSENT")' "$manifest")"
+        assert_not_contains "[SUCCESS]" "$(cat "$sandbox/log.txt")" "keyboard: no removal success"
         assert_eq "$before" "$after" "[$case_name] dry-run leaves the manifest byte-identical"
         if [ "$case_name" = "managed" ]; then
+            assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$sandbox/log.txt")" "keyboard: preview logged"
             assert_contains "Would disable project-managed keyd service (if active/enabled)" "$(cat "$sandbox/log.txt" 2> /dev/null || echo "")" \
                 "[$case_name] dry-run logs the managed disable"
         else
@@ -18859,7 +18861,13 @@ test_caller_uninstall_rollback_success() {
 # could be defeated by deleting `fi`, moving log_error out of the else branch,
 # or appending a legacy log_success after the guarded one:
 #   if [ "$rollback_rc" -eq 0 ]; then
-#       log_success "<original message>"
+#       if [ "${DRY_RUN:-0}" = "1" ]; then
+#           log_dryrun "Uninstall preview complete; no component changes were applied."
+#       else
+#           log_success "<original message>"
+#       fi
+#   elif [ "${DRY_RUN:-0}" = "1" ]; then
+#       log_error "Uninstall preview failed; no component changes were applied."
 #   else
 #       log_error "<shared incomplete message>"
 #   fi
@@ -18916,13 +18924,19 @@ if len(hits) != 1:
 i = hits[0]
 expected = [
     'if [ "$rollback_rc" -eq 0 ]; then',
+    'if [ "${DRY_RUN:-0}" = "1" ]; then',
+    'log_dryrun "Uninstall preview complete; no component changes were applied."',
+    'else',
     'log_success "' + success_msg + '"',
+    'fi',
+    'elif [ "${DRY_RUN:-0}" = "1" ]; then',
+    'log_error "Uninstall preview failed; no component changes were applied."',
     'else',
     'log_error "' + err_msg + '"',
     'fi',
     'return "$rollback_rc"',
 ]
-actual = body[i - 1:i + 5]
+actual = body[i - 4:i + 8]
 if len(actual) != len(expected) or any(got != want for got, want in zip(actual, expected)):
     sys.exit(1)
 PY
@@ -22618,6 +22632,8 @@ test_uninstall_ownership_fingerprint_dryrun_preview_package_ownership() {
 
         assert_eq "0" "$(cat "$sandbox/uninstall-rc.txt" 2> /dev/null || echo MISSING)" \
             "#55 FP dry preview ($variant): rc 0"
+        assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$sandbox/log.txt")" "fingerprint: preview logged"
+        assert_not_contains "[SUCCESS]" "$(cat "$sandbox/log.txt")" "fingerprint: no removal success"
         assert_eq "$before" "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$mp")" \
             "#55 FP dry preview ($variant): manifest bytes unchanged"
         if [ "$variant" = "owned" ]; then

@@ -8,7 +8,9 @@
 #
 # Hermetic: a sandbox copy of the real setup.sh plus the real libs it
 # sources (logger/distro/backup/syscheck) is run against stub component
-# installers. The real repo setup.sh is never executed. LOG_FILE,
+# installers. Separate dry previews run real audio, power and EC installers
+# with sandbox records and stubbed privileged tools and daemon probes.
+# The real repo setup.sh is never executed. LOG_FILE,
 # TMPDIR and the manifest/backup dirs are all redirected into the
 # sandbox (lib/logger.sh honours LOG_FILE; lib/backup.sh honours
 # CROS_ENABLEMENT_MANIFEST_DIR / CROS_ENABLEMENT_BACKUP_DIR), so nothing
@@ -111,6 +113,7 @@ make_stub() {
     cat > "$tmp_stub" << 'EOF'
 #!/usr/bin/env bash
 printf '%s %s\n' "__NAME__" "$*" >> "${MARKER_DIR:?}/__NAME__.log"
+printf '%s\n' "${DRY_RUN:-unset}" > "${MARKER_DIR:?}/__NAME__.dry-run"
 if [ -f "${MARKER_DIR:?}/fail-__NAME__" ]; then printf '%s stub forced failure\n' "__NAME__" >&2; exit 1; fi
 exit 0
 EOF
@@ -125,6 +128,7 @@ make_stub "$SANDBOX/fingerprint/install-fingerprint.sh" "fingerprint"
 make_stub "$SANDBOX/power/install-power.sh" "power"
 make_stub "$SANDBOX/ec/install-ec.sh" "ec"
 make_stub "$SANDBOX/scripts/detect-hardware.sh" "check"
+make_stub "$SANDBOX/scripts/sysreport.sh" "sysreport"
 
 # ---------------------------------------------------------------------------
 # Case runner
@@ -175,6 +179,145 @@ test_uninstall_prep_failure_continues() {
     assert_contains "--uninstall" "$(cat "$CASE_DIR/keyboard.log")" "uninstall prep failure: keyboard called with uninstall"
     assert_contains "Failed to prepare audio uninstall script" "$LAST_OUT" "uninstall prep failure: preparation error reported"
     make_stub "$SANDBOX/audio/install-audio.sh" "audio"
+}
+
+run_action_case() {
+    CASE_DIR="$SANDBOX/$1"
+    shift
+    mkdir -p "$CASE_DIR"
+    LAST_RC=0
+    MARKER_DIR="$CASE_DIR" LOG_FILE="$CASE_DIR/setup.log" TMPDIR="$SANDBOX/tmp" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" \
+        "$REAL_BASH" "$SANDBOX/setup.sh" "$@" > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
+    LAST_OUT="$(cat "$CASE_DIR/out.txt")"
+}
+
+test_dry_previews() {
+    run_action_case "preview-help" --help
+    assert_contains "without changing managed files. The run log is still written." "$LAST_OUT" "dry-run help explains logging"
+    local script mode actual_mode report="$SANDBOX/scripts/sysreport.sh" audio="$SANDBOX/audio/install-audio.sh"
+    for mode in executable readable; do
+        if [ "$mode" = readable ]; then chmod -x "$report"; fi
+        run_action_case "report-$mode" --sysreport --dry-run
+        assert_eq 0 "$LAST_RC" "dry report ($mode): success"
+        assert_contains "no report was created" "$LAST_OUT" "dry report: preview"
+        if [ -e "$CASE_DIR/sysreport.log" ]; then fail "dry report: script invoked"; else ok; fi
+        if [ -x "$report" ]; then actual_mode=executable; else actual_mode=readable; fi
+        assert_eq "$mode" "$actual_mode" "dry report: mode preserved"
+    done
+    mv "$report" "$report.saved"
+    run_action_case missing-report --dry-run --sysreport
+    assert_eq 1 "$LAST_RC" "dry report: missing script fails"
+    assert_contains "missing or unreadable" "$LAST_OUT" "dry report: diagnostic"
+    mv "$report.saved" "$report"
+    run_action_case real-report --sysreport
+    assert_eq 0 "$LAST_RC" "real report: success"
+    assert_file_exists "$CASE_DIR/sysreport.log" "real report: script invoked"
+    if [ -x "$report" ]; then ok; else fail "real report: executable not restored"; fi
+    mkdir "$SANDBOX/failed-report"
+    touch "$SANDBOX/failed-report/fail-sysreport"
+    run_action_case failed-report --sysreport
+    assert_eq 1 "$LAST_RC" "real report: failure propagated"
+
+    chmod -x "$audio"
+    mkdir "$SANDBOX/failed-uninstall"
+    touch "$SANDBOX/failed-uninstall/fail-fingerprint"
+    for mode in dry failed; do
+        run_action_case "$mode-uninstall" --uninstall --dry-run
+        for script in keyboard audio fingerprint power ec; do
+            assert_eq "$script --uninstall" "$(cat "$CASE_DIR/$script.log")" "$mode: $script arguments"
+            assert_eq 1 "$(cat "$CASE_DIR/$script.dry-run")" "$mode: $script inherits DRY_RUN"
+        done
+        assert_not_contains "All components uninstalled." "$LAST_OUT" "$mode: no success claim"
+        if [ "$mode" = dry ]; then
+            assert_eq 0 "$LAST_RC" "dry uninstall: success"
+            assert_contains "Uninstall preview complete" "$LAST_OUT" "dry uninstall: preview"
+        else
+            assert_eq 1 "$LAST_RC" "dry uninstall: failure aggregated"
+            assert_contains "uninstall previews failed" "$LAST_OUT" "dry uninstall: failure summary"
+            assert_not_contains "Uninstall preview complete" "$LAST_OUT" "dry uninstall: no completion"
+        fi
+    done
+    if [ -x "$audio" ]; then fail "dry uninstall: mode changed"; else ok; fi
+    run_action_case real-uninstall --uninstall
+    assert_eq 0 "$LAST_RC" "real uninstall: success"
+    assert_contains "All components uninstalled." "$LAST_OUT" "real uninstall: success summary"
+}
+
+test_owned_previews() {
+    local component manifest="$SANDBOX/manifest/install-manifest.json" rc
+    local preview_bin="$SANDBOX/preview-bin" scenario tool log
+    local preview_root="$SANDBOX/previews" installer hook="$SANDBOX/previews/resume-hook"
+    mkdir -p "$preview_bin" "$preview_root/ec" || exit 1
+    cp -R "$REPO_ROOT/lib" "$preview_root/" || exit 1
+    # Keep the real hook checks, but point the test copy at a private destination.
+    sed 's|/usr/lib/systemd/system-sleep/c640-ec-sleep.sh|$ROOT_DIR/resume-hook|g' \
+        "$REPO_ROOT/ec/install-ec.sh" > "$preview_root/ec/install-ec.sh" || exit 1
+    grep -Fq 'local sleep_dst="$ROOT_DIR/resume-hook"' "$preview_root/ec/install-ec.sh" || exit 1
+    cat > "$preview_bin/systemctl" << 'EOF_PROBE'
+#!/usr/bin/env bash
+printf '%s\n' "${0##*/} $*" >> "$PREVIEW_CALLS"
+[[ ${0##*/} == systemctl && $# == 2 && $1 == is-active && $2 == c640-battery-limit.service ]] || exit 99
+case "$PREVIEW_CASE" in
+    ec-inactive) echo inactive; exit 3 ;;
+    ec-active) echo active; exit 0 ;;
+    *) echo "Cannot connect to bus" >&2; exit 1 ;;
+esac
+EOF_PROBE
+    chmod +x "$preview_bin/systemctl" || exit 1
+    for tool in sudo service modprobe udevadm alsactl ectool c640-ec; do
+        ln -s systemctl "$preview_bin/$tool" || exit 1
+    done
+    for scenario in audio power ec-inactive ec-active ec-unknown ec-hook; do
+        component="${scenario%%-*}"
+        installer="$REPO_ROOT/$component/install-$component.sh"
+        if [ "$component" = ec ]; then
+            installer="$preview_root/ec/install-ec.sh"
+            if [ "$scenario" = ec-hook ]; then
+                printf 'unowned\n' > "$hook"
+                chmod +x "$hook" || exit 1
+            else
+                [[ ! -e "$hook" && ! -L "$hook" ]] || exit 1
+            fi
+        fi
+        log="$SANDBOX/$scenario.preview"
+        : > "$SANDBOX/calls"
+        printf 'managed\n' > "$SANDBOX/managed"
+        printf 'backup\n' > "$SANDBOX/backups/original"
+        cat > "$manifest" << EOF_MANIFEST
+{"version":"2.0","records":[{"target":"$SANDBOX/managed","component":"$component","was_existing":true,"backup":"$SANDBOX/backups/original","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}
+EOF_MANIFEST
+        cp "$manifest" "$manifest.before"
+        rc=0
+        PATH="$preview_bin:$PATH" PREVIEW_CALLS="$SANDBOX/calls" PREVIEW_CASE="$scenario" TMPDIR="$SANDBOX" \
+            LOG_FILE="$log" CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/" \
+            "$REAL_BASH" "$installer" --uninstall --dry-run > "$SANDBOX/out" 2>&1 || rc=$?
+        assert_eq 0 "$rc" "$scenario: preview succeeds"
+        if [ "$scenario" = ec-hook ]; then
+            assert_eq "" "$(cat "$SANDBOX/calls")" "ec-hook: refused before daemon probe"
+            assert_contains "Would REFUSE uninstall. Cannot establish ownership of the executable EC resume hook" "$(cat "$log")" "ec-hook: refusal logged"
+            assert_not_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "ec-hook: no staged preview"
+            assert_eq unowned "$(cat "$hook")" "ec-hook: contents unchanged"
+            if [ -x "$hook" ]; then ok; else fail "ec-hook: executable bit removed"; fi
+        elif [ "$component" = ec ]; then
+            assert_eq "systemctl is-active c640-battery-limit.service" "$(cat "$SANDBOX/calls")" "$scenario: only daemon probe"
+            if [ "$scenario" = ec-inactive ]; then
+                assert_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "$scenario: staged preview logged"
+            else
+                assert_contains "Would REFUSE to continue the EC uninstall" "$(cat "$log")" "$scenario: refusal logged"
+                assert_not_contains "Would record the staged ec uninstall markers" "$(cat "$log")" "$scenario: no staged preview"
+            fi
+            assert_not_contains "EC utilities removed" "$(cat "$SANDBOX/out")" "ec: no removal claim"
+        else
+            assert_eq "" "$(cat "$SANDBOX/calls")" "$scenario: no host commands"
+            assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$log")" "$scenario: preview logged"
+        fi
+        assert_not_contains "[SUCCESS]" "$(cat "$log")" "$scenario: no removal success"
+        if cmp -s "$manifest" "$manifest.before"; then ok; else fail "$scenario: manifest changed"; fi
+        assert_eq managed "$(cat "$SANDBOX/managed")" "$scenario: target unchanged"
+        assert_eq backup "$(cat "$SANDBOX/backups/original")" "$scenario: backup unchanged"
+    done
 }
 
 test_all_pass() {
@@ -247,12 +390,14 @@ test_check_failure_fails_all() {
     assert_not_contains "$SUCCESS_BANNER" "$LAST_OUT" "check-failure: no success banner"
 }
 
+test_dry_previews
 test_all_pass
 test_audio_failure_continues
 test_install_prep_failure_continues
 test_keyboard_failure_continues
 test_check_failure_fails_all
 test_uninstall_prep_failure_continues
+test_owned_previews
 
 echo "setup-all-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

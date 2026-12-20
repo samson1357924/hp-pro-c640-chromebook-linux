@@ -64,7 +64,7 @@ show_help() {
     echo "  --check, -c          Run full hardware diagnostic check"
     echo "  --sysreport          Generate best-effort pattern-redacted diagnostic archive (not guaranteed anonymization; fail-closed: non-zero exit, no archive on definite failure, unverifiable post-rename outcome reported as unverified and may leave archive; review before sharing)"
     echo "  --uninstall          Uninstall all installed components and restore configs"
-    echo "  --dry-run, -n        Preview all actions without modifying the system"
+    echo "  --dry-run, -n        Preview actions without changing managed files. The run log is still written."
     echo "  --help, -h           Show this help message"
     echo ""
 }
@@ -159,16 +159,33 @@ run_check() {
 }
 
 run_sysreport() {
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ ! -f "$SCRIPT_DIR/scripts/sysreport.sh" ] || [ ! -r "$SCRIPT_DIR/scripts/sysreport.sh" ]; then
+            log_error "Cannot preview diagnostic archive: scripts/sysreport.sh is missing or unreadable."
+            return 1
+        fi
+        log_dryrun "Would generate a diagnostic archive; no report was created."
+        return 0
+    fi
     make_executable "$SCRIPT_DIR/scripts/sysreport.sh" || return $?
     "$SCRIPT_DIR/scripts/sysreport.sh"
 }
 
 run_uninstall() {
-    log_section "Uninstalling All HP Pro c640 Linux Enablement Components"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_section "Previewing Uninstall of All HP Pro c640 Linux Enablement Components"
+    else
+        log_section "Uninstalling All HP Pro c640 Linux Enablement Components"
+    fi
     local failed=0
     local component script
     for component in keyboard audio fingerprint power ec; do
         script="$SCRIPT_DIR/$component/install-$component.sh"
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            # All component installers use Bash. Preview without changing mode.
+            bash "$script" --uninstall || failed=1
+            continue
+        fi
         if ! make_executable "$script"; then
             log_error "Failed to prepare $component uninstall script; skipping it."
             failed=1
@@ -178,10 +195,18 @@ run_uninstall() {
     done
 
     if [ "$failed" -ne 0 ]; then
-        log_error "One or more components failed to uninstall; check the log above."
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_error "One or more uninstall previews failed; no uninstall was attempted."
+        else
+            log_error "One or more components failed to uninstall; check the log above."
+        fi
         return 1
     fi
-    log_success "All components uninstalled."
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Uninstall preview complete; no components were uninstalled."
+    else
+        log_success "All components uninstalled."
+    fi
 }
 
 # Parse CLI flags
