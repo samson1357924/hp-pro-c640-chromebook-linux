@@ -1476,10 +1476,12 @@ _uninstall_fp_body() {
     # contradict the WARN/FAIL lines and the documented contract.
     if [ "$rollback_rc" -eq 0 ]; then
         if [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Uninstall preview complete; no changes were made."
+            log_dryrun "Uninstall preview complete; no component changes were applied."
         else
             log_success "Fingerprint driver uninstallation finished."
         fi
+    elif [ "${DRY_RUN:-0}" = "1" ]; then
+        log_error "Uninstall preview failed; no component changes were applied."
     else
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
     fi

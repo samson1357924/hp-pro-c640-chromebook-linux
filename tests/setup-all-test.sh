@@ -179,41 +179,86 @@ test_uninstall_prep_failure_continues() {
     make_stub "$SANDBOX/audio/install-audio.sh" "audio"
 }
 
-test_dry_previews() {
-    local mode script
-    for mode in sysreport uninstall; do
-        CASE_DIR="$SANDBOX/dry-$mode"
-        mkdir -p "$CASE_DIR"
-        if [ "$mode" = sysreport ]; then chmod -x "$SANDBOX/scripts/sysreport.sh"; fi
-        LAST_RC=0
-        MARKER_DIR="$CASE_DIR" LOG_FILE="$CASE_DIR/setup.log" TMPDIR="$SANDBOX/tmp" \
-            CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" \
-            "$REAL_BASH" "$SANDBOX/setup.sh" "--$mode" --dry-run > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
-        LAST_OUT="$(cat "$CASE_DIR/out.txt")"
-        assert_eq "0" "$LAST_RC" "dry $mode: success"
-        if [ "$mode" = sysreport ]; then
-            assert_contains "no report was created" "$LAST_OUT" "dry report: preview"
-            if [ -e "$CASE_DIR/sysreport.log" ] || [ -x "$SANDBOX/scripts/sysreport.sh" ]; then
-                fail "dry report: script was invoked or modified"
-            else ok; fi
-        else
-            assert_contains "Uninstall preview complete" "$LAST_OUT" "dry uninstall: preview"
-            assert_not_contains "All components uninstalled." "$LAST_OUT" "dry uninstall: no success claim"
-            for script in keyboard audio fingerprint power ec; do
-                assert_file_exists "$CASE_DIR/$script.log" "dry uninstall: $script preview invoked"
-                assert_eq "1" "$(cat "$CASE_DIR/$script.dry-run")" "dry uninstall: $script inherits DRY_RUN"
-            done
-        fi
-    done
-    CASE_DIR="$SANDBOX/real-sysreport"
+run_action_case() {
+    CASE_DIR="$SANDBOX/$1"
+    shift
     mkdir -p "$CASE_DIR"
     LAST_RC=0
     MARKER_DIR="$CASE_DIR" LOG_FILE="$CASE_DIR/setup.log" TMPDIR="$SANDBOX/tmp" \
         CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" \
-        "$REAL_BASH" "$SANDBOX/setup.sh" --sysreport > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
-    assert_eq "0" "$LAST_RC" "real report: success"
+        "$REAL_BASH" "$SANDBOX/setup.sh" "$@" > "$CASE_DIR/out.txt" 2>&1 || LAST_RC=$?
+    LAST_OUT="$(cat "$CASE_DIR/out.txt")"
+}
+
+test_dry_previews() {
+    local script mode report="$SANDBOX/scripts/sysreport.sh" audio="$SANDBOX/audio/install-audio.sh"
+    for mode in executable readable; do
+        if [ "$mode" = readable ]; then chmod -x "$report"; fi
+        run_action_case "report-$mode" --sysreport --dry-run
+        assert_eq 0 "$LAST_RC" "dry report ($mode): success"
+        assert_contains "no report was created" "$LAST_OUT" "dry report: preview"
+        if [ -e "$CASE_DIR/sysreport.log" ]; then fail "dry report: script invoked"; else ok; fi
+    done
+    if [ -x "$report" ]; then fail "dry report: mode changed"; else ok; fi
+    mv "$report" "$report.saved"
+    run_action_case missing-report --dry-run --sysreport
+    assert_eq 1 "$LAST_RC" "dry report: missing script fails"
+    assert_contains "missing or unreadable" "$LAST_OUT" "dry report: diagnostic"
+    mv "$report.saved" "$report"
+    run_action_case real-report --sysreport
+    assert_eq 0 "$LAST_RC" "real report: success"
     assert_file_exists "$CASE_DIR/sysreport.log" "real report: script invoked"
-    if [ -x "$SANDBOX/scripts/sysreport.sh" ]; then ok; else fail "real report: executable restored"; fi
+    if [ -x "$report" ]; then ok; else fail "real report: executable not restored"; fi
+    mkdir "$SANDBOX/failed-report"
+    touch "$SANDBOX/failed-report/fail-sysreport"
+    run_action_case failed-report --sysreport
+    assert_eq 1 "$LAST_RC" "real report: failure propagated"
+
+    chmod -x "$audio"
+    mkdir "$SANDBOX/failed-uninstall"
+    touch "$SANDBOX/failed-uninstall/fail-fingerprint"
+    for mode in dry failed; do
+        run_action_case "$mode-uninstall" --uninstall --dry-run
+        for script in keyboard audio fingerprint power ec; do
+            assert_eq "$script --uninstall" "$(cat "$CASE_DIR/$script.log")" "$mode: $script arguments"
+            assert_eq 1 "$(cat "$CASE_DIR/$script.dry-run")" "$mode: $script inherits DRY_RUN"
+        done
+        assert_not_contains "All components uninstalled." "$LAST_OUT" "$mode: no success claim"
+        if [ "$mode" = dry ]; then
+            assert_eq 0 "$LAST_RC" "dry uninstall: success"
+            assert_contains "Uninstall preview complete" "$LAST_OUT" "dry uninstall: preview"
+        else
+            assert_eq 1 "$LAST_RC" "dry uninstall: failure aggregated"
+            assert_contains "uninstall previews failed" "$LAST_OUT" "dry uninstall: failure summary"
+            assert_not_contains "Uninstall preview complete" "$LAST_OUT" "dry uninstall: no completion"
+        fi
+    done
+    if [ -x "$audio" ]; then fail "dry uninstall: mode changed"; else ok; fi
+    run_action_case real-uninstall --uninstall
+    assert_eq 0 "$LAST_RC" "real uninstall: success"
+    assert_contains "All components uninstalled." "$LAST_OUT" "real uninstall: success summary"
+}
+
+test_owned_previews() {
+    local component manifest="$SANDBOX/manifest/install-manifest.json" rc
+    for component in audio power; do
+        printf 'managed\n' > "$SANDBOX/managed"
+        printf 'backup\n' > "$SANDBOX/backups/original"
+        cat > "$manifest" << EOF_MANIFEST
+{"version":"2.0","records":[{"target":"$SANDBOX/managed","component":"$component","was_existing":true,"backup":"$SANDBOX/backups/original","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}
+EOF_MANIFEST
+        cp "$manifest" "$manifest.before"
+        rc=0
+        LOG_FILE="$SANDBOX/$component.preview" CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" \
+            CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups" CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/" \
+            "$REAL_BASH" "$REPO_ROOT/$component/install-$component.sh" --uninstall --dry-run > "$SANDBOX/out" 2>&1 || rc=$?
+        assert_eq 0 "$rc" "$component: preview succeeds"
+        assert_contains "[DRY-RUN] Uninstall preview complete" "$(cat "$SANDBOX/$component.preview")" "$component: preview logged"
+        assert_not_contains "[SUCCESS]" "$(cat "$SANDBOX/$component.preview")" "$component: no removal success"
+        if cmp -s "$manifest" "$manifest.before"; then ok; else fail "$component: manifest changed"; fi
+        assert_eq managed "$(cat "$SANDBOX/managed")" "$component: target unchanged"
+        assert_eq backup "$(cat "$SANDBOX/backups/original")" "$component: backup unchanged"
+    done
 }
 
 test_all_pass() {
@@ -292,6 +337,7 @@ test_install_prep_failure_continues
 test_keyboard_failure_continues
 test_check_failure_fails_all
 test_uninstall_prep_failure_continues
+test_owned_previews
 
 echo "setup-all-test: PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -ne 0 ]; then

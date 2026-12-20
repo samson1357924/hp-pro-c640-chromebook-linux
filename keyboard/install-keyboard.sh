@@ -2991,10 +2991,12 @@ _uninstall_keyboard_body() {
     # would mislead both users and log parsers (see docs/UNINSTALL.md).
     if [ "$rollback_rc" -eq 0 ]; then
         if [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Uninstall preview complete; no changes were made."
+            log_dryrun "Uninstall preview complete; no component changes were applied."
         else
             log_success "Keyboard mapping uninstallation completed."
         fi
+    elif [ "${DRY_RUN:-0}" = "1" ]; then
+        log_error "Uninstall preview failed; no component changes were applied."
     else
         log_error "Uninstall incomplete; retained state will be retried (see FAIL/WARN lines above)."
     fi

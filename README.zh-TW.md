@@ -64,7 +64,7 @@ chmod +x setup.sh
 | **執行系統硬體綜合診斷** | `./setup.sh --check` (或 `./scripts/detect-hardware.sh`) |
 | **產生去敏診斷包** | `./scripts/sysreport.sh` — 產生 `c640-diagnostic-*.tar.gz`（預設輸出至 repo 根目錄；可用 `C640_SYSREPORT_OUTPUT_DIR` 覆寫）；fail-closed（去敏、列出檔案或確定發佈失敗時以非零結束且不產生封存檔；重新命名後無法驗證時會回報未驗證，目的地可能保留封存檔）；僅為盡力而為的樣式去敏，不保證完全匿名化（分享前請先檢視） |
 | **檢查 S0ix Modern Standby／執行休眠診斷** | `./scripts/check-s0ix.sh`（info 模式：不會休眠；透過 sudo 讀取 PMC，可能自動掛載 debugfs）或 `./scripts/check-s0ix.sh --test-suspend`（另外執行 `rtcwake` freeze 休眠；需要 sudo 與 debugfs；門檻為所設定休眠時間的 70%；退出碼：`0` 通過／可評估、`1` 失敗、`2` 部分、`3` 無法使用、`64` 用法／設定錯誤） |
-| **預覽模式（不改動系統檔案）** | `./setup.sh --all --dry-run` |
+| **預覽模式（不更動受管理的檔案，仍會寫入執行記錄）** | `./setup.sh --all --dry-run` |
 | **一鍵解除安裝與復原系統** | `./setup.sh --uninstall` |
 
 ---
