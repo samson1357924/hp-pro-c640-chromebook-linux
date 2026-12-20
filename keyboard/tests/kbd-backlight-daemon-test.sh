@@ -956,7 +956,8 @@ reset_case() {
     rm -f "$D_STATE_DIR"/.warned.* 2> /dev/null || true
     _C640_ZERO_STREAK=0
     _C640_BLANK_COOLDOWN=0
-    rm -f "$IDLE_DIM_FILE".{deferred,deferred-gen,previous,session,uncertain}
+    rm -f "$IDLE_DIM_FILE".{deferred,deferred-gen,previous,rollback,session,uncertain}
+    rmdir "$IDLE_DIM_FILE".transfer.* 2> /dev/null || true
     _C640_IDLE_DIM_UNKNOWN_TICKS=0
     last_user_brightness=""
     _C640_IDLE_DIM_STATE=""
@@ -1094,6 +1095,9 @@ mv() {
     if [ "${STUB_GEN_MV_NOOP:-0}" = "1" ] \
         && [ "$dest" = "${STUB_GEN_MV_NOOP_DEST:-$RESTORE_GEN_FILE}" ]; then
         return 0
+    fi
+    if [ "${STUB_ROLLBACK_FAIL:-0}" = 1 ] && [ "${3:-}" = "$IDLE_DIM_FILE.previous" ]; then
+        return 1
     fi
     command mv "$@" || return 1
     if [ "${STUB_DIM_CORRUPT:-0}" = 1 ] && [ "$dest" = "$IDLE_DIM_FILE" ]; then
@@ -2033,7 +2037,7 @@ export STUB_GSD_GET_FAIL=1
 run_fn save_state
 export STUB_GSD_GET_FAIL=0
 assert_file "empty gsd pct does not confirm a manual off" "$STATE_FILE" "30"
-if grep -q 'Properties.Get' "$GDBUS_LOG"; then
+if grep -q 'Properties.Get .*Brightness' "$GDBUS_LOG"; then
     ok "b6b: gsd pct query was actually attempted (backend present)"
 else
     bad "b6b: no Properties.Get; empty-pct path not covered (log: $(cat "$GDBUS_LOG"))"
@@ -2047,7 +2051,7 @@ export STUB_GSD_FAIL=1
 run_fn save_state
 export STUB_GSD_FAIL=0
 assert_file "absent gsd backend does not confirm a manual off" "$STATE_FILE" "30"
-if grep -q 'Properties.Get' "$GDBUS_LOG"; then
+if grep -q 'Properties.Get .*Brightness' "$GDBUS_LOG"; then
     bad "backend-absent case must not query gsd pct (log: $(cat "$GDBUS_LOG"))"
 else
     ok "backend-absent case performs no gsd pct query"
@@ -8029,11 +8033,9 @@ assert_absent "IDIM-9n2: retry tick stays frozen (no last-user)" "$LAST_USER_FIL
 # _idle_dim_target asserts pin the arithmetic; the full-chain assert
 # then proves the value lands in fake sysfs.  Stub conversion limit:
 # the gdbus stub models gsd-power as pct == raw (true only at max=100),
-# so at max=24000 its Properties.Set leg lands 30 -- not 7200 -- in the
-# fake sysfs, verification rejects it, and the UPower repair leg (which
-# writes the raw 7200) is what lands sysfs at 7200.  The helper asserts
-# are therefore the formula pin; the chain assert pins end-to-end
-# landing through the repair path.
+# so model a no-op gsd cache hit. This leaves the snapshot unchanged
+# and permits the direct UPower repair to send raw 7200. An intervening
+# physical change must now cancel the repair.
 reset_case
 arm_idle_dim
 printf '5\n' > "$RESTORE_GEN_FILE"
@@ -8051,6 +8053,7 @@ printf '12000\n' > "$FAKE_SYSFS"
 printf '50\n' > "$PCT_FILE"
 run_fn sample_brightness_once
 assert_file "IDIM-9o: entry saves '12000 dim'" "$IDLE_DIM_FILE" "12000 dim"
+export STUB_GSD_NOOP=1
 run_fn sample_brightness_once
 assert_eq "IDIM-9o: exactly one Properties.Set" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 assert_file "IDIM-9o: fake sysfs lands at target 7200" "$FAKE_SYSFS" "7200"
@@ -8738,12 +8741,20 @@ assert_file "S3-RG2-takeover: last-user records the restored value" "$LAST_USER_
 run_fn sample_brightness_once
 assert_eq "S3-RG2-takeover: no second write on the following tick" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 
+# The fast sleep stub releases both workers together. The PID-file
+# flock stub cannot atomically arbitrate simultaneous acquisitions.
+# Exercise the kernel lock on the test-private file for both controls.
+s3_run_guard_control() (
+    flock() { command -p flock "$@"; }
+    run_fn guard_unblank 50
+    wait 2> /dev/null || true
+)
+
 # S3-RG2 (nodim control): exactly one guard re-set.
 reset_case
 s3_arm_guard
 export STUB_IDLETIME_MS=1000
-run_fn guard_unblank 50
-wait 2> /dev/null || true
+s3_run_guard_control
 assert_eq "S3-RG2-nodim: nodim guard re-sets exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 assert_file "S3-RG2-nodim: nodim guard restores RAW 50" "$RAW_FILE" "50"
 
@@ -8751,8 +8762,7 @@ assert_file "S3-RG2-nodim: nodim guard restores RAW 50" "$RAW_FILE" "50"
 reset_case
 s3_arm_guard
 export STUB_IDLETIME_MS=fail
-run_fn guard_unblank 50
-wait 2> /dev/null || true
+s3_run_guard_control
 assert_eq "S3-RG2-unknown: unknown guard re-sets exactly once" "1" "$(grep -c 'Properties.Set' "$SET_LOG" || true)"
 assert_file "S3-RG2-unknown: unknown guard restores RAW 50" "$RAW_FILE" "50"
 
@@ -9509,6 +9519,444 @@ assert_eq "persistent relight: guard cooldown" 1 "$(grep -c arm "$SET_LOG")"
 run_fn sample_brightness_once
 assert_eq "persistent relight: eventual retry" 2 "$(grep -c arm "$SET_LOG")"
 eval "$_orig_blank_guard"
+
+# Concurrent sessions receive the same pre-sleep signal. No capture or
+# cleanup in the background, including if the VT changes mid-capture.
+reset_case
+arm_idle_dim
+export STUB_SESSION_ACTIVE=false STUB_IDLETIME_MS=0
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '80\n' > "$_probe"; done
+run_fn _prepare_local_sleep
+assert_absent "background pre: no foreign STATE" "$STATE_FILE"
+assert_absent "background pre: no cleanup fence" "$CYCLE_BEGIN_FILE"
+run_fn restore_from_local_state
+assert_eq "background resume: no writes" 0 "$(grep -c . "$SET_LOG" || true)"
+export STUB_SESSION_ACTIVE=true STUB_GNOME_ACTIVE=true
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '20\n' > "$_probe"; done
+run_fn handle_blank
+wait 2> /dev/null || true
+assert_file "foreground blank: saves own 20" "$STATE_FILE" 20
+export STUB_GNOME_ACTIVE=false
+run_fn handle_unblank
+wait 2> /dev/null || true
+assert_file "foreground unblank: restores own 20" "$FAKE_SYSFS" 20
+reset_case
+arm_idle_dim
+export STUB_SESSION_ACTIVE=false
+write_state 25
+run_fn _prepare_local_sleep
+assert_file "background pre: keeps own recovery" "$STATE_FILE" 25
+assert_eq "background resume: existing recovery defers" 2 "$(run_fn_rc restore_from_local_state)"
+reset_case
+arm_idle_dim
+_orig_status="$(declare -f _session_status)"
+_orig_compute="$(declare -f compute_save_brightness)"
+rm -f "$TMP_DIR/switched"
+_session_status() {
+    if [ -f "$TMP_DIR/switched" ]; then echo inactive; else echo active; fi
+}
+compute_save_brightness() {
+    touch "$TMP_DIR/switched"
+    echo 80
+}
+run_fn _prepare_local_sleep
+assert_absent "VT change during pre: no capture" "$STATE_FILE"
+assert_absent "VT change during pre: no fence" "$CYCLE_BEGIN_FILE"
+eval "$_orig_compute"
+eval "$_orig_status"
+
+# User activity and a brightness change before the first wake tick.
+for _action in blank suspend; do
+    for _level in 40 0; do
+        reset_case
+        arm_idle_dim
+        s3_enter_dim_50
+        export STUB_IDLETIME_MS=0
+        for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '%s\n' "$_level" > "$_probe"; done
+        if [ "$_action" = blank ]; then
+            export STUB_GNOME_ACTIVE=true
+            run_fn handle_blank
+        else
+            run_fn save_state
+            s3_setup_pointer_handoff "$_level"
+            export STUB_GNOME_ACTIVE=true
+            for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+            run_fn handle_resume
+        fi
+        wait 2> /dev/null || true
+        assert_file "wake before sampler: $_action saved $_level" "$STATE_FILE" "$_level"
+        export STUB_GNOME_ACTIVE=false
+        run_fn handle_unblank
+        wait 2> /dev/null || true
+        assert_file "wake before sampler: $_action restored $_level" "$FAKE_SYSFS" "$_level"
+    done
+done
+
+_orig_date="$(declare -f date)"
+date() {
+    if [ "$1" = +%s ]; then echo "$_clock"; else command date "$@"; fi
+}
+for _outcome in dim blank changed epoch expired; do
+    reset_case
+    arm_idle_dim
+    _clock=1000
+    export STUB_IDLETIME_MS=0
+    s3_enter_dim_50
+    _clock=1005
+    export STUB_IDLETIME_MS=fail
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '30\n' > "$_probe"; done
+    run_fn sample_brightness_once
+    assert_present "frozen cache: proof established ($_outcome)" "$IDLE_DIM_FILE.uncertain"
+    _clock=1020
+    case "$_outcome" in
+        dim)
+            export STUB_IDLETIME_MS=151000
+            run_fn sample_brightness_once
+            assert_file "frozen cache: recovered after 20s" "$IDLE_DIM_FILE" "50 dim"
+            ;;
+        blank)
+            export STUB_GNOME_ACTIVE=true
+            run_fn save_state
+            assert_file "frozen cache: saved during outage" "$STATE_FILE" 50
+            ;;
+        *)
+            case "$_outcome" in
+                expired) _clock=1601 ;;
+                epoch) printf '2\n' > "$RESTORE_RETRY_EPOCH_FILE" ;;
+                changed) export STUB_IDLE_BRIGHTNESS=20 ;;
+            esac
+            assert_eq "frozen cache: reject $_outcome" 30 "$(compute_save_brightness 2> /dev/null)"
+            ;;
+    esac
+done
+eval "$_orig_date"
+
+# All retries lose their transaction before they can establish a pin.
+for _fault in lock link publish replacement; do
+    reset_case
+    s3_arm_retry
+    case "$_fault" in
+        lock) export STUB_FLOCK_FAIL_FD=202 STUB_FLOCK_FAIL_COUNT=50 ;;
+        link | replacement) ln() { return 1; } ;;
+        publish) export STUB_GEN_MV_FAIL=1 STUB_GEN_MV_FAIL_DEST="$IDLE_DIM_FILE.deferred-gen" ;;
+    esac
+    run_fn schedule_restore_retries 5 0.5 1.5 3
+    wait 2> /dev/null || true
+    assert_absent "deferred $_fault: no completed pin" "$IDLE_DIM_FILE.deferred-gen"
+    assert_log_matches "deferred $_fault: logged" "$DAEMON_ERR" 'transfer incomplete'
+    export STUB_FLOCK_FAIL_COUNT=0 STUB_GEN_MV_FAIL=0 STUB_IDLETIME_MS=0
+    unset -f ln || true
+    if [ "$_fault" = replacement ]; then
+        mv "$STATE_FILE" "$TMP_DIR/old-state"
+        write_state 50
+    fi
+    run_fn sample_brightness_once
+    run_fn sample_brightness_once
+    if [ "$_fault" = replacement ]; then
+        assert_file "deferred replacement: preserved new inode" "$STATE_FILE" 50
+        continue
+    fi
+    assert_absent "deferred $_fault: original consumed" "$STATE_FILE"
+    assert_file "deferred $_fault: restored" "$FAKE_SYSFS" 50
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '80\n' > "$_probe"; done
+    export STUB_GNOME_ACTIVE=true
+    run_fn handle_blank
+    wait 2> /dev/null || true
+    assert_file "deferred $_fault: next blank saved 80" "$STATE_FILE" 80
+    export STUB_GNOME_ACTIVE=false
+    run_fn handle_unblank
+    wait 2> /dev/null || true
+    assert_file "deferred $_fault: next wake restored 80" "$FAKE_SYSFS" 80
+done
+
+# Retry the decision at the actual writer, after slow Get and failed Set.
+_orig_get="$(declare -f gsd_get_pct)"
+_orig_verify="$(declare -f verify_brightness)"
+for _event in activity expired fallback; do
+    reset_case
+    arm_idle_dim
+    s3_enter_dim_50
+    export STUB_IDLETIME_FILE="$TMP_DIR/idle-change" C640_KBD_MONOTONIC_FILE="$FAKE_UPTIME"
+    printf '151000\n' > "$STUB_IDLETIME_FILE"
+    printf '1.0 0\n' > "$FAKE_UPTIME"
+    if [ "$_event" = fallback ]; then
+        export STUB_GSD_NOOP=1
+        verify_brightness() {
+            printf '0\n' > "$STUB_IDLETIME_FILE"
+            return 1
+        }
+    else
+        gsd_get_pct() {
+            if [ "$_event" = activity ]; then
+                printf '0\n' > "$STUB_IDLETIME_FILE"
+            else
+                printf '10.0 0\n' > "$FAKE_UPTIME"
+            fi
+            echo 50
+        }
+    fi
+    run_fn sample_brightness_once
+    assert_file "backend $_event: no stale correction" "$FAKE_SYSFS" 50
+    assert_eq "backend $_event: no fallback" 0 "$(grep -c UPower "$SET_LOG" || true)"
+    if [ "$_event" = fallback ]; then
+        assert_eq "backend fallback: first write attempted" 1 "$(grep -c Properties.Set "$SET_LOG" || true)"
+    else
+        assert_eq "backend $_event: no initial write" 0 "$(grep -c Properties.Set "$SET_LOG" || true)"
+        assert_absent "backend $_event: no sentinel" "$SELF_WRITE_SENTINEL_FILE"
+    fi
+    eval "$_orig_get"
+    eval "$_orig_verify"
+    unset STUB_IDLETIME_FILE
+done
+
+reset_case
+write_state 50
+_orig_lock="$(declare -f _acquire_write_lock)"
+declare -f _acquire_write_lock | sed '1s/^_acquire_write_lock ()/real_lock_resume ()/' > "$TMP_DIR/resume-lock.def"
+# shellcheck disable=SC1090
+source "$TMP_DIR/resume-lock.def"
+_acquire_write_lock() {
+    real_lock_resume || return 1
+    if [ -f "$RESTORE_PENDING_FILE" ]; then export STUB_GNOME_ACTIVE=true; fi
+}
+assert_eq "restore reblank at lock: defer" 2 "$(run_fn_rc restore_state)"
+assert_file "restore reblank at lock: saved value recovered" "$STATE_FILE" 50
+assert_absent "restore reblank at lock: no PENDING" "$RESTORE_PENDING_FILE"
+assert_eq "restore reblank at lock: no write" 0 "$(grep -c . "$SET_LOG" || true)"
+eval "$_orig_lock"
+
+# Drop foreground between sysfs failure and ectool, and between ectool
+# and its elevated retry.
+for _step in sysfs ectool; do
+    reset_case
+    export C640_KBD_FORCE_LEGACY=1
+    if [ "$_step" = sysfs ]; then chmod 444 "$FAKE_SYSFS"; else rm -f "$FAKE_SYSFS"; fi
+    sudo() {
+        if [ "$2" = tee ]; then
+            touch "$TMP_DIR/switched-legacy"
+        else
+            echo elevated >> "$SET_LOG"
+        fi
+        return 1
+    }
+    ectool() {
+        echo direct >> "$SET_LOG"
+        touch "$TMP_DIR/switched-legacy"
+        return 1
+    }
+    _session_status() {
+        if [ -e "$TMP_DIR/switched-legacy" ]; then echo inactive; else echo active; fi
+    }
+    run_fn set_brightness 30
+    assert_present "legacy $_step: switch occurred" "$TMP_DIR/switched-legacy"
+    assert_eq "legacy $_step: no elevated retry" 0 "$(grep -c elevated "$SET_LOG" || true)"
+    if [ "$_step" = sysfs ]; then
+        assert_eq "legacy sysfs: no ectool retry" 0 "$(grep -c direct "$SET_LOG" || true)"
+        chmod 644 "$FAKE_SYSFS"
+    fi
+    rm -f "$TMP_DIR/switched-legacy"
+    unset -f sudo ectool
+    eval "$_orig_status"
+done
+
+# A wake at exactly a zero target does not prove a missed restore OR a
+# manual off. Wait for positive evidence and retain the only recovery copy.
+reset_case
+arm_idle_dim
+export STUB_IDLE_BRIGHTNESS=0
+s3_enter_dim_50
+run_fn sample_brightness_once
+assert_file "zero target: dimmed" "$FAKE_SYSFS" 0
+export STUB_IDLETIME_MS=0
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+assert_log_matches "zero target: ambiguity visible" "$DAEMON_ERR" 'ambiguous zero'
+run_fn sample_brightness_once
+assert_file "zero target: remains off" "$FAKE_SYSFS" 0
+assert_file "zero target: only recovery copy retained" "$IDLE_DIM_FILE" '50 exit'
+assert_absent "zero target: no false manual off" "$LAST_USER_FILE"
+assert_eq "zero target: blank respects off" 0 "$(compute_save_brightness 2> /dev/null)"
+printf '50\n' > "$PCT_FILE"
+run_fn sample_brightness_once
+assert_file "zero target: positive restore repaired" "$FAKE_SYSFS" 50
+assert_absent "zero target: verified restore retired" "$IDLE_DIM_FILE"
+
+# An old entry mtime does not mean the user stopped idling long ago.
+reset_case
+arm_idle_dim
+s3_enter_dim_50
+run_fn sample_brightness_once
+touch -d '1 hour ago' "$IDLE_DIM_FILE"
+export STUB_IDLETIME_MS=0
+run_fn seed_last_user_from_current
+assert_file "restart: exact idle target retains old entry" "$IDLE_DIM_FILE" "50 dim"
+run_fn sample_brightness_once
+run_fn sample_brightness_once
+assert_file "restart: matched target repaired" "$FAKE_SYSFS" 50
+
+reset_case
+s3_arm_retry
+run_fn schedule_restore_retries 5 0.5
+wait 2> /dev/null || true
+assert_present "opt-out: deferred pin established" "$IDLE_DIM_FILE.deferred"
+touch "$IDLE_DIM_FILE.uncertain" "$IDLE_DIM_FILE.previous"
+export C640_KBD_ENABLE_IDLE_DIM=0 STUB_SESSION_ACTIVE=false
+run_fn sample_brightness_once
+for _part in deferred deferred-gen uncertain previous; do
+    assert_absent "opt-out: retired $_part" "$IDLE_DIM_FILE.$_part"
+done
+assert_file "opt-out: preserves ordinary STATE" "$STATE_FILE" 50
+export C640_KBD_ENABLE_IDLE_DIM=1 STUB_SESSION_ACTIVE=true STUB_IDLETIME_MS=0
+run_fn sample_brightness_once
+wait 2> /dev/null || true
+assert_eq "opt-out: no resurrected retry on re-enable" 0 "$(grep -c . "$SET_LOG" || true)"
+run_fn handle_unblank
+wait 2> /dev/null || true
+assert_file "opt-out: ordinary recovery still works" "$FAKE_SYSFS" 50
+
+# Failed rollback and interrupted publication both recover a verified
+# inode. A stale, unpaired .previous is never valid recovery.
+for _recovery in retry restart; do
+    reset_case
+    arm_idle_dim
+    s3_enter_dim_50
+    run_fn sample_brightness_once
+    export STUB_IDLETIME_MS=0
+    if [ "$_recovery" = retry ]; then
+        STUB_DIM_CORRUPT=1
+        STUB_ROLLBACK_FAIL=1
+        run_fn sample_brightness_once
+        STUB_ROLLBACK_FAIL=0
+    else
+        _write_pending_dim_backup
+        printf 'broken\n' > "$TMP_DIR/broken"
+        mv -Tf "$TMP_DIR/broken" "$IDLE_DIM_FILE"
+    fi
+    assert_file "interrupted $_recovery: primary invalid" "$IDLE_DIM_FILE" broken
+    assert_eq "interrupted $_recovery: reader sees 50" 50 "$(_read_idle_dim_pre_dim)"
+    if [ "$_recovery" = restart ]; then run_fn seed_last_user_from_current; fi
+    run_fn sample_brightness_once
+    assert_file "interrupted $_recovery: valid exit" "$IDLE_DIM_FILE" '50 exit'
+    assert_absent "interrupted $_recovery: rollback completed" "$IDLE_DIM_FILE.rollback"
+    run_fn sample_brightness_once
+    assert_file "interrupted $_recovery: LED restored" "$FAKE_SYSFS" 50
+done
+reset_case
+arm_idle_dim
+printf '70 dim\n' > "$IDLE_DIM_FILE.previous"
+export STUB_GEN_MV_FAIL=1 STUB_GEN_MV_FAIL_DEST="$IDLE_DIM_FILE"
+s3_enter_dim_50
+assert_absent "unpaired stale backup cannot revive" "$IDLE_DIM_FILE"
+
+# Recovery can run before the next sampler tick. Do not lose a newer
+# corroborated user choice to an unfinished or newly pinned transfer.
+for _event in blank restart short zero; do
+    reset_case
+    s3_arm_retry
+    if [ "$_event" = short ]; then rm -f "$IDLE_DIM_FILE"; fi
+    if [ "$_event" = blank ]; then ln() { return 1; }; fi
+    if [ "$_event" = zero ]; then export STUB_IDLE_BRIGHTNESS=0; fi
+    run_fn schedule_restore_retries 5 0.5
+    wait 2> /dev/null || true
+    unset -f ln || true
+    _want=40
+    if [ "$_event" = zero ]; then
+        run_fn sample_brightness_once
+        _want=0
+    fi
+    export STUB_IDLETIME_MS=0
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '%s\n' "$_want" > "$_probe"; done
+    case "$_event" in
+        restart | short)
+            run_fn seed_last_user_from_current
+            run_fn sample_brightness_once
+            wait 2> /dev/null || true
+            assert_file "$_event with pin: no stale retry" "$FAKE_SYSFS" 40
+            run_fn sample_brightness_once
+            assert_absent "$_event with pin: retired after verification" "$STATE_FILE"
+            ;;
+        zero)
+            run_fn sample_brightness_once
+            run_fn sample_brightness_once
+            ;;
+    esac
+    export STUB_GNOME_ACTIVE=true
+    run_fn handle_blank
+    wait 2> /dev/null || true
+    assert_file "pending transfer $_event: saved choice" "$STATE_FILE" "$_want"
+    export STUB_GNOME_ACTIVE=false
+    run_fn handle_unblank
+    wait 2> /dev/null || true
+    assert_file "pending transfer $_event: restored choice" "$FAKE_SYSFS" "$_want"
+done
+
+reset_case
+arm_idle_dim
+s3_enter_dim_50
+run_fn sample_brightness_once
+_write_pending_dim_backup
+printf '50 exit\n' > "$TMP_DIR/new-phase"
+mv -Tf "$TMP_DIR/new-phase" "$IDLE_DIM_FILE"
+_orig_backup="$(declare -f _dim_backup_valid)"
+declare -f _dim_backup_valid | sed '1s/^_dim_backup_valid ()/real_backup_79 ()/' > "$TMP_DIR/backup.def"
+# shellcheck disable=SC1090
+source "$TMP_DIR/backup.def"
+_dim_backup_valid() {
+    real_backup_79 "$@" || return 1
+    rm -f "$IDLE_DIM_FILE.rollback" "$IDLE_DIM_FILE.previous"
+}
+assert_eq "phase read: concurrent commit retains pre-dim" 50 "$(compute_save_brightness)"
+eval "$_orig_backup"
+
+# A user manager may have neither XDG variable. Never use the host logind
+# in these fixtures.
+cat > "$STUB_DIR/loginctl" << 'EOF_LOGIND'
+#!/usr/bin/env bash
+case "$1" in
+    show-seat)
+        [ "$2" = seat0 ] || exit 1
+        if [ "$SESSION_CASE" = ambiguous ]; then echo '1 2'; else echo 23; fi
+        ;;
+    show-session)
+        [ "$2" = 23 ] || exit 1
+        user="$UID" active=yes seat=seat0 remote=no type=wayland desktop=KDE
+        case "$SESSION_CASE" in
+            foreign) user=$((UID + 1)) ;;
+            remote) remote=yes ;;
+            inactive) active=no ;;
+            tty) type=tty ;;
+            other) seat=seat1 ;;
+            gnome) desktop=GNOME ;;
+        esac
+        printf 'User=%s\nActive=%s\nSeat=%s\nRemote=%s\nType=%s\nDesktop=%s\nClass=user\n' "$user" "$active" "$seat" "$remote" "$type" "$desktop"
+        ;;
+    *) exit 1 ;;
+esac
+EOF_LOGIND
+chmod +x "$STUB_DIR/loginctl"
+for SESSION_CASE in active stale foreign remote inactive tty other gnome ambiguous; do
+    reset_case
+    unset XDG_SESSION_ID XDG_CURRENT_DESKTOP
+    export SESSION_CASE STUB_SESSION_ACTIVE=fail C640_KBD_ENABLE_IDLE_DIM=0
+    if [ "$SESSION_CASE" = stale ]; then export XDG_SESSION_ID=17; fi
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+    run_fn sample_brightness_once
+    export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=true
+    run_fn handle_blank
+    wait 2> /dev/null || true
+    if [ "$SESSION_CASE" = active ]; then
+        assert_file "legacy local: sampled" "$LAST_USER_FILE" 40
+        assert_file "legacy local: blanked" "$FAKE_SYSFS" 0
+        export STUB_FDO_ACTIVE=false
+        run_fn handle_unblank
+        wait 2> /dev/null || true
+        assert_file "legacy local: unblanked" "$FAKE_SYSFS" 40
+    else
+        assert_absent "legacy $SESSION_CASE: no sample" "$LAST_USER_FILE"
+        assert_absent "legacy $SESSION_CASE: no state" "$STATE_FILE"
+        assert_eq "legacy $SESSION_CASE: no write" 0 "$(grep -c . "$SET_LOG" || true)"
+    fi
+done
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then

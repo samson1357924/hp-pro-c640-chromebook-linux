@@ -380,11 +380,10 @@ seed（`cur=0` → `manual0`）。沒有 state 檔時完全不寫入，因此使
 確認使用者另選亮度，且 inode、還原世代與重試 epoch 都符合原先延後還原的副本，
 此時可在下一次熄屏時改存新亮度。空白、
 非數字、多列或二進位的 state 檔不算副本——會在鎖內驗證後，以本次熄滅擷取到的值原子取代，
-並記錄 `replacing invalid saved brightness with N`。選值在取鎖前完成；只有真正的
-mktemp/寫入/驗證失敗才回 rc `2` 並保持 LED 亮著。
+並記錄 `replacing invalid saved brightness with N`。選值在取鎖前完成，失去前景工作階段權限也會停止儲存。
 
 `save_state()` 有明確的 rc：`0` = 已有有效副本（原本就存在或剛自我修復）、
-`1` = state lock 的 `flock -w` 逾時或出錯、`2` = 選值或寫入 state 失敗。
+`1` = state lock 的 `flock -w` 逾時或出錯、`2` = 前景檢查、選值或寫入 state 失敗。
 `C640_KBD_SAVE_LOCK_WAIT` 限制該等待時間（預設 `2s`；`0` = 不等待）。熄滅時 daemon
 **在關閉 LED 前只取樣一次**，而**第一次 `save_state "$captured"` 就直接使用該擷取值——
 不會再取樣第二次**。取樣兩次可能讓 blank-side 的硬體 `0` 回退到過期的 last-user cache
@@ -587,15 +586,21 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 sampler 每輪檢查 GNOME 工作階段、ScreenSaver、閒置設定、抑制器與 Mutter 閒置時間。
 每輪結束後才等待 5 秒，查詢與等鎖會拉長間隔。調暗門檻為 `idle-delay` 的一半，
 設為 0 時用 60 秒，門檻低於 10 秒時停用調暗。GNOME 工作階段切到背景或無法
-確認是否在前景時，停止取樣及寫入共用背光。非 GNOME 桌面可在 logind 明確確認
-工作階段為 active 時使用一般的螢幕熄滅連動與亮度取樣。
+確認是否在前景時，停止取樣及寫入共用背光。收到全系統的休眠訊號時也遵循此規則，
+取得儲存鎖後與清理休眠記錄前都會再確認前景權限。
+
+非 GNOME 桌面透過 logind 找出 `seat0` 目前使用的本機 X11 或 Wayland 使用者工作階段，
+其 UID 必須與 daemon 相同。可以沒有 `XDG_SESSION_ID`，但若有設定就必須相符。
+logind 或 `XDG_CURRENT_DESKTOP` 需能確認為非 GNOME 桌面。停用調暗後仍有相同檢查。
 
 進入調暗時先凍結使用者亮度快取，記錄 `pre_dim`，該輪不寫 LED。
 若同一還原世代有延後的重試，使用該次保留的亮度。否則，若無法讀取調暗目標，
 則延到下一輪再記錄。若 GNOME 已先調暗，
 只採用同一還原世代內的近期使用者記錄。調暗目標為 `pre_dim` 與設定的閒置亮度
 百分比換算值中較低者。取得 `WRITE_LOCK` 後會再核對階段、目標、實體讀值、世代、
-重試 epoch 與證據時效，全部符合才校正。
+重試 epoch 與證據時效，全部符合才校正。每次切換寫入方式時都會重新確認，
+包括直接呼叫 ectool 與提權重試。切換階段時保留已驗證的舊 inode 連結，
+若更新中斷，sampler 會在取樣前重試復原。
 
 解除調暗的第一輪切換至 `exit`，下一輪保留手動變更（含明確關燈）。只有實體亮度
 仍停在非零調暗目標、gsd 仍要求還原，或延後的重試仍顯示閒置設定時才校正。
@@ -603,16 +608,23 @@ sampler 每輪檢查 GNOME 工作階段、ScreenSaver、閒置設定、抑制器
 sampler 只能結清同一檔案、epoch 與世代的延後還原。若延後重試時 LED 已熄滅，
 持續為零不能證明使用者另行關燈。只要 daemon 曾觀察到或成功寫入非零亮度，
 之後回到零且經 gsd 確認便視為手動關燈，在下一次
-螢幕熄滅時就能更新該次延後的還原值。停用功能會清除調暗記錄。
-同一工作階段在調暗期間重啟仍可復原，解除調暗後重啟則只保留近期且實體亮度
-仍為非零調暗目標的記錄。
+螢幕熄滅時就能更新該次延後的還原值。取鎖、建立連結或寫入記錄失敗時，
+sampler 只會針對同一份儲存檔和同一次還原重試。停用功能會清除調暗記錄，
+一般亮屏和休眠喚醒仍可還原已儲存的亮度。同一次登入期間，即使長時間調暗後重啟，
+只要實體亮度仍與調暗目標完全相同，就保留復原記錄。
+
+若調暗目標為零，解除調暗後 LED 與 gsd 仍為零，無法區分還原失敗或手動關燈。
+daemon 會警告、維持熄燈、保留 exit 記錄，暫不取樣為手動關燈。
+後續有明確的非零還原要求時仍能校正。兩者皆為零時熄屏仍保留關燈選擇。
 
 閒置查詢暫時失敗時，即使還沒有調暗記錄，也會保護既有使用者取樣。
-若實際亮度符合調暗目標，在查詢恢復前，其他程序收到熄屏事件時也能儲存近期取樣值。
-此提示在還原世代改變時失效，不能用來直接寫入 LED。
+若實際亮度符合調暗目標，sampler 會趁取樣仍有效時記下提示。
+取樣後十分鐘內，熄屏或進入調暗時只要目標、前景、還原世代與重試 epoch 仍符合，
+就能使用此提示。提示本身不能授權寫入 LED。
 連續失敗達 `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS` 輪（預設 120 輪）後可恢復取樣。
 確認螢幕熄滅期間不會讓復原記錄過期。採用休眠 handoff 時，低於 `pre_dim` 的非零值
-會提升至 `pre_dim`。若在 `exit` 階段有 gsd 確認的手動亮度變更且新值與調暗目標不同，
+會提升至 `pre_dim`。若在 `exit` 階段或使用者已恢復活動但尚未進入下一輪取樣時，
+有 gsd 確認的手動亮度變更且新值與調暗目標不同，
 則保留新值，螢幕熄滅前儲存亮度時也採用相同規則。喚醒時若仍鎖定，
 休眠前的儲存值與 hook 讀值相同也能確認有別於調暗目標的非零亮度。
 若仍在調暗階段、目標換算為零且沒有近期手動關燈記錄，
@@ -670,7 +682,7 @@ journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" | cat
 ```
 
 **執行期環境變數**（不碰系統檔案）：`C640_KBD_FORCE_LEGACY=1` 停用兩個 D-Bus
-後端（見上）；`C640_KBD_LAST_USER_TTL` 設定手動關燈、調暗取樣與重啟復原記錄的有效期限（預設 15 秒）；
+後端（見上）；`C640_KBD_LAST_USER_TTL` 設定手動關燈與初次調暗取樣的有效期限（預設 15 秒）；
 `C640_KBD_SAVE_LOCK_WAIT` 限制 `save_state` 的 state lock 等待（預設 2 秒）；
 `C640_KBD_RESUME_PROBE_MAX` 限制 thaw 後 ScreenSaver 輪詢的 **wall-clock 預算
 （每次探測後檢查；最壞 ≈ 預算 + 一次查詢）**（預設 10 秒）；
@@ -697,7 +709,7 @@ sentinel 段落）；sleep hook 接受 `C640_KBD_SLEEP_SYSFS`、`C640_KBD_SLEEP_
 `_UID` / `_BUS` / `_DELAY` bus 探測變數已忽略（hook 不再查 D-Bus、不再延遲）。
 
 **單元測試（不需 root、不碰真實 sysfs/D-Bus）**：stub 工具放在 `PATH` 最前，
-所有狀態都在暫存目錄。daemon 測試有 1920 個案例（寫入鏈、重新探測、暫存/驗證、
+所有狀態都在暫存目錄。daemon 測試有 2057 個案例（寫入鏈、重新探測、暫存/驗證、
 三態、喚醒結果碼/重試、熄滅前保存、單次取樣熄滅、無效 state 自我修復、
 經 mutation 驗證的空值 gsd pct、未確認的 sampler 零值、wall-clock 探測期限、
 explicit handoff 目錄覆寫不一致、gsd 確認的新鮮 manual0 adopt、帶 generation 戳記的
@@ -732,7 +744,7 @@ uninstall 驗證還原（含非 root/passwordless `sudo` 案例）、symlinked `
 執行 PAM 來回 E2E。
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1920 個案例
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 2057 個案例
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 個案例（以 CI 為準）
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK／SKIP（唯讀）
 sudo bash tests/rollback-test.sh                       # 8275 個案例（需 root）

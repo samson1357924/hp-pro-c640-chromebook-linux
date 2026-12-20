@@ -435,16 +435,16 @@ state file nothing is written, so manual adjustments are preserved.
 `save_state()` is atomic and **first-wins only for a valid copy**: while holding
 `STATE_LOCK` it checks that the saved value is a bare non-negative decimal integer on a
 single line. A valid copy normally wins. The only override on a new blank is
-a confirmed choice during idle-dim exit that supersedes the exact deferred
+a confirmed choice on waking that supersedes the exact deferred
 restore, matched by inode, generation and retry epoch. An
 empty, non-numeric, multi-line or binary state file is not a copy — it is validated
 inside the lock and atomically replaced with this blank's captured value, logging
 `replacing invalid saved brightness with N`. Value selection happens before the lock;
-only a real mktemp/write/verify failure returns rc `2` and leaves the LED on.
+loss of foreground ownership also blocks publication.
 
 `save_state()` has an explicit rc: `0` = a valid copy exists (already present, or
 self-healed now), `1` = the bounded `flock -w` on the state lock timed out or errored,
-`2` = value selection or the state write failed. `C640_KBD_SAVE_LOCK_WAIT` bounds that
+`2` = foreground, value selection or state write check failed. `C640_KBD_SAVE_LOCK_WAIT` bounds that
 wait (default `2s`; `0` = no wait). On blank the daemon samples the brightness **once,
 before switching the LED off**, and the first `save_state "$captured"` uses that captured
 value directly — it does **not** sample a second time. Sampling twice could let a
@@ -691,8 +691,14 @@ inhibitors and Mutter idle time. It sleeps five seconds **after** each tick.
 Probe time and lock waits extend the interval. The dim threshold is half
 `idle-delay`, or 60 seconds for a zero delay. Thresholds below 10 seconds
 disable dimming. A background or unconfirmed GNOME session leaves the shared
-LED and user samples alone. A non-GNOME desktop can use the ordinary blank
-and sampling paths with an explicitly active logind session.
+LED and user samples alone. This includes the system-wide sleep signal.
+The daemon checks again after taking the save lock and before sleep cleanup.
+
+For non-GNOME desktops, the user service queries logind for the active session
+on `seat0`. It must be a local X11 or Wayland user session owned by the
+daemon's UID. A supplied `XDG_SESSION_ID` must match, but is optional.
+The desktop must be identifiable as non-GNOME from logind or
+`XDG_CURRENT_DESKTOP`. These checks also apply when idle dim is disabled.
 
 At dim entry, the sampler freezes the user cache and records `pre_dim` without
 writing the LED. A deferred restore supplies the original brightness when the
@@ -701,7 +707,10 @@ idle target postpones capture. If GNOME already set the target, the sampler
 uses a recent user observation from the same restore generation. While dimmed,
 the target is the lower of `pre_dim` and the configured idle percentage of
 maximum brightness. A corrective write requires a fresh matching phase, target,
-physical reading, generation and retry epoch under `WRITE_LOCK`.
+physical reading, generation and retry epoch under `WRITE_LOCK`. Each
+fallback repeats the checks before writing, including direct and elevated
+ectool calls. A phase update keeps a verified link to the previous inode
+until commit. On interruption the sampler retries rollback before sampling.
 
 The first undim tick switches to `exit`. The next preserves manual changes,
 including confirmed off. It repairs a nonzero LED still at the idle target,
@@ -712,20 +721,29 @@ save only for the same file, epoch and generation. If the LED was already
 off when the retry was deferred, zero alone cannot prove a new manual off.
 Once the daemon observes or successfully writes a nonzero level, a later
 confirmed off takes priority. A new blank then saves that choice over the
-pinned restore. Opting out clears dim recovery. Restarting while still dimmed retains recovery for that login.
-After undim, only a recent record with the LED still at the nonzero target
-survives startup.
+pinned restore. If locking, linking or publishing the pin fails, the sampler
+retries only for the matching saved file and restore cycle. Opting out clears
+dim recovery files. Ordinary unblank and resume still own saved brightness.
+A restart in the same login retains an exact idle target even after a long dim.
+
+If the target was zero and the LED and gsd both stay at zero on wake, a
+missed undim and an intentional off look identical. The daemon warns, leaves
+the LED off and keeps the exit record instead of sampling a new manual off.
+A subsequent positive restore request can still trigger repair. Blanking
+while both readings remain zero preserves off.
 
 A transient idle-probe failure protects an existing user observation even
 before the first dim record. If the live level matches the idle target,
-a separate blank worker can save that fresh observation while the probe is
-unavailable. This hint expires on a generation change and never authorizes
-an LED write. After `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS`
+the sampler records a hint while the observation is fresh. A blank worker
+or the next dim entry can use it for up to ten minutes from the observation,
+provided the target, foreground, generation and retry epoch still match.
+The hint alone never authorizes an LED write. After `C640_KBD_IDLE_DIM_UNKNOWN_TTL_TICKS`
 consecutive failed ticks (default 120), normal sampling can resume. Confirmed
 blank time never expires the recovery copy. During suspend adoption, a lower
 nonzero handoff is raised to `pre_dim` unless gsd confirms a manual change
-away from the target during `exit`. The same exception applies when saving a
-new blank state. If the display is locked at resume, a matching pre-sleep
+away from the target during `exit` or after activity has resumed before
+the first wake tick. The same exception applies when saving a new blank state.
+If the display is locked at resume, a matching pre-sleep
 state and hook reading also confirm a nonzero choice away from the target. A zero handoff can also recover when
 the recorded phase is dim, the target rounds to zero and no fresh manual-off
 observation takes priority.
@@ -751,7 +769,7 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 **Combination matrix:** idle-dim alone covers the GNOME Wayland dim → blank path
 when gsd dims at `idle-delay/2`. At the blank event,
 `compute_save_brightness` selects `pre_dim` over the dimmed live value when saving
-a new STATE. A confirmed exit choice can supersede the pinned deferred restore.
+a new STATE. A confirmed choice on wake can supersede the pinned deferred restore.
 IdleMonitor alone is the fallback for environments without a ScreenSaver service,
 where Mutter IdleMonitor is available. With both enabled, a valid existing STATE
 still wins outside the deferred-restore exception. Idle-dim exit writes require
@@ -789,7 +807,7 @@ journalctl --user -u c640-kbd-backlight-sync.service --since "5 min ago" | cat
 
 **Runtime environment overrides** (no system files are touched):
 `C640_KBD_FORCE_LEGACY=1` disables both D-Bus backends (see above);
-`C640_KBD_LAST_USER_TTL` sets the freshness limit for manual off, dim entry and restart recovery (default 15s);
+`C640_KBD_LAST_USER_TTL` sets the freshness limit for manual off and initial dim evidence (default 15s);
 `C640_KBD_SAVE_LOCK_WAIT` bounds the state-lock wait in `save_state` (default 2s);
 `C640_KBD_RESUME_PROBE_MAX` caps the **wall-clock** budget of post-thaw
 ScreenSaver polling (checked after each probe; worst case ≈ budget + one query,
@@ -822,7 +840,7 @@ explicit-override mismatch warning (there is no cross-uid scan any more). Its ol
 `_DELAY` bus-probe overrides are ignored (no D-Bus and no delay in the hook).
 
 **Unit tests (no root, no real sysfs/D-Bus):** stub tools live first on `PATH`;
-all state is in a temp dir. The daemon suite has 1920 cases (write chain, re-probe,
+all state is in a temp dir. The daemon suite has 2057 cases (write chain, re-probe,
 staging/verify, tristate, resume result codes/retry, save-before-blank, single-sample
 blank, invalid-state self-heal, mutation-covered empty-gsd-pct, unconfirmed sampler
 zeros, wall-clock probe deadline, explicit handoff directory override mismatch, gsd-confirmed
@@ -864,7 +882,7 @@ bodies), unique writer temps and checked `systemctl` restores. CI also runs a re
 Ubuntu 24.04 container E2E for the PAM round-trip.
 
 ```bash
-bash keyboard/tests/kbd-backlight-daemon-test.sh       # 1920 cases
+bash keyboard/tests/kbd-backlight-daemon-test.sh       # 2057 cases
 bash keyboard/tests/kbd-backlight-sleep-hook-test.sh   # 579 cases (CI authoritative)
 bash keyboard/tests/loginctl-contract-check.sh         # CONTRACT OK / SKIP (read-only)
 sudo bash tests/rollback-test.sh                       # 8275 cases (root)
