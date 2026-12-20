@@ -18,13 +18,13 @@ case "$1:$2" in
  show-session:2) if [ "${SCENARIO:-}" = session ]; then exit 1; fi ;;
  show-user:*) printf '1000\n'; [ "${SCENARIO:-}" != user ] ;;
  show-seat:seat0) printf 'ActiveSession=1\n'; [ "${SCENARIO:-}" != seat ] ;;
- show-seat:seat1) printf 'ActiveSession=\n' ;;
+ show-seat:seat1) if [ "${SCENARIO:-}" = unverified ]; then printf 'ActiveSession=2\n'; else printf 'ActiveSession=\n'; fi ;;
 esac
 EOF
 chmod +x "$tmp/cat" "$tmp/loginctl"
 export PATH="$tmp:$PATH"
 bash "$root/keyboard/tests/loginctl-contract-check.sh" > /dev/null
-for scenario in session user seat; do
+for scenario in session user seat unverified; do
     if SCENARIO=$scenario bash "$root/keyboard/tests/loginctl-contract-check.sh" > /dev/null; then
         echo "FAIL: $scenario query error accepted" >&2
         exit 1

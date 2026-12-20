@@ -37,6 +37,7 @@ nonnumeric=0
 seats=0
 bad_seats=0
 active_seats=0
+declare -A verified_sessions=()
 
 if ! listing="$(loginctl list-sessions --no-legend)"; then
     echo "FAIL: list-sessions query failed"
@@ -91,6 +92,7 @@ while IFS= read -r id; do
             "$id" "$user" "$name" "$show_user_uid"
     else
         compared=$((compared + 1))
+        verified_sessions["$id"]=1
     fi
 done <<< "$_ids"
 
@@ -122,6 +124,10 @@ while IFS= read -r seat; do
         *)
             active_seats=$((active_seats + 1))
             printf '  seat %-8s ActiveSession=%s\n' "$seat" "$active"
+            if [ "${verified_sessions[$active]:-}" != 1 ]; then
+                bad=$((bad + 1))
+                printf 'FAIL: seat %s active session %s did not pass User/UID comparison\n' "$seat" "$active"
+            fi
             ;;
     esac
 done <<< "$_seats"
