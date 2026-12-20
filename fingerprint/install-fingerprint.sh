@@ -32,12 +32,12 @@ CLEAN_LOCAL_LIBFPRINT=0
 # (R73-02): ownership is recorded at install time, before first use.
 _FP_SEED_PATH="/var/lib/fprint/crfpmoc.key"
 
-# Validate PKG_VERSION format (e.g. 1.94.10 or 1.94.10-2) to prevent path traversal
+# Validate PKG_VERSION format (e.g. 1.94.10 or 1.94.10-3) to prevent path traversal
 if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
     echo "Invalid PKG_VERSION: $PKG_VERSION (expected X.Y.Z or X.Y.Z-N)" >&2
     exit 1
 fi
-# Derive base version without release suffix for candidate construction (avoid double -2)
+# Derive base version without release suffix for candidate construction (avoid duplicate suffixes)
 PKG_BASE="${PKG_VERSION%%-*}"
 
 # Validate RELEASE_REPO and RELEASE_TAG to prevent URL injection
@@ -2771,16 +2771,9 @@ try_install_prebuilt_package() {
     PREBUILT_ATTEMPTED=0
     PREBUILT_FAILURE_CAUSE=""
 
-    # 1. Search local directories first, in the existing directory priority
-    # order; within a directory every match is enumerated version-descending
-    # (highest version first, GNU sort -V probed once; plain lexical
-    # ascending is the fallback where sort -V is unavailable) and validated
-    # against its package METADATA (Phase 3): the first VALID candidate
-    # wins. Enumeration is NUL-delimited in the current shell (no pipeline),
-    # so unusual filenames cannot split or vanish. In DRY_RUN no file
-    # metadata exists to read, so the first match is previewed as-is
-    # (expected identity then comes from the filename).
-    local search_dirs=("$SCRIPT_DIR/packages" "$SCRIPT_DIR/packaging/output" "$ROOT_DIR/packages" "$PWD")
+    # Search the project first. A newer file in the invoking directory
+    # must never outrank a valid project package.
+    local search_dirs=("$SCRIPT_DIR/packages" "$SCRIPT_DIR/packaging/output" "$ROOT_DIR/packages")
     local local_pattern="" local_label=""
     case "$DISTRO_FAMILY" in
         debian)
@@ -2800,27 +2793,38 @@ try_install_prebuilt_package() {
             ;;
     esac
     local local_matches_seen=0
-    local -a local_sort_args=()
+    local local_sort_flags=r
     if LC_ALL=C sort -V --version > /dev/null 2>&1; then
-        local_sort_args=(-V -r)
+        local_sort_flags=Vr
     fi
     if [ -n "$pkg_type" ]; then
-        local d="" local_match=""
-        for d in "${search_dirs[@]}"; do
-            while IFS= read -r -d '' local_match; do
-                [ -f "$local_match" ] || continue
-                local_matches_seen=1
-                if [ "${DRY_RUN:-0}" = "1" ]; then
-                    pkg_file="$local_match"
-                    break 2
-                fi
-                if validate_prebuilt_candidate_metadata "$pkg_type" "$local_match"; then
-                    pkg_file="$local_match"
-                    break 2
-                fi
-                log_error "Rejected invalid local prebuilt candidate $local_match; trying the next match"
-            done < <(find "$d" -maxdepth 1 -name "$local_pattern" -print0 2> /dev/null | LC_ALL=C sort -z "${local_sort_args[@]}")
-        done
+        local local_match=""
+        while IFS= read -r -d '' local_match; do
+            local_match="${local_match#*/*/}"
+            [ -f "$local_match" ] || continue
+            local_matches_seen=1
+            if [ "${DRY_RUN:-0}" = "1" ] || validate_prebuilt_candidate_metadata "$pkg_type" "$local_match"; then
+                pkg_file="$local_match"
+                break
+            fi
+            log_error "Rejected invalid local prebuilt candidate $local_match; trying the next match"
+        done < <(
+            # Prefix each path with its priority and basename. Slash cannot
+            # occur in the basename. Stable sorting keeps directory order
+            # on ties, and NUL records preserve even embedded newlines.
+            {
+                local priority path_match
+                for priority in 0 1; do
+                    if [ "$priority" = 1 ]; then
+                        search_dirs=("$PWD")
+                    fi
+                    find "${search_dirs[@]}" -maxdepth 1 -name "$local_pattern" -print0 2> /dev/null \
+                        | while IFS= read -r -d '' path_match; do
+                            printf '%s/%s/%s\0' "$priority" "${path_match##*/}" "$path_match"
+                        done
+                done
+            } | LC_ALL=C sort -z -s -t/ -k1,1n -k2,2"$local_sort_flags"
+        )
     fi
     if [ -n "$pkg_file" ]; then
         log_info "Found local $local_label package: $pkg_file"
@@ -2860,6 +2864,7 @@ try_install_prebuilt_package() {
         case "$DISTRO_FAMILY" in
             debian)
                 remote_candidates=(
+                    "libfprint-crfpmoc_${PKG_BASE}-3_amd64.deb"
                     "libfprint-crfpmoc_${PKG_BASE}-2_amd64.deb"
                     "libfprint-crfpmoc_${PKG_BASE}-1_amd64.deb"
                 )
@@ -2867,6 +2872,8 @@ try_install_prebuilt_package() {
                 ;;
             fedora | suse)
                 remote_candidates=(
+                    "libfprint-crfpmoc-${PKG_BASE}-3.fc42.x86_64.rpm"
+                    "libfprint-crfpmoc-${PKG_BASE}-3.x86_64.rpm"
                     "libfprint-crfpmoc-${PKG_BASE}-2.fc42.x86_64.rpm"
                     "libfprint-crfpmoc-${PKG_BASE}-2.x86_64.rpm"
                     "libfprint-crfpmoc-${PKG_BASE}-1.fc42.x86_64.rpm"
@@ -2876,6 +2883,7 @@ try_install_prebuilt_package() {
                 ;;
             arch)
                 remote_candidates=(
+                    "libfprint-crfpmoc-${PKG_BASE}-3-x86_64.pkg.tar.zst"
                     "libfprint-crfpmoc-${PKG_BASE}-2-x86_64.pkg.tar.zst"
                     "libfprint-crfpmoc-${PKG_BASE}-1-x86_64.pkg.tar.zst"
                 )

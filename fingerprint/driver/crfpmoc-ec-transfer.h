@@ -31,6 +31,7 @@ G_BEGIN_DECLS
 typedef struct _CrfpMocEcTransfer
 {
   FpDevice *device;
+  gboolean  opening; /* Captured on the device context before dispatch */
 
   /* For CRFPMOC_CROS_EC_DEV_IOCXCMD_V2 */
   int   command;

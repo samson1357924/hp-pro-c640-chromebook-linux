@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "crfpmoc-proto.h"
+#include "crfpmoc-open.h"
 
 /* Test 1: Verify real struct sizes and packed alignments */
 static void
@@ -250,11 +251,54 @@ test_crfpmoc_proto_parse_max_size (void)
   g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
 }
 
+/* Exercise the same retry predicate used by the production open state machine. */
+static void
+test_crfpmoc_open_retry_policy (void)
+{
+  const int transient[] = { G_IO_ERROR_BUSY,
+                            G_IO_ERROR_TIMED_OUT, G_IO_ERROR_WOULD_BLOCK };
+  g_autoptr(GError) error = NULL;
+
+  g_assert_false (crfpmoc_open_should_retry (NULL, 0, FALSE));
+  for (guint i = 0; i < G_N_ELEMENTS (transient); i++)
+    {
+      error = g_error_new_literal (G_IO_ERROR, transient[i], "transient");
+      for (guint n = 0; n < CRFPMOC_OPEN_MAX_RETRIES; n++)
+        g_assert_true (crfpmoc_open_should_retry (error, n, FALSE));
+      g_assert_false (crfpmoc_open_should_retry (error, CRFPMOC_OPEN_MAX_RETRIES, FALSE));
+      g_assert_false (crfpmoc_open_should_retry (error, 0, TRUE));
+      g_clear_error (&error);
+    }
+  error = g_error_new_literal (G_FILE_ERROR, G_FILE_ERROR_IO, "EIO");
+  g_assert_true (crfpmoc_open_should_retry (error, 0, FALSE));
+  g_assert_false (crfpmoc_open_should_retry (error, CRFPMOC_OPEN_MAX_RETRIES, FALSE));
+  g_assert_false (crfpmoc_open_should_retry (error, 0, TRUE));
+  g_clear_error (&error);
+  error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "generic");
+  g_assert_false (crfpmoc_open_should_retry (error, 0, FALSE));
+  g_clear_error (&error);
+  error = g_error_new_literal (FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY, "busy");
+  g_assert_true (crfpmoc_open_should_retry (error, 0, FALSE));
+  g_clear_error (&error);
+  error = g_error_new_literal (FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO, "protocol");
+  g_assert_false (crfpmoc_open_should_retry (error, 0, FALSE));
+  g_clear_error (&error);
+  error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "cancelled");
+  g_assert_false (crfpmoc_open_should_retry (error, 0, FALSE));
+  g_clear_error (&error);
+  error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "denied");
+  g_assert_false (crfpmoc_open_should_retry (error, 0, FALSE));
+  g_clear_error (&error);
+  error = g_error_new_literal (g_quark_from_static_string ("other"), 0, "other");
+  g_assert_false (crfpmoc_open_should_retry (error, 0, FALSE));
+}
+
 int
 main (int argc, char *argv[])
 {
   g_test_init (&argc, &argv, NULL);
 
+  g_test_add_func ("/crfpmoc/open/retry_policy", test_crfpmoc_open_retry_policy);
   g_test_add_func ("/crfpmoc/proto/struct_sizes", test_crfpmoc_proto_struct_sizes);
   g_test_add_func ("/crfpmoc/proto/template_info_offset", test_crfpmoc_proto_template_info_offset);
   g_test_add_func ("/crfpmoc/proto/parse_fp_info_v1", test_crfpmoc_proto_parse_fp_info_v1);

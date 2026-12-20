@@ -121,6 +121,12 @@ do not change the installer's exit status. Before enrolling, inspect
 
 ## 📦 Native Distribution Packaging
 
+The resume fix requires package revision `1.94.10-3` (Fedora 42 uses
+`1.94.10-3.fc42`). The installer checks the newest valid project package
+first, then the working directory. With no local matches it checks release
+assets in order `-3`, `-2`, `-1`. Older releases lack the fix. If only older
+packages are available, use `--source` on a clean system.
+
 For users who prefer native package management over direct source installation:
 
 * **Debian / Ubuntu**: Run [`packaging/build-deb.sh`](packaging/build-deb.sh) to build
@@ -189,14 +195,19 @@ fprintd-delete "$USER"
 > GNOME/gdm#1071).
 
 > [!NOTE]
-> **Suspend/resume handling**: the installer ships a system-sleep hook
-> (`systemd/fprintd-sleep.sh` → `/usr/lib/systemd/system-sleep/`) that stops
-> fprintd before sleep, and the audited `crfpmoc` driver retries the device
-> open with a bounded budget right after wake (the ChromeOS EC/FPMCU channel
-> can be briefly unusable for ~2 s after S3). Without these, the first
-> lock-screen unlock after resume shows no fingerprint prompt (see
-> [TROUBLESHOOTING.md §13](../docs/TROUBLESHOOTING.md) and
-> GNOME/gnome-shell#7791).
+> **Suspend/resume handling**: the installer installs `systemd/fprintd-sleep.sh`
+> to stop fprintd before sleep and log the stop result and post-resume event
+> to the system journal. The current driver source retries a device open on
+> `INVALID_COMMAND` only when querying `FP_INFO`. This shares the limit of eight
+> retries at 500 ms intervals with other eligible open errors: up to nine whole
+> open attempts including the initial attempt. If the device
+> lacks `FP_INFO` support, retries can add 4 seconds plus I/O time. Cancellation
+> stops retries. This rule does not apply to event-mask setup or authentication.
+> `FP_CONTEXT` runs later during verification or enrollment. The first fingerprint
+> prompt after S3 can still be missing, as described in
+> [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83). Use the password when needed.
+> Prebuilt packages may contain an older driver. Check the version or use `--source` to build
+> the current source. The installed hook and driver may therefore differ in age.
 
 > [!NOTE]
 > **Initial Login vs Lock Screen (GNOME Keyring)**:

@@ -57,8 +57,8 @@ jobs:
         env:
           CC: ${{ matrix.compiler }}
         run: |
-          CFLAGS="-Wall -Wextra -Werror -pedantic -std=gnu11 $(pkg-config --cflags glib-2.0 gudev-1.0)"
-          LDFLAGS="$(pkg-config --libs glib-2.0 gudev-1.0)"
+          CFLAGS="-Wall -Wextra -Werror -pedantic -std=gnu11 $(pkg-config --cflags glib-2.0 gio-2.0 gudev-1.0)"
+          LDFLAGS="$(pkg-config --libs glib-2.0 gio-2.0 gudev-1.0)"
 
           if [ "${{ matrix.sanitizer }}" = "asan-ubsan" ]; then
             CFLAGS="$CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -81,8 +81,12 @@ jobs:
           ./test-crfpmoc-unit --verbose
 
   pinned-upstream-path:
-    name: Pinned Upstream Build Path (3v1n0/libfprint @ 5644259)
+    name: Pinned Upstream Build Path (${{ matrix.sanitizer }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [none, "address,undefined"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,9 +96,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git meson ninja-build pkg-config \
             libglib2.0-dev libgudev-1.0-dev libgusb-dev libpixman-1-dev \
-            libnss3-dev gobject-introspection libgirepository1.0-dev
+            libnss3-dev libssl-dev libjson-glib-dev gobject-introspection libgirepository1.0-dev
 
-      - name: Replay pinned clone + overlay + meson patch (configure-only)
+      - name: Build pinned upstream with driver overlay
         run: |
           set -euo pipefail
           PIN=56442591a5c302a906289f30988fb50fc3d82ed6
@@ -103,12 +107,16 @@ jobs:
           git -C crfpmoc-build fetch --depth 1 origin "$PIN"
           git -C crfpmoc-build checkout --detach FETCH_HEAD
           test "$(git -C crfpmoc-build rev-parse HEAD)" = "$PIN"
-          cp -f fingerprint/driver/crfpmoc* crfpmoc-build/libfprint/drivers/crfpmoc/
+          python3 fingerprint/tests/check-overlay.py
+          tar -xzf fingerprint/packaging/crfpmoc-driver-overlay.tar.gz -C crfpmoc-build
           test -f crfpmoc-build/libfprint/drivers/crfpmoc/crfpmoc-proto.c
           sed -i "s|'drivers/crfpmoc/crfpmoc-ec-transfer.c',|'drivers/crfpmoc/crfpmoc-ec-transfer.c',\n        'drivers/crfpmoc/crfpmoc-proto.c',|" crfpmoc-build/libfprint/meson.build
           grep -q "crfpmoc-proto.c" crfpmoc-build/libfprint/meson.build
           meson setup crfpmoc-build/build crfpmoc-build --prefix=/usr \
+            -Db_sanitize=${{ matrix.sanitizer }} \
             -Ddrivers=default -Dintrospection=true -Dgtk-examples=false -Ddoc=false
+          ninja -C crfpmoc-build/build libfprint/libfprint-2.so.2.0.0
+          UBSAN_OPTIONS=halt_on_error=1 SANITIZER=${{ matrix.sanitizer }} bash fingerprint/tests/test-crfpmoc-open-ssm.sh crfpmoc-build/build
 
   packaging-lint:
     name: Packaging Lint & Validation
@@ -116,6 +124,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test fingerprint sleep hook
+        run: sh fingerprint/tests/test-fprintd-sleep.sh
 
       - name: Test packaging lint failure handling
         run: bash fingerprint/packaging/test-check-lint.sh

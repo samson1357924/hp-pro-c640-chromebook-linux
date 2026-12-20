@@ -90,7 +90,7 @@
      （<https://chromium.googlesource.com/chromiumos/platform/ec/+/HEAD/docs/fingerprint/fingerprint-authentication-design-doc.md>）。
      在**壞掉**的那版 driver 下註冊的模板，一旦感應器/context 的帶起流程——或
      `/var/lib/fprint/crfpmoc.key` 裡的 seed——改變，就可能無法解密。`user_id` **並不存在模板裡**，
-     所以那些模板無論怎麼改 driver 都永遠無法復原。每次 open 都重新建立 context 是*正確*的修法
+     所以那些模板無論怎麼改 driver 都永遠無法復原。在驗證或註冊時重新建立 context 是*正確*的修法
      （呼應 Chromium 的 `biod` 在每次上傳前都會 `SetContext`），但它意味著壞版 driver 的舊模板必須
      重新註冊。（註：目前的 crfpmoc driver 送的是 zero context，所以實際綁定只是 seed + 每模板 salt。）
 * **解決方法**：
@@ -701,29 +701,27 @@
 * **手動復原（舊安裝適用）**：按 `Esc` 取消失敗的解鎖回合再重新解鎖——
   新 worker 會乾淨地重新 Claim。或先執行 `sudo systemctl restart fprintd`
   再解鎖。
-* **PAM 修復後的殘留問題（喚醒後 FPMCU open 立即失敗）**：即使競賽已消除，
-  喚醒後的**第一次**解鎖仍可能失敗：claim 成功但 crfpmoc 的**裝置 open 瞬間
-  失敗**（S3 喚醒後頭 ~2 秒 EC/FPMCU 通道尚未就緒），`pam_fprintd` 回傳錯誤、
-  Shell 不顯示指紋提示（此情況沒有 `already claimed` 日誌——2026-08-19 以
-  `G_MESSAGES_DEBUG=fprintd` 證實：只有 `claiming the device: 0`、沒有
-  `claimed device 0`）。本專案提供兩道互補的修復：
-  1. **驅動層 open 重試（真正的修復，2026-08-19 起）**：audited `crfpmoc`
-     驅動在喚醒後 EC 通道回報 I/O 或 EC 錯誤時，以有限預算
-     （`CRFPMOC_OPEN_MAX_RETRIES` × 500ms）重試 open SSM。正常 open 第一次
-     即成功、**零額外延遲**；只有失敗的 open 才會等待。
-  2. **system-sleep hook 衛生機制**：`fingerprint/systemd/fprintd-sleep.sh`
-     在睡前停止 fprintd，確保喚醒後一定是全新 daemon。
+* **S3 後偶爾沒有提示**：[issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83) 記錄了
+  上述 PAM 設定下首次解鎖仍無提示的情況。一次實測中，fprintd 已啟動，但開啟裝置時
+  查詢 `FP_INFO` 收到 `INVALID_COMMAND`，導致 `Claim` 失敗。根本原因尚未確認。
+  沒有提示時請使用密碼。
+* **目前原始碼行為**：sleep hook 在休眠前嘗試停止 fprintd，記錄成功或失敗，並在
+  喚醒後記錄事件，不額外等待。遇到 `INVALID_COMMAND` 時，驅動僅對開啟裝置時的
+  `FP_INFO` 查詢（含回退版本）重試整個 open 流程。此規則不適用於設定事件遮罩或
+  身分驗證。所有可重試的 open 錯誤共用 8 次重試上限，間隔 500 毫秒；包含初次
+  嘗試，整個 open 流程最多執行 9 次。取消即停止。
+  若裝置不支援 `FP_INFO`，可能多等 4 秒，另加 I/O 時間。`FP_CONTEXT` 交握在後續
+  驗證或註冊時執行。hook 與重試均不能保證首次出現提示。預編譯套件可能包含較舊
+  驅動。請確認版本，或以 `--source` 編譯目前原始碼。
 
-  盒蓋測試後驗證：
+  比較一般鎖屏與 S3 後首次解鎖，利用 system journal 時間戳記查看：
 
   ```bash
-  journalctl -b -e -u fprintd | grep -E "claim|open|retry"
-  # 預期：喚醒後第一次 claim 就出現 "claimed device 0"
-  #       （若 EC 通道需要時間，才會看到 "retrying" 行）
+  journalctl -b | grep -E 'fprintd-sleep:|fprintd|gdm'
   ```
 
-  *（若仍失敗：在 fprintd.service drop-in 暫時加
-  `Environment=G_MESSAGES_DEBUG=fprintd`，再重複盒蓋測試以捕捉驅動錯誤。）*
+  記錄首次提示與密碼備援是否可用；調查時對照 Claim/open、VerifyStart、GDM/PAM
+  與驅動紀錄，勿收集指紋、密碼或金鑰。
 
 ### 15. 開蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
 

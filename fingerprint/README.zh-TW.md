@@ -101,6 +101,11 @@ chmod +x install-fingerprint.sh
 
 ## 📦 發行版原生套件打包
 
+休眠喚醒後的重試修補包含在 `1.94.10-3`（Fedora 42 為 `1.94.10-3.fc42`）。
+安裝器優先選擇專案內版本最高的有效套件，其次才檢查目前工作目錄。本機沒有符合
+檔名的套件時，才會依序尋找 `-3`、`-2`、`-1` 的發行資產。舊版未包含這項修補。
+若只找到舊版，可在尚未安裝套件的系統上使用 `--source`。
+
 對於偏好使用發行版套件管理器（APT / DNF / Pacman）的使用者：
 
 * **Debian / Ubuntu**：執行 [`packaging/build-deb.sh`](packaging/build-deb.sh) 構建
@@ -164,10 +169,16 @@ fprintd-delete "$USER"
 > [TROUBLESHOOTING.md §13](../docs/TROUBLESHOOTING.md) 與 GNOME/gdm#1071）。
 
 > [!NOTE]
-> **休眠喚醒處理**：安裝程式內建 system-sleep hook（`systemd/fprintd-sleep.sh` →
-> `/usr/lib/systemd/system-sleep/`），在休眠前主動停止 fprintd；同時加固後的
-> `crfpmoc` 驅動在喚醒後提供有限次數的開啟重試預算（因 S3 喚醒後 EC/FPMCU 通道需要約 2 秒穩定）。
-> 如此可保證喚醒後的第一次解鎖必定能正常感應指紋。
+> **休眠喚醒處理**：安裝程式安裝 `systemd/fprintd-sleep.sh`，休眠前停止
+> fprintd，並將停止結果與喚醒事件記錄到 system journal。目前的驅動原始碼僅在開啟裝置時
+> 查詢 `FP_INFO` 收到 `INVALID_COMMAND` 才會針對此錯誤重試開啟裝置。這與其他可重試的
+> open 錯誤共用 8 次重試上限，每次間隔 500 毫秒；包含初次嘗試，整個 open 流程
+> 最多執行 9 次。若裝置不支援 `FP_INFO`，可能多等
+> 4 秒，另加 I/O 時間。取消即停止重試。此規則不適用於設定事件遮罩或身分驗證。
+> `FP_CONTEXT` 在後續驗證或註冊時才執行。S3 後首次解鎖仍可能沒有指紋提示，詳見
+> [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83)。
+> 必要時使用密碼。預編譯套件可能含較舊驅動。請確認版本，或使用 `--source`
+> 編譯目前原始碼。安裝的 hook 與驅動版本可能不同。
 
 > [!NOTE]
 > **冷開機登入 vs 鎖定畫面（GNOME Keyring 機制）**：

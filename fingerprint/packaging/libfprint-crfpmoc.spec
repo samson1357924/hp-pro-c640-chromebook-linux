@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
 Name:           libfprint-crfpmoc
 Version:        1.94.10
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Toolkit for fingerprint readers with ChromeOS Match-on-Chip support
 
 License:        LGPL-2.1-or-later
@@ -77,6 +77,9 @@ rm -rf %{buildroot}%{_datadir}/installed-tests
 %{_datadir}/gir-1.0/FPrint-2.0.gir
 
 %changelog
+* Mon Dec 21 2026 HP Pro c640 Linux Team <samson1357924@users.noreply.github.com> - 1.94.10-3
+- Retry transient device open failures after suspend.
+
 * Mon Aug 24 2026 HP Pro c640 Linux Team <samson1357924@users.noreply.github.com> - 1.94.10-2
 - Packaging iteration 2: rebuild against same upstream (5644259) with
   container/DNF fixes (openssl-devel, gcc-c++, curl) and installed-tests

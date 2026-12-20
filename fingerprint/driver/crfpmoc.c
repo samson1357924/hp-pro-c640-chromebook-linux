@@ -47,7 +47,9 @@
 
 #include "crfpmoc.h"
 #include "crfpmoc-ec-transfer.h"
+#include "crfpmoc-open.h"
 #include "crfpmoc-proto.h"
+#include "fp-device-private.h"
 
 struct _FpiDeviceCrfpMoc
 {
@@ -65,18 +67,10 @@ struct _FpiDeviceCrfpMoc
   guint8   context[CRFPMOC_FP_CONTEXT_USERID_BYTES];
 
   guint    open_retries;
+  GSource *open_retry_source; /* Borrowed from the current device task */
 
   int      emul_fd;
 };
-
-/* The ChromeOS EC/FPMCU channel is briefly unusable right after S3 resume
- * (empirically the first open attempt fails and the next one ~2 s later
- * succeeds), so retry failed open attempts for a bounded time instead of
- * failing the claim — otherwise the first lock-screen unlock after resume
- * shows no fingerprint prompt. Retries only trigger when open fails; a
- * healthy open completes on the first attempt with no added latency. */
-#define CRFPMOC_OPEN_MAX_RETRIES    8
-#define CRFPMOC_OPEN_RETRY_DELAY_MS 500
 
 G_DEFINE_TYPE (FpiDeviceCrfpMoc, fpi_device_crfpmoc, FP_TYPE_DEVICE)
 
@@ -770,7 +764,7 @@ crfpmoc_parse_fp_info (FpiDeviceCrfpMoc *self,
 
   if (parsed.template_size == 0)
     {
-      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY,
                            "Template size is zero, device may not be initialized.");
       return FALSE;
     }
@@ -906,6 +900,23 @@ crfpmoc_enroll_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error)
   fpi_device_enroll_complete (device, g_object_ref (print), NULL);
 }
 
+/* Only the read-only open queries can be safely replayed here. Keep
+ * malformed replies, unsupported versions and access failures terminal. */
+static void
+crfpmoc_open_query_failed (FpiSsm            *ssm,
+                           CrfpMocEcTransfer *transfer,
+                           GError            *error)
+{
+  if (g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO) &&
+      (transfer->result == EC_RES_IN_PROGRESS ||
+       transfer->result == EC_RES_UNAVAILABLE ||
+       transfer->result == EC_RES_TIMEOUT ||
+       transfer->result == EC_RES_BUS_ERROR))
+    error->code = FP_DEVICE_ERROR_BUSY;
+
+  fpi_ssm_mark_failed (ssm, error);
+}
+
 static void
 crfpmoc_open_proto_info_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointer user_data)
 {
@@ -918,7 +929,15 @@ crfpmoc_open_proto_info_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpoi
   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
     {
       g_prefix_error_literal (&error, "Failed to get max insize/outsize: ");
-      fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
+      crfpmoc_open_query_failed (ssm, transfer, g_steal_pointer (&error));
+      return;
+    }
+
+  if (transfer->insize < (int) sizeof (*protocol_info))
+    {
+      fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                          "GET_PROTOCOL_INFO truncated (%d bytes, need %zu)",
+                                                          transfer->insize, sizeof (*protocol_info)));
       return;
     }
 
@@ -947,10 +966,27 @@ crfpmoc_open_fp_info_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointe
 
   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
     {
-      if (crfpmoc_fp_info_maybe_retry (transfer, ssm, crfpmoc_open_fp_info_cb))
-        return;
+      if (!g_cancellable_is_cancelled (fpi_device_get_cancellable (device)))
+        {
+          if (crfpmoc_fp_info_maybe_retry (transfer, ssm, crfpmoc_open_fp_info_cb))
+            return;
+
+          /* FP_INFO can briefly return INVALID_COMMAND after S3. Retry the
+           * whole open, keeping the protocol error if the budget is spent. */
+          if (transfer->result == EC_RES_INVALID_COMMAND &&
+              g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO) &&
+              self->open_retries < CRFPMOC_OPEN_MAX_RETRIES)
+            {
+              /* A single fixed marker per open lets resume tests distinguish
+               * this reply from slow I/O without enabling payload logging. */
+              if (self->open_retries == 0)
+                g_message ("crfpmoc: initial open FP_INFO returned INVALID_COMMAND");
+              error->code = FP_DEVICE_ERROR_BUSY;
+            }
+        }
+
       g_prefix_error_literal (&error, "Failed to get max templates and templates size: ");
-      fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
+      crfpmoc_open_query_failed (ssm, transfer, g_steal_pointer (&error));
       return;
     }
 
@@ -985,6 +1021,12 @@ crfpmoc_open_run_state (FpiSsm *ssm, FpDevice *device)
                                       crfpmoc_open_fp_info_cb, ssm);
       break;
 
+    case OPEN_SET_EVENT_MASK:
+      transfer = crfpmoc_ec_transfer_new_eventmask (device, BIT (CRFPMOC_EC_MKBP_EVENT_FINGERPRINT));
+      crfpmoc_ec_transfer_submit_eventmask (transfer, fpi_device_get_cancellable (device),
+                                            crfpmoc_ssm_ec_transfer_cb, ssm);
+      break;
+
     default:
       g_assert_not_reached ();
     }
@@ -992,80 +1034,100 @@ crfpmoc_open_run_state (FpiSsm *ssm, FpDevice *device)
 
 static void crfpmoc_open_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error);
 
-static gboolean
-crfpmoc_open_retry_cb (gpointer user_data)
+static void
+crfpmoc_open_finish (FpDevice *device, GError *error)
 {
-  FpDevice *device = user_data;
+  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
+
+  if (error)
+    {
+      /* libfprint 5644259 stores the UDEV fd before calling the driver.
+       * Failed opens skip close and the next open overwrites the slot.
+       * Follow fpi-device.c's private accessor so we can clear the owning
+       * slot after the last transfer finishes. Recheck when updating the pin. */
+      FpDeviceClass *dev_class = g_type_class_peek_static (FP_TYPE_DEVICE);
+      FpDevicePrivate *priv = G_STRUCT_MEMBER_P (device,
+                                                 g_type_class_get_instance_private_offset (dev_class));
+
+      fp_dbg ("crfpmoc_open: failed after %u retries: %s",
+              self->open_retries, error->message);
+      g_clear_fd (&self->emul_fd, NULL);
+      g_clear_fd (&priv->udev_data.misc_fd, NULL);
+    }
+  else
+    fp_dbg ("crfpmoc_open: event mask ready after %u retries", self->open_retries);
+
+  self->open_retries = 0;
+  fpi_device_open_complete (device, error);
+}
+
+static void
+crfpmoc_open_attempt (FpDevice *device)
+{
   FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
   g_autoptr(GError) error = NULL;
 
-  /* The claim may have been cancelled (or the device closed) while the
-   * retry was pending — in that case abandon the retry and complete the
-   * open with a cancelled error so the caller can unwind cleanly. */
-  if (fpi_device_get_current_action (device) != FPI_DEVICE_ACTION_OPEN ||
-      g_cancellable_is_cancelled (fpi_device_get_cancellable (device)))
+  if (g_cancellable_set_error_if_cancelled (fpi_device_get_cancellable (device), &error))
     {
-      g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                           "Open retry aborted: device closed or claim cancelled");
-      self->open_retries = 0;
-      fpi_device_open_complete (device, g_steal_pointer (&error));
-      return G_SOURCE_REMOVE;
+      crfpmoc_open_finish (device, g_steal_pointer (&error));
+      return;
     }
 
   g_assert (self->task_ssm == NULL);
   self->task_ssm = fpi_ssm_new (device, crfpmoc_open_run_state, OPEN_STATES);
   crfpmoc_ssm_start (self, self->task_ssm, crfpmoc_open_ssm_done);
+}
 
-  return G_SOURCE_REMOVE;
+static void
+crfpmoc_open_retry_cb (FpDevice *device, gpointer user_data)
+{
+  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
+
+  if (!self->open_retry_source || self->open_retry_source != g_main_current_source ())
+    return;
+
+  self->open_retry_source = NULL;
+  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_OPEN)
+    crfpmoc_open_attempt (device);
 }
 
 static void
 crfpmoc_open_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error)
 {
   FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
-  int fd;
+  gboolean cancelled = g_cancellable_is_cancelled (fpi_device_get_cancellable (device));
 
   self->task_ssm = NULL;
 
-  /* The EC/FPMCU channel is briefly unusable right after S3 resume, so
-   * open attempts can fail with an I/O error or an EC error for a couple
-   * of seconds. Retry with a bounded budget instead of failing the claim:
-   * the lock screen would otherwise never offer fingerprint on the first
-   * unlock after resume. */
-  if (error &&
-      g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED) == FALSE &&
-      !g_cancellable_is_cancelled (fpi_device_get_cancellable (device)) &&
-      (error->domain == G_IO_ERROR || error->domain == FP_DEVICE_ERROR) &&
-      self->open_retries < CRFPMOC_OPEN_MAX_RETRIES)
+  if (crfpmoc_open_should_retry (error, self->open_retries, cancelled))
     {
       self->open_retries++;
       fp_dbg ("crfpmoc_open_ssm_done: open attempt failed (%s); retrying in %u ms (%u/%u)",
               error->message, CRFPMOC_OPEN_RETRY_DELAY_MS,
               self->open_retries, CRFPMOC_OPEN_MAX_RETRIES);
-      g_timeout_add_full (G_PRIORITY_DEFAULT, CRFPMOC_OPEN_RETRY_DELAY_MS,
-                          crfpmoc_open_retry_cb, g_object_ref (device),
-                          g_object_unref);
+      g_clear_error (&error);
+      /* In libfprint 5644259, suspend waits for OPEN to complete and
+       * fp_device_close rejects an unopened device. Only cancellation
+       * can interrupt this wait before the source dispatches. */
+      self->open_retry_source = fpi_device_add_timeout (device, CRFPMOC_OPEN_RETRY_DELAY_MS,
+                                                        crfpmoc_open_retry_cb, NULL, NULL);
       return;
     }
 
-  if (error)
-    fp_dbg ("crfpmoc_open_ssm_done: open failed after %u retries: %s",
-            self->open_retries, error->message);
-
-  self->open_retries = 0;
-
-  if (!error)
+  if (cancelled)
     {
-      fd = fpi_device_get_udev_fd (device, FPI_DEVICE_UDEV_SUBTYPE_MISC);
-      if (fd >= 0)
-        {
-          if (ioctl (fd, CRFPMOC_CROS_EC_DEV_IOCEVENTMASK_V2, 1 << CRFPMOC_EC_MKBP_EVENT_FINGERPRINT) < 0)
-            fp_dbg ("crfpmoc_open_ssm_done: ioctl eventmask failed: %s", g_strerror (errno));
-        }
+      g_clear_error (&error);
+      g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Open cancelled");
+    }
+  else if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_IO) ||
+           g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_INTR))
+    {
+      /* These private retry markers must not escape to callers. */
+      error->domain = G_IO_ERROR;
+      error->code = G_IO_ERROR_FAILED;
     }
 
-  fp_dbg ("crfpmoc_open: open_complete");
-  fpi_device_open_complete (device, error);
+  crfpmoc_open_finish (device, error);
 }
 
 /* Fill a buffer from kernel entropy (getrandom first, /dev/urandom as
@@ -1221,7 +1283,7 @@ crfpmoc_open (FpDevice *device)
       self->emul_fd = g_file_open_tmp ("crfpmoc-XXXXXX.ioctl", &ioctl_file, &error);
       if (self->emul_fd < 0)
         {
-          fpi_device_open_complete (device, g_steal_pointer (&error));
+          crfpmoc_open_finish (device, g_steal_pointer (&error));
           return;
         }
 
@@ -1231,14 +1293,11 @@ crfpmoc_open (FpDevice *device)
   if (!crfpmoc_init_keys (self, &error))
     {
       fp_warn ("crfpmoc_open: failed to initialise encryption keys: %s", error->message);
-      g_clear_fd (&self->emul_fd, NULL);
-      fpi_device_open_complete (device, g_steal_pointer (&error));
+      crfpmoc_open_finish (device, g_steal_pointer (&error));
       return;
     }
 
-  g_assert (self->task_ssm == NULL);
-  self->task_ssm = fpi_ssm_new (device, crfpmoc_open_run_state, OPEN_STATES);
-  crfpmoc_ssm_start (self, self->task_ssm, crfpmoc_open_ssm_done);
+  crfpmoc_open_attempt (device);
 }
 
 /* Synchronously issue a sensor reset (mode 0). Used to abort ongoing
@@ -1270,7 +1329,23 @@ crfpmoc_reset_sync (FpDevice *device)
 static void
 crfpmoc_cancel (FpDevice *device)
 {
+  FpiDeviceCrfpMoc *self = FPI_DEVICE_CRFPMOC (device);
+
   fp_dbg ("Cancel");
+
+  /* Open never starts a sensor operation. During backoff the timer is
+   * the sole pending work. Otherwise the cancellable transfer owns
+   * completion and must finish before the device can be reused. */
+  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_OPEN)
+    {
+      if (self->open_retry_source)
+        {
+          g_clear_pointer (&self->open_retry_source, g_source_destroy);
+          crfpmoc_open_finish (device, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                          "Open cancelled during retry delay"));
+        }
+      return;
+    }
 
   /* Issue reset */
   crfpmoc_reset_sync (device);

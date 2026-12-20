@@ -5,7 +5,7 @@
 
 pkgname=libfprint-crfpmoc
 pkgver=1.94.10
-pkgrel=2
+pkgrel=3
 pkgdesc="Library for fingerprint readers with ChromeOS Match-on-Chip (MoC) driver support"
 arch=('x86_64')
 url="https://gitlab.freedesktop.org/3v1n0/libfprint"
@@ -19,7 +19,7 @@ source=("git+https://gitlab.freedesktop.org/3v1n0/libfprint.git#commit=56442591a
         "crfpmoc-driver-overlay.tar.gz"
         "60-cros-fp.rules")
 sha256sums=('SKIP'
-            '458357ee16c1d22b8330feb377b8e7d63db2010d57312cd3b9edf884da22b97a'
+            'c74d89851c4870258295bdb6ec59953496c9344ea6f591f88e20486dfd5f156e'
             '9f07f108632226d10dd3ee785f1284350c37166d2b9514210a13bd2895457a9f')
 
 prepare() {
