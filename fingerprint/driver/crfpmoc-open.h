@@ -24,6 +24,7 @@ crfpmoc_open_should_retry (const GError *error,
     return FALSE;
 
   return g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_IO) ||
+         g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_INTR) ||
          g_error_matches (error, G_IO_ERROR, G_IO_ERROR_BUSY) ||
          g_error_matches (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
          g_error_matches (error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK) ||

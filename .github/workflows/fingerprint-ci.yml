@@ -81,8 +81,12 @@ jobs:
           ./test-crfpmoc-unit --verbose
 
   pinned-upstream-path:
-    name: Pinned Upstream Build Path (3v1n0/libfprint @ 5644259)
+    name: Pinned Upstream Build Path (${{ matrix.sanitizer }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [none, "address,undefined"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,14 +107,16 @@ jobs:
           git -C crfpmoc-build fetch --depth 1 origin "$PIN"
           git -C crfpmoc-build checkout --detach FETCH_HEAD
           test "$(git -C crfpmoc-build rev-parse HEAD)" = "$PIN"
-          cp -f fingerprint/driver/crfpmoc* crfpmoc-build/libfprint/drivers/crfpmoc/
+          python3 fingerprint/tests/check-overlay.py
+          tar -xzf fingerprint/packaging/crfpmoc-driver-overlay.tar.gz -C crfpmoc-build
           test -f crfpmoc-build/libfprint/drivers/crfpmoc/crfpmoc-proto.c
           sed -i "s|'drivers/crfpmoc/crfpmoc-ec-transfer.c',|'drivers/crfpmoc/crfpmoc-ec-transfer.c',\n        'drivers/crfpmoc/crfpmoc-proto.c',|" crfpmoc-build/libfprint/meson.build
           grep -q "crfpmoc-proto.c" crfpmoc-build/libfprint/meson.build
           meson setup crfpmoc-build/build crfpmoc-build --prefix=/usr \
+            -Db_sanitize=${{ matrix.sanitizer }} \
             -Ddrivers=default -Dintrospection=true -Dgtk-examples=false -Ddoc=false
           ninja -C crfpmoc-build/build libfprint/libfprint-2.so.2.0.0
-          bash fingerprint/tests/test-crfpmoc-open-ssm.sh crfpmoc-build/build
+          UBSAN_OPTIONS=halt_on_error=1 SANITIZER=${{ matrix.sanitizer }} bash fingerprint/tests/test-crfpmoc-open-ssm.sh crfpmoc-build/build
 
   packaging-lint:
     name: Packaging Lint & Validation

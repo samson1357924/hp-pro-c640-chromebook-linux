@@ -976,7 +976,13 @@ crfpmoc_open_fp_info_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointe
           if (transfer->result == EC_RES_INVALID_COMMAND &&
               g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO) &&
               self->open_retries < CRFPMOC_OPEN_MAX_RETRIES)
-            error->code = FP_DEVICE_ERROR_BUSY;
+            {
+              /* A single fixed marker per open lets resume tests distinguish
+               * this reply from slow I/O without enabling payload logging. */
+              if (self->open_retries == 0)
+                g_message ("crfpmoc: initial open FP_INFO returned INVALID_COMMAND");
+              error->code = FP_DEVICE_ERROR_BUSY;
+            }
         }
 
       g_prefix_error_literal (&error, "Failed to get max templates and templates size: ");
@@ -1100,13 +1106,26 @@ crfpmoc_open_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error)
               error->message, CRFPMOC_OPEN_RETRY_DELAY_MS,
               self->open_retries, CRFPMOC_OPEN_MAX_RETRIES);
       g_clear_error (&error);
+      /* In libfprint 5644259, suspend waits for OPEN to complete and
+       * fp_device_close rejects an unopened device. Only cancellation
+       * can interrupt this wait before the source dispatches. */
       self->open_retry_source = fpi_device_add_timeout (device, CRFPMOC_OPEN_RETRY_DELAY_MS,
                                                         crfpmoc_open_retry_cb, NULL, NULL);
       return;
     }
 
-  if (cancelled && !error)
-    g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Open cancelled");
+  if (cancelled)
+    {
+      g_clear_error (&error);
+      g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Open cancelled");
+    }
+  else if (g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_IO) ||
+           g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_INTR))
+    {
+      /* These private retry markers must not escape to callers. */
+      error->domain = G_IO_ERROR;
+      error->code = G_IO_ERROR_FAILED;
+    }
 
   crfpmoc_open_finish (device, error);
 }

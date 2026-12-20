@@ -121,6 +121,12 @@ do not change the installer's exit status. Before enrolling, inspect
 
 ## 📦 Native Distribution Packaging
 
+The resume fix requires package revision `1.94.10-3` (Fedora 42 uses
+`1.94.10-3.fc42`). The installer checks the newest valid project package
+first, then the working directory. With no local matches it checks release
+assets in order `-3`, `-2`, `-1`. Older releases lack the fix. If only older
+packages are available, use `--source` on a clean system.
+
 For users who prefer native package management over direct source installation:
 
 * **Debian / Ubuntu**: Run [`packaging/build-deb.sh`](packaging/build-deb.sh) to build

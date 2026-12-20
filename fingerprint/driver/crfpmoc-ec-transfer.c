@@ -99,10 +99,10 @@ set_ioctl_error (CrfpMocEcTransfer *transfer,
    * Distinguish these for open retries without changing other actions. */
   if (transfer->opening)
     {
-      if (saved_errno == EIO)
+      if (saved_errno == EIO || saved_errno == EINTR)
         {
           domain = G_FILE_ERROR;
-          code = G_FILE_ERROR_IO;
+          code = saved_errno == EIO ? G_FILE_ERROR_IO : G_FILE_ERROR_INTR;
         }
       else if (saved_errno == ENOTTY)
         code = G_IO_ERROR_NOT_SUPPORTED;

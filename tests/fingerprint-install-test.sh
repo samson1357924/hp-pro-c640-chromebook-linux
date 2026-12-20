@@ -4962,12 +4962,18 @@ test_prebuilt_rpm_upgrade_not_owned() {
     setup_case_sandbox "pkg-rpm-preexisting-upgrade"
     local s="$CASE_SANDBOX"
     setup_prebuilt_fixture "$s" rpm
-    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-1.fc42.x86_64"
+    # A newer file in the working directory cannot override the project.
+    printf 'fake rpm\n' > "$s/libfprint-crfpmoc-1.94.10-4.fc42.x86_64.rpm"
+    # Keep the older -2 fixture in the first directory.
+    mkdir -p "$s/fingerprint/packaging/output"
+    printf 'fake rpm\n' > "$s/fingerprint/packaging/output/libfprint-crfpmoc-1.94.10-3.fc42.x86_64.rpm"
+    seed_rpm_pkg "$s" "libfprint-crfpmoc-1.94.10-2.fc42.x86_64"
     seed_empty_manifest "$s"
     write_runner_header "$s"
     cat >> "$s/run.sh" << 'EOF'
 DISTRO_FAMILY=fedora
 export STUB_DNF_EFFECT=installed
+export STUB_RPM_Q=libfprint-crfpmoc-1.94.10-3.fc42.x86_64
 rc=0
 try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
@@ -4975,7 +4981,8 @@ EOF
     run_try_prebuilt "$s"
 
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: rc 0"
-    assert_eq "libfprint-crfpmoc-1.94.10-2.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: candidate recorded installed"
+    assert_eq "libfprint-crfpmoc-1.94.10-3.fc42.x86_64" "$(cat "$s/rpm.q" 2> /dev/null || echo MISSING)" "R73-01 rpm pre-existing upgrade: candidate recorded installed"
+    assert_contains "packaging/output/libfprint-crfpmoc-1.94.10-3.fc42.x86_64.rpm" "$(calls_log "$s" | grep "^dnf .*install")" "RPM upgrade selects -3 over local -2"
     assert_no_package_record "$s" "R73-01 rpm pre-existing upgrade: no ownership record added"
     assert_contains "no package-ownership record was added" "$(run_log "$s")" "R73-01 rpm pre-existing upgrade: no-ownership warn logged"
 }
@@ -6156,10 +6163,46 @@ EOF
     assert_contains "dpkg-deb" "$(calls_log "$s")" "meta deb epoch: dpkg-deb metadata query ran"
 }
 
+test_package_release_assets() {
+    local packaging="$REPO_ROOT/fingerprint/packaging"
+    local spec="$packaging/libfprint-crfpmoc.spec" family s release expected
+    assert_contains 'PKG_VERSION="${PKG_VERSION:-1.94.10-3}"' "$(cat "$packaging/build-deb.sh")" "DEB release"
+    assert_contains 'DEB_FILE="$OUTPUT_DIR/${PKG_NAME}_${PKG_VERSION}_amd64.deb"' "$(cat "$packaging/build-deb.sh")" "DEB asset format"
+    assert_eq 'libfprint-crfpmoc 1.94.10 3%{?dist}' "$(awk '/^(Name|Version|Release):/ {print $2}' "$spec" | paste -sd ' ')" "RPM release"
+    assert_eq '1.94.10-3' "$(awk '/^%changelog/ {getline; print $NF; exit}' "$spec")" "RPM changelog"
+    assert_eq 'libfprint-crfpmoc 1.94.10 3' "$(awk -F= '/^(pkgname|pkgver|pkgrel)=/ {print $2}' "$packaging/PKGBUILD" | paste -sd ' ')" "Arch release"
+
+    # Exhaust every remote candidate and verify exact request order.
+    for family in debian fedora suse arch; do
+        setup_case_sandbox "pkg-release-$family"
+        s="$CASE_SANDBOX"
+        write_runner_header "$s"
+        printf 'DISTRO_FAMILY=%s\n' "$family" >> "$s/run.sh"
+        cat >> "$s/run.sh" << 'EOF'
+export STUB_CURL_RC=22
+try_install_prebuilt_package || :
+EOF
+        run_try_prebuilt "$s"
+        expected="$(
+            for release in 3 2 1; do
+                case "$family" in
+                    debian) echo "libfprint-crfpmoc_1.94.10-${release}_amd64.deb" ;;
+                    fedora | suse)
+                        echo "libfprint-crfpmoc-1.94.10-$release.fc42.x86_64.rpm"
+                        echo "libfprint-crfpmoc-1.94.10-$release.x86_64.rpm"
+                        ;;
+                    arch) echo "libfprint-crfpmoc-1.94.10-$release-x86_64.pkg.tar.zst" ;;
+                esac
+            done
+        )"
+        assert_eq "$expected" "$(awk -F/ '/^curl / {print $NF}' "$s/calls.log")" "$family release asset order"
+    done
+}
+
 test_prebuilt_remote_invalid_first_then_valid() {
-    # Remote preference order is -2 then -1; the -2 download has evil
+    # Remote preference order is -3 then -2; the -3 download has evil
     # metadata (STUB_META_BAD_BASENAME_SUBSTR) and must be removed, the
-    # -1 download validated and installed.
+    # -2 download validated and installed.
     setup_case_sandbox "pkg-meta-remote-skip"
     local s="$CASE_SANDBOX"
     write_runner_header "$s"
@@ -6168,24 +6211,24 @@ DISTRO_FAMILY=debian
 RELEASE_REPO="example/repo"
 RELEASE_TAG="latest"
 PKG_BASE=1.94.10
-export STUB_META_BAD_BASENAME_SUBSTR="_1.94.10-2_"
+export STUB_META_BAD_BASENAME_SUBSTR="_1.94.10-3_"
 export STUB_DPKG_RC=0
 export STUB_DPKG_EFFECT=installed
-export STUB_PKG_VERSION=1.94.10-1
+export STUB_PKG_VERSION=1.94.10-2
 rc=0
 try_install_prebuilt_package || rc=$?
 printf '%s\n' "$rc" > "$SANDBOX/fn.rc"
 EOF
     run_try_prebuilt "$s"
     assert_eq "0" "$(cat "$s/fn.rc" 2> /dev/null || echo MISSING)" "meta remote skip: rc 0 (second candidate installed)"
-    assert_contains "libfprint-crfpmoc_1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta remote skip: -2 candidate downloaded first"
-    assert_contains "libfprint-crfpmoc_1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta remote skip: -1 candidate downloaded second"
+    assert_contains "libfprint-crfpmoc_1.94.10-3_amd64.deb" "$(calls_log "$s")" "meta remote skip: -3 candidate downloaded first"
+    assert_contains "libfprint-crfpmoc_1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta remote skip: -2 candidate downloaded second"
     assert_contains "dpkg -i" "$(calls_log "$s")" "meta remote skip: manager install ran"
     local dpkg_install_count=0
     dpkg_install_count="$(grep -c '^dpkg -i ' "$s/calls.log" || true)"
     assert_eq "1" "$dpkg_install_count" "meta remote skip: manager install invoked exactly once"
-    assert_contains "1.94.10-1_amd64.deb" "$(calls_log "$s")" "meta remote skip: manager installed the -1 file"
-    assert_contains "rejected on metadata validation" "$(run_log "$s")" "meta remote skip: -2 rejection logged"
+    assert_contains "1.94.10-2_amd64.deb" "$(calls_log "$s")" "meta remote skip: manager installed the -2 file"
+    assert_contains "rejected on metadata validation" "$(run_log "$s")" "meta remote skip: -3 rejection logged"
 }
 
 test_prebuilt_local_multiple_matches_skips_invalid() {
@@ -7677,7 +7720,7 @@ EOF
     assert_contains "libfprint-crfpmoc_1.94.10-1_amd64.deb" "$(calls_log "$s")" "remote all-invalid: -1 candidate downloaded"
     local reject_count=0
     reject_count="$(grep -c "rejected on metadata validation" "$s/log.txt" || true)"
-    assert_eq "2" "$reject_count" "remote all-invalid: both candidates rejected on metadata"
+    assert_eq "3" "$reject_count" "remote all-invalid: all three candidates rejected on metadata"
     assert_contains "source" "$(cat "$s/body.log")" "remote all-invalid: source fallback invoked"
     assert_contains "pam" "$(cat "$s/body.log")" "remote all-invalid: PAM configuration invoked after fallback"
     assert_not_contains "dpkg -i" "$(calls_log "$s")" "remote all-invalid: manager NEVER called"
@@ -9495,6 +9538,7 @@ test_prebuilt_metadata_version_and_arch_mismatch
 test_prebuilt_metadata_invalid_preserves_healthy_rc3
 test_prebuilt_rpm_epoch_candidate_not_applied_rc3
 test_prebuilt_deb_epoch_candidate_accepted
+test_package_release_assets
 test_prebuilt_remote_invalid_first_then_valid
 test_prebuilt_local_multiple_matches_skips_invalid
 test_prebuilt_dryrun_no_success_claim

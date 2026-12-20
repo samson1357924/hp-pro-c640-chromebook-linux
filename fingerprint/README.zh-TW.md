@@ -101,6 +101,11 @@ chmod +x install-fingerprint.sh
 
 ## 📦 發行版原生套件打包
 
+休眠喚醒後的重試修補包含在 `1.94.10-3`（Fedora 42 為 `1.94.10-3.fc42`）。
+安裝器優先選擇專案內版本最高的有效套件，其次才檢查目前工作目錄。本機沒有符合
+檔名的套件時，才會依序尋找 `-3`、`-2`、`-1` 的發行資產。舊版未包含這項修補。
+若只找到舊版，可在尚未安裝套件的系統上使用 `--source`。
+
 對於偏好使用發行版套件管理器（APT / DNF / Pacman）的使用者：
 
 * **Debian / Ubuntu**：執行 [`packaging/build-deb.sh`](packaging/build-deb.sh) 構建
