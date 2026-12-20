@@ -33,6 +33,9 @@ with tempfile.TemporaryDirectory() as temp:
     check(True)
     installer = base / 'repo/audio/install-audio.sh'
     manifest = installer.read_text()
+    installer.write_text(manifest.replace('UCM_FILES=(', 'UCM_FILES=(\n\n    # installed files'))
+    check(True)
+    installer.write_text(manifest)
     for omitted in ('sof-rt5682.conf', 'HiFi.conf'):
         entry = f'    "conf.d/sof-rt5682/{omitted}"\n'
         if entry not in manifest:
@@ -45,7 +48,17 @@ with tempfile.TemporaryDirectory() as temp:
         saved.unlink()
         check(False)
         saved.write_text(contents)
-    for addition in ('Include.extra.File "/missing.conf"', 'Include.extra {\n File "/missing.conf"\n}', 'Include { extra { File "/missing.conf" } }'):
+    platform = base / 'repo/audio/ucm/ucm2/platforms/intel-sof/platform.conf'
+    saved_platform = platform.read_bytes()
+    platform.write_bytes(saved_platform + b'\nDefine.hdmi missing\n')
+    check(False)
+    platform.write_bytes(saved_platform)
+    guard = 'Empty "$${var:max98373}"'
+    assert guard in original
+    profile.write_text(original.replace(guard, 'Empty "$${var:max98357a}"'))
+    check(False)
+    for addition in ('Define.hdmi missing', 'Define.max98373 yes', 'Define\n{ rt5682s yes }',
+                     'Include.extra.File "/missing.conf"', 'Include.extra {\n File "/missing.conf"\n}', 'Include { extra { File "/missing.conf" } }'):
         profile.write_text(original + '\n' + addition + '\n')
         check(False)
     extra = base / 'repo/audio/ucm/ucm2/extra.conf'

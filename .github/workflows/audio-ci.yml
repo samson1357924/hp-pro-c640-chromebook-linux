@@ -66,7 +66,8 @@ jobs:
           manifest_match = re.search(r"(?ms)^UCM_FILES=\(\n(.*?)^\)", installer)
           if not manifest_match:
               sys.exit("::error::Cannot read UCM_FILES installer manifest")
-          entries = manifest_match.group(1).splitlines()
+          entries = [line for line in manifest_match.group(1).splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")]
           if any(not re.fullmatch(r'\s*"[A-Za-z0-9_./-]+"\s*', line) for line in entries):
               sys.exit("::error::Unsupported UCM_FILES manifest entry")
           manifest = {line.strip().strip('"') for line in entries}
@@ -117,7 +118,11 @@ jobs:
           # Resolve the dynamic HDMI include from the Hatch branch only.
           # Other boards also define hdmi, sometimes with the same value.
           platform = ucm_root / "platforms/intel-sof/platform.conf"
-          text = platform.read_text(encoding="utf-8") if platform.is_file() else ""
+          # Pin the full set of board branches so stray HDMI overrides cannot
+          # change the effective value outside the validated Hatch block.
+          if not platform.is_file() or hashlib.sha256(platform.read_bytes()).hexdigest() != "f6930d357763eceb60642c5849f86c489b8463387149c0180e04bd27e206f4dc":
+              sys.exit("::error::Platform definitions changed; revalidate HDMI selection")
+          text = platform.read_text(encoding="utf-8")
           cml = re.findall(r"(?ms)^If\.cml[ \t]*\{(.*?)^\}[ \t]*$", text)
           branch = [line.strip() for line in cml[0].splitlines() if line.strip()] if len(cml) == 1 else []
           guard = [
@@ -159,8 +164,9 @@ jobs:
                       print(f"::error file={rel_path},line={idx}::Unsupported Include syntax")
                       errors += 1
                       continue
-                  if profile != Path("platforms/intel-sof/codecs.conf") and re.search(r'\bDefine(?:\s*\{|\.(?:rt5682s|max98373|max98390|rt1011|rt1015|rt1015p|rt1019p)\b)', line):
-                      print(f"::error file={rel_path},line={idx}::Unexpected optional codec definition")
+                  if (path not in (platform, codecs)
+                          and re.search(r'\bDefine\b(?!\.[A-Za-z0-9_])|\bDefine\.(?:hdmi|rt5682s|max98373|max98390|rt1011|rt1015|rt1015p|rt1019p)\b', line)):
+                      print(f"::error file={rel_path},line={idx}::Unexpected HDMI, optional codec or compound definition")
                       errors += 1
                   for inc in re.finditer(r'\bInclude\.[^.]+\.File\b', line):
                       value = re.match(r'\s+"([^"]+)"', line[inc.end():])
