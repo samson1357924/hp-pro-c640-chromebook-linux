@@ -90,6 +90,9 @@ jobs:
         run: |
           echo "Validated commit: $(git rev-parse HEAD)"
 
+      - name: Test loginctl contract failures
+        run: bash keyboard/tests/test-loginctl-contract.sh
+
       - name: Check loginctl session and seat properties
         run: |
           # Hosted systemd runners may have no graphical seat or login.

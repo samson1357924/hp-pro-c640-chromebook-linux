@@ -43,9 +43,13 @@ jobs:
           path: upstream
           persist-credentials: false
 
+      - name: Test UCM validation failures
+        run: python3 repo/audio/tests/test-ucm-validator.py
+
       - name: Validate UCM2 device names and Include targets
         run: |
           python3 - << 'EOF'
+          import hashlib
           import re
           import sys
           from pathlib import Path
@@ -56,6 +60,25 @@ jobs:
           upstream = Path("upstream/ucm2")
           card = Path("conf.d/sof-rt5682")
           errors = 0
+          # Parse the installer's literal manifest, so a repository-only file
+          # cannot make a dependency appear installed.
+          installer = Path("repo/audio/install-audio.sh").read_text(encoding="utf-8")
+          manifest_match = re.search(r"(?ms)^UCM_FILES=\(\n(.*?)^\)", installer)
+          if not manifest_match:
+              sys.exit("::error::Cannot read UCM_FILES installer manifest")
+          entries = manifest_match.group(1).splitlines()
+          if any(not re.fullmatch(r'\s*"[A-Za-z0-9_./-]+"\s*', line) for line in entries):
+              sys.exit("::error::Unsupported UCM_FILES manifest entry")
+          manifest = {line.strip().strip('"') for line in entries}
+          for entry in manifest:
+              if not (ucm_root / entry).is_file():
+                  print(f"::error::Missing installed UCM file: {entry}")
+                  errors += 1
+          # Pin the probes that make the upstream-only branches unreachable on
+          # Dratini. Changes require deliberate revalidation of that assumption.
+          codecs = ucm_root / "platforms/intel-sof/codecs.conf"
+          if not codecs.is_file() or hashlib.sha256(codecs.read_bytes()).hexdigest() != "a7e041fdec02e7157ef1d1cf166be33fb10e4ec571e9dadd65bafc43ec57c7f4":
+              sys.exit("::error::Codec probes changed; revalidate Dratini guards")
 
           # Only these non-Dratini codec branches may use reference data.
           # Match the whole condition and include, so a typo, a change of
@@ -87,7 +110,7 @@ jobs:
           # A host copy must never mask a missing vendored Dratini file.
           system_helpers = {"common/pcm/split.conf", "codecs/hda/hdmi.conf"}
           for required in (card / "sof-rt5682.conf", card / "HiFi.conf"):
-              if not (ucm_root / required).is_file():
+              if str(required) not in manifest or not (ucm_root / required).is_file():
                   print(f"::error::Missing UCM card profile: {required}")
                   errors += 1
 
@@ -128,6 +151,17 @@ jobs:
 
                   if line.lstrip().startswith("#"):
                       continue
+                  # Only the currently used dotted, single-line form is
+                  # supported; fail closed on compound Include syntax.
+                  tokens = list(re.finditer(r'\bInclude\b', line))
+                  supported = list(re.finditer(r'\bInclude\.[^.\s]+\.File\b', line))
+                  if len(tokens) != len(supported):
+                      print(f"::error file={rel_path},line={idx}::Unsupported Include syntax")
+                      errors += 1
+                      continue
+                  if profile != Path("platforms/intel-sof/codecs.conf") and re.search(r'\bDefine(?:\s*\{|\.(?:rt5682s|max98373|max98390|rt1011|rt1015|rt1015p|rt1019p)\b)', line):
+                      print(f"::error file={rel_path},line={idx}::Unexpected optional codec definition")
+                      errors += 1
                   for inc in re.finditer(r'\bInclude\.[^.]+\.File\b', line):
                       value = re.match(r'\s+"([^"]+)"', line[inc.end():])
                       if not value:
@@ -135,21 +169,21 @@ jobs:
                           errors += 1
                           continue
                       target = value.group(1)
-                      if target == "/codecs/hda/${var:hdmi}.conf":
+                      if target == "/codecs/hda/${var:hdmi}.conf" and profile == card / "HiFi.conf":
                           target = f"/codecs/hda/{hatch_hdmi}.conf"
                       relative = Path(target[1:]) if target.startswith("/") else profile.parent / target
                       if relative.is_absolute() or ".." in relative.parts:
                           print(f"::error file={rel_path},line={idx}::Invalid UCM Include path: {target}")
                           errors += 1
                           continue
-                      if (ucm_root / relative).is_file():
+                      if str(relative) in manifest and (ucm_root / relative).is_file():
                           continue
                       if str(relative) in system_helpers and (sys_ucm / relative).is_file():
                           continue
                       if reference_only(profile, lines, i, target):
                           print(f"[CI] Non-Dratini conditional Include verified upstream only (not installed): {target}")
                           continue
-                      print(f"::error file={rel_path},line={idx}::Referenced Include file not found: {target}")
+                      print(f"::error file={rel_path},line={idx}::Include target unavailable or conditional guard does not match: {target}")
                       errors += 1
 
           if errors > 0:

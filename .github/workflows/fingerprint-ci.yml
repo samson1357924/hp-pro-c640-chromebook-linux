@@ -117,6 +117,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test packaging lint failure handling
+        run: bash fingerprint/packaging/test-check-lint.sh
+
       - name: Arch Linux PKGBUILD Lint (namcap)
         uses: docker://archlinux:base-devel@sha256:aecf5b39bd3139a951090dfb3d940f9317e4c5fca038c65fb49ac03910f7133e
         with:

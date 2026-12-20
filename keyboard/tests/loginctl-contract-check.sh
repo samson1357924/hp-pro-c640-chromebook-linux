@@ -36,15 +36,23 @@ uid_keys=0
 nonnumeric=0
 seats=0
 bad_seats=0
+active_seats=0
 
-_ids="$(loginctl list-sessions --no-legend 2> /dev/null \
-    | awk 'NF >= 1 && $1 != "SESSION" { print $1 }' 2> /dev/null || true)"
+if ! listing="$(loginctl list-sessions --no-legend)"; then
+    echo "FAIL: list-sessions query failed"
+    exit 1
+fi
+_ids="$(printf '%s\n' "$listing" | awk 'NF >= 1 && $1 != "SESSION" { print $1 }')"
 
 printf 'session ids: %s\n' "$(printf '%s' "$_ids" | tr '\n' ' ')"
 while IFS= read -r id; do
     [ -n "$id" ] || continue
     sessions=$((sessions + 1))
-    props="$(loginctl show-session "$id" 2> /dev/null || true)"
+    if ! props="$(loginctl show-session "$id")"; then
+        echo "FAIL: show-session $id query failed"
+        bad=$((bad + 1))
+        continue
+    fi
     # show-session suppresses empty properties: do NOT require Seat/State.
     if printf '%s\n' "$props" | grep -Eq '^UID='; then
         bad=$((bad + 1))
@@ -72,7 +80,11 @@ while IFS= read -r id; do
         printf 'FAIL: session %s has no Name for show-user cross-check\n' "$id"
         continue
     fi
-    show_user_uid="$(loginctl show-user "$name" -p UID --value 2> /dev/null || true)"
+    if ! show_user_uid="$(loginctl show-user "$name" -p UID --value)"; then
+        echo "FAIL: show-user $name query failed"
+        bad=$((bad + 1))
+        continue
+    fi
     if [ "$show_user_uid" != "$user" ]; then
         bad=$((bad + 1))
         printf 'FAIL: session %s User=%s but show-user %s -p UID --value = <%s>\n' \
@@ -82,29 +94,40 @@ while IFS= read -r id; do
     fi
 done <<< "$_ids"
 
-_seats="$(loginctl list-seats --no-legend 2> /dev/null \
-    | awk 'NF >= 1 && $1 != "SEAT" { print $1 }' 2> /dev/null || true)"
+if ! listing="$(loginctl list-seats --no-legend)"; then
+    echo "FAIL: list-seats query failed"
+    exit 1
+fi
+_seats="$(printf '%s\n' "$listing" | awk 'NF >= 1 && $1 != "SEAT" { print $1 }')"
 printf 'seats: %s\n' "$(printf '%s' "$_seats" | tr '\n' ' ')"
 while IFS= read -r seat; do
     [ -n "$seat" ] || continue
     seats=$((seats + 1))
-    seat_props="$(loginctl show-seat "$seat" -p ActiveSession 2> /dev/null || true)"
+    if ! seat_props="$(loginctl show-seat "$seat" -p ActiveSession)"; then
+        echo "FAIL: show-seat $seat query failed"
+        bad=$((bad + 1))
+        continue
+    fi
     active="$(_session_prop "$seat_props" ActiveSession)"
     case "$active" in
-        '' | *[!A-Za-z0-9]*)
+        '')
+            printf '  seat %s is idle\n' "$seat"
+            ;;
+        *[!A-Za-z0-9]*)
             bad=$((bad + 1))
             bad_seats=$((bad_seats + 1))
             printf 'FAIL: seat %s ActiveSession=<%s> is not an alphanumeric session id\n' \
                 "$seat" "$active"
             ;;
         *)
+            active_seats=$((active_seats + 1))
             printf '  seat %-8s ActiveSession=%s\n' "$seat" "$active"
             ;;
     esac
 done <<< "$_seats"
 
 if [ "$sessions" -eq 0 ] || [ "$with_user" -eq 0 ] || [ "$compared" -eq 0 ] \
-    || [ "$seats" -eq 0 ]; then
+    || [ "$active_seats" -eq 0 ]; then
     bad=$((bad + 1))
     printf 'FAIL: contract could not be verified (sessions=%d with_User=%d compared=%d seats=%d)\n' \
         "$sessions" "$with_user" "$compared" "$seats"
