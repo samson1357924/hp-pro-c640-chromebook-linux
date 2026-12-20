@@ -19,7 +19,7 @@ source=("git+https://gitlab.freedesktop.org/3v1n0/libfprint.git#commit=56442591a
         "crfpmoc-driver-overlay.tar.gz"
         "60-cros-fp.rules")
 sha256sums=('SKIP'
-            '7faf641a88f8a1883cc805532a5c7a774f699e1f664b18330e4649467d95e6d6'
+            'c71c28051331951beebf2db39898ab3d7e0e2f790777b28b0bac9b69c19de2fe'
             '9f07f108632226d10dd3ee785f1284350c37166d2b9514210a13bd2895457a9f')
 
 prepare() {

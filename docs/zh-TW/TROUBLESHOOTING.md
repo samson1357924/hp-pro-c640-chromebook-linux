@@ -702,13 +702,17 @@
   新 worker 會乾淨地重新 Claim。或先執行 `sudo systemctl restart fprintd`
   再解鎖。
 * **S3 後偶爾沒有提示**：[issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83) 記錄了
-  上述 PAM 設定下首次解鎖仍無提示的情況。fprintd 啟動不代表 Claim、open 或
-  VerifyStart 已成功；此觀察的原因尚未確認。沒有提示時請使用密碼。
+  上述 PAM 設定下首次解鎖仍無提示的情況。一次實測中，fprintd 已啟動，但開啟裝置時
+  查詢 `FP_INFO` 收到 `INVALID_COMMAND`，導致 `Claim` 失敗。根本原因尚未確認。
+  沒有提示時請使用密碼。
 * **目前原始碼行為**：sleep hook 在休眠前嘗試停止 fprintd，記錄成功或失敗，並在
-  喚醒後記錄事件，不額外等待。驅動針對特定暫時性 open 錯誤最多重試 8 次，間隔
-  500 毫秒；取消或永久錯誤會停止重試。open 查詢裝置並設定事件遮罩；`FP_CONTEXT`
-  交握在後續驗證或註冊時執行。hook 與重試均不能保證首次出現提示。預編譯 release
-  可能包含較舊驅動；請確認版本，或以 `--source` 編譯目前原始碼。
+  喚醒後記錄事件，不額外等待。遇到 `INVALID_COMMAND` 時，驅動僅對開啟裝置時的
+  `FP_INFO` 查詢（含回退版本）重試整個 open 流程。此規則不適用於設定事件遮罩或
+  身分驗證。所有可重試的 open 錯誤共用 8 次重試上限，間隔 500 毫秒；包含初次
+  嘗試，整個 open 流程最多執行 9 次。取消即停止。
+  若裝置不支援 `FP_INFO`，可能多等 4 秒，另加 I/O 時間。`FP_CONTEXT` 交握在後續
+  驗證或註冊時執行。hook 與重試均不能保證首次出現提示。預編譯套件可能包含較舊
+  驅動。請確認版本，或以 `--source` 編譯目前原始碼。
 
   比較一般鎖屏與 S3 後首次解鎖，利用 system journal 時間戳記查看：
 

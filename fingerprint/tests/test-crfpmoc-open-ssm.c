@@ -18,9 +18,14 @@
 
 GType fpi_device_crfpmoc_get_type (void);
 
-typedef enum { FAST, RECOVER, EIO_RECOVER, DENIED, UNSUPPORTED, EXHAUST, CANCEL } Scenario;
+typedef enum
+{
+  FAST, RECOVER, EIO_RECOVER, DENIED, UNSUPPORTED, EXHAUST, CANCEL,
+  INFO_RECOVER, INFO_EXHAUST, PROTO_INVALID, INFO_CANCEL, INFO_VERSION,
+  MIXED_EXHAUST
+} Scenario;
 static Scenario scenario;
-static gint masks, protocols, infos, resets, emulation_checks, ioctl_fd;
+static gint masks, protocols, infos, resets, emulation_checks, ioctl_fd, info_v3, info_v2;
 
 gboolean
 __wrap_fpi_device_emulation_mode_enabled (FpDevice *device)
@@ -42,6 +47,7 @@ __wrap_ioctl (int fd, unsigned long request, ...)
     {
       attempt = g_atomic_int_add (&masks, 1) + 1;
       if (scenario == DENIED || scenario == UNSUPPORTED || scenario == EXHAUST || scenario == CANCEL ||
+          (scenario == MIXED_EXHAUST && attempt == 1) ||
           ((scenario == RECOVER || scenario == EIO_RECOVER) && attempt == 1))
         {
           errno = scenario == DENIED ? EACCES :
@@ -62,6 +68,11 @@ __wrap_ioctl (int fd, unsigned long request, ...)
     {
       struct crfpmoc_ec_response_get_protocol_info *info = (void *) cmd->data;
       g_atomic_int_inc (&protocols);
+      if (scenario == PROTO_INVALID)
+        {
+          cmd->result = EC_RES_INVALID_COMMAND;
+          return 0;
+        }
       info->protocol_versions = GUINT32_TO_LE (8);
       info->max_request_packet_size = GUINT16_TO_LE (256);
       info->max_response_packet_size = GUINT16_TO_LE (256);
@@ -71,7 +82,23 @@ __wrap_ioctl (int fd, unsigned long request, ...)
     {
       struct crfpmoc_ec_response_fp_template_info *info =
         (void *) (cmd->data + sizeof (struct crfpmoc_ec_response_fp_sensor_info));
-      g_atomic_int_inc (&infos);
+      attempt = g_atomic_int_add (&infos, 1) + 1;
+      if (cmd->version == 3)
+        g_atomic_int_inc (&info_v3);
+      if (cmd->version == 2)
+        g_atomic_int_inc (&info_v2);
+      if ((scenario == INFO_RECOVER && attempt == 1) ||
+          scenario == INFO_EXHAUST || scenario == INFO_CANCEL ||
+          (scenario == MIXED_EXHAUST && attempt > 1))
+        {
+          cmd->result = EC_RES_INVALID_COMMAND;
+          return 0;
+        }
+      if (scenario == INFO_VERSION && cmd->version == 3)
+        {
+          cmd->result = EC_RES_INVALID_VERSION;
+          return 0;
+        }
       info->template_size = GUINT32_TO_LE (1024);
       info->template_max = GUINT16_TO_LE (5);
       return cmd->insize;
@@ -103,7 +130,7 @@ static gboolean
 cancel_after_backoff_started (gpointer data)
 {
   OpenState *state = data;
-  if (!g_atomic_int_get (&masks))
+  if (!(scenario == INFO_CANCEL ? g_atomic_int_get (&infos) : g_atomic_int_get (&masks)))
     return G_SOURCE_CONTINUE;
   if (!state->first_failure_seen)
     state->first_failure_seen = g_get_monotonic_time ();
@@ -151,19 +178,20 @@ run_case (Scenario test, guint expected_attempts, GIOErrorEnum expected_error)
   gboolean success;
 
   scenario = test;
-  masks = protocols = infos = resets = emulation_checks = 0;
+  masks = protocols = infos = resets = emulation_checks = info_v3 = info_v2 = 0;
   ioctl_fd = -1;
   device = g_object_new (fpi_device_crfpmoc_get_type (),
                          "fpi-udev-data-misc", "/dev/null", NULL);
   g_main_context_push_thread_default (context);
   guard = add_timer (context, 7000, timeout_fail, NULL);
-  if (test == CANCEL)
+  if (test == CANCEL || test == INFO_CANCEL)
     cancel_timer = add_timer (context, 10, cancel_after_backoff_started, &state);
   fp_device_open (device, cancellable, open_done, &state);
   g_main_loop_run (loop);
   success = fp_device_open_finish (device, state.result, &error);
   g_clear_object (&state.result);
-  if (test == DENIED || test == UNSUPPORTED || test == EXHAUST || test == CANCEL)
+  if (test == DENIED || test == UNSUPPORTED || test == EXHAUST || test == CANCEL || test == INFO_EXHAUST ||
+      test == PROTO_INVALID || test == INFO_CANCEL || test == MIXED_EXHAUST)
     {
       gint fd = g_atomic_int_get (&ioctl_fd);
       g_assert_cmpint (fd, >=, 0);
@@ -176,7 +204,7 @@ run_case (Scenario test, guint expected_attempts, GIOErrorEnum expected_error)
       g_source_destroy (cancel_timer);
       g_source_unref (cancel_timer);
     }
-  if (test == CANCEL)
+  if (test == CANCEL || test == INFO_CANCEL)
     {
       GSource *settle = add_timer (context, 650, quit_loop, loop);
       g_main_loop_run (loop);
@@ -188,10 +216,19 @@ run_case (Scenario test, guint expected_attempts, GIOErrorEnum expected_error)
   g_main_context_pop_thread_default (context);
 
   g_assert_cmpint (g_atomic_int_get (&emulation_checks), >, 0);
-  g_assert_cmpint (g_atomic_int_get (&masks), ==, expected_attempts);
   g_assert_cmpint (g_atomic_int_get (&protocols), ==, expected_attempts);
-  g_assert_cmpint (g_atomic_int_get (&infos), ==, expected_attempts);
-  if (test == FAST || test == RECOVER || test == EIO_RECOVER)
+  g_assert_cmpint (g_atomic_int_get (&infos), ==,
+                   test == PROTO_INVALID ? 0 : test == INFO_VERSION ? 2 : expected_attempts);
+  g_assert_cmpint (g_atomic_int_get (&masks), ==,
+                   test == INFO_RECOVER || test == INFO_VERSION || test == MIXED_EXHAUST ? 1 :
+                   test == INFO_EXHAUST || test == PROTO_INVALID || test == INFO_CANCEL ? 0 : expected_attempts);
+  if (test == INFO_VERSION)
+    {
+      g_assert_cmpint (g_atomic_int_get (&info_v3), ==, 1);
+      g_assert_cmpint (g_atomic_int_get (&info_v2), ==, 1);
+    }
+  if (test == FAST || test == RECOVER || test == EIO_RECOVER ||
+      test == INFO_RECOVER || test == INFO_VERSION)
     {
       g_assert_true (success);
       g_assert_no_error (error);
@@ -202,7 +239,10 @@ run_case (Scenario test, guint expected_attempts, GIOErrorEnum expected_error)
   else
     {
       g_assert_false (success);
-      g_assert_error (error, G_IO_ERROR, expected_error);
+      if (test == INFO_EXHAUST || test == MIXED_EXHAUST || test == PROTO_INVALID)
+        g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO);
+      else
+        g_assert_error (error, G_IO_ERROR, expected_error);
       g_assert_cmpint (g_atomic_int_get (&resets), ==, 0);
     }
 }
@@ -249,6 +289,37 @@ test_cancel (void)
   run_case (CANCEL, 1, G_IO_ERROR_CANCELLED);
 }
 
+static void
+test_info_recover (void)
+{
+  run_case (INFO_RECOVER, 2, 0);
+}
+static void
+test_info_exhaust (void)
+{
+  run_case (INFO_EXHAUST, CRFPMOC_OPEN_MAX_RETRIES + 1, 0);
+}
+static void
+test_proto_invalid (void)
+{
+  run_case (PROTO_INVALID, 1, 0);
+}
+static void
+test_info_cancel (void)
+{
+  run_case (INFO_CANCEL, 1, G_IO_ERROR_CANCELLED);
+}
+static void
+test_info_version (void)
+{
+  run_case (INFO_VERSION, 1, 0);
+}
+static void
+test_mixed_exhaust (void)
+{
+  run_case (MIXED_EXHAUST, CRFPMOC_OPEN_MAX_RETRIES + 1, 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -260,5 +331,11 @@ main (int argc, char **argv)
   g_test_add_func ("/crfpmoc/open-ssm/denied", test_denied);
   g_test_add_func ("/crfpmoc/open-ssm/exhaust", test_exhaust);
   g_test_add_func ("/crfpmoc/open-ssm/cancel", test_cancel);
+  g_test_add_func ("/crfpmoc/open-ssm/info-invalid-command-recover", test_info_recover);
+  g_test_add_func ("/crfpmoc/open-ssm/info-invalid-command-exhaust", test_info_exhaust);
+  g_test_add_func ("/crfpmoc/open-ssm/protocol-invalid-command-terminal", test_proto_invalid);
+  g_test_add_func ("/crfpmoc/open-ssm/info-invalid-command-cancel", test_info_cancel);
+  g_test_add_func ("/crfpmoc/open-ssm/info-version-fallback", test_info_version);
+  g_test_add_func ("/crfpmoc/open-ssm/shared-budget-exhaust", test_mixed_exhaust);
   return g_test_run ();
 }

@@ -831,18 +831,20 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
   the failed unlock round, then unlock again — the fresh workers re-claim
   cleanly. Or run `sudo systemctl restart fprintd` before unlocking.
 * **Intermittent missing prompt after S3**: [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83)
-  records a missing first prompt even with the PAM configuration above. A running
-  fprintd alone does not establish that Claim, open, or VerifyStart succeeded;
-  the cause of that observation remains unconfirmed. Use the password when the
-  prompt is absent.
+  records a missing first prompt even with the PAM configuration above. In one
+  observed failure, fprintd started but `Claim` failed when the device returned
+  `INVALID_COMMAND` to the `FP_INFO` query during open. The underlying cause
+  remains unconfirmed. Use the password when the prompt is absent.
 * **Current source behavior**: the sleep hook attempts to stop fprintd before
   sleep, logs success or failure, and logs the post-resume event without delay.
-  The driver retries selected transient open errors at most eight times with
-  500 ms between attempts; cancellation and permanent errors stop retries.
-  Open performs device queries and event-mask setup. The `FP_CONTEXT` handshake
-  occurs later during verification or enrollment, not during open. Neither the
-  hook nor retries guarantee the first prompt. A prebuilt release can contain an
-  older driver; check its version or build the current source with `--source`.
+  The driver retries open on `INVALID_COMMAND` only for `FP_INFO`, including
+  fallback versions. This rule does not apply to event-mask setup or authentication.
+  All eligible open errors share eight retries at 500 ms intervals: up to nine
+  whole open attempts including the initial attempt. Cancellation
+  stops retries. If the device lacks `FP_INFO` support, retries can add 4 seconds
+  plus I/O time. The `FP_CONTEXT` handshake occurs later during verification or
+  enrollment. Neither the hook nor retries guarantee the first prompt. Prebuilt
+  releases may ship older drivers. Check the version or build with `--source`.
 
   Compare the normal lock screen and first unlock after S3 using system journal
   timestamps. Hook messages are in the systemd sleep service journal, not

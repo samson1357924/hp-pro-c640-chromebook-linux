@@ -191,14 +191,16 @@ fprintd-delete "$USER"
 > [!NOTE]
 > **Suspend/resume handling**: the installer installs `systemd/fprintd-sleep.sh`
 > to stop fprintd before sleep and log the stop result and post-resume event
-> to the system journal. The current source driver retries selected transient
-> open failures up to eight times at 500 ms intervals; cancellation and permanent
-> errors end the attempt. Open queries the device and sets its event mask;
-> `FP_CONTEXT` runs later during verification or enrollment. These measures do
-> not guarantee a fingerprint prompt on the first unlock after S3; see
+> to the system journal. The current driver source retries a device open on
+> `INVALID_COMMAND` only when querying `FP_INFO`. This shares the limit of eight
+> retries at 500 ms intervals with other eligible open errors: up to nine whole
+> open attempts including the initial attempt. If the device
+> lacks `FP_INFO` support, retries can add 4 seconds plus I/O time. Cancellation
+> stops retries. This rule does not apply to event-mask setup or authentication.
+> `FP_CONTEXT` runs later during verification or enrollment. The first fingerprint
+> prompt after S3 can still be missing, as described in
 > [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83). Use the password when needed.
-> Prebuilt release packages
-> may contain an older driver; inspect their version or use `--source` to build
+> Prebuilt packages may contain an older driver. Check the version or use `--source` to build
 > the current source. The installed hook and driver may therefore differ in age.
 
 > [!NOTE]

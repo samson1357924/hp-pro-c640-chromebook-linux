@@ -165,11 +165,14 @@ fprintd-delete "$USER"
 
 > [!NOTE]
 > **休眠喚醒處理**：安裝程式安裝 `systemd/fprintd-sleep.sh`，休眠前停止
-> fprintd，並將停止結果與喚醒事件記錄到 system journal。目前原始碼驅動對特定暫時性
-> open 錯誤最多重試 8 次，每次間隔 500 毫秒；取消與永久錯誤會結束嘗試。open 負責
-> 查詢裝置並設定事件遮罩；`FP_CONTEXT` 是後續驗證或註冊時才執行。這些措施無法保證
-> S3 後首次解鎖一定顯示指紋提示，請參見 [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83)；
-> 必要時使用密碼。預編譯 release 可能含較舊驅動；請確認版本，或使用 `--source`
+> fprintd，並將停止結果與喚醒事件記錄到 system journal。目前的驅動原始碼僅在開啟裝置時
+> 查詢 `FP_INFO` 收到 `INVALID_COMMAND` 才會針對此錯誤重試開啟裝置。這與其他可重試的
+> open 錯誤共用 8 次重試上限，每次間隔 500 毫秒；包含初次嘗試，整個 open 流程
+> 最多執行 9 次。若裝置不支援 `FP_INFO`，可能多等
+> 4 秒，另加 I/O 時間。取消即停止重試。此規則不適用於設定事件遮罩或身分驗證。
+> `FP_CONTEXT` 在後續驗證或註冊時才執行。S3 後首次解鎖仍可能沒有指紋提示，詳見
+> [issue #83](https://github.com/samson1357924/hp-pro-c640-chromebook-linux/issues/83)。
+> 必要時使用密碼。預編譯套件可能含較舊驅動。請確認版本，或使用 `--source`
 > 編譯目前原始碼。安裝的 hook 與驅動版本可能不同。
 
 > [!NOTE]

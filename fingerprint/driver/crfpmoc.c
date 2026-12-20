@@ -966,9 +966,19 @@ crfpmoc_open_fp_info_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointe
 
   if (!crfpmoc_ec_transfer_submit_finish (res, &error))
     {
-      if (!g_cancellable_is_cancelled (fpi_device_get_cancellable (device)) &&
-          crfpmoc_fp_info_maybe_retry (transfer, ssm, crfpmoc_open_fp_info_cb))
-        return;
+      if (!g_cancellable_is_cancelled (fpi_device_get_cancellable (device)))
+        {
+          if (crfpmoc_fp_info_maybe_retry (transfer, ssm, crfpmoc_open_fp_info_cb))
+            return;
+
+          /* FP_INFO can briefly return INVALID_COMMAND after S3. Retry the
+           * whole open, keeping the protocol error if the budget is spent. */
+          if (transfer->result == EC_RES_INVALID_COMMAND &&
+              g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO) &&
+              self->open_retries < CRFPMOC_OPEN_MAX_RETRIES)
+            error->code = FP_DEVICE_ERROR_BUSY;
+        }
+
       g_prefix_error_literal (&error, "Failed to get max templates and templates size: ");
       crfpmoc_open_query_failed (ssm, transfer, g_steal_pointer (&error));
       return;
