@@ -2552,6 +2552,9 @@ cleanup_failed_prebuilt_package() {
         log_error "Cleanup skipped: unknown package type for distro family '${DISTRO_FAMILY:-}'"
         return 3
     fi
+    # Apply the same evidence standard before and after removal. A
+    # nonstandard absence-like row cannot justify even a no-op claim,
+    # regardless of its broader classification at snapshot time.
     local post_rc=0
     query_prebuilt_package_state "$pkg_type" cleanup || post_rc=$?
     local post_class="$PREBUILT_QUERY_CLASS" post_evra="$PREBUILT_QUERY_EVRA" post_arch="$PREBUILT_QUERY_ARCH"
@@ -2568,7 +2571,9 @@ cleanup_failed_prebuilt_package() {
         return 3
     fi
     if [ "$post_rc" -eq 1 ]; then
-        log_info "Cleanup skipped: libfprint-crfpmoc is already ${post_class} (absent); no removal necessary"
+        local already_state="${post_class} (absent)"
+        [ "$post_class" != config-files-only ] || already_state="removed (configuration files remain)"
+        log_info "Cleanup skipped: libfprint-crfpmoc is already ${already_state}; no removal necessary"
         return 2
     fi
     if [ "$post_rc" -eq 2 ]; then
@@ -2616,7 +2621,9 @@ cleanup_failed_prebuilt_package() {
             log_error "Cleanup removal command failed (rc=$remove_rc), but libfprint-crfpmoc is $PREBUILT_QUERY_CLASS by query; wider package transaction/database health is NOT proven — manual inspection required"
             return 4
         fi
-        log_info "Cleanup removed the partially installed libfprint-crfpmoc; its absence verified"
+        if [ "$PREBUILT_QUERY_CLASS" = absent-clean ]; then
+            log_info "Cleanup removed the partially installed libfprint-crfpmoc; its absence verified"
+        fi
         return 0
     fi
     if [ "$final_rc" -eq 2 ]; then
@@ -2634,13 +2641,21 @@ report_failed_prebuilt_cleanup() {
     # back to a source build or configures PAM.
     local cleanup_rc=0
     cleanup_failed_prebuilt_package || cleanup_rc=$?
+    local removal_result="the package has been removed and its absence verified"
+    local query_result="libfprint-crfpmoc is ${PREBUILT_QUERY_CLASS:-unknown} by query"
+    if [ "${PREBUILT_QUERY_CLASS:-}" = config-files-only ]; then
+        removal_result="the binaries were removed, but configuration files remain"
+        query_result="dpkg reports that $removal_result"
+    fi
     case "$cleanup_rc" in
         0)
-            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package has been removed and its absence verified. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and $removal_result. Refusing to fall back to a source build automatically — re-run with --source explicitly if you want Plan A."
             ;;
         2)
             if [ "${PREBUILT_SNAP_CLASS:-}" = "absent-clean" ]; then
-                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already ${PREBUILT_QUERY_CLASS:-absent-clean} (absent) at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
+                local already_state="${PREBUILT_QUERY_CLASS:-absent-clean} (absent)"
+                [ "${PREBUILT_QUERY_CLASS:-}" != config-files-only ] || already_state="removed (configuration files remain)"
+                log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the package was already ${already_state} at cleanup time, so no removal was attempted because there was nothing to remove — but the candidate transaction was attempted and wider package-manager transaction health is unproven. Refusing to fall back automatically; inspect the package-manager state manually before any --source re-run."
             else
                 log_error "Prebuilt install failed (rc=2); previous libfprint-crfpmoc state (${PREBUILT_SNAP_CLASS:-unknown} ${PREBUILT_SNAP_EVRA:-unknown}) preserved intact and no removal was attempted, candidate not installed. Fix the candidate or remove the previous package manually before re-running with --source explicitly."
             fi
@@ -2663,7 +2678,7 @@ report_failed_prebuilt_cleanup() {
             fi
             ;;
         4)
-            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but libfprint-crfpmoc is ${PREBUILT_QUERY_CLASS:-unknown} by query; wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
+            log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2); the removal command failed (rc=${PREBUILT_CLEANUP_REMOVE_RC:-unknown}) but $query_result. Wider package transaction/database health NOT proven — inspect/repair manually before any --source re-run. Not safe to retry automatically on this query result alone."
             ;;
         *)
             log_error "Prebuilt install left libfprint-crfpmoc partially mutated (rc=2) and cleanup returned unexpected rc=$cleanup_rc. Inspect the libfprint-crfpmoc package state manually before retrying."
@@ -2688,7 +2703,7 @@ log_prebuilt_rc3_guidance() {
     local post_class="${PREBUILT_POST_CLASS:-unknown}" post_evra="${PREBUILT_POST_EVRA:-}" post_arch="${PREBUILT_POST_ARCH:-}"
     case "${PREBUILT_FAILURE_CAUSE:-}" in
         download-dir-failed)
-            log_error "Prebuilt install stopped (rc=3). Check temporary directory permissions and free space before retrying. No download, package transaction, source fallback or PAM configuration was attempted."
+            log_error "Remote prebuilt install stopped (rc=3). No download, package transaction, source fallback or PAM configuration was attempted. Check temporary directory permissions and free space before retrying. The seed ownership record, udev rules and sleep hook may remain. If abandoning installation, run ./install-fingerprint.sh --uninstall from the fingerprint directory to roll back tracked changes."
             return 0
             ;;
         dep-failed)
@@ -3496,7 +3511,7 @@ _install_fp_source_temp_cleanup() {
     return 0
 }
 
-# Populate LOCAL_LIBFPRINT_CONFLICTS (deduped, order-stable) with the
+# Populate LOCAL_LIBFPRINT_CONFLICTS in discovery order with the
 # pre-existing /usr/local libfprint artifacts a source install would
 # conflict with (#56): libraries + soname symlinks, pkgconfig,
 # GIR/typelib, and the headers directory in multiarch and flat layouts.
@@ -3507,8 +3522,7 @@ _install_fp_source_temp_cleanup() {
 # split them.
 enumerate_local_libfprint_conflicts() {
     LOCAL_LIBFPRINT_CONFLICTS=()
-    local candidate existing
-    local duplicate=0
+    local candidate
     for candidate in \
         /usr/local/lib/*/libfprint-2.so* \
         /usr/local/lib/libfprint-2.so* \
@@ -3528,21 +3542,8 @@ enumerate_local_libfprint_conflicts() {
             /usr/local/*) ;;
             *) continue ;;
         esac
-        duplicate=0
-        for existing in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
-            # lib64 can be a link to lib. Compare parent directories and
-            # literal leaf names so distinct soname links stay separate.
-            if [ "$existing" = "$candidate" ] || {
-                [ "${existing##*/}" = "${candidate##*/}" ] \
-                    && [ "${existing%/*}" -ef "${candidate%/*}" ]
-            }; then
-                duplicate=1
-                break
-            fi
-        done
-        if [ "$duplicate" -eq 0 ]; then
-            LOCAL_LIBFPRINT_CONFLICTS+=("$candidate")
-        fi
+        # Keep every spelling for validation, including bind mounts.
+        LOCAL_LIBFPRINT_CONFLICTS+=("$candidate")
     done
     return 0
 }
@@ -3565,8 +3566,14 @@ canonical_conflict_parent() {
         return 1
     fi
     parent_dir="$(dirname -- "$candidate")"
-    if ! real_parent="$(realpath -e -- "$parent_dir" 2> /dev/null)"; then
+    # A symlink target may end in a newline even when the input path
+    # does not. Command substitution would silently merge distinct parents.
+    if ! IFS= read -r -d '' real_parent < <(realpath -e -z -- "$parent_dir" 2> /dev/null); then
         CONFLICT_PARENT_ERROR="realpath -e failed for parent $parent_dir"
+        return 1
+    fi
+    if [[ "$real_parent" == *[[:cntrl:]]* ]]; then
+        CONFLICT_PARENT_ERROR="canonical parent contains control characters"
         return 1
     fi
     if [ ! -d "$real_parent" ]; then
@@ -4034,7 +4041,7 @@ validate_local_libfprint_conflict() {
 # the source preflight fires; explicit-source refusal is early.
 preflight_local_libfprint_conflicts() {
     enumerate_local_libfprint_conflicts
-    local -a valid_conflicts=()
+    local -a valid_conflicts=() valid_parents=()
     local -a invalid_conflicts=()
     local -a invalid_reasons=()
     local conflict_path="" idx=0
@@ -4042,12 +4049,27 @@ preflight_local_libfprint_conflicts() {
         return 0
     fi
     for conflict_path in "${LOCAL_LIBFPRINT_CONFLICTS[@]}"; do
-        if validate_local_libfprint_conflict "$conflict_path"; then
-            valid_conflicts+=("$conflict_path")
-        else
+        if ! validate_local_libfprint_conflict "$conflict_path"; then
             invalid_conflicts+=("$conflict_path")
             invalid_reasons+=("$CONFLICT_VALIDATION_REASON")
+            continue
         fi
+        # Match the manifest's scope_key: canonical parent + literal
+        # basename. A bind mount can share the parent inode but expose a
+        # different mounted child, and has a separate rollback scope.
+        for idx in "${!valid_conflicts[@]}"; do
+            [ "${valid_conflicts[$idx]##*/}" = "${conflict_path##*/}" ] || continue
+            if [ "${valid_parents[$idx]}" = "$CONFLICT_PARENT_REAL" ]; then
+                continue 2
+            fi
+            if [ "${valid_parents[$idx]}" -ef "$CONFLICT_PARENT_REAL" ]; then
+                invalid_conflicts+=("$conflict_path")
+                invalid_reasons+=("same parent directory as ${valid_conflicts[$idx]} under a different canonical path")
+                continue 2
+            fi
+        done
+        valid_conflicts+=("$conflict_path")
+        valid_parents+=("$CONFLICT_PARENT_REAL")
     done
     if [ "${#invalid_conflicts[@]}" -gt 0 ]; then
         idx=0

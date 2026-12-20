@@ -348,7 +348,7 @@ case "$MODE" in
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Dry-run preview complete; no setup was performed"
         else
-            log_success "Complete setup finished successfully! 🎉"
+            log_success "All setup commands completed. Check any fingerprint activation warnings before enrolling."
         fi
         ;;
     keyboard)
