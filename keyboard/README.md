@@ -378,8 +378,8 @@ alt is deployed).
 
 ### Option 3: Keyboard Backlight Sync with Screen Blank
 
-Automatically turns off the keyboard backlight when the screen blanks/locks
-and restores it when the screen lights up. Handles both GNOME Wayland idle
+Turns off the keyboard backlight when the display blanks and restores the saved
+brightness when a locked GNOME display lights up or the session is unlocked. Handles both GNOME Wayland idle
 (`org.gnome.ScreenSaver` + `org.freedesktop.login1 PrepareForSleep` for S3 lid)
 and the ChromeOS EC `cros_kbd_led_backlight` (`/sys/class/leds/chromeos::kbd_backlight`).
 
@@ -467,11 +467,14 @@ write verifies, otherwise it is rolled back (rc 1) and retried at +0.5s/+1.5s/+3
 crash between staging and finalize is recovered at the next daemon startup.
 
 **ScreenSaver is a tristate (fail-closed):** `screensaver_tristate()` returns `active`,
-`inactive` or `unknown`; only an explicit `inactive` permits a restore write, while
-`active`/`unknown` defer and keep the state for a later unblank. The boolean
+`inactive` or `unknown`; the normal restore path requires explicit `inactive`, while
+`active`/`unknown` defer and keep the state. With explicit `active` in the foreground
+session and the display on according to Mutter, the locked-display path can
+apply the saved brightness without consuming the snapshot. The boolean
 `screensaver_is_active()` wrapper is used by the sampler, the restart seed and
 `guard_blank`: the first two only skip a sample on an unknown answer, while
-`guard_blank` **can write 0** when the answer is an explicit `true` (a
+`guard_blank` **can write 0** when the answer is an explicit `true` and Mutter
+does not report the display on (a
 best-effort secondary forced-off). Only restore paths use the fail-closed
 tristate.
 
@@ -748,8 +751,19 @@ state and hook reading also confirm a nonzero choice away from the target. A zer
 the recorded phase is dim, the target rounds to zero and no fresh manual-off
 observation takes priority.
 
+**Locked display power:** while the foreground GNOME session is locked, the daemon
+reads Mutter `PowerSaveMode`. When the display is on it restores the saved keyboard
+brightness, including a saved `0`; when the display is off it sets the keyboard to
+`0`. The snapshot remains available through repeated wake/blank cycles and is
+consumed by the normal restore after unlock. The existing sampler checks roughly
+once per second while a snapshot exists; D-Bus delays, retries and S3 resume can
+make the response slower. If Mutter is unavailable or its value is unknown, the
+existing ScreenSaver blank/restore policy applies. After S3, normal restore and
+handoff completion still defer while ScreenSaver is active; the separate locked
+screen path can illuminate the keyboard once the display is reported on.
+
 **Blank enforcement** operates even with idle dim disabled. When ScreenSaver
-is active and a saved restore value exists, a lit LED arms guards after 0.25
+is active, the display is not reported on, and a saved restore value exists, a lit LED arms guards after 0.25
 and 1 second. They recheck session, screen and restore ownership before
 writing zero. Persistent relighting triggers at most one new guard pair per
 six ticks. A dark LED or unblank resets the cooldown.
@@ -778,7 +792,7 @@ remains the exception to the general restore tristate gate), and the sampler
 freeze spans dim/exit so neither path samples the dimmed LED as user intent.
 
 **Wayland/X11 compatibility:** primary path is `org.gnome.ScreenSaver` (GNOME Wayland
-native, event-driven, no polling). `IdleMonitor` is optional. Idle-dim following is a
+native, event-driven). `IdleMonitor` is optional. Idle-dim following is a
 third trigger path (enabled by default since stage 5b): where GNOME/gsettings/Mutter are available it polls the
 gsd dim inputs (see above) and degrades to `unknown` — making no idle-dim
 corrective LED write — when they are unavailable or unparsable; without them

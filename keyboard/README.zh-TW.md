@@ -331,7 +331,7 @@ sudo ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt # alt
 
 ### 選項 3：鍵盤背光與螢幕熄滅/鎖定同步
 
-螢幕熄滅/鎖定時自動關閉鍵盤背光，螢幕點亮時自動恢復。支援 GNOME Wayland
+螢幕熄滅時關閉鍵盤背光，鎖定的 GNOME 螢幕點亮或解鎖時還原保存亮度。支援 GNOME Wayland
 閒置（`org.gnome.ScreenSaver` + `org.freedesktop.login1 PrepareForSleep` 對應 S3 盒蓋）與 ChromeOS EC
 `cros_kbd_led_backlight`（`/sys/class/leds/chromeos::kbd_backlight`）。
 
@@ -358,7 +358,7 @@ UPower 讀值，有任一不符就判定失敗。兩者皆無法讀取時，daem
 
 * `61-chromeos-kbd-backlight.rules` → `/etc/udev/rules.d/`（`TAG+="uaccess"`，並以
   `RUN+=chgrp plugdev` / `RUN+=chmod 0660` 調整 brightness 屬性權限）
-* `c640-kbd-backlight-sync` → `/usr/local/bin/`（bash daemon，`gdbus`/`dbus-monitor` 事件驅動，預設無輪詢）
+* `c640-kbd-backlight-sync` → `/usr/local/bin/`（bash daemon，`gdbus`/`dbus-monitor` 事件驅動並定期取樣亮度）
 * `c640-kbd-backlight-sync.service` → `/etc/systemd/user/`（全域啟用，`WantedBy=graphical-session.target`；
   `StandardError=journal` 讓所有 daemon 日誌出現在 `journalctl`）
 * `c640-kbd-backlight-sleep.sh` → `/usr/lib/systemd/system-sleep/`（在 frozen
@@ -401,10 +401,11 @@ seed（`cur=0` → `manual0`）。沒有 state 檔時完全不寫入，因此使
 +0.5s/+1.5s/+3s 重試。暫存與 finalize 之間當機的值會在下次 daemon 啟動時復原。
 
 **ScreenSaver 是三態（fail-closed）**：`screensaver_tristate()` 回傳 `active`、
-`inactive` 或 `unknown`；只有明確的 `inactive` 允許還原寫入，`active`/`unknown` 都會
-**延後**並保留 state 給下次點亮。布林 wrapper `screensaver_is_active()` 供 sampler、
+`inactive` 或 `unknown`；一般還原路徑只有明確的 `inactive` 才允許寫入，
+`active`/`unknown` 會延後並保留 state。鎖屏路徑僅在前景工作階段明確為 `active` 且 Mutter 回報螢幕亮起時
+可寫入保存亮度，但不消耗 state。布林 wrapper `screensaver_is_active()` 供 sampler、
 重啟 seed 與 `guard_blank` 使用：前兩者遇到 unknown 只是不取樣，而 `guard_blank`
-在明確 `true` 時**會寫入 0**（最佳的額外強制熄火）。只有還原路徑使用 fail-closed 的三態。
+在明確 `true` 且 Mutter 未回報螢幕亮起時**可寫入 0**（額外的熄燈保護）。只有還原路徑使用 fail-closed 的三態。
 
 **sleep hook 只做 handoff**：真實 S3 週期中，systemd 會在 `post` 階段前凍結
 `user.slice`，因此 hook 絕不查詢使用者/session D-Bus、絕不寫 LED、絕不刪 state。
@@ -630,7 +631,15 @@ daemon 會警告、維持熄燈、保留 exit 記錄，暫不取樣為手動關�
 若仍在調暗階段、目標換算為零且沒有近期手動關燈記錄，
 零值也能復原。
 
-**螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active 且已有有效還原值時，
+**鎖屏顯示電源：**前景 GNOME 工作階段鎖定時，daemon 讀取 Mutter 的
+`PowerSaveMode`。螢幕亮起時還原保存的鍵盤亮度（包含保存值 `0`），螢幕熄滅時
+將鍵盤背光設為 `0`。快照會保留，供多次亮屏與熄屏使用，直到解鎖後由一般還原流程
+消耗。已有快照時既有 sampler 約每秒檢查一次；D-Bus 延遲、重試與 S3 喚醒可能使反應
+更慢。Mutter 不可用或值未知時沿用既有 ScreenSaver 熄燈／還原策略。S3 之後，
+ScreenSaver 仍為 active 時一般還原與 handoff 完成仍會延後；螢幕回報亮起時，獨立的
+鎖屏路徑可先點亮鍵盤。
+
+**螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active、螢幕未回報亮起且已有有效還原值時，
 若 LED 仍亮，會在 0.25 秒與 1 秒後重新確認前景工作階段、螢幕與還原狀態再寫入零。
 持續亮燈時每六輪最多安排一組重試。偵測到 LED 已熄滅或螢幕恢復時重設等待輪數。
 
@@ -658,7 +667,7 @@ corrective）、且 dim/exit 期間 sampler 凍結，兩條路徑都不會把已
 意圖取樣。
 
 **Wayland/X11 相容性：** 主要路徑為 `org.gnome.ScreenSaver`（GNOME Wayland
-原生，事件驅動，無輪詢）。`IdleMonitor` 為選用。idle-dim following 為第三個觸發路徑（自階段 5b 起預設啟用）：
+原生，事件驅動）。`IdleMonitor` 為選用。idle-dim following 為第三個觸發路徑（自階段 5b 起預設啟用）：
 在 GNOME/gsettings/Mutter 可用時輪詢 gsd dim 輸入（見上），不可用或無法解析時降級為
 `unknown` 且不經 idle-dim 路徑寫 LED；在無此介面的環境（如 X11／非 GNOME）則完全不起作用，改走
 ScreenSaver／IdleMonitor 路徑。S3 盒蓋喚醒時 `system-sleep` hook

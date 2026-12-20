@@ -1119,9 +1119,9 @@ _legacy_foreground() {
     local id props key value user="" active="" seat="" remote="" type="" class="" desktop=""
     local inherited="${XDG_CURRENT_DESKTOP:-}"
     [[ "${inherited^^}" != *GNOME* ]] || return 1
-    id="$(timeout 1 loginctl show-seat seat0 -p ActiveSession --value 2> /dev/null)" || return 1
+    id="$(timeout "${kbd_probe_timeout:-1}" loginctl show-seat seat0 -p ActiveSession --value 2> /dev/null)" || return 1
     [[ "$id" =~ ^[a-zA-Z0-9_]+$ ]] && [ "${XDG_SESSION_ID:-$id}" = "$id" ] || return 1
-    props="$(timeout 1 loginctl show-session "$id" -p User -p Active -p Seat -p Remote -p Type -p Class -p Desktop 2> /dev/null)" || return 1
+    props="$(timeout "${kbd_probe_timeout:-1}" loginctl show-session "$id" -p User -p Active -p Seat -p Remote -p Type -p Class -p Desktop 2> /dev/null)" || return 1
     while IFS='=' read -r key value; do
         case "$key" in
             User) user="$value" ;;
@@ -1593,12 +1593,76 @@ _needs_undim() {
     [ "$gpct" != 0 ] && [ "$gpct" = "$((10#$pre * 100 / 10#$max))" ]
 }
 
+# Mutter exposes the display power mode for the current graphical session.
+# Unknown values and unavailable services retain the legacy ScreenSaver policy.
+_display_power_state() {
+    local out
+    out="$(timeout "${kbd_probe_timeout:-3}" busctl --user get-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode 2> /dev/null)" || {
+        printf '%s' unknown
+        return
+    }
+    case "$out" in
+        'i 0') printf '%s' on ;;
+        'i 1' | 'i 2' | 'i 3') printf '%s' off ;;
+        *) printf '%s' unknown ;;
+    esac
+}
+
+# While locked, retain the original state file across display wake/sleep.
+# The final checks and write share WRITE_LOCK with the existing guards.
+_locked_display_reconcile() {
+    local mode saved cur gen epoch max
+    local kbd_probe_timeout=0.3
+    [ -f "$STATE_FILE" ] || {
+        _C640_DISPLAY_RETRY=0
+        return 0
+    }
+    _session_foreground || return 0
+    [ "$(screensaver_tristate)" = active ] || return 0
+    mode="$(_display_power_state)"
+    case "$mode" in on | off) ;; *) return 0 ;; esac
+    saved="$(cat "$STATE_FILE" 2> /dev/null || true)"
+    [[ "$saved" =~ ^[0-9]{1,9}$ ]] || return 0
+    max="$(get_max)"
+    [[ "$max" =~ ^[0-9]{1,9}$ ]] && [ "$((10#$saved))" -le "$((10#$max))" ] || return 0
+    cur="$(_dim_physical_brightness 2> /dev/null || true)"
+    [[ "$cur" =~ ^[0-9]+$ ]] || return 0
+    local target=$((10#$saved))
+    [ "$mode" != off ] || target=0
+    if [ "$cur" = "$target" ]; then
+        _C640_DISPLAY_RETRY=0
+        return 0
+    fi
+    if [ "${_C640_DISPLAY_RETRY_MODE:-}" = "$mode:$target" ] && [ "${_C640_DISPLAY_RETRY:-0}" -gt 0 ]; then
+        _C640_DISPLAY_RETRY=$((_C640_DISPLAY_RETRY - 1))
+        return 0
+    fi
+    gen="$(current_restore_gen)"
+    epoch="$(_read_retry_epoch)"
+    [ "$epoch" != "$EPOCH_INVALID" ] || return 0
+    ensure_backends
+    _acquire_write_lock || return 0
+    if _session_foreground && [ "$(screensaver_tristate)" = active ] \
+        && [ "$(_display_power_state)" = "$mode" ] \
+        && [ "$(current_restore_gen)" = "$gen" ] && _epoch_is_current "$epoch" \
+        && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$saved" ]; then
+        if set_brightness "$target"; then
+            _C640_DISPLAY_RETRY=0
+        else
+            _C640_DISPLAY_RETRY_MODE="$mode:$target"
+            _C640_DISPLAY_RETRY=4
+            log_warn "locked display: failed to set brightness $target"
+        fi
+    fi
+    _release_write_lock
+}
+
 # A persistent relight re-arms at most once every six sampler ticks.
 # Seeing a dark LED or a new unblank immediately resets the cooldown.
 _blank_periodic_enforce() {
     local ss phys
     ss="$(screensaver_tristate)"
-    if [ "$ss" != active ]; then
+    if [ "$ss" != active ] || [ "$(_display_power_state)" = on ]; then
         _C640_BLANK_COOLDOWN=0
         return 0
     fi
@@ -1688,6 +1752,7 @@ sample_brightness_once() {
         handle_resume || true
     fi
     # Blank enforcement and session ownership also apply with idle dim off.
+    _locked_display_reconcile
     _blank_periodic_enforce
     local dim_started="" dim_epoch="" dim_gen="" dim_sysfs=0
     if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ]; then
@@ -2013,7 +2078,13 @@ brightness_sampler_loop() {
     _C640_IDLE_DIM_UNKNOWN_TICKS=0
     while true; do
         sample_brightness_once
-        sleep 5
+        local tick=0
+        while [ "$tick" -lt 4 ]; do
+            sleep 1
+            _locked_display_reconcile
+            tick=$((tick + 1))
+        done
+        sleep 1
     done
 }
 
@@ -3951,12 +4022,12 @@ guard_blank() {
             # desync).  UPower is a fallback when the sysfs node is absent.
             cur="$(_dim_physical_brightness 2> /dev/null || echo "")"
             if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -ne 0 ]; then
-                log_warn_once blank-force "blank guard +${delay}s: brightness=$cur while ScreenSaver active; forcing 0"
                 # Release STATE_LOCK before waiting for WRITE_LOCK; restore
                 # publishes its generation under WRITE_LOCK before consuming state.
                 if [ "$require_state" = require-state ] && ! _state_file_valid_under_lock; then
                     exit 0
                 fi
+                ensure_backends
                 if ! _acquire_write_lock; then
                     log_warn "blank guard +${delay}s: WRITE_LOCK unavailable; not forcing 0"
                     exit 0
@@ -3980,10 +4051,13 @@ guard_blank() {
                     _release_write_lock
                     exit 0
                 fi
-                if [ "$(screensaver_tristate)" != active ] || ! _session_foreground; then
+                local kbd_probe_timeout=0.3
+                if [ "$(screensaver_tristate)" != active ] || ! _session_foreground \
+                    || [ "$(_display_power_state)" = on ]; then
                     _release_write_lock
                     exit 0
                 fi
+                log_warn_once blank-force "blank guard +${delay}s: brightness=$cur while ScreenSaver active; forcing 0"
                 local grc=0
                 if set_brightness 0; then grc=0; else grc=$?; fi
                 _release_write_lock
@@ -4301,11 +4375,15 @@ handle_blank() {
         return "$src"
     fi
     local rc=0
+    ensure_backends
     if ! _acquire_write_lock; then
         rc=1
         log_warn "blank: WRITE_LOCK unavailable; leaving LED on"
     else
-        if set_brightness 0; then rc=0; else rc=$?; fi
+        local kbd_probe_timeout=0.3
+        if _session_foreground && [ "$(_display_power_state)" != on ]; then
+            if set_brightness 0; then rc=0; else rc=$?; fi
+        fi
         _release_write_lock
     fi
     if [ "$rc" -ne 0 ]; then
@@ -4382,7 +4460,7 @@ monitor_screensaver_dbus_monitor() {
         fi
         case "$line" in
             *boolean\ true*)
-                log "ScreenSaver active -> saving and turning off kbd backlight"
+                log "ScreenSaver active -> saving kbd brightness and checking display power"
                 handle_blank || log_warn "dbus-monitor: blank handler failed"
                 ;;
             *boolean\ false*)
@@ -4401,7 +4479,7 @@ monitor_screensaver_gdbus() {
         if echo "$line" | grep -q "ActiveChanged"; then
             if echo "$line" | grep -q "org.gnome.ScreenSaver\|org.freedesktop.ScreenSaver"; then
                 if echo "$line" | grep -q "true"; then
-                    log "ScreenSaver active (gdbus) -> off"
+                    log "ScreenSaver active (gdbus) -> saving brightness and checking display power"
                     handle_blank || log_warn "gdbus monitor: blank handler failed"
                 elif echo "$line" | grep -q "false"; then
                     log "ScreenSaver inactive (gdbus) -> restore"

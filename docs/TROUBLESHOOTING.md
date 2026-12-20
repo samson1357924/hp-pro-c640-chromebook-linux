@@ -327,8 +327,16 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
   # non-GNOME (Sway/KDE): org.gnome.ScreenSaver not available -> daemon falls back to org.freedesktop.ScreenSaver + system-sleep hook only
   # minimal image missing gdbus/dbus-monitor: sudo apt install dbus-x11 libglib2.0-bin
   # ectool fallback: ls -l /usr/local/bin/ectool && ectool pwmgetkblight
-  # tristate: only ScreenSaver "inactive" permits a restore write (active/unknown defer)
+  # Normal restore requires ScreenSaver "inactive"; locked-display writes retain state.
+  busctl --user get-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode
   ```
+
+  On GNOME, Mutter power mode `0` means on and `1`–`3` mean a power-saving mode.
+  While locked, the daemon restores the saved keyboard brightness when the display
+  is on and sets it to zero when off. The snapshot, including a saved zero, is
+  retained until normal unlock restore. Checks run approximately once per second
+  while state exists; D-Bus delays or resume may make them slower. If the mode
+  cannot be read, the existing ScreenSaver policy applies.
 
   **Log verification:** the unit sets `StandardError=journal`, so these lines must
   be visible; absence means an old unit is installed or stderr is being redirected:
@@ -389,7 +397,9 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
     `unknown` during restore, deferral is expected — wait for the `+0.5s/+1.5s/+3s`
     retries or unlock the session. The hook no longer probes the session bus at all.
   * `resume deferred: ScreenSaver still active` / `... unknown ... deferring restore`
-    means the tristate guard is doing its job; keep the state and wait for unlock.
+    means normal restore remains deferred. The locked-display path requires a
+    foreground session, an explicit `active` and a lit display reported by Mutter.
+    It skips `unknown` and keeps the snapshot until unlock.
     `C640_KBD_RESUME_ALLOW_UNKNOWN=1` is an explicit **risk acceptance** (may light the
     keyboard under a still-locked screen) and is off by default;
     `C640_KBD_RESUME_PROBE_MAX` caps the post-thaw poll (default 10s).
@@ -865,11 +875,11 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
   click. Not a hang — the lock screen works once any input arrives.
 
   > [!NOTE]
-  > A dark **keyboard** backlight right after lid-open is also expected: the thawed
-  > daemon defers the restore until ScreenSaver is explicitly `inactive`
-  > (`resume deferred: ScreenSaver still active`). Unlock the session and it restores
-  > (e.g. `restoring brightness 30`). This is the fail-closed tristate guard described
-  > in §11, not the display-panel issue above.
+  > After lid-open, normal keyboard restore and S3 handoff completion remain deferred
+  > while ScreenSaver is active. On GNOME, the separate locked-display path restores
+  > the saved keyboard brightness when Mutter reports the display on, and turns it
+  > off when the display is off. If that signal is unavailable, the existing
+  > ScreenSaver policy applies. See §11; this is separate from the panel issue above.
 
 * **Root cause (two candidate mechanisms, 2026-08-18)**:
   1. **GNOME userspace re-blank** (most likely, matches the keypress-cure

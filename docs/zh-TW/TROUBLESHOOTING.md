@@ -278,8 +278,14 @@
   # 非 GNOME（Sway/KDE）：org.gnome.ScreenSaver 不可用 -> daemon 僅靠 org.freedesktop.ScreenSaver + system-sleep 兜底
   # 最小映象缺 gdbus/dbus-monitor：sudo apt install dbus-x11 libglib2.0-bin
   # ectool 回退：ls -l /usr/local/bin/ectool && ectool pwmgetkblight
-  # 三態：只有 ScreenSaver "inactive" 允許還原寫入（active/unknown 皆延後）
+  # 一般還原要求 ScreenSaver "inactive"；鎖屏顯示路徑寫入時保留 state。
+  busctl --user get-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode
   ```
+
+  GNOME 的 Mutter 電源模式 `0` 表示亮起，`1`–`3` 表示省電模式。鎖定時，
+  螢幕亮起會還原保存的鍵盤亮度，螢幕熄滅會設為零；快照（包括保存的零）保留至
+  解鎖後的一般還原。已有 state 時約每秒檢查一次，D-Bus 延遲或喚醒可能使反應更慢。
+  無法讀取模式時沿用既有 ScreenSaver 策略。
 
   **日誌驗證**：unit 設了 `StandardError=journal`，下列訊息應該可見；若沒有，
   代表安裝的是舊 unit 或 stderr 被導向別處：
@@ -332,7 +338,8 @@
     若還原時 ScreenSaver 為 `true` 或 `unknown`，延後是預期行為——等待
     `+0.5s/+1.5s/+3s` 重試或解鎖工作階段。hook 已完全不再探測 session bus。
   * `resume deferred: ScreenSaver still active`／`... unknown ... deferring restore`
-    代表三態防護正常運作；請保留 state 並等待解鎖。
+    代表一般還原仍延後。只有前景工作階段、ScreenSaver 明確為 `active` 且 Mutter
+    回報螢幕亮起時，鎖屏路徑才會還原鍵盤亮度。`unknown` 時會跳過此路徑，保留快照至解鎖。
     `C640_KBD_RESUME_ALLOW_UNKNOWN=1` 是明確的**風險接受**（可能在仍鎖定的螢幕下
     點亮鍵盤），預設關閉；`C640_KBD_RESUME_PROBE_MAX` 限制 thaw 後的輪詢（預設 10 秒）。
   * `bash keyboard/tests/loginctl-contract-check.sh` 是對 hook 所依賴 `loginctl` schema 的
@@ -731,10 +738,10 @@
   但面板**全黑**，直到按鍵或點擊才亮。不是當機——輸入一到鎖定畫面即正常。
 
   > [!NOTE]
-  > 開蓋後**鍵盤**背光偏暗也是預期行為：thaw 後的 daemon 會等到 ScreenSaver 明確為
-  > `inactive` 才還原（`resume deferred: ScreenSaver still active`）。解鎖工作階段
-  > 即會還原（例如 `restoring brightness 30`）。這是 §11 所述的 fail-closed 三態
-  > 防護，不是上面的顯示面板問題。
+  > 開蓋後若 ScreenSaver 仍為 active，一般鍵盤還原與 S3 handoff 完成仍會延後。
+  > GNOME 上獨立的鎖屏顯示路徑會在 Mutter 回報螢幕亮起時還原保存的鍵盤亮度，
+  > 螢幕熄滅時關燈。若訊號不可用則沿用既有 ScreenSaver 策略。詳見 §11；
+  > 此行為與上述顯示面板問題不同。
 
 * **根因（2026-08-18 兩個候選機制）**：
   1. **GNOME 使用者層再次黑屏**（最可能，符合「按鍵即恢復」特徵）：

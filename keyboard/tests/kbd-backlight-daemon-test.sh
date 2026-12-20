@@ -706,6 +706,27 @@ exec /bin/cat "$@"
 STUB
 chmod +x "$STUB_DIR/gdbus" "$STUB_DIR/gsettings" "$STUB_DIR/sudo" "$STUB_DIR/ectool" "$STUB_DIR/flock" "$STUB_DIR/sleep" "$STUB_DIR/cat"
 
+# Mutter display power state is isolated from the host session bus. `on` is
+# PowerSaveMode 0; the three nonzero modes all mean the screen is off.
+cat > "$STUB_DIR/busctl" << 'STUB'
+#!/usr/bin/env bash
+case "$*" in
+    *org.gnome.Mutter.DisplayConfig*PowerSaveMode*)
+        mode="$(command cat "${STUB_DISPLAY_POWER_FILE:-/nonexistent}" 2>/dev/null || printf '%s' "${STUB_DISPLAY_POWER:-unknown}")"
+        case "$mode" in
+            on) printf 'i 0\n' ;;
+            off) printf 'i 1\n' ;;
+            off2) printf 'i 2\n' ;;
+            off3) printf 'i 3\n' ;;
+            fail) exit 1 ;;
+            *) printf 'garbled\n' ;;
+        esac
+        ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_DIR/busctl"
+
 # The stub directory MUST win before any daemon function runs: otherwise the
 # real session/system bus would be queried (and the real LED could be written).
 export PATH="$STUB_DIR:$PATH"
@@ -790,6 +811,8 @@ export STUB_IDLE_DELAY="300"
 export STUB_IDLE_BRIGHTNESS="30"
 export STUB_IDLETIME_MS="0"
 export STUB_SESSION_ACTIVE="true"
+export STUB_DISPLAY_POWER_FILE="$TMP_DIR/display-power-state"
+printf 'unknown\n' > "$STUB_DISPLAY_POWER_FILE"
 export STUB_INHIBITED_ACTIONS="0"
 export STUB_GSD_NOOP="0"
 export STUB_UPOWER_NOOP="0"
@@ -826,6 +849,12 @@ reset_case() {
     # F4 (optional): never leak a previous case's flock audit log; tests that
     # need it set STUB_FLOCK_LOG explicitly AFTER reset_case.
     export STUB_FLOCK_LOG=/dev/null
+    # Keep display-power state deterministic for every case, including
+    # background guard subshells that read it after the parent changes mode.
+    printf 'unknown\n' > "$STUB_DISPLAY_POWER_FILE"
+    export STUB_DISPLAY_POWER=unknown
+    _C640_DISPLAY_RETRY=0
+    _C640_DISPLAY_RETRY_MODE=""
     # Open every gate BEFORE retiring retry/guard subshells from the previous
     # case, otherwise a still-gated child would keep `wait` blocked.
     : > "$STUB_SLEEP_RELEASE"
@@ -1046,6 +1075,11 @@ run_fn_rc() {
     local rc=0
     "$@" 2> "$DAEMON_ERR" || rc=$?
     printf '%s' "$rc"
+}
+
+set_display_power() {
+    printf '%s\n' "$1" > "$STUB_DISPLAY_POWER_FILE"
+    export STUB_DISPLAY_POWER="$1"
 }
 
 # --- G3: atomic-publish fault stubs -----------------------------------------
@@ -9957,6 +9991,148 @@ for SESSION_CASE in active stale foreign remote inactive tty other gnome ambiguo
         assert_eq "legacy $SESSION_CASE: no write" 0 "$(grep -c . "$SET_LOG" || true)"
     fi
 done
+
+# Locked-screen display power transitions (Issue #69 stage 1).  These cases
+# use the busctl stub above, fake sysfs, and the existing ScreenSaver/session
+# stubs; no host D-Bus or physical keyboard backlight is touched.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=false
+export STUB_SESSION_ACTIVE=true C640_KBD_ENABLE_IDLE_DIM=0
+printf '40\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+run_fn sample_brightness_once
+assert_file "locked display on: saved light restored for password entry" "$FAKE_SYSFS" 40
+assert_file "locked display on: restore state remains available" "$STATE_FILE" 40
+
+# handle_blank must save the user choice but keep it lit when GNOME is locked
+# and Mutter reports that the display is on (the lock screen needs the light).
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=false STUB_SESSION_ACTIVE=true
+assert_absent "locked blank starts without a restore state" "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+run_fn handle_blank
+wait 2> /dev/null || true
+assert_file "locked display on: blank event preserves the lit keyboard" "$FAKE_SYSFS" 40
+assert_file "locked display on: blank event saved the choice" "$STATE_FILE" 40
+
+# A later display-off transition must shut the keyboard light again while
+# keeping the original saved brightness for the next wake.
+set_display_power off
+run_fn sample_brightness_once
+assert_file "locked display off: keyboard light is shut" "$FAKE_SYSFS" 0
+assert_file "locked display off: saved choice survives" "$STATE_FILE" 40
+set_display_power on
+run_fn sample_brightness_once
+assert_file "locked display on again: saved light returns" "$FAKE_SYSFS" 40
+assert_file "locked display on again: state still survives" "$STATE_FILE" 40
+set_display_power off
+run_fn sample_brightness_once
+assert_file "repeated locked display toggle: light shuts again" "$FAKE_SYSFS" 0
+set_display_power on
+run_fn sample_brightness_once
+assert_file "repeated locked display toggle: final wake relights keyboard" "$FAKE_SYSFS" 40
+
+# The periodic blank path must not launch a redundant force-off guard while
+# the display is awake, even if ScreenSaver remains active.
+set_display_power on
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+: > "$SET_LOG"
+_C640_BLANK_COOLDOWN=3
+run_fn _blank_periodic_enforce
+assert_file "periodic locked awake: physical brightness is untouched" "$FAKE_SYSFS" 40
+assert_eq "periodic locked awake: no write/guard was armed" 0 "$(grep -c . "$SET_LOG" || true)"
+assert_eq "periodic locked awake: cooldown is reset" 0 "$_C640_BLANK_COOLDOWN"
+
+export STUB_GNOME_ACTIVE=false
+run_fn handle_unblank
+assert_file "explicit unlock: saved choice remains restored" "$FAKE_SYSFS" 40
+assert_absent "explicit unlock: state is consumed" "$STATE_FILE"
+
+# A delayed guard armed while the display is off must re-check Mutter after
+# sleeping; waking the lock screen cancels the zero write.
+reset_case
+set_display_power off
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '40\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+start_gated_guard guard_blank
+assert_eq "locked display delayed guard: both delays armed" "0.25,1.0," "$GUARD_STARTED"
+set_display_power on
+: > "${STUB_SLEEP_RELEASE}.0.25"
+: > "${STUB_SLEEP_RELEASE}.1.0"
+wait 2> /dev/null || true
+export STUB_SLEEP_MODE=fast
+assert_file "locked display delayed guard: awake screen cancels zero" "$FAKE_SYSFS" 40
+assert_file "locked display delayed guard: saved state remains" "$STATE_FILE" 40
+
+# A saved manual-off value is valid.  Waking the display must keep it off and
+# must not consume the state record.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '0\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+run_fn sample_brightness_once
+assert_file "locked display on: saved manual zero is restored" "$FAKE_SYSFS" 0
+assert_file "locked display on: saved manual zero remains" "$STATE_FILE" 0
+set_display_power off
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+run_fn sample_brightness_once
+assert_file "locked display off: saved manual zero stays off" "$FAKE_SYSFS" 0
+assert_file "locked display off: zero state remains" "$STATE_FILE" 0
+
+# Unknown Mutter replies do not authorize the new reconcile write.  Existing
+# handle_blank policy still saves and blanks, so unavailable Mutter is safe.
+reset_case
+set_display_power unknown
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '40\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+run_fn _locked_display_reconcile
+assert_file "unknown display state: reconcile leaves LED alone" "$FAKE_SYSFS" 0
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+run_fn handle_blank
+wait 2> /dev/null || true
+assert_file "unknown display state: legacy blank shuts light" "$FAKE_SYSFS" 0
+assert_file "unknown display state: legacy blank preserves saved choice" "$STATE_FILE" 40
+
+# Background sessions cannot invoke the locked-display restore.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=false
+printf '40\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+run_fn sample_brightness_once
+assert_file "background session: locked display does not restore" "$FAKE_SYSFS" 0
+assert_file "background session: saved choice is retained" "$STATE_FILE" 40
+
+# The locked-display path must leave the independent resume handoff and idle
+# dim snapshot intact for their existing owners.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '40\n' > "$STATE_FILE"
+printf '50 exit\n' > "$IDLE_DIM_FILE"
+printf 'resume-token\n' > "$HANDOFF_RESUME_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+run_fn _locked_display_reconcile
+assert_file "resume snapshot: locked reconcile restores brightness" "$FAKE_SYSFS" 40
+assert_file "resume snapshot: handoff remains for resume owner" "$HANDOFF_RESUME_FILE" resume-token
+assert_file "dim snapshot: locked reconcile preserves idle record" "$IDLE_DIM_FILE" "50 exit"
+assert_file "resume/dim snapshot: ordinary state remains" "$STATE_FILE" 40
+
+# Exercise every Mutter mode and a failed D-Bus query.  Modes 1/2/3 all mean
+# display off; command failure and malformed values remain unknown.
+set_display_power off
+assert_eq "PowerSaveMode 1 maps to off" off "$(_display_power_state)"
+set_display_power off2
+assert_eq "PowerSaveMode 2 maps to off" off "$(_display_power_state)"
+set_display_power off3
+assert_eq "PowerSaveMode 3 maps to off" off "$(_display_power_state)"
+set_display_power fail
+assert_eq "failed display-power query maps to unknown" unknown "$(_display_power_state)"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
