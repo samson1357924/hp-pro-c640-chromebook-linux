@@ -403,9 +403,8 @@ seed（`cur=0` → `manual0`）。沒有 state 檔時完全不寫入，因此使
 **ScreenSaver 是三態（fail-closed）**：`screensaver_tristate()` 回傳 `active`、
 `inactive` 或 `unknown`；一般還原路徑只有明確的 `inactive` 才允許寫入，
 `active`/`unknown` 會延後並保留 state。鎖屏路徑僅在前景工作階段明確為 `active` 且 Mutter 回報螢幕亮起時
-可寫入保存亮度，但不消耗 state。布林 wrapper `screensaver_is_active()` 供 sampler、
-重啟 seed 與 `guard_blank` 使用：前兩者遇到 unknown 只是不取樣，而 `guard_blank`
-在明確 `true` 且 Mutter 未回報螢幕亮起時**可寫入 0**（額外的熄燈保護）。只有還原路徑使用 fail-closed 的三態。
+可寫入保存亮度，但不消耗 state。延遲熄燈前會確認 ScreenSaver 仍為 active，並重查螢幕電源。
+若 daemon 從未讀到有效的螢幕模式，則沿用原本的 ScreenSaver 策略。
 
 **sleep hook 只做 handoff**：真實 S3 週期中，systemd 會在 `post` 階段前凍結
 `user.slice`，因此 hook 絕不查詢使用者/session D-Bus、絕不寫 LED、絕不刪 state。
@@ -456,9 +455,11 @@ bus（未被凍結）上的 `PrepareForSleep(false)`、sampler 擷到的 resume 
 查詢時間算進去；它不是硬中斷：最壞持有 `RESUME_LOCK` 約為 `probe_max` + 一次三態
 查詢（兩個後端各 `timeout 3`，約 6 秒）。逾時即以 `unknown` 收斂。`inactive` →
 經 gsd-power→UPower→legacy 還原；`active` → 延後並
-重試；`unknown` → 只有目前亮度已等於已存值時才不寫入地收斂，否則延後。
-`C640_KBD_RESUME_ALLOW_UNKNOWN=1` 可選擇在答案仍為 unknown 時還原——這等於接受
-點亮仍鎖定螢幕的風險，預設關閉。只要有 resume flag，`handle_unblank()` 就會路由到
+重試。若為 `unknown`，前景工作階段的亮度經驗證等於保存值，且該快照未曾用於鎖屏，
+才能免寫入完成還原。顯示解鎖畫面也會使亮度相符，因此鎖屏快照與 resume 旗標會
+保留到確認解鎖。
+對其他快照，可用 `C640_KBD_RESUME_ALLOW_UNKNOWN=1` 在答案仍為 unknown 時還原。
+這可能在鎖定期間點亮背光，預設關閉。只要有 resume flag，`handle_unblank()` 就會路由到
 `handle_resume()`，避免雙重寫入。
 
 **cycle-aware login1 清理（第十九次 re-review）**：延後的 `PrepareForSleep(true)` 可能在
@@ -631,15 +632,18 @@ daemon 會警告、維持熄燈、保留 exit 記錄，暫不取樣為手動關�
 若仍在調暗階段、目標換算為零且沒有近期手動關燈記錄，
 零值也能復原。
 
-**鎖屏顯示電源：**前景 GNOME 工作階段鎖定時，daemon 讀取 Mutter 的
-`PowerSaveMode`。螢幕亮起時還原保存的鍵盤亮度（包含保存值 `0`），螢幕熄滅時
-將鍵盤背光設為 `0`。快照會保留，供多次亮屏與熄屏使用，直到解鎖後由一般還原流程
-消耗。已有快照時既有 sampler 約每秒檢查一次；D-Bus 延遲、重試與 S3 喚醒可能使反應
-更慢。Mutter 不可用或值未知時沿用既有 ScreenSaver 熄燈／還原策略。S3 之後，
-ScreenSaver 仍為 active 時一般還原與 handoff 完成仍會延後；螢幕回報亮起時，獨立的
-鎖屏路徑可先點亮鍵盤。
+**鎖屏顯示電源**依前景 GNOME 工作階段的 Mutter `PowerSaveMode` 調整。顯示解鎖畫面時
+還原保存亮度（包含 `0`），螢幕熄滅時關閉鍵盤背光。同次鎖定可反覆亮滅，快照保留至
+正常解鎖還原完成。
 
-**螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active、螢幕未回報亮起且已有有效還原值時，
+有快照時約每秒檢查一次。螢幕模式查詢上限為 300 毫秒，工作階段與寫入後端仍使用原本的
+逾時設定。每個後端在寫入前都會重查鎖定狀態、螢幕與快照。螢幕切換模式時可立即校正。
+若同一目標持續需要校正，即使寫入成功後被其他程式改回，也會降低重試頻率。
+Mutter 曾回報有效模式後，查詢失敗時會等下一次有效讀值。未支援此功能的工作階段
+沿用 ScreenSaver 策略。
+
+**螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active、已有有效還原值，且
+Mutter 回報螢幕熄滅或從未回報有效模式時，
 若 LED 仍亮，會在 0.25 秒與 1 秒後重新確認前景工作階段、螢幕與還原狀態再寫入零。
 持續亮燈時每六輪最多安排一組重試。偵測到 LED 已熄滅或螢幕恢復時重設等待輪數。
 
@@ -658,7 +662,12 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 **組合矩陣：**只開 idle-dim 涵蓋 GNOME Wayland 的 dim → blank 路徑（gsd 在 `idle-delay/2`
 變暗，之後正常 blank 觸發仍會熄滅，且 `compute_save_brightness` 在存新 STATE 時選
 `pre_dim` 而非已 dim 的即時值；已確認的使用者變更可以取代同一筆延後還原值）；
-只開 IdleMonitor 是無 ScreenSaver 環境的備援（Mutter IdleMonitor 可用時）；
+只開 IdleMonitor 時，即使螢幕亮著且 ScreenSaver 為 inactive 或無法查詢，到達閒置門檻
+仍可關閉背光。亮屏例外只適用於明確鎖定的畫面。使用者恢復活動後通常經由 ScreenSaver
+還原。若確認兩個 ScreenSaver 服務名稱都沒有擁有者，輪詢程序只可還原自己新建的
+閒置快照，並須再次確認前景工作階段、亮屏及使用者活動。單次查詢逾時不會授權寫入。
+鎖屏或休眠喚醒時由對應的還原流程接手。
+
 兩者同時開啟時，仲裁仍依既有規則——`compute_save_brightness` 在調暗期間要存
 新 STATE 時選 `pre_dim`，除上述例外以外保留原有的有效 STATE。idle-dim exit
 corrective writes 要求 ScreenSaver 明確 `inactive`（既有 opt-in

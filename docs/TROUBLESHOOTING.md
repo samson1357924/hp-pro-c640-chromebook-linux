@@ -335,8 +335,10 @@ when installing and using Linux on the **HP Pro c640 Chromebook (Google
   While locked, the daemon restores the saved keyboard brightness when the display
   is on and sets it to zero when off. The snapshot, including a saved zero, is
   retained until normal unlock restore. Checks run approximately once per second
-  while state exists; D-Bus delays or resume may make them slower. If the mode
-  cannot be read, the existing ScreenSaver policy applies.
+  while state exists; D-Bus delays or resume may make them slower. If Mutter has reported
+  a valid mode, a timeout defers correction until a fresh reading. Sessions
+  without a valid mode keep the ScreenSaver policy. Repeated overrides slow
+  down further corrections to the same target.
 
   **Log verification:** the unit sets `StandardError=journal`, so these lines must
   be visible; absence means an old unit is installed or stderr is being redirected:

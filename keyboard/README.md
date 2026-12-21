@@ -470,13 +470,10 @@ crash between staging and finalize is recovered at the next daemon startup.
 `inactive` or `unknown`; the normal restore path requires explicit `inactive`, while
 `active`/`unknown` defer and keep the state. With explicit `active` in the foreground
 session and the display on according to Mutter, the locked-display path can
-apply the saved brightness without consuming the snapshot. The boolean
-`screensaver_is_active()` wrapper is used by the sampler, the restart seed and
-`guard_blank`: the first two only skip a sample on an unknown answer, while
-`guard_blank` **can write 0** when the answer is an explicit `true` and Mutter
-does not report the display on (a
-best-effort secondary forced-off). Only restore paths use the fail-closed
-tristate.
+apply the saved brightness without consuming the snapshot. A delayed blank guard
+requires an active ScreenSaver and checks display power again before writing.
+If this daemon has never received a valid power mode, it uses the legacy
+ScreenSaver policy.
 
 **Sleep hook = pure handoff:** on a real S3 cycle systemd freezes `user.slice` before
 the `post` phase, so the hook never queries a user/session D-Bus, never writes the LED
@@ -541,10 +538,13 @@ query time; it is not a hard interrupt: worst-case `RESUME_LOCK` hold time is
 ~`probe_max` + one tristate query (two backends × `timeout 3` ≈ 6s). On expiry the
 answer converges as `unknown`. `inactive` → restore through
 gsd-power→UPower→legacy;
-`active` → defer with retries; `unknown` → converge without a write only when the
-current brightness already equals the saved value, otherwise defer.
-`C640_KBD_RESUME_ALLOW_UNKNOWN=1` opts in to restoring while the answer is still unknown
-— this accepts the risk of lighting a still-locked screen and is off by default.
+`active` → defer with retries. For `unknown`, verified brightness matching the
+saved value can complete a foreground restore without writing only if the
+snapshot has no lock-screen history. A visible unlock prompt can also make
+brightness match, so the daemon keeps a locked snapshot and its resume flag
+until unlock is confirmed.
+For other snapshots, `C640_KBD_RESUME_ALLOW_UNKNOWN=1` allows a restore while
+the answer is unknown. It can light a still-locked screen and is off by default.
 `handle_unblank()` routes through `handle_resume()` whenever a resume flag is present,
 avoiding a double write.
 
@@ -751,20 +751,24 @@ state and hook reading also confirm a nonzero choice away from the target. A zer
 the recorded phase is dim, the target rounds to zero and no fresh manual-off
 observation takes priority.
 
-**Locked display power:** while the foreground GNOME session is locked, the daemon
-reads Mutter `PowerSaveMode`. When the display is on it restores the saved keyboard
-brightness, including a saved `0`; when the display is off it sets the keyboard to
-`0`. The snapshot remains available through repeated wake/blank cycles and is
-consumed by the normal restore after unlock. The existing sampler checks roughly
-once per second while a snapshot exists; D-Bus delays, retries and S3 resume can
-make the response slower. If Mutter is unavailable or its value is unknown, the
-existing ScreenSaver blank/restore policy applies. After S3, normal restore and
-handoff completion still defer while ScreenSaver is active; the separate locked
-screen path can illuminate the keyboard once the display is reported on.
+**Locked display power** follows Mutter `PowerSaveMode` in the foreground GNOME
+session. A visible unlock screen restores the saved brightness, including
+`0`. A dark screen turns the keyboard off. The daemon keeps the snapshot
+through repeated wake and blank cycles until normal unlock restore completes.
+
+With a snapshot present, the sampler checks roughly once per second. The
+300 ms display query limit leaves the session and backend timeouts unchanged.
+Each backend rechecks the lock, display and snapshot before writing. A change
+of display mode allows immediate correction. Repeated corrections for the
+same target slow down even if a successful write is immediately reversed.
+If Mutter has already reported a valid mode, a failed query defers correction
+until a fresh reading. Sessions without display power support retain the
+ScreenSaver policy.
 
 **Blank enforcement** operates even with idle dim disabled. When ScreenSaver
-is active, the display is not reported on, and a saved restore value exists, a lit LED arms guards after 0.25
-and 1 second. They recheck session, screen and restore ownership before
+is active and a saved restore value exists, a lit LED arms guards after 0.25
+and 1 second if Mutter reports the display off or has never returned a valid mode.
+They recheck session, screen and restore ownership before
 writing zero. Persistent relighting triggers at most one new guard pair per
 six ticks. A dark LED or unblank resets the cooldown.
 
@@ -784,8 +788,15 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 when gsd dims at `idle-delay/2`. At the blank event,
 `compute_save_brightness` selects `pre_dim` over the dimmed live value when saving
 a new STATE. A confirmed choice on wake can supersede the pinned deferred restore.
-IdleMonitor alone is the fallback for environments without a ScreenSaver service,
-where Mutter IdleMonitor is available. With both enabled, a valid existing STATE
+With IdleMonitor alone, reaching the idle threshold can turn the keyboard off
+even if the display remains on and ScreenSaver is inactive or unavailable.
+The lit-display exception applies only to an active lock screen. User activity
+normally requests a restore through ScreenSaver. If both ScreenSaver names are
+confirmed unowned, the poller may restore only its own newly saved idle snapshot.
+It must still confirm foreground ownership, a lit display and current activity.
+A timeout alone grants no permission. A lock or resume supersedes this fallback.
+
+With both enabled, a valid existing STATE
 still wins outside the deferred-restore exception. Idle-dim exit writes require
 an explicit ScreenSaver `inactive` (the separate pre-existing `C640_KBD_RESUME_ALLOW_UNKNOWN=1` opt-in
 remains the exception to the general restore tristate gate), and the sampler

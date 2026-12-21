@@ -871,7 +871,7 @@ reset_case() {
     : > "$STUB_ACTIVE_SEQ_FILE"
     : > "$TMP_DIR/ectool.log"
     : > "$LEGACY_LOG"
-    rm -f "$STATE_FILE" "$STATE_LOCK" "$LOCK_FILE" "$LAST_USER_FILE" "$LAST_USER_META_FILE" \
+    rm -f "$STATE_FILE" "$STATE_FILE.locked" "$STATE_FILE.mutter-supported" "$STATE_LOCK" "$LOCK_FILE" "$LAST_USER_FILE" "$LAST_USER_META_FILE" \
         "$IDLE_DIM_FILE" \
         "$RESTORE_GEN_FILE" "$RESTORE_PENDING_FILE" "$D_STATE_DIR"/*.restore-pending \
         "$D_STATE_DIR"/*.meta "$FAKE_SYSFS" "$FAKE_MAX" "$RAW_FILE" "$PCT_FILE" \
@@ -10133,6 +10133,275 @@ set_display_power off3
 assert_eq "PowerSaveMode 3 maps to off" off "$(_display_power_state)"
 set_display_power fail
 assert_eq "failed display-power query maps to unknown" unknown "$(_display_power_state)"
+
+# Exercise the polling loop with the actual typed gdbus representation and
+# typed gsettings delay. Sleep advances the fake idle clock and terminates
+# the isolated loop after its idle and active edges.
+reset_case
+export STUB_IDLE_DELAY=300 STUB_IDLETIME_FILE="$TMP_DIR/poll-idletime"
+printf 'uint64 350000\n' > "$STUB_IDLETIME_FILE"
+(
+    timeout() {
+        if [ "$2" = gdbus ] && [ "$3" = introspect ]; then
+            printf 'GetIdletime\n'
+        else
+            command timeout "$@"
+        fi
+    }
+    handle_blank() { printf 'blank\n' >> "$TMP_DIR/poll-edges"; }
+    handle_unblank() { printf 'unblank\n' >> "$TMP_DIR/poll-edges"; }
+    sleep() {
+        [ "$1" = 5 ] || return 0
+        if [ -f "$TMP_DIR/poll-advanced" ]; then exit 0; fi
+        : > "$TMP_DIR/poll-advanced"
+        printf 'uint64 1000\n' > "$STUB_IDLETIME_FILE"
+    }
+    idle_poll_loop
+) 2> "$DAEMON_ERR"
+assert_eq "typed idle polling: threshold crossing and activity" "$(printf 'blank\nunblank')" "$(cat "$TMP_DIR/poll-edges" 2> /dev/null || true)"
+unset STUB_IDLETIME_FILE
+
+# Simulate a session query which needs more than 0.3 seconds without
+# introducing wall-clock sleeps. A short display budget must not shorten the
+# existing GNOME or logind foreground authorization budget.
+for _slow in gnome legacy; do
+    reset_case
+    set_display_power off
+    export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+    if [ "$_slow" = legacy ]; then
+        unset XDG_SESSION_ID XDG_CURRENT_DESKTOP
+        export SESSION_CASE=active STUB_SESSION_ACTIVE=fail STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=true
+    fi
+    timeout() {
+        case "$*" in
+            *SessionIsActive* | *loginctl*) [ "$1" != 0.3 ] || return 124 ;;
+        esac
+        command timeout "$@"
+    }
+    run_fn handle_blank
+    wait 2> /dev/null || true
+    assert_file "slow $_slow foreground: blank succeeds" "$FAKE_SYSFS" 0
+    assert_present "slow $_slow foreground: snapshot retained" "$STATE_FILE"
+    unset -f timeout
+done
+
+# IdleMonitor's caller must preserve ordinary idle blanking when no lock is
+# active, while an active lock with a lit display stays lit.
+for _ss in active inactive unknown; do
+    reset_case
+    set_display_power on
+    export STUB_SESSION_ACTIVE=true
+    case "$_ss" in
+        active) export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=false ;;
+        inactive) export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false ;;
+        unknown) export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail ;;
+    esac
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+    run_fn handle_blank idle
+    wait 2> /dev/null || true
+    if [ "$_ss" = active ]; then _expect=40; else _expect=0; fi
+    assert_file "idle blank $_ss: expected brightness" "$FAKE_SYSFS" "$_expect"
+    assert_file "idle blank $_ss: snapshot retained" "$STATE_FILE" 40
+done
+
+# Exercise actual save, blank and restore across the poll-loop subprocess.
+# An absent service, a timeout and an owned but silent service differ.
+for _owner in absent timeout owned replaced locked resume off recovered; do
+    reset_case
+    export STUB_SESSION_ACTIVE=true STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail
+    export STUB_IDLE_DELAY=300 STUB_IDLETIME_FILE="$TMP_DIR/idle-loop-time"
+    export C640_KBD_ENABLE_IDLE_DIM=0
+    printf 'uint64 350000\n' > "$STUB_IDLETIME_FILE"
+    set_display_power on
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+    (
+        timeout() {
+            case "$*" in
+                *"gdbus introspect"*IdleMonitor*) echo GetIdletime ;;
+                *NameHasOwner*)
+                    case "$_owner" in
+                        recovered)
+                            echo "$tick" >> "$TMP_DIR/recovery-probes"
+                            [ "$tick" -ge 4 ] || return 124
+                            echo 'b false'
+                            ;;
+                        timeout) return 124 ;;
+                        owned) echo 'b true' ;;
+                        *) echo 'b false' ;;
+                    esac
+                    ;;
+                *) command timeout "$@" ;;
+            esac
+        }
+        guard_blank() { :; }
+        tick=0
+        sleep() {
+            [ "$1" = 5 ] || return 0
+            tick=$((tick + 1))
+            if [ "$tick" = 1 ]; then
+                cp "$FAKE_SYSFS" "$TMP_DIR/idle-dark-$_owner"
+                printf 'uint64 1000\n' > "$STUB_IDLETIME_FILE"
+                case "$_owner" in
+                    replaced)
+                        printf '40\n' > "$STATE_FILE.new"
+                        mv "$STATE_FILE.new" "$STATE_FILE"
+                        ;;
+                    locked) ln -fT "$STATE_FILE" "$STATE_FILE.locked" ;;
+                    resume)
+                        write_handoff_suspend 40
+                        write_handoff_resume
+                        ;;
+                    off) set_display_power off ;;
+                esac
+            elif [ "$tick" -ge 10 ]; then
+                exit 0
+            fi
+        }
+        idle_poll_loop
+    ) 2> "$DAEMON_ERR"
+    assert_file "idle $_owner: turned off" "$TMP_DIR/idle-dark-$_owner" 0
+    if [ "$_owner" = absent ] || [ "$_owner" = recovered ]; then
+        assert_file "idle $_owner: restored on activity" "$FAKE_SYSFS" 40
+        assert_absent "idle $_owner: consumed owned snapshot" "$STATE_FILE"
+        if [ "$_owner" = recovered ]; then
+            assert_eq "idle outage: backoff preserves ownership" "1 2 3 9" "$(uniq "$TMP_DIR/recovery-probes" | paste -sd ' ')"
+        fi
+    else
+        assert_file "idle $_owner: no unauthorized relight" "$FAKE_SYSFS" 0
+        assert_file "idle $_owner: snapshot preserved" "$STATE_FILE" 40
+    fi
+done
+
+# A known-on provider's transient timeout defers; once it reports off the
+# same snapshot is eligible for blanking again.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '40\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+run_fn _locked_display_reconcile
+set_display_power fail
+run_fn _locked_display_reconcile
+assert_file "display on timeout: remains lit" "$FAKE_SYSFS" 40
+set_display_power off
+run_fn _locked_display_reconcile
+assert_file "display recovers off: blanks" "$FAKE_SYSFS" 0
+
+# Snapshot and ScreenSaver changes after preparation revoke authorization.
+_orig_get="$(declare -f gsd_get_pct)"
+for _race in snapshot inactive; do
+    reset_case
+    set_display_power off
+    export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+    printf '40\n' > "$STATE_FILE"
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+    gsd_get_pct() {
+        if [ "$_race" = snapshot ]; then printf '50\n' > "$STATE_FILE"; else printf 'false\n' > "$STUB_ACTIVE_SEQ_FILE"; fi
+        echo 40
+    }
+    if [ "$_race" = inactive ]; then
+        # Sequence file is not a persistent state source; use a file-backed
+        # wrapper for the actual screen state probe.
+        _orig_ss="$(declare -f screensaver_tristate)"
+        screensaver_tristate() { if [ -s "$STUB_ACTIVE_SEQ_FILE" ]; then echo inactive; else echo active; fi; }
+    fi
+    run_fn _locked_display_reconcile
+    assert_file "display race $_race: no stale blank" "$FAKE_SYSFS" 40
+    assert_eq "display race $_race: no backend write" 0 "$(grep -c Properties.Set "$SET_LOG" || true)"
+    eval "$_orig_get"
+    if [ "$_race" = inactive ]; then eval "$_orig_ss"; fi
+done
+
+# A real resume handoff must not converge while a locked display writer has
+# temporarily restored the saved brightness. Only explicit unlock consumes it.
+reset_case
+write_handoff_suspend 50
+write_handoff_resume
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=false STUB_SESSION_ACTIVE=true C640_KBD_ENABLE_IDLE_DIM=0
+set_display_power on
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+run_fn handle_resume
+assert_file "S3 locked: handoff adopted" "$STATE_FILE" 50
+assert_present "S3 locked: resume retained" "$HANDOFF_RESUME_FILE"
+run_fn _locked_display_reconcile
+assert_file "S3 locked: display on restores" "$FAKE_SYSFS" 50
+export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail
+run_fn handle_resume
+assert_file "S3 locked unknown equal: state retained" "$STATE_FILE" 50
+assert_present "S3 locked unknown equal: resume retained" "$HANDOFF_RESUME_FILE"
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=false
+set_display_power off
+run_fn _locked_display_reconcile
+assert_file "S3 locked: display off blanks" "$FAKE_SYSFS" 0
+assert_file "S3 locked: display off retains state" "$STATE_FILE" 50
+assert_present "S3 locked: display off retains resume" "$HANDOFF_RESUME_FILE"
+set_display_power on
+run_fn _locked_display_reconcile
+assert_file "S3 locked: display on again restores" "$FAKE_SYSFS" 50
+assert_file "S3 locked: display on retains state" "$STATE_FILE" 50
+assert_present "S3 locked: display on retains resume" "$HANDOFF_RESUME_FILE"
+export STUB_GNOME_ACTIVE=false
+run_fn handle_resume
+assert_absent "S3 unlocked: state consumed" "$STATE_FILE"
+assert_absent "S3 unlocked: resume consumed" "$HANDOFF_RESUME_FILE"
+
+# Changing the display during backend preparation or after a failed first
+# backend must prevent the stale write and any fallback.
+_orig_get="$(declare -f gsd_get_pct)"
+_orig_verify="$(declare -f verify_brightness)"
+for _race in preparation fallback; do
+    reset_case
+    set_display_power off
+    export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+    printf '40\n' > "$STATE_FILE"
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+    if [ "$_race" = preparation ]; then
+        gsd_get_pct() {
+            set_display_power on
+            echo 40
+        }
+    else
+        export STUB_GSD_NOOP=1
+        verify_brightness() {
+            set_display_power on
+            return 1
+        }
+    fi
+    run_fn _locked_display_reconcile
+    assert_file "display race $_race: stale blank avoided" "$FAKE_SYSFS" 40
+    assert_eq "display race $_race: no fallback" 0 "$(grep -c UPower.SetBrightness "$SET_LOG" || true)"
+    if [ "$_race" = preparation ]; then
+        assert_eq "display race preparation: no first write" 0 "$(grep -c Properties.Set "$SET_LOG" || true)"
+    fi
+    eval "$_orig_get"
+    eval "$_orig_verify"
+done
+
+# A once-supported display provider timing out must not authorize legacy
+# blanking while the screen is visibly on.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '40\n' > "$STATE_FILE"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+run_fn _locked_display_reconcile
+set_display_power fail
+run_fn handle_blank
+wait 2> /dev/null || true
+assert_file "transient display failure: no legacy blank" "$FAKE_SYSFS" 40
+assert_file "transient display failure: snapshot retained" "$STATE_FILE" 40
+
+# An external actor undoing successful writes must not cause one write per tick.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=true STUB_SESSION_ACTIVE=true
+printf '40\n' > "$STATE_FILE"
+: > "$SET_LOG"
+for _tick in 1 2 3 4; do
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '0\n' > "$_probe"; done
+    run_fn _locked_display_reconcile
+done
+assert_eq "display correction cooldown: bounded successful rewrites" 1 "$(grep -c Properties.Set "$SET_LOG" || true)"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then
