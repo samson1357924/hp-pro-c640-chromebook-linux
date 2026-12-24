@@ -10197,7 +10197,7 @@ for _ss in active inactive unknown; do
         unknown) export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail ;;
     esac
     for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
-    run_fn handle_blank idle
+    STUB_IDLETIME_MS="uint64 305000" threshold=305000 run_fn handle_blank idle
     wait 2> /dev/null || true
     if [ "$_ss" = active ]; then _expect=40; else _expect=0; fi
     assert_file "idle blank $_ss: expected brightness" "$FAKE_SYSFS" "$_expect"
@@ -10206,7 +10206,7 @@ done
 
 # Exercise actual save, blank and restore across the poll-loop subprocess.
 # An absent service, a timeout and an owned but silent service differ.
-for _owner in absent timeout owned replaced locked resume off recovered; do
+for _owner in absent timeout owned replaced locked locked-next resume off recovered finalize reidle returned; do
     reset_case
     export STUB_SESSION_ACTIVE=true STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail
     export STUB_IDLE_DELAY=300 STUB_IDLETIME_FILE="$TMP_DIR/idle-loop-time"
@@ -10220,6 +10220,18 @@ for _owner in absent timeout owned replaced locked resume off recovered; do
                 *"gdbus introspect"*IdleMonitor*) echo GetIdletime ;;
                 *NameHasOwner*)
                     case "$_owner" in
+                        finalize | reidle | returned)
+                            if [ "$_owner" = returned ] && [ "$tick" -ge 2 ]; then
+                                echo 'b true'
+                                return 0
+                            fi
+                            # Fail only after the restore Set has reached the LED.
+                            if [ "$tick" = 1 ] && [ "$(cat "$FAKE_SYSFS")" = 40 ]; then
+                                : > "$TMP_DIR/finalize-timeout-$_owner"
+                                return 124
+                            fi
+                            echo 'b false'
+                            ;;
                         recovered)
                             echo "$tick" >> "$TMP_DIR/recovery-probes"
                             [ "$tick" -ge 4 ] || return 124
@@ -10234,6 +10246,7 @@ for _owner in absent timeout owned replaced locked resume off recovered; do
             esac
         }
         guard_blank() { :; }
+        guard_unblank() { :; }
         tick=0
         sleep() {
             [ "$1" = 5 ] || return 0
@@ -10246,13 +10259,37 @@ for _owner in absent timeout owned replaced locked resume off recovered; do
                         printf '40\n' > "$STATE_FILE.new"
                         mv "$STATE_FILE.new" "$STATE_FILE"
                         ;;
-                    locked) ln -fT "$STATE_FILE" "$STATE_FILE.locked" ;;
+                    locked | locked-next) ln -fT "$STATE_FILE" "$STATE_FILE.$_owner" ;;
                     resume)
                         write_handoff_suspend 40
                         write_handoff_resume
                         ;;
                     off) set_display_power off ;;
                 esac
+            elif [ "$tick" = 2 ] && { [ "$_owner" = finalize ] || [ "$_owner" = reidle ] || [ "$_owner" = returned ]; }; then
+                for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do echo 70 > "$_probe"; done
+                if [ "$_owner" != finalize ]; then echo 'uint64 305000' > "$STUB_IDLETIME_FILE"; fi
+            elif [ "$_owner" = returned ]; then
+                # A new owner is first silent, then active. Only an explicit
+                # inactive response permits retirement and the next idle edge.
+                case "$tick" in
+                    3)
+                        cp "$STATE_FILE" "$TMP_DIR/idle-returned-unknown"
+                        export STUB_GNOME_ACTIVE=true
+                        ;;
+                    4)
+                        cp "$STATE_FILE" "$TMP_DIR/idle-returned-active"
+                        export STUB_GNOME_ACTIVE=false
+                        ;;
+                    5)
+                        cp "$FAKE_SYSFS" "$TMP_DIR/idle-returned-dark"
+                        echo 'uint64 1000' > "$STUB_IDLETIME_FILE"
+                        ;;
+                    6) exit 0 ;;
+                esac
+            elif [ "$tick" = 3 ] && [ "$_owner" = reidle ]; then
+                cp "$FAKE_SYSFS" "$TMP_DIR/reidle-dark"
+                echo 'uint64 1000' > "$STUB_IDLETIME_FILE"
             elif [ "$tick" -ge 10 ]; then
                 exit 0
             fi
@@ -10260,7 +10297,24 @@ for _owner in absent timeout owned replaced locked resume off recovered; do
         idle_poll_loop
     ) 2> "$DAEMON_ERR"
     assert_file "idle $_owner: turned off" "$TMP_DIR/idle-dark-$_owner" 0
-    if [ "$_owner" = absent ] || [ "$_owner" = recovered ]; then
+    if [ "$_owner" = returned ]; then
+        assert_present "idle new owner: timeout after restore" "$TMP_DIR/finalize-timeout-$_owner"
+        assert_file "idle new owner: unknown retains snapshot" "$TMP_DIR/idle-returned-unknown" 40
+        assert_file "idle new owner: active retains snapshot" "$TMP_DIR/idle-returned-active" 40
+        assert_file "idle new owner: inactive permits second blank" "$TMP_DIR/idle-returned-dark" 0
+        assert_file "idle new owner: restored new user choice" "$FAKE_SYSFS" 70
+        assert_absent "idle new owner: consumed new snapshot" "$STATE_FILE"
+    elif [ "$_owner" = reidle ]; then
+        assert_present "idle reentry: timeout after restore" "$TMP_DIR/finalize-timeout-$_owner"
+        assert_file "idle reentry: second blank" "$TMP_DIR/reidle-dark" 0
+        assert_file "idle reentry: restored new user choice" "$FAKE_SYSFS" 70
+        assert_absent "idle reentry: consumed new snapshot" "$STATE_FILE"
+    elif [ "$_owner" = finalize ]; then
+        assert_present "idle finalize: timeout after restore" "$TMP_DIR/finalize-timeout-$_owner"
+        assert_file "idle finalize retry: preserves user change" "$FAKE_SYSFS" 70
+        assert_eq "idle finalize retry: one blank and one restore" 2 "$(grep -c Properties.Set "$SET_LOG" || true)"
+        assert_absent "idle finalize retry: consumes owned snapshot" "$STATE_FILE"
+    elif [ "$_owner" = absent ] || [ "$_owner" = recovered ]; then
         assert_file "idle $_owner: restored on activity" "$FAKE_SYSFS" 40
         assert_absent "idle $_owner: consumed owned snapshot" "$STATE_FILE"
         if [ "$_owner" = recovered ]; then
@@ -10270,6 +10324,170 @@ for _owner in absent timeout owned replaced locked resume off recovered; do
         assert_file "idle $_owner: no unauthorized relight" "$FAKE_SYSFS" 0
         assert_file "idle $_owner: snapshot preserved" "$STATE_FILE" 40
     fi
+done
+
+# R85-04: let a real ScreenSaver blank save while the providerless Set
+# has reached the LED but still owns WRITE_LOCK. Keep the idle worker's
+# owner probes stale to require the atomic ownership transfer itself.
+reset_case
+set_display_power on
+export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail STUB_IDLETIME_MS="uint64 305000"
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+(
+    guard_blank() { :; }
+    timeout() {
+        case "$*" in
+            *"gdbus introspect"*IdleMonitor*) echo GetIdletime ;;
+            *NameHasOwner*) echo 'b false' ;;
+            *Properties.Set*"<int32 40>"*)
+                command timeout "$@" || return 1
+                : > "$STUB_WLOCK_HELD"
+                wait_for_file "$STUB_WLOCK_RELEASE"
+                ;;
+            *) command timeout "$@" ;;
+        esac
+    }
+    sleep() {
+        [ "$1" = 5 ] || return 0
+        if [ "$STUB_IDLETIME_MS" = "uint64 1000" ]; then exit 0; fi
+        export STUB_IDLETIME_MS="uint64 1000"
+    }
+    idle_poll_loop
+) 2> "$DAEMON_ERR" &
+_idle_pid=$!
+wait_for_file "$STUB_WLOCK_HELD" || bad "idle handoff: activity Set did not start"
+assert_file "idle handoff: backend reached LED" "$FAKE_SYSFS" 40
+ln "$STATE_FILE" "$TMP_DIR/original-idle-state"
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=false
+(
+    guard_blank() { :; }
+    flock() {
+        if [ "${!#}" = 209 ]; then : > "$TMP_DIR/blank-waiting"; fi
+        command flock "$@"
+    }
+    handle_blank
+) 2>> "$DAEMON_ERR" &
+_blank_pid=$!
+wait_for_file "$TMP_DIR/blank-waiting" || bad "idle handoff: blank did not reach WRITE_LOCK"
+if [ "$TMP_DIR/original-idle-state" -ef "$STATE_FILE.locked" ]; then
+    ok "idle handoff: first-wins claimed original inode before WRITE_LOCK"
+else
+    bad "idle handoff: missing atomic first-wins claim"
+fi
+: > "$STUB_WLOCK_RELEASE"
+wait "$_idle_pid" || bad "idle handoff: activity worker failed"
+wait "$_blank_pid" || bad "idle handoff: blank worker failed"
+assert_file "idle handoff: finalize retained state" "$STATE_FILE" 40
+set_display_power off
+run_fn _locked_display_reconcile
+assert_file "idle handoff: subsequent off" "$FAKE_SYSFS" 0
+set_display_power on
+run_fn _locked_display_reconcile
+assert_file "idle handoff: subsequent on" "$FAKE_SYSFS" 40
+assert_file "idle handoff: on retains state" "$STATE_FILE" 40
+export STUB_GNOME_ACTIVE=false
+run_fn handle_unblank
+wait 2> /dev/null || true
+assert_absent "idle handoff: unlock consumes snapshot" "$STATE_FILE"
+assert_absent "idle handoff: unlock retires marker" "$STATE_FILE.locked"
+
+# R85-06: change the typed tuple in the final backend Get or after a
+# successful Set whose readback failed. An inconclusive probe must allow
+# a fresh idle attempt, and activity must still recover a partial write.
+for _race in activity malformed timeout busy fallback repin; do
+    reset_case
+    set_display_power on
+    export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail
+    export STUB_IDLETIME_FILE="$TMP_DIR/idle-race-time"
+    printf 'uint64 305000\n' > "$STUB_IDLETIME_FILE"
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+    (
+        tick=0
+        guard_blank() { :; }
+        flock() {
+            if [ "$_race" = busy ] && [ "$*" = "-n 200" ] && [ ! -e "$TMP_DIR/discard-busy" ]; then
+                : > "$TMP_DIR/discard-busy"
+                return 1
+            fi
+            command flock "$@"
+        }
+        timeout() {
+            case "$*" in
+                *"gdbus introspect"*IdleMonitor*) echo GetIdletime ;;
+                *NameHasOwner*) echo 'b false' ;;
+                *Properties.Get*Keyboard*Brightness*)
+                    if [ "$tick" = 0 ] && [ "${display_write_mode:-}" = idle ]; then
+                        case "$_race" in
+                            activity | busy) echo 'uint64 1000' > "$STUB_IDLETIME_FILE" ;;
+                            malformed) echo garbled > "$STUB_IDLETIME_FILE" ;;
+                            timeout) echo fail > "$STUB_IDLETIME_FILE" ;;
+                        esac
+                    fi
+                    command timeout "$@"
+                    ;;
+                *) command timeout "$@" ;;
+            esac
+        }
+        if [ "$_race" = fallback ] || [ "$_race" = repin ]; then
+            verify_brightness() {
+                if [ "$tick" = 0 ]; then
+                    echo 'uint64 1000' > "$STUB_IDLETIME_FILE"
+                    return 1
+                fi
+                [ "$(cat "$FAKE_SYSFS")" = "$1" ]
+            }
+        fi
+        sleep() {
+            [ "$1" = 5 ] || return 0
+            tick=$((tick + 1))
+            case "$_race:$tick" in
+                *:1)
+                    cp "$FAKE_SYSFS" "$TMP_DIR/idle-first-$_race"
+                    if [ "$_race" = repin ]; then
+                        # Another worker consumes the first snapshot before
+                        # the retry. The next idle edge saves a new choice.
+                        rm -f "$STATE_FILE"
+                        for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do echo 60 > "$_probe"; done
+                    fi
+                    case "$_race" in
+                        malformed | timeout | repin) echo 'uint64 305000' > "$STUB_IDLETIME_FILE" ;;
+                    esac
+                    ;;
+                busy:2)
+                    cp "$STATE_FILE" "$TMP_DIR/idle-pending-discard"
+                    echo 'uint64 305000' > "$STUB_IDLETIME_FILE"
+                    ;;
+                *:2 | busy:3)
+                    cp "$FAKE_SYSFS" "$TMP_DIR/idle-second-$_race"
+                    echo 'uint64 1000' > "$STUB_IDLETIME_FILE"
+                    ;;
+                *) exit 0 ;;
+            esac
+        }
+        idle_poll_loop
+    ) 2> "$DAEMON_ERR"
+    _expect=40
+    if [ "$_race" = repin ]; then
+        _expect=60
+        assert_file "idle repin: first Set reached LED" "$TMP_DIR/idle-first-$_race" 0
+        assert_file "idle repin: retry blanked new value" "$TMP_DIR/idle-second-$_race" 0
+    elif [ "$_race" = fallback ]; then
+        assert_file "idle fallback: first Set reached LED" "$TMP_DIR/idle-first-$_race" 0
+        assert_eq "idle fallback: activity revoked UPower" 0 "$(grep -c UPower.SetBrightness "$SET_LOG" || true)"
+    else
+        assert_file "idle $_race: no stale blank" "$TMP_DIR/idle-first-$_race" 40
+        if [ "$_race" = busy ]; then
+            assert_present "idle cancel: STATE_LOCK contention injected" "$TMP_DIR/discard-busy"
+            assert_file "idle cancel: snapshot retained while busy" "$TMP_DIR/idle-pending-discard" 40
+        fi
+        if [ "$_race" = activity ]; then
+            assert_eq "idle activity: no blank or spurious restore" 0 "$(grep -c . "$SET_LOG" || true)"
+        else
+            assert_file "idle $_race: retry after fresh idle sample" "$TMP_DIR/idle-second-$_race" 0
+        fi
+    fi
+    assert_file "idle $_race: activity leaves LED lit" "$FAKE_SYSFS" "$_expect"
+    assert_absent "idle $_race: no stale idle snapshot" "$STATE_FILE"
 done
 
 # A known-on provider's transient timeout defers; once it reports off the

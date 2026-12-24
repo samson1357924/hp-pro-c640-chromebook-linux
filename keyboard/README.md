@@ -755,6 +755,11 @@ observation takes priority.
 session. A visible unlock screen restores the saved brightness, including
 `0`. A dark screen turns the keyboard off. The daemon keeps the snapshot
 through repeated wake and blank cycles until normal unlock restore completes.
+This also covers successive suspends without unlocking. After the daemon
+consumes a suspend handoff, a deferred restore can retry without that file.
+The daemon checks the adopted cycle against the resume record and any active
+pointer before suppressing the missing-file warning. A duplicate unlock with
+no remaining snapshot is harmless. An empty snapshot still triggers a warning.
 
 With a snapshot present, the sampler checks roughly once per second. The
 300 ms display query limit leaves the session and backend timeouts unchanged.
@@ -790,6 +795,8 @@ when gsd dims at `idle-delay/2`. At the blank event,
 a new STATE. A confirmed choice on wake can supersede the pinned deferred restore.
 With IdleMonitor alone, reaching the idle threshold can turn the keyboard off
 even if the display remains on and ScreenSaver is inactive or unavailable.
+In those two cases, each idle-triggered write to turn the keyboard off, including a fallback,
+requires a fresh idle-time reading at or above the threshold.
 The lit-display exception applies only to an active lock screen. User activity
 normally requests a restore through ScreenSaver. If both ScreenSaver names are
 confirmed unowned, the poller may restore only its own newly saved idle snapshot.
