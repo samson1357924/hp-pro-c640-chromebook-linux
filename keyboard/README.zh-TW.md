@@ -645,6 +645,18 @@ daemon 會警告、維持熄燈、保留 exit 記錄，暫不取樣為手動關�
 Mutter 曾回報有效模式後，查詢失敗時會等下一次有效讀值。未支援此功能的工作階段
 沿用 ScreenSaver 策略。
 
+Mutter 支援與發佈失敗標記會綁定 daemon PID，服務重啟後會重新開始追蹤。螢幕查詢為
+`unknown` 且兩種標記都無法持久化時，若 state 目錄可寫，daemon 可退回 legacy `unknown`
+行為，否則延後校正。ScreenSaver 熄屏流程會在 `STATE_LOCK` 內重新確認鎖定仍為 active，
+此檢查中的每次 provider 呼叫上限為 150 毫秒，因此遲到的舊 `active` 事件不會在解鎖後取得快照。
+若唯一鎖屏 provider 當下逾時，且沒有其他 provider 能確認鎖定，該事件會略過，本輪可能不會關閉鍵盤背光。
+兩種支援標記都無法發佈（例如磁碟空間不足 `ENOSPC`）時，daemon 可能失去此區別並採用 legacy `unknown` 行為，這是已知限制。
+慢速 backend D-Bus 檢查會在持有 `WRITE_LOCK` 時執行，可能延長該鎖的持有時間。
+
+若 `.locked` 或 `.locked-next` 看起來格式異常，螢幕仍鎖定或存在 state、pending restore、resume 記錄時，不要刪除或編輯它。
+路徑的擁有者或權限不明時也不要處理。只有確認工作階段已解鎖、沒有 pending/state/resume 記錄且服務已停止後，才將可疑標記移至備份名稱。
+重新啟動服務並檢查 journal 與 state，再評估是否需要其他清理。
+
 **螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active、已有有效還原值，且
 Mutter 回報螢幕熄滅或從未回報有效模式時，
 若 LED 仍亮，會在 0.25 秒與 1 秒後重新確認前景工作階段、螢幕與還原狀態再寫入零。
@@ -671,6 +683,10 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 還原。若確認兩個 ScreenSaver 服務名稱都沒有擁有者，輪詢程序只可還原自己新建的
 閒置快照，並須再次確認前景工作階段、亮屏及使用者活動。單次查詢逾時不會授權寫入。
 鎖屏或休眠喚醒時由對應的還原流程接手。
+
+閒置輪詢在熄屏寫入連續失敗三次後，會跳過五輪仍處於閒置的輪詢（約 25 秒）再試，
+偵測到活動會立即重設等待。還原遭拒連續三次後會跳過五輪活動輪詢。快照清理失敗仍每五秒重試，連續三輪失敗後記錄一次警告。
+每次重試都會重新確認即時擁有權與使用者活動。
 
 兩者同時開啟時，仲裁仍依既有規則——`compute_save_brightness` 在調暗期間要存
 新 STATE 時選 `pre_dim`，除上述例外以外保留原有的有效 STATE。idle-dim exit

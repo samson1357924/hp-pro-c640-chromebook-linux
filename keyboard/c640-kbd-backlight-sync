@@ -27,6 +27,9 @@ RC_DONE=0
 RC_FAIL=1
 RC_DEFER=2
 
+# Private save_state result. An expired ScreenSaver edge is a benign no-op.
+RC_STALE_BLANK=3
+
 # Optional sysfs overrides (mainly for testing / non-standard kernels).
 SYSFS_BRIGHTNESS="${C640_KBD_SYSFS_BRIGHTNESS:-/sys/class/leds/chromeos::kbd_backlight/brightness}"
 SYSFS_MAX="${C640_KBD_SYSFS_MAX:-/sys/class/leds/chromeos::kbd_backlight/max_brightness}"
@@ -1682,16 +1685,18 @@ _locked_display_mode() {
 }
 
 # Dynamically scoped witnesses belong to one set_brightness chain. Never
-# acquire STATE_LOCK from WRITE_LOCK. Re-read after slow backend preparation.
+# acquire STATE_LOCK from WRITE_LOCK. Check the local witnesses last:
+# a new snapshot can arrive during any of the slower session probes.
 _display_commit_valid() {
     _session_foreground \
-        && [ "$(screensaver_tristate)" = "$display_write_ss" ] \
+        && { [ "$display_write_mode" = idle ] || [ "$display_write_ss" = active ]; } \
         && { [ "$display_write_mode" = idle ] || [ "$(_locked_display_mode)" = "$display_write_mode" ]; } \
+        && [ "$(screensaver_tristate)" = "$display_write_ss" ] \
+        && { [ "$display_write_mode" != idle ] || _idle_blank_authorized; } \
         && [ "$(current_restore_gen)" = "$display_write_gen" ] \
         && _epoch_is_current "$display_write_epoch" \
         && { [ "$display_write_kind" != reconcile ] || [ "$STATE_FILE" -ef "$STATE_FILE.locked" ]; } \
-        && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$display_write_saved" ] \
-        && { [ "$display_write_mode" != idle ] || _idle_blank_authorized; }
+        && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$display_write_saved" ]
 }
 
 _display_write() {
@@ -2465,10 +2470,17 @@ _publish_state_file() {
     return 0
 }
 
+# A queued ActiveChanged can arrive after unlock. Only ScreenSaver blanks
+# need an active lock. IdleMonitor, suspend and --test-blank are independent.
+_blank_source_current() {
+    [ "${blank_source:-}" != screensaver ] || [ "$(screensaver_tristate)" = active ]
+}
+
 # Persist the brightness to STATE_FILE (atomic, first-wins for a VALID copy).
 # rc: 0 = a valid copy exists (already present or self-healed now),
 #     1 = the bounded lock wait failed / flock errored,
-#     2 = value selection or the state write failed.
+#     2 = value selection or the state write failed,
+#     RC_STALE_BLANK = the ScreenSaver edge expired before ownership.
 # Optional $1 is an already-sampled value (skips selection); this is what
 # handle_blank uses so a blank's new value cannot be lost to a lock timeout,
 # nor replaced by a second (blank-side) sample.
@@ -2486,6 +2498,9 @@ save_state() {
     (
         flock -w "$C640_KBD_SAVE_LOCK_WAIT" 200 || exit 1
         _session_foreground || exit 2
+        # Authorize a ScreenSaver save once under STATE_LOCK, just before
+        # publication or takeover. Limit each of two providers to 150 ms.
+        local published=0
         # First-wins applies ONLY to a VALID existing copy.  An empty,
         # non-numeric or corrupt file is not a copy: self-heal it with the
         # value sampled before the LED was switched off (finding #1).
@@ -2506,15 +2521,19 @@ save_state() {
                 if [ "$saved" != "$val" ] && [ "${record%% *}" = "$saved" ] \
                     && _deferred_dim_current && _capture_user_choice "${record##* }" "$saved" "$val" \
                     && _deferred_dim_current; then
+                    kbd_probe_timeout=0.15 _blank_source_current || exit "$RC_STALE_BLANK"
                     _publish_state_file "$val" || exit 2
+                    published=1
                     rm -f -- "$IDLE_DIM_FILE.deferred" "$IDLE_DIM_FILE.deferred-gen"
                 fi
             fi
         else
+            kbd_probe_timeout=0.15 _blank_source_current || exit "$RC_STALE_BLANK"
             if [ -f "$STATE_FILE" ]; then
                 log_warn "replacing invalid saved brightness with $val"
             fi
             _publish_state_file "$val" || exit 2
+            published=1
             # Only a newly created idle snapshot may authorize the providerless
             # activity path. Never claim an existing blank or a pending restore.
             if [ "${blank_source:-}" = idle ] && [ -n "${idle_pin:-}" ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
@@ -2525,6 +2544,11 @@ save_state() {
         # Take over even a first-wins idle snapshot before releasing STATE_LOCK.
         # An in-flight activity writer can finish before we get WRITE_LOCK.
         if [ "${blank_source:-}" = screensaver ]; then
+            # Publication already committed this edge. A second slow probe
+            # here could leave STATE without its lock witness after unlock.
+            if [ "$published" = 0 ]; then
+                kbd_probe_timeout=0.15 _blank_source_current || exit "$RC_STALE_BLANK"
+            fi
             _mark_locked_snapshot_under_lock || exit 2
         fi
         exit 0
@@ -4525,6 +4549,7 @@ guard_unblank() {
 handle_blank() {
     _session_foreground || return 0
     local captured="" src=0 attempt blank_source="${1:-screensaver}"
+    _blank_source_current || return 0
     # Sample BEFORE writing 0: the write changes the live reading, so a
     # recomputation afterwards could capture the (meaningless) blank-side 0
     # or nothing at all.  The captured value is reused for every retry.
@@ -4542,17 +4567,20 @@ handle_blank() {
     else
         if save_state; then src=0; else src=$?; fi
     fi
+    [ "$src" != "$RC_STALE_BLANK" ] || return 0
     if [ "$src" -ne 0 ] && [ -n "$captured" ]; then
         for attempt in 1 2; do
             if save_state "$captured"; then
                 src=0
                 break
             else src=$?; fi
+            [ "$src" != "$RC_STALE_BLANK" ] || return 0
             log_warn "blank: deferred save attempt $attempt failed (rc=$src)"
         done
     fi
     if [ "$src" -ne 0 ]; then
         _session_foreground || return 0
+        _blank_source_current || return 0
         # No copy of the new brightness exists.  Keep the LED ON rather than
         # going dark with nothing to restore on unblank, and leave the value
         # in the last-user cache so a later blank/save can still pick it up.
@@ -4564,6 +4592,9 @@ handle_blank() {
                 write_last_user "$captured" nonzero
             fi
         fi
+        # save_state's write failure (2) overlaps RC_DEFER. Reserve that
+        # result for a revoked write permit in the idle polling loop.
+        if [ "$blank_source" = idle ]; then return "$RC_FAIL"; fi
         return "$src"
     fi
     local rc=0
@@ -4589,7 +4620,11 @@ handle_blank() {
         log_warn "blank: WRITE_LOCK unavailable; leaving LED on"
     else
         blank_ss="$(screensaver_tristate)"
-        if [ "${blank_source:-screensaver}" = idle ] && [ "$blank_ss" != active ]; then
+        if [ "$blank_source" = screensaver ] && [ "$blank_ss" != active ]; then
+            _release_write_lock
+            return 0
+        fi
+        if [ "$blank_source" = idle ] && [ "$blank_ss" != active ]; then
             blank_mode=idle
         else
             blank_mode="$(_locked_display_mode)"
@@ -4604,7 +4639,8 @@ handle_blank() {
         fi
         _release_write_lock
     fi
-    if [ "$blank_source" = idle ] && [ "$display_write_deferred" = 1 ]; then
+    if [ "$display_write_deferred" = 1 ]; then
+        [ "$blank_source" = idle ] || return 0
         log_debug "idle blank: authorization changed; deferring"
         return "$RC_DEFER"
     fi
@@ -5165,6 +5201,7 @@ idle_poll_loop() {
     threshold=$(((idle_delay + 5) * 1000))
     log "idle polling enabled: idle-delay=${idle_delay}s threshold=${threshold}ms"
     local idle_fd="" attempts=0 cooldown=0 idle_write_ss="" idle_restored=0
+    local blank_failures=0 blank_cooldown=0 discard_failures=0
     local was_idle=0 idle_saved="" idle_epoch="" idle_gen="" idle_pin="$STATE_FILE.idle-$BASHPID"
     while true; do
         local idletime
@@ -5172,6 +5209,10 @@ idle_poll_loop() {
         if ! idletime="$(_idle_time_ms 3)"; then
             sleep 5
             continue
+        fi
+        if [ "$idletime" -lt "$threshold" ]; then
+            blank_failures=0
+            blank_cooldown=0
         fi
         # A verified restore awaiting cleanup and a canceled pre-write
         # save both need only retirement. Never replay Set over a user
@@ -5182,9 +5223,16 @@ idle_poll_loop() {
                 continue
             fi
             if ! _idle_discard_snapshot; then
+                if [ "$discard_failures" -lt 3 ]; then
+                    discard_failures=$((discard_failures + 1))
+                    if [ "$discard_failures" = 3 ]; then
+                        log_warn "idle: snapshot cleanup still blocked after three polls; retaining pin and retrying"
+                    fi
+                fi
                 sleep 5
                 continue
             fi
+            discard_failures=0
             exec {idle_fd}<&-
             idle_fd=""
             idle_saved=""
@@ -5194,10 +5242,23 @@ idle_poll_loop() {
         fi
         if [ "$idletime" -ge "$threshold" ]; then
             if [ "$was_idle" = 0 ]; then
-                log "idle threshold reached (${idletime}ms) -> off"
+                # As for restore, skip five polls after three failures. Keep
+                # sampling activity even if a backend partially wrote zero.
+                if [ "$blank_cooldown" -gt 0 ]; then
+                    blank_cooldown=$((blank_cooldown - 1))
+                    sleep 5
+                    continue
+                fi
+                if [ "$blank_failures" = 0 ]; then log "idle threshold reached (${idletime}ms) -> off"; fi
                 rm -f -- "$idle_pin" || return 1
                 if handle_blank idle; then
                     was_idle=1
+                    blank_failures=0
+                elif [ "$?" = "$RC_DEFER" ]; then
+                    blank_failures=0
+                else
+                    if [ "$blank_failures" -lt 3 ]; then blank_failures=$((blank_failures + 1)); fi
+                    if [ "$blank_failures" = 3 ]; then blank_cooldown=5; fi
                 fi
                 # Retain only the fd across a deferred fallback: an earlier
                 # backend may have reached the LED before losing authorization.
@@ -5219,8 +5280,10 @@ idle_poll_loop() {
                     cooldown=$((cooldown - 1))
                     sleep 5
                     continue
-                elif [ "$idle_write_ss" = unknown ] && [ -n "$idle_saved" ] \
+                elif [[ "$idle_write_ss" = unknown || "$idle_write_ss" = inactive ]] && [ -n "$idle_saved" ] \
                     && _idle_snapshot_current && [ "$(screensaver_tristate)" = unknown ]; then
+                    # An inactive service may disappear after blanking. Each
+                    # write still needs two fresh negative NameHasOwner replies.
                     # Keep the pin through prolonged display/owner outages.
                     # After three attempts skip five active polls between
                     # probes. Every writer must still pass all live checks.

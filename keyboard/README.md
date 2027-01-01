@@ -770,6 +770,27 @@ If Mutter has already reported a valid mode, a failed query defers correction
 until a fresh reading. Sessions without display power support retain the
 ScreenSaver policy.
 
+Mutter support and failed-publication markers are tied to the daemon PID, so a
+restart starts a new tracking period. If the display query is unknown and
+neither marker can be persisted, the daemon can fall back to legacy `unknown`
+behavior when the state directory is writable. Otherwise it defers correction.
+If both support-marker publications fail, such as on `ENOSPC`, the daemon may
+lose this distinction and use legacy `unknown` behavior. This is a known limit.
+ScreenSaver blank handling rechecks that the lock is still active before
+claiming the snapshot under `STATE_LOCK`. Each provider call in that check is
+capped at 150 ms. This rejects a queued stale `active` event after unlock.
+If the only lock provider times out and no other provider can confirm the
+lock, the event is skipped. That poll may leave the keyboard backlight on.
+Slow backend D-Bus checks run under `WRITE_LOCK` and can extend its hold time.
+
+If `.locked` or `.locked-next` appears malformed, do not delete or edit it
+while the screen is locked, or while state, pending restore, or resume records
+exist. Do not touch paths whose ownership or permissions are unclear. Only
+after confirming the session is unlocked, no pending/state/resume record
+exists, and the service is stopped, move the suspect marker to a backup name.
+Restart the service and inspect the journal and state before considering any
+further cleanup.
+
 **Blank enforcement** operates even with idle dim disabled. When ScreenSaver
 is active and a saved restore value exists, a lit LED arms guards after 0.25
 and 1 second if Mutter reports the display off or has never returned a valid mode.
@@ -802,6 +823,13 @@ normally requests a restore through ScreenSaver. If both ScreenSaver names are
 confirmed unowned, the poller may restore only its own newly saved idle snapshot.
 It must still confirm foreground ownership, a lit display and current activity.
 A timeout alone grants no permission. A lock or resume supersedes this fallback.
+
+Idle polling backs off persistent write failures after three failed blank
+attempts by skipping five idle polls (about 25 seconds). Any activity resets
+that delay. A denied restore skips five active polls after three attempts.
+Snapshot cleanup failures are retried every five seconds, with one warning
+after three failed polls.
+Each retry repeats the live ownership and activity checks.
 
 With both enabled, a valid existing STATE
 still wins outside the deferred-restore exception. Idle-dim exit writes require
