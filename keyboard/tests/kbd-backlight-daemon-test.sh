@@ -862,6 +862,7 @@ reset_case() {
         "${STUB_SLEEP_RELEASE}.0.9" "${STUB_SLEEP_RELEASE}.1.0"
     : > "$STUB_RETRY_RELEASE"
     wait 2> /dev/null || true
+    _init_mutter_witness
     : > "$GDBUS_LOG"
     : > "$GSETTINGS_LOG"
     : > "$SET_LOG"
@@ -10014,6 +10015,69 @@ for _mode in on off unknown; do
     assert_eq "late blank $_mode: no backend writes" 0 "$(grep -c . "$SET_LOG" || true)"
 done
 
+# One transient timeout gets one new transaction without another signal.
+for _stage in entry save write backend; do
+    for _answer in active inactive unknown; do
+        reset_case
+        set_display_power off
+        for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+        (
+            guard_blank() { :; }
+            sleep() {
+                [ "$1" = 0.2 ] || return 0
+                (flock -n 201 && flock -n 202 && flock -u 202 && flock -u 201) 201> "$STATE_LOCK" 202> "$WRITE_LOCK" || exit 1
+                echo retry >> "$TMP_DIR/retries-$_stage-$_answer"
+                if [ ! -f "$STATE_FILE" ]; then
+                    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '50\n' > "$_probe"; done
+                fi
+            }
+            screensaver_tristate() {
+                if [ -s "$STUB_ACTIVE_SEQ_FILE" ]; then
+                    echo "$_answer"
+                elif [ "$_stage" = entry ] \
+                    || { [ "$_stage" = save ] && [ "${kbd_probe_timeout:-}" = 0.15 ]; } \
+                    || { [ "$_stage" = write ] && [ -f "$STATE_FILE.locked" ]; } \
+                    || { [ "$_stage" = backend ] && [ "${display_write_kind:-}" = blank ]; }; then
+                    echo timeout > "$STUB_ACTIVE_SEQ_FILE"
+                    echo unknown
+                else
+                    echo active
+                fi
+            }
+            handle_blank
+        ) 2> "$DAEMON_ERR" || bad "$_stage $_answer: retry failed or lock held"
+        assert_file "$_stage $_answer: exactly one retry" "$TMP_DIR/retries-$_stage-$_answer" retry
+        if [ "$_stage" = write ] || [ "$_stage" = backend ]; then
+            assert_log_matches "$_stage $_answer: post-save diagnosis" "$DAEMON_ERR" 'ScreenSaver unknown after save'
+            assert_file "$_stage $_answer: first-wins snapshot retained" "$STATE_FILE" 40
+        elif [ "$_answer" = active ]; then
+            assert_file "$_stage: fresh sample" "$STATE_FILE" 50
+        else
+            assert_absent "$_stage $_answer: no snapshot" "$STATE_FILE"
+        fi
+        if [ "$_answer" = active ]; then
+            assert_file "$_stage: recovered without signal" "$FAKE_SYSFS" 0
+        else
+            assert_eq "$_stage $_answer: no writes" 0 "$(grep -c . "$SET_LOG" || true)"
+        fi
+    done
+done
+
+reset_case
+set_display_power off
+export STUB_GNOME_ACTIVE=true
+for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do printf '40\n' > "$_probe"; done
+mkdir "$STATE_FILE.locked"
+(
+    handle_blank || :
+    handle_blank || :
+) 2> "$DAEMON_ERR"
+rmdir "$STATE_FILE.locked"
+assert_file "link failure: saved" "$STATE_FILE" 40
+assert_file "link failure: still lit" "$FAKE_SYSFS" 40
+assert_eq "link failure: warn once" 1 "$(grep -c 'cannot link .locked witness' "$DAEMON_ERR" || true)"
+assert_eq "link failure: truthful warning" 0 "$(grep -c 'brightness NOT saved' "$DAEMON_ERR" || true)"
+
 # A separate idle worker can try unblank while the ScreenSaver monitor
 # publishes STATE. The monitor processes its inactive edge after handle_blank.
 # Keep the publish and ownership link together without a second D-Bus probe.
@@ -10045,6 +10109,7 @@ for _after_save in inactive unknown; do
         }
         monitor_screensaver_dbus_monitor
     ) 2> "$DAEMON_ERR" || bad "publish $_after_save: monitor failed"
+    assert_log_matches "publish $_after_save: reason" "$DAEMON_ERR" "ScreenSaver $_after_save after save"
     assert_log_matches "publish $_after_save: competing activity deferred" "$TMP_DIR/idle-unblank-$_after_save" 'state lock busy'
     assert_absent "publish $_after_save: no probe before ownership" "$TMP_DIR/unclaimed-$_after_save"
     assert_eq "publish $_after_save: no late blank" 0 "$(grep -c 'int32 0' "$SET_LOG" || true)"
@@ -10064,7 +10129,7 @@ done
 
 # Revoke an initially valid edge during lock acquisition, backend preparation
 # or a failed readback. Only calls preceding the unlock may reach a writer.
-for _race in save takeover write gsd snapshot repair direct sysfs ectool sudo; do
+for _race in save takeover write gsd mode unlock-mode snapshot repair direct sysfs ectool sudo; do
     reset_case
     set_display_power off
     export STUB_GSD_NOOP=1 STUB_UPOWER_NOOP=1 STUB_ECTOOL_FAIL=1
@@ -10073,7 +10138,11 @@ for _race in save takeover write gsd snapshot repair direct sysfs ectool sudo; d
     (
         screensaver_tristate() {
             # A slow GetActive may still report active after a new save.
-            if [ "$_race" = snapshot ] && [ "${display_write_kind:-}" = blank ]; then
+            if [ "$_race" = mode ] && [ "${display_write_kind:-}" = blank ]; then
+                set_display_power on
+                echo mode > "$STUB_ACTIVE_SEQ_FILE"
+                echo active
+            elif [ "$_race" = snapshot ] && [ "${display_write_kind:-}" = blank ]; then
                 write_state 50
                 echo snapshot > "$STUB_ACTIVE_SEQ_FILE"
                 echo active
@@ -10083,6 +10152,14 @@ for _race in save takeover write gsd snapshot repair direct sysfs ectool sudo; d
                 echo active
             fi
         }
+        if [ "$_race" = unlock-mode ]; then
+            _locked_display_mode() {
+                if [ "${display_write_kind:-}" = blank ]; then
+                    echo unlock-mode > "$STUB_ACTIVE_SEQ_FILE"
+                fi
+                echo off
+            }
+        fi
         unlock_at() {
             if [ "$1" = "$_race" ]; then echo "$1" > "$STUB_ACTIVE_SEQ_FILE"; fi
         }
@@ -10136,7 +10213,7 @@ for _race in save takeover write gsd snapshot repair direct sysfs ectool sudo; d
         *) assert_file "unlock before $_race: retain snapshot for unblank" "$STATE_FILE" 40 ;;
     esac
     case "$_race" in
-        save | takeover | write | gsd | snapshot) _expect=0 ;;
+        save | takeover | write | gsd | mode | unlock-mode | snapshot) _expect=0 ;;
         repair) _expect=1 ;;
         direct) _expect=2 ;;
         *) _expect=3 ;;
@@ -10466,6 +10543,15 @@ for _owner in absent timeout owned replaced locked locked-next resume off recove
         }
         idle_poll_loop
     ) 2> "$DAEMON_ERR"
+    if [ "$_owner" = vanished-existing ]; then
+        # An inactive provider can disappear. Without an owned pin we
+        # cannot recover, so leave the LED and unrelated snapshot alone.
+        assert_file "idle $_owner: stays lit" "$TMP_DIR/idle-dark-$_owner" 40
+        assert_file "idle $_owner: no unauthorized relight" "$FAKE_SYSFS" 40
+        assert_file "idle $_owner: unrelated snapshot preserved" "$STATE_FILE" 40
+        assert_eq "idle $_owner: no writes" 0 "$(grep -c . "$SET_LOG" || true)"
+        continue
+    fi
     assert_file "idle $_owner: turned off" "$TMP_DIR/idle-dark-$_owner" 0
     if [ "$_owner" = returned ]; then
         assert_present "idle new owner: timeout after restore" "$TMP_DIR/finalize-timeout-$_owner"
@@ -10612,7 +10698,7 @@ assert_absent "idle handoff: unlock retires marker" "$STATE_FILE.locked"
 # R85-06: change the typed tuple in the final backend Get or after a
 # successful Set whose readback failed. An inconclusive probe must allow
 # a fresh idle attempt, and activity must still recover a partial write.
-for _race in activity malformed timeout busy fallback repin; do
+for _race in activity malformed timeout busy fallback repin partial no-link open; do
     reset_case
     set_display_power on
     export STUB_GNOME_ACTIVE=fail STUB_FDO_ACTIVE=fail
@@ -10646,7 +10732,21 @@ for _race in activity malformed timeout busy fallback repin; do
                 *) command timeout "$@" ;;
             esac
         }
-        if [ "$_race" = fallback ] || [ "$_race" = repin ]; then
+        if [ "$_race" = no-link ]; then
+            # Direct fd capture must work even without hardlink support.
+            ln() { return 1; }
+        elif [ "$_race" = open ]; then
+            eval "$(declare -f _pin_blank_snapshot | sed '1s/_pin_blank_snapshot/real_pin/')"
+            _pin_blank_snapshot() {
+                if [ "$tick" = 0 ]; then
+                    # shellcheck disable=SC2034  # handle_blank owns this descriptor
+                    exec {blank_fd}< "$TMP_DIR/missing-pin"
+                    return
+                fi
+                real_pin
+            }
+        fi
+        if [[ "$_race" = fallback || "$_race" = repin || "$_race" = partial ]]; then
             verify_brightness() {
                 if [ "$tick" = 0 ]; then
                     echo 'uint64 1000' > "$STUB_IDLETIME_FILE"
@@ -10668,6 +10768,14 @@ for _race in activity malformed timeout busy fallback repin; do
                         for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do echo 60 > "$_probe"; done
                     fi
                     case "$_race" in
+                        partial)
+                            # The first Set landed but failed verification.
+                            # Retain the same inode and retry after a relight.
+                            ln "$STATE_FILE" "$TMP_DIR/partial-original"
+                            for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do echo 40 > "$_probe"; done
+                            echo 'uint64 305000' > "$STUB_IDLETIME_FILE"
+                            ;;
+                        open) [ ! -e "$STATE_FILE" ] || exit 1 ;;
                         malformed | timeout | repin) echo 'uint64 305000' > "$STUB_IDLETIME_FILE" ;;
                     esac
                     ;;
@@ -10676,6 +10784,9 @@ for _race in activity malformed timeout busy fallback repin; do
                     echo 'uint64 305000' > "$STUB_IDLETIME_FILE"
                     ;;
                 *:2 | busy:3)
+                    if [ "$_race" = partial ] && [ "$STATE_FILE" -ef "$TMP_DIR/partial-original" ]; then
+                        : > "$TMP_DIR/partial-retained"
+                    fi
                     cp "$FAKE_SYSFS" "$TMP_DIR/idle-second-$_race"
                     echo 'uint64 1000' > "$STUB_IDLETIME_FILE"
                     ;;
@@ -10689,6 +10800,12 @@ for _race in activity malformed timeout busy fallback repin; do
         _expect=60
         assert_file "idle repin: first Set reached LED" "$TMP_DIR/idle-first-$_race" 0
         assert_file "idle repin: retry blanked new value" "$TMP_DIR/idle-second-$_race" 0
+    elif [ "$_race" = partial ]; then
+        assert_present "idle partial: same snapshot retained" "$TMP_DIR/partial-retained"
+        assert_file "idle partial: first Set reached LED" "$TMP_DIR/idle-first-$_race" 0
+        assert_file "idle partial: same pin authorizes retry" "$TMP_DIR/idle-second-$_race" 0
+    elif [ "$_race" = no-link ]; then
+        assert_file "idle no-link: direct pin permits blank" "$TMP_DIR/idle-first-$_race" 0
     elif [ "$_race" = fallback ]; then
         assert_file "idle fallback: first Set reached LED" "$TMP_DIR/idle-first-$_race" 0
         assert_eq "idle fallback: activity revoked UPower" 0 "$(grep -c UPower.SetBrightness "$SET_LOG" || true)"
@@ -10707,6 +10824,79 @@ for _race in activity malformed timeout busy fallback repin; do
     assert_file "idle $_race: activity leaves LED lit" "$FAKE_SYSFS" "$_expect"
     assert_absent "idle $_race: no stale idle snapshot" "$STATE_FILE"
 done
+
+# R85-03 / R85-06: an unlocked reread after save cannot distinguish
+# a consumed snapshot, a fresh inode of equal value or a newer generation.
+for _fault in consumed equal generation epoch open-unlink fallback-replace; do
+    reset_case
+    export STUB_GNOME_ACTIVE=false STUB_FDO_ACTIVE=false STUB_IDLETIME_MS='uint64 305000'
+    for _probe in "$FAKE_SYSFS" "$RAW_FILE" "$PCT_FILE"; do echo 40 > "$_probe"; done
+    rc=0
+    (
+        guard_blank() { :; }
+        replace_snapshot() {
+            cp "$STATE_FILE" "$STATE_FILE.new"
+            mv "$STATE_FILE.new" "$STATE_FILE"
+        }
+        eval "$(declare -f save_state | sed '1s/save_state/real_save/')"
+        # shellcheck disable=SC2120  # pass through handle_blank's captured brightness
+        save_state() {
+            real_save "$@" || return $?
+            case "$_fault" in
+                consumed)
+                    rm -f "$STATE_FILE"
+                    echo 7 > "$RESTORE_GEN_FILE"
+                    ;;
+                equal) replace_snapshot ;;
+                generation) echo 7 > "$RESTORE_GEN_FILE" ;;
+                epoch) echo 9 > "$RESTORE_RETRY_EPOCH_FILE" ;;
+            esac
+        }
+        if [ "$_fault" = open-unlink ]; then
+            eval "$(declare -f _pin_blank_snapshot | sed '1s/_pin_blank_snapshot/real_pin/')"
+            _pin_blank_snapshot() {
+                if [ ! -e "$TMP_DIR/pin-failed" ]; then
+                    : > "$TMP_DIR/pin-failed"
+                    return 1
+                fi
+                real_pin
+            }
+            rm() {
+                if [ "${!#}" = "$STATE_FILE" ]; then return 1; fi
+                command rm "$@"
+            }
+        elif [ "$_fault" = fallback-replace ]; then
+            gsd_set_pct() {
+                : > "$TMP_DIR/replaced-before-upower"
+                replace_snapshot
+                return 1
+            }
+        fi
+        threshold=305000 handle_blank idle
+    ) 2> "$DAEMON_ERR" || rc=$?
+    assert_eq "idle $_fault: revoked permit" 2 "$rc"
+    assert_eq "idle $_fault: no stale backend writes" 0 "$(grep -c . "$SET_LOG" || true)"
+    assert_file "idle $_fault: remains lit" "$FAKE_SYSFS" 40
+done
+assert_present "idle: failed pin before failed cleanup" "$TMP_DIR/pin-failed"
+assert_present "idle: inode replaced before UPower" "$TMP_DIR/replaced-before-upower"
+
+# The enforcer's delayed guards must retain the snapshot from arming.
+reset_case
+write_state 0
+set_display_power off
+export STUB_GNOME_ACTIVE=true STUB_FDO_ACTIVE=true
+printf '40\n' > "$FAKE_SYSFS"
+start_gated_guard guard_blank require-state
+assert_eq "guard: valid zero snapshot armed" "0.25,1.0," "$GUARD_STARTED"
+cp "$STATE_FILE" "$STATE_FILE.new"
+mv "$STATE_FILE.new" "$STATE_FILE"
+: > "${STUB_SLEEP_RELEASE}.0.25"
+: > "${STUB_SLEEP_RELEASE}.1.0"
+wait 2> /dev/null || true
+export STUB_SLEEP_MODE=fast
+assert_file "guard: same-value replacement revokes both writes" "$FAKE_SYSFS" 40
+assert_eq "guard: no stale write" 0 "$(grep -c . "$SET_LOG" || true)"
 
 # A known-on provider's transient timeout defers; once it reports off the
 # same snapshot is eligible for blanking again.

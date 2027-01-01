@@ -29,6 +29,8 @@ RC_DEFER=2
 
 # Private save_state result. An expired ScreenSaver edge is a benign no-op.
 RC_STALE_BLANK=3
+RC_UNKNOWN_BLANK=4
+RC_BLANK_PIN_FAILED=5
 
 # Optional sysfs overrides (mainly for testing / non-standard kernels).
 SYSFS_BRIGHTNESS="${C640_KBD_SYSFS_BRIGHTNESS:-/sys/class/leds/chromeos::kbd_backlight/brightness}"
@@ -111,6 +113,7 @@ _warn_hook_side_handoff() {
 # payload parsers can extract/rebuild the token without a second grammar.
 C640_CYCLE_TOKEN_CAPTURE='([0-9]{1,10})-([0-9]{1,10})-([0-9a-f]{6,12})'
 C640_CYCLE_TOKEN_RE="^${C640_CYCLE_TOKEN_CAPTURE}"'$'
+C640_RESUME_FLAG_RE="^${C640_CYCLE_TOKEN_CAPTURE}"'[[:blank:]][0-9]{1,10}[[:blank:]][A-Za-z]+([[:blank:]][0-9]{1,10})?$'
 # Lazily resolve the handoff pair.  Pointer mode means the root hook published
 # a complete pair under <token>.{suspend,resume}; the pointer is the
 # publication barrier.  A missing/malformed pointer is legacy mode: keep the
@@ -370,7 +373,7 @@ case "$C640_KBD_FORCE_COORD_UNHEALTHY" in
     '' | *[!0-9]*) C640_KBD_FORCE_COORD_UNHEALTHY=0 ;;
 esac
 # In-process mirror of the last user-visible brightness.  The value is also
-# persisted to LAST_USER_FILE so save_state (which runs in a subshell) can read
+# persisted to LAST_USER_FILE so save_state in a separate worker can read
 # it.  A value of 0 means "the user explicitly turned the backlight off".
 last_user_brightness=""
 # Consecutive on-screen zero readings; two are required before a 0 is treated
@@ -1632,15 +1635,50 @@ _display_power_state() {
 # whereas even a same-value replacement starts with no lock witness.
 _mark_locked_snapshot_under_lock() {
     [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 1
-    [ "$STATE_FILE" -ef "$STATE_FILE.locked" ] || ln -fT -- "$STATE_FILE" "$STATE_FILE.locked"
+    [ "$STATE_FILE" -ef "$STATE_FILE.locked" ] && return 0
+    ln -fT -- "$STATE_FILE" "$STATE_FILE.locked" 2> /dev/null && return 0
+    log_warn_once locked-link "locked snapshot: cannot link .locked witness; saved snapshot retained"
+    return 1
 }
 
 _mark_locked_snapshot() {
     [ "$STATE_FILE" -ef "$STATE_FILE.locked" ] && return 0
     (
-        flock -n 200 || exit 1
+        if ! flock -n 200; then
+            log_debug "locked snapshot: STATE_LOCK unavailable; witness deferred"
+            exit 1
+        fi
         _mark_locked_snapshot_under_lock
     ) 200> "$STATE_LOCK"
+}
+
+# The anonymous file is shared by forked workers and command substitutions.
+# A preallocated byte means no successful Mutter response has been seen;
+# truncating it records support without allocating space in a failure path.
+_MUTTER_WITNESS_FD=""
+_init_mutter_witness() {
+    local path
+    if [ -n "${_MUTTER_WITNESS_FD:-}" ]; then
+        exec {_MUTTER_WITNESS_FD}>&-
+    fi
+    _MUTTER_WITNESS_FD=""
+    path="$(mktemp "${TMPDIR:-/tmp}/c640-mutter.XXXXXXXX")" || return 1
+    if ! exec {_MUTTER_WITNESS_FD}<> "$path"; then
+        rm -f -- "$path"
+        return 1
+    fi
+    # The daemon uses these fixed descriptors for its locks.
+    if [ "$_MUTTER_WITNESS_FD" -ge 200 ] && [ "$_MUTTER_WITNESS_FD" -le 210 ]; then
+        exec {_MUTTER_WITNESS_FD}>&-
+        _MUTTER_WITNESS_FD=""
+        rm -f -- "$path"
+        return 1
+    fi
+    if ! rm -f -- "$path" || ! printf 1 >&"$_MUTTER_WITNESS_FD"; then
+        exec {_MUTTER_WITNESS_FD}>&-
+        _MUTTER_WITNESS_FD=""
+        return 1
+    fi
 }
 
 # Workers share $$ even across command substitutions. Remember support,
@@ -1649,11 +1687,22 @@ _mark_locked_snapshot() {
 _locked_display_mode() {
     local mode marker="$STATE_FILE.mutter-supported" failed="$STATE_FILE.mutter-failed" owner="" failed_owner=""
     mode="$(_display_power_state)"
+    if [ -z "${_MUTTER_WITNESS_FD:-}" ] || [ ! -e "/proc/self/fd/$_MUTTER_WITNESS_FD" ]; then
+        case "$mode" in
+            on | off) printf '%s' "$mode" ;;
+            *) printf '%s' defer ;;
+        esac
+        return 0
+    fi
     if [ -f "$marker" ]; then
         IFS= read -r owner < "$marker" || owner=""
     fi
     case "$mode" in
         on | off)
+            if [ -s "/proc/self/fd/$_MUTTER_WITNESS_FD" ] && ! : > "/proc/self/fd/$_MUTTER_WITNESS_FD"; then
+                printf '%s' defer
+                return 0
+            fi
             if [ "$owner" != "$$" ]; then
                 if ! _atomic_publish_text "$$" "$marker"; then
                     _atomic_publish_text "$$" "$failed" || true
@@ -1668,7 +1717,8 @@ _locked_display_mode() {
             if [ -f "$failed" ] && [ ! -L "$failed" ]; then
                 IFS= read -r failed_owner < "$failed" || failed_owner=""
             fi
-            if [ "$owner" = "$$" ] || [ "$failed_owner" = "$$" ] \
+            if [ ! -s "/proc/self/fd/$_MUTTER_WITNESS_FD" ] \
+                || [ "$owner" = "$$" ] || [ "$failed_owner" = "$$" ] \
                 || { [ -e "$marker" ] && [ ! -f "$marker" ]; } \
                 || [ -L "$marker" ] || [ -L "$failed" ] \
                 || { [ -e "$failed" ] && [ ! -f "$failed" ]; }; then
@@ -1684,24 +1734,129 @@ _locked_display_mode() {
     esac
 }
 
+# Pre publishes the suspend payload and pointer before post can add
+# the flag. Only login1(false) can confirm the no-flag local fallback.
+# This marker never authorises a flagged cycle or replaces adopted-cycle.
+_pre_only_handoff() {
+    [ -f "$HANDOFF_SUSPEND_PATH" ] && [ ! -L "$HANDOFF_SUSPEND_PATH" ] \
+        && [ ! -e "$HANDOFF_RESUME_PATH" ] && [ ! -L "$HANDOFF_RESUME_PATH" ] \
+        && _pair_validity_class && [ "$_PAIR_CLASS" = no-flag ]
+}
+
+# Pin the local snapshot across staging and rollback. A later lock gets
+# a new inode even when it saves the same brightness. Publish the token
+# last so a reader cannot use a previous cycle's pin for this thaw.
+_record_local_cycle() {
+    local pin="$STATE_FILE.local-snapshot" snapshot="$STATE_FILE" marker="$_PAIR_TOKEN"
+    (
+        flock -w 1 200 || exit 1
+        if [ "$((10#$_PAIR_VALUE))" -eq 0 ]; then
+            [ -e "$snapshot" ] || snapshot="$RESTORE_PENDING_FILE"
+            if [ -e "$snapshot" ]; then
+                [ -f "$snapshot" ] && [ ! -L "$snapshot" ] || exit 1
+                [ "$snapshot" -ef "$pin" ] || ln -fT -- "$snapshot" "$pin" || exit 1
+            else
+                marker="done:$_PAIR_TOKEN"
+            fi
+        fi
+        _atomic_publish_text "$marker" "$STATE_FILE.local-cycle"
+    ) 200> "$STATE_LOCK"
+}
+
+# A resume flag commits the hook's choice. Until the matching adoption
+# marker is published, even a transient Set from the old STATE can destroy
+# the gsd=0 evidence needed to recognise a manual off. After adoption the
+# flag stays live until unlock. Resolve in a subshell so checking the
+# current cycle never redirects a resume handler's paths or takes its locks.
+_display_handoff_witness() {
+    local phase=local raw target="${1:-0}"
+    _resolve_handoff_paths
+    if [ -L "$HANDOFF_POINTER_FILE" ] || { [ -e "$HANDOFF_POINTER_FILE" ] && [ ! -f "$HANDOFF_POINTER_FILE" ]; }; then
+        return 1
+    fi
+    if [ -e "$HANDOFF_RESUME_PATH" ] || [ -L "$HANDOFF_RESUME_PATH" ]; then
+        [ -f "$HANDOFF_RESUME_PATH" ] && [ ! -L "$HANDOFF_RESUME_PATH" ] || return 1
+        raw="$(cat "$HANDOFF_RESUME_PATH" 2> /dev/null)" || return 1
+        if [[ "$raw" =~ $C640_RESUME_FLAG_RE ]]; then
+            phase="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+            [ "$HANDOFF_MODE" != pointer ] || [ "$HANDOFF_TOKEN" = "$phase" ] || return 1
+            # A previous legacy flag cannot authorise a new suspend payload.
+            if [ -e "$HANDOFF_SUSPEND_PATH" ] || [ -L "$HANDOFF_SUSPEND_PATH" ]; then
+                [ -f "$HANDOFF_SUSPEND_PATH" ] && [ ! -L "$HANDOFF_SUSPEND_PATH" ] \
+                    && _pair_validity_class && [ "$_PAIR_TOKEN" = "$phase" ] || return 1
+            fi
+            [ -f "$ADOPTED_CYCLE_FILE" ] && [ ! -L "$ADOPTED_CYCLE_FILE" ] || return 1
+            [ "$(cat "$ADOPTED_CYCLE_FILE" 2> /dev/null)" = "$phase" ] || return 1
+        else
+            # A standalone legacy notification without any suspend
+            # payload or cycle identity cannot commit a new brightness.
+            [ "$HANDOFF_MODE" = legacy ] && [ ! -e "$HANDOFF_SUSPEND_PATH" ] \
+                && [ ! -L "$HANDOFF_SUSPEND_PATH" ] || return 1
+        fi
+    elif [ -e "$HANDOFF_SUSPEND_PATH" ] || [ -L "$HANDOFF_SUSPEND_PATH" ]; then
+        _pre_only_handoff || return 1
+        [ -f "$STATE_FILE.local-cycle" ] && [ ! -L "$STATE_FILE.local-cycle" ] || return 1
+        local marker pin="$STATE_FILE.local-snapshot"
+        marker="$(cat "$STATE_FILE.local-cycle" 2> /dev/null)" || return 1
+        if [ "$marker" != "done:$_PAIR_TOKEN" ]; then
+            [ "$marker" = "$_PAIR_TOKEN" ] || return 1
+            # A late post can still confirm manual off for the thaw
+            # snapshot. Only a new locked snapshot may relight.
+            if [ "$target" != 0 ] && [ "$((10#$_PAIR_VALUE))" -eq 0 ]; then
+                [ -f "$pin" ] && [ ! -L "$pin" ] && [ ! "$STATE_FILE" -ef "$pin" ] \
+                    && [ "$STATE_FILE" -ef "$STATE_FILE.locked" ] || return 1
+            fi
+        fi
+        phase="local:$_PAIR_TOKEN"
+    fi
+    _generation_still_current "$HANDOFF_TOKEN" || return 1
+    printf '%s:%s:%s' "$HANDOFF_MODE" "$HANDOFF_TOKEN" "$phase"
+}
+
 # Dynamically scoped witnesses belong to one set_brightness chain. Never
 # acquire STATE_LOCK from WRITE_LOCK. Check the local witnesses last:
 # a new snapshot can arrive during any of the slower session probes.
+_display_ss_matches() {
+    local ss
+    ss="$(_blank_probe)"
+    if [ "$ss" != "$display_write_ss" ]; then
+        if [ "$display_write_kind" = blank ] && [ "${blank_source:-}" = screensaver ]; then
+            blank_rejected_ss="$ss"
+        fi
+        return 1
+    fi
+}
+
 _display_commit_valid() {
-    _session_foreground \
-        && { [ "$display_write_mode" = idle ] || [ "$display_write_ss" = active ]; } \
-        && { [ "$display_write_mode" = idle ] || [ "$(_locked_display_mode)" = "$display_write_mode" ]; } \
-        && [ "$(screensaver_tristate)" = "$display_write_ss" ] \
-        && { [ "$display_write_mode" != idle ] || _idle_blank_authorized; } \
+    _session_foreground || return 1
+    [ "$display_write_mode" = idle ] || [ "$display_write_ss" = active ] || return 1
+    _display_ss_matches || return 1
+    if [ "$display_write_mode" = idle ]; then
+        _idle_blank_authorized || return 1
+    else
+        # A slow GetActive may span a display wake. Conversely, the user
+        # can unlock during the mode probe, so bracket it with GetActive.
+        [ "$(_locked_display_mode)" = "$display_write_mode" ] || return 1
+        kbd_probe_timeout=0.15 _display_ss_matches || return 1
+    fi
+    [ "$(_display_handoff_witness "$display_write_target")" = "$display_write_handoff" ] \
         && [ "$(current_restore_gen)" = "$display_write_gen" ] \
         && _epoch_is_current "$display_write_epoch" \
         && { [ "$display_write_kind" != reconcile ] || [ "$STATE_FILE" -ef "$STATE_FILE.locked" ]; } \
-        && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$display_write_saved" ]
+        && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$display_write_saved" ] \
+        && { [ "$display_write_kind" = reconcile ] \
+            || { [ "$display_write_kind" = guard ] && [ "${require_state:-}" != require-state ]; } \
+            || { [ -n "${blank_fd:-}" ] && [ "$STATE_FILE" -ef "/proc/self/fd/$blank_fd" ]; }; }
 }
 
 _display_write() {
     local display_write_kind="$1" display_write_mode="$2" display_write_ss="$3"
     local display_write_gen="$4" display_write_epoch="$5" display_write_saved="$6"
+    local display_write_target="$7" display_write_handoff="${8:-}"
+    if [ -z "$display_write_handoff" ] && ! display_write_handoff="$(_display_handoff_witness)"; then
+        display_write_deferred=1
+        return 1
+    fi
     set_brightness "$7"
 }
 
@@ -1720,6 +1875,8 @@ _locked_display_reconcile() {
         _C640_DISPLAY_RETRY=0
         return 0
     }
+    local handoff
+    handoff="$(_display_handoff_witness)" || return 0
     _session_foreground || return 0
     [ "$(screensaver_tristate)" = active ] || return 0
     _mark_locked_snapshot || return 0
@@ -1737,7 +1894,7 @@ _locked_display_reconcile() {
         _C640_DISPLAY_RETRY=0
         return 0
     fi
-    if [ "${_C640_DISPLAY_RETRY_MODE:-}" = "$mode:$target" ] && [ "${_C640_DISPLAY_RETRY:-0}" -gt 0 ]; then
+    if [ "${_C640_DISPLAY_RETRY_MODE:-}" = "$mode:$target:$handoff" ] && [ "${_C640_DISPLAY_RETRY:-0}" -gt 0 ]; then
         log_warn_once "display-backoff-$mode-$target" "locked display: delaying repeated correction mode=$mode target=$target"
         _C640_DISPLAY_RETRY=$((_C640_DISPLAY_RETRY - 1))
         return 0
@@ -1749,11 +1906,12 @@ _locked_display_reconcile() {
     _acquire_write_lock || return 0
     if _session_foreground && [ "$(screensaver_tristate)" = active ] \
         && [ "$(_locked_display_mode)" = "$mode" ] \
+        && [ "$(_display_handoff_witness "$target")" = "$handoff" ] \
         && [ "$(current_restore_gen)" = "$gen" ] && _epoch_is_current "$epoch" \
         && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$saved" ]; then
-        _C640_DISPLAY_RETRY_MODE="$mode:$target"
+        _C640_DISPLAY_RETRY_MODE="$mode:$target:$handoff"
         _C640_DISPLAY_RETRY=4
-        if _display_write reconcile "$mode" active "$gen" "$epoch" "$saved" "$target"; then
+        if _display_write reconcile "$mode" active "$gen" "$epoch" "$saved" "$target" "$handoff"; then
             log_debug "locked display: corrected mode=$mode target=$target"
         elif [ "$display_write_deferred" = 1 ]; then
             _C640_DISPLAY_RETRY=0
@@ -2172,6 +2330,12 @@ sample_brightness_once() {
             log_debug "sampler: on-screen 0 with unconfirmed gsd pct='$pct'; not recording manual off"
             return 0
         fi
+        # An unlocked session can also blank the display without a STATE.
+        # Only a definite off vetoes the legacy two-zero rule.
+        if [ "$(_display_power_state)" = off ]; then
+            _C640_ZERO_STREAK=0
+            return 0
+        fi
         _session_foreground || return 0
         # Locked display-off also sets gsd to zero. Until unlock is
         # confirmed, that zero cannot prove a manual choice for the next S3.
@@ -2240,6 +2404,11 @@ seed_last_user_from_current() {
                 return 0
             fi
         fi
+    fi
+    # Preserve the previous cache if blanking could explain a startup zero.
+    if [[ "$cur" =~ ^0+$ ]] && [ "$(_display_power_state)" = off ]; then
+        _C640_ZERO_STREAK=0
+        return 0
     fi
     [ "$(screensaver_tristate)" = inactive ] && _session_foreground || return 0
     if [ "$_C640_IDLE_DIM_STATE" = nodim ]; then
@@ -2435,7 +2604,11 @@ _state_file_valid_under_lock() {
         exec 205>&-
         return 1
     fi
-    if _state_file_valid; then rc=0; fi
+    if [ "${1:-}" = pin ]; then
+        if _pin_blank_snapshot; then rc=0; fi
+    elif _state_file_valid; then
+        rc=0
+    fi
     flock -u 205 2> /dev/null || true
     exec 205>&-
     return "$rc"
@@ -2473,14 +2646,40 @@ _publish_state_file() {
 # A queued ActiveChanged can arrive after unlock. Only ScreenSaver blanks
 # need an active lock. IdleMonitor, suspend and --test-blank are independent.
 _blank_source_current() {
-    [ "${blank_source:-}" != screensaver ] || [ "$(screensaver_tristate)" = active ]
+    [ "${blank_source:-}" = screensaver ] || return 0
+    case "$(_blank_probe)" in
+        active) return 0 ;;
+        unknown) return "$RC_UNKNOWN_BLANK" ;;
+        *) return "$RC_STALE_BLANK" ;;
+    esac
+}
+
+_blank_probe() {
+    if [ "${blank_source:-}" = screensaver ]; then
+        kbd_probe_timeout="${kbd_probe_timeout:-0.3}" screensaver_tristate
+    else
+        screensaver_tristate
+    fi
+}
+
+# Pin the actual inode before releasing STATE_LOCK. The caller keeps the
+# descriptor through backend preparation and the delayed guards. Unlike a
+# temporary link, the descriptor cannot be retargeted between save and open.
+_pin_blank_snapshot() {
+    [ -f "$STATE_FILE" ] || return 1
+    blank_saved="$(cat "$STATE_FILE" 2> /dev/null)" && _is_brightness_value "$blank_saved" || return 1
+    blank_gen="$(current_restore_gen)"
+    blank_epoch="$(_read_retry_epoch)"
+    exec {blank_fd}< "$STATE_FILE"
 }
 
 # Persist the brightness to STATE_FILE (atomic, first-wins for a VALID copy).
 # rc: 0 = a valid copy exists (already present or self-healed now),
 #     1 = the bounded lock wait failed / flock errored,
 #     2 = value selection or the state write failed,
-#     RC_STALE_BLANK = the ScreenSaver edge expired before ownership.
+#     RC_STALE_BLANK = the ScreenSaver edge expired before ownership,
+#     RC_UNKNOWN_BLANK = the provider did not confirm ownership,
+#     RC_BLANK_PIN_FAILED = a saved snapshot could not be pinned.
 # Optional $1 is an already-sampled value (skips selection); this is what
 # handle_blank uses so a blank's new value cannot be lost to a lock timeout,
 # nor replaced by a second (blank-side) sample.
@@ -2495,64 +2694,93 @@ save_state() {
         val="$(compute_save_brightness)" || return 2
     fi
     _is_brightness_value "$val" || return 2
-    (
-        flock -w "$C640_KBD_SAVE_LOCK_WAIT" 200 || exit 1
-        _session_foreground || exit 2
-        # Authorize a ScreenSaver save once under STATE_LOCK, just before
-        # publication or takeover. Limit each of two providers to 150 ms.
-        local published=0
-        # First-wins applies ONLY to a VALID existing copy.  An empty,
-        # non-numeric or corrupt file is not a copy: self-heal it with the
-        # value sampled before the LED was switched off (finding #1).
-        if _state_file_valid; then
-            # A new blank may supersede only the exact file whose previous
-            # restore was deferred. A replacement inode (even of the same
-            # value), a new generation or an in-flight writer wins as usual.
-            if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ] && [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ] \
-                && [ ! -f "$RESTORE_PENDING_FILE" ]; then
-                local dim_gen dim_epoch saved record
-                dim_gen="$(_dim_generation)" || exit 1
-                dim_epoch="$(_read_retry_epoch)"
-                saved="$(cat "$STATE_FILE")"
-                record="$(_read_idle_dim_record)"
-                # A retry may precede the first dim capture. Require
-                # fresh activity as for a dim record in this case.
-                [ -n "$record" ] || record="$saved dim"
-                if [ "$saved" != "$val" ] && [ "${record%% *}" = "$saved" ] \
-                    && _deferred_dim_current && _capture_user_choice "${record##* }" "$saved" "$val" \
-                    && _deferred_dim_current; then
-                    kbd_probe_timeout=0.15 _blank_source_current || exit "$RC_STALE_BLANK"
-                    _publish_state_file "$val" || exit 2
-                    published=1
-                    rm -f -- "$IDLE_DIM_FILE.deferred" "$IDLE_DIM_FILE.deferred-gen"
-                fi
+    # Keep the fd in this worker and always release STATE_LOCK before
+    # returning to handle_blank, which takes WRITE_LOCK separately.
+    local rc=0
+    {
+        flock -w "$C640_KBD_SAVE_LOCK_WAIT" 200 || return 1
+        _save_state_locked "$val" || rc=$?
+        flock -u 200 2> /dev/null || true
+    } 200> "$STATE_LOCK" || return 1
+    return "$rc"
+}
+
+_save_state_locked() {
+    local val="$1"
+    _session_foreground || return 2
+    # Authorize a ScreenSaver save once under STATE_LOCK, just before
+    # publication or takeover. Limit each of two providers to 150 ms.
+    local published=0
+    # First-wins applies ONLY to a VALID existing copy.  An empty,
+    # non-numeric or corrupt file is not a copy: self-heal it with the
+    # value sampled before the LED was switched off (finding #1).
+    if _state_file_valid; then
+        # A new blank may supersede only the exact file whose previous
+        # restore was deferred. A replacement inode (even of the same
+        # value), a new generation or an in-flight writer wins as usual.
+        if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ] && [ "$STATE_FILE" -ef "$IDLE_DIM_FILE.deferred" ] \
+            && [ ! -f "$RESTORE_PENDING_FILE" ]; then
+            local dim_gen dim_epoch saved record
+            dim_gen="$(_dim_generation)" || return 1
+            dim_epoch="$(_read_retry_epoch)"
+            saved="$(cat "$STATE_FILE")"
+            record="$(_read_idle_dim_record)"
+            # A retry may precede the first dim capture. Require
+            # fresh activity as for a dim record in this case.
+            [ -n "$record" ] || record="$saved dim"
+            if [ "$saved" != "$val" ] && [ "${record%% *}" = "$saved" ] \
+                && _deferred_dim_current && _capture_user_choice "${record##* }" "$saved" "$val" \
+                && _deferred_dim_current; then
+                kbd_probe_timeout=0.15 _blank_source_current || return $?
+                _publish_state_file "$val" || return 2
+                published=1
+                rm -f -- "$IDLE_DIM_FILE.deferred" "$IDLE_DIM_FILE.deferred-gen"
             fi
-        else
-            kbd_probe_timeout=0.15 _blank_source_current || exit "$RC_STALE_BLANK"
-            if [ -f "$STATE_FILE" ]; then
-                log_warn "replacing invalid saved brightness with $val"
-            fi
-            _publish_state_file "$val" || exit 2
-            published=1
-            # Only a newly created idle snapshot may authorize the providerless
-            # activity path. Never claim an existing blank or a pending restore.
-            if [ "${blank_source:-}" = idle ] && [ -n "${idle_pin:-}" ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
-                ln -T -- "$STATE_FILE" "$idle_pin" || log_warn "idle: cannot pin new snapshot"
-            fi
-            log "saved brightness $val"
         fi
-        # Take over even a first-wins idle snapshot before releasing STATE_LOCK.
-        # An in-flight activity writer can finish before we get WRITE_LOCK.
-        if [ "${blank_source:-}" = screensaver ]; then
-            # Publication already committed this edge. A second slow probe
-            # here could leave STATE without its lock witness after unlock.
-            if [ "$published" = 0 ]; then
-                kbd_probe_timeout=0.15 _blank_source_current || exit "$RC_STALE_BLANK"
-            fi
-            _mark_locked_snapshot_under_lock || exit 2
+    else
+        kbd_probe_timeout=0.15 _blank_source_current || return $?
+        if [ -f "$STATE_FILE" ]; then
+            log_warn "replacing invalid saved brightness with $val"
         fi
-        exit 0
-    ) 200> "$STATE_LOCK"
+        _publish_state_file "$val" || return 2
+        published=1
+        log "saved brightness $val"
+    fi
+    # Take over even a first-wins idle snapshot before releasing STATE_LOCK.
+    # An in-flight activity writer can finish before we get WRITE_LOCK.
+    if [ "${blank_source:-}" = screensaver ]; then
+        # Publication already committed this edge. A second slow probe
+        # here could leave STATE without its lock witness after unlock.
+        if [ "$published" = 0 ]; then
+            kbd_probe_timeout=0.15 _blank_source_current || return $?
+        fi
+        _mark_locked_snapshot_under_lock || return "$RC_BLANK_PIN_FAILED"
+    fi
+    if [ -n "${blank_source:-}" ]; then
+        if ! _pin_blank_snapshot; then
+            if [ "$blank_source" = screensaver ]; then
+                log_warn_once blank-pin "blank: cannot pin saved snapshot for write; skipping blank"
+                return "$RC_BLANK_PIN_FAILED"
+            fi
+            # Retire only a just-created idle save. If unlink also
+            # fails, a retry still cannot claim an unrelated snapshot.
+            if [ "$blank_source" = idle ] && [ "$published" = 1 ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
+                rm -f -- "$STATE_FILE" || log_warn "idle: failed to retire unpinned snapshot"
+            fi
+            return 2
+        fi
+        if [ "$blank_source" = idle ] && [ "$published" = 1 ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
+            # Only a new snapshot transfers ownership. A partial Set
+            # retry must retain its original fd, value and generation.
+            if [ -n "${idle_fd:-}" ]; then exec {idle_fd}<&-; fi
+            idle_fd="$blank_fd"
+            idle_saved="$blank_saved"
+            idle_gen="${blank_gen:-0}"
+            idle_epoch="$blank_epoch"
+            idle_write_ss=""
+        fi
+    fi
+    return 0
 }
 
 # Serialise every physical brightness write (fd 209).  Call points wrap
@@ -3825,7 +4053,7 @@ adopt_suspend_handoff() {
         fi
         if [[ "$adopted" =~ $C640_CYCLE_TOKEN_RE ]] \
             && [[ "$resume_raw" != *$'\n'* ]] \
-            && [[ "$resume_raw" =~ ^${C640_CYCLE_TOKEN_CAPTURE}[[:blank:]][0-9]{1,10}[[:blank:]][A-Za-z]+([[:blank:]][0-9]{1,10})?$ ]]; then
+            && [[ "$resume_raw" =~ $C640_RESUME_FLAG_RE ]]; then
             resume_token="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
             if [ "$adopted" = "$resume_token" ] \
                 && { [ "$HANDOFF_MODE" != pointer ] || [ "$HANDOFF_TOKEN" = "$resume_token" ]; }; then
@@ -4194,12 +4422,30 @@ startup_resume_handoff() {
 # --- Blank / unblank guards ----------------------------------------------
 
 guard_blank() {
+    # A periodic guard has no preceding handle_blank. Take its own pin at
+    # arm time so a same-value replacement during either sleep revokes it.
+    if [ "${1:-}" = require-state ] && [ -z "${blank_fd:-}" ]; then
+        local blank_fd="" blank_saved blank_gen blank_epoch
+        _state_file_valid_under_lock pin || return 0
+        _arm_blank_guards "$@"
+        exec {blank_fd}<&-
+    else
+        _arm_blank_guards "$@"
+    fi
+}
+
+_arm_blank_guards() {
     local delay captured_gen captured_epoch require_state="${1:-}"
     # A blank guard started in generation N must never force 0 after a newer
     # resume cycle (N+1) has restored the user's brightness.  The epoch also
     # covers a cycle whose generation publish FAILED (no gen bump to detect).
-    captured_gen="$(current_restore_gen)"
-    captured_epoch="$(_read_retry_epoch)"
+    if [ "$require_state" = require-state ]; then
+        captured_gen="$blank_gen"
+        captured_epoch="$blank_epoch"
+    else
+        captured_gen="$(current_restore_gen)"
+        captured_epoch="$(_read_retry_epoch)"
+    fi
     if [ "$captured_epoch" = "$EPOCH_INVALID" ] || ! _coordination_writable; then
         log_warn "blank guard: retry epoch invalid/unwritable; not arming"
         return 0
@@ -4266,7 +4512,11 @@ guard_blank() {
                     exit 0
                 fi
                 local guard_mode guard_saved display_write_deferred=0
-                guard_saved="$(cat "$STATE_FILE" 2> /dev/null || true)"
+                if [ "$require_state" = require-state ]; then
+                    guard_saved="$blank_saved"
+                else
+                    guard_saved="$(cat "$STATE_FILE" 2> /dev/null || true)"
+                fi
                 guard_mode="$(_locked_display_mode)"
                 if [ "$(screensaver_tristate)" != active ] || ! _session_foreground \
                     || ! _blank_mode "$guard_mode"; then
@@ -4547,12 +4797,38 @@ guard_unblank() {
 }
 
 handle_blank() {
+    local rc=0
+    _handle_blank_once "$@" || rc=$?
+    # Only an inconclusive probe gets one fresh attempt. Both locks and
+    # any local snapshot fd are released before delaying the monitor.
+    if [ "$rc" = "$RC_UNKNOWN_BLANK" ]; then
+        log "blank: ScreenSaver unknown; retrying once"
+        sleep 0.2
+        rc=0
+        _handle_blank_once "$@" || rc=$?
+    fi
+    case "$rc" in
+        "$RC_UNKNOWN_BLANK") log "blank: ScreenSaver still unknown; skipping edge" ;;
+        "$RC_STALE_BLANK") log_debug "blank: ScreenSaver inactive; skipping edge" ;;
+        "$RC_BLANK_PIN_FAILED") return "$RC_FAIL" ;;
+        *) return "$rc" ;;
+    esac
+}
+
+_handle_blank_once() {
     _session_foreground || return 0
     local captured="" src=0 attempt blank_source="${1:-screensaver}"
-    _blank_source_current || return 0
+    local blank_fd="" blank_saved blank_gen blank_epoch
+    # Only the poller carries its recovery pin across handle_blank calls.
+    local keep_idle_pin=1
+    if [ "$blank_source" = idle ] && [ -z "${idle_fd+x}" ]; then
+        local idle_fd="" idle_saved="" idle_gen="" idle_epoch="" idle_write_ss=""
+        keep_idle_pin=0
+    fi
+    _blank_source_current || return $?
     # Sample BEFORE writing 0: the write changes the live reading, so a
     # recomputation afterwards could capture the (meaningless) blank-side 0
-    # or nothing at all.  The captured value is reused for every retry.
+    # or nothing at all.  Only storage retries reuse this sample.
     captured="$(compute_save_brightness 2> /dev/null || true)"
     # Save the pre-blank snapshot on the FIRST attempt.  Calling an
     # un-parameterised save_state here would sample a second time: if
@@ -4567,20 +4843,20 @@ handle_blank() {
     else
         if save_state; then src=0; else src=$?; fi
     fi
-    [ "$src" != "$RC_STALE_BLANK" ] || return 0
+    case "$src" in "$RC_STALE_BLANK" | "$RC_UNKNOWN_BLANK" | "$RC_BLANK_PIN_FAILED") return "$src" ;; esac
     if [ "$src" -ne 0 ] && [ -n "$captured" ]; then
         for attempt in 1 2; do
             if save_state "$captured"; then
                 src=0
                 break
             else src=$?; fi
-            [ "$src" != "$RC_STALE_BLANK" ] || return 0
+            case "$src" in "$RC_STALE_BLANK" | "$RC_UNKNOWN_BLANK" | "$RC_BLANK_PIN_FAILED") return "$src" ;; esac
             log_warn "blank: deferred save attempt $attempt failed (rc=$src)"
         done
     fi
     if [ "$src" -ne 0 ]; then
         _session_foreground || return 0
-        _blank_source_current || return 0
+        _blank_source_current || return $?
         # No copy of the new brightness exists.  Keep the LED ON rather than
         # going dark with nothing to restore on unblank, and leave the value
         # in the last-user cache so a later blank/save can still pick it up.
@@ -4597,32 +4873,26 @@ handle_blank() {
         if [ "$blank_source" = idle ]; then return "$RC_FAIL"; fi
         return "$src"
     fi
-    local rc=0
-    local blank_gen blank_epoch blank_saved blank_ss blank_mode display_write_deferred=0
-    blank_gen="$(current_restore_gen)"
-    blank_epoch="$(_read_retry_epoch)"
-    blank_saved="$(cat "$STATE_FILE" 2> /dev/null || true)"
-    if [ "$blank_source" = idle ] && [ -n "${idle_pin:-}" ] && [ "$STATE_FILE" -ef "$idle_pin" ]; then
-        # A retry after a partial write may have a new snapshot if another
-        # worker consumed the old one. Replace the fd and witnesses together.
-        if [ -n "$idle_fd" ]; then exec {idle_fd}<&-; fi
-        idle_fd=""
-        idle_saved=""
-        idle_write_ss=""
-        exec {idle_fd}< "$idle_pin" || return 1
-        idle_saved="$blank_saved"
-        idle_epoch="$blank_epoch"
-        idle_gen="${blank_gen:-0}"
+    local result=0
+    _commit_blank || result=$?
+    if [ "$keep_idle_pin" = 0 ] || [ "$blank_fd" != "${idle_fd:-}" ]; then
+        exec {blank_fd}<&-
     fi
+    return "$result"
+}
+
+_commit_blank() {
+    local rc=0 blank_ss blank_mode display_write_deferred=0 blank_rejected_ss=""
     ensure_backends
     if ! _acquire_write_lock; then
         rc=1
         log_warn "blank: WRITE_LOCK unavailable; leaving LED on"
     else
-        blank_ss="$(screensaver_tristate)"
+        blank_ss="$(_blank_probe)"
         if [ "$blank_source" = screensaver ] && [ "$blank_ss" != active ]; then
             _release_write_lock
-            return 0
+            _blank_after_save_rejected "$blank_ss"
+            return $?
         fi
         if [ "$blank_source" = idle ] && [ "$blank_ss" != active ]; then
             blank_mode=idle
@@ -4639,6 +4909,10 @@ handle_blank() {
         fi
         _release_write_lock
     fi
+    if [ -n "$blank_rejected_ss" ]; then
+        _blank_after_save_rejected "$blank_rejected_ss"
+        return $?
+    fi
     if [ "$display_write_deferred" = 1 ]; then
         [ "$blank_source" = idle ] || return 0
         log_debug "idle blank: authorization changed; deferring"
@@ -4647,8 +4921,14 @@ handle_blank() {
     if [ "$rc" -ne 0 ]; then
         log_warn_once blank-write "blank: failed to switch keyboard backlight off (rc=$rc)"
     fi
-    guard_blank
+    guard_blank require-state
     return "$rc"
+}
+
+_blank_after_save_rejected() {
+    log "blank: ScreenSaver $1 after save; skipping write, leaving snapshot for restore"
+    [ "$1" != unknown ] || return "$RC_UNKNOWN_BLANK"
+    return "$RC_STALE_BLANK"
 }
 
 handle_unblank() {
@@ -5085,6 +5365,9 @@ monitor_login1() {
                     # Finding #4: no committed cycle does NOT mean "no work".
                     # Restore the daemon's own state; never adopt a handoff.
                     log "login1: no resume flag; falling back to local daemon state"
+                    if _pre_only_handoff; then
+                        _record_local_cycle || true
+                    fi
                     restore_from_local_state || rrc=$?
                 else
                     # The thawed daemon owns the single restore path now.
@@ -5111,7 +5394,10 @@ _idle_time_ms() {
 _idle_blank_authorized() {
     local now
     [[ "${threshold:-}" =~ ^[1-9][0-9]{0,13}$ ]] || return 1
-    now="$(_idle_time_ms 0.3)" && [ "$now" -ge "$threshold" ]
+    now="$(_idle_time_ms 0.3)" && [ "$now" -ge "$threshold" ] || return 1
+    # Even an inactive provider may vanish before activity. Only our own
+    # pinned save can authorize a providerless restore in that case.
+    _idle_snapshot_current
 }
 
 # Activity on sessions with no ScreenSaver service. The poll loop owns
@@ -5119,11 +5405,11 @@ _idle_blank_authorized() {
 # from a provider is never proof that it has no owner.
 _idle_snapshot_current() {
     _resolve_handoff_paths
-    [ ! -e "$HANDOFF_RESUME_PATH" ] \
+    [ -n "$idle_fd" ] && [ ! -e "$HANDOFF_RESUME_PATH" ] \
         && [ ! -e "$RESTORE_PENDING_FILE" ] \
-        && [ "$STATE_FILE" -ef "/proc/self/fd/$idle_fd" ] \
         && [ ! "$STATE_FILE" -ef "$STATE_FILE.locked" ] \
         && [ ! "$STATE_FILE" -ef "$STATE_FILE.locked-next" ] \
+        && [ "$STATE_FILE" -ef "/proc/self/fd/$idle_fd" ] \
         && [ "$(cat "$STATE_FILE" 2> /dev/null)" = "$idle_saved" ] \
         && [ "$(_dim_generation)" = "$idle_gen" ] \
         && _epoch_is_current "$idle_epoch"
@@ -5150,7 +5436,7 @@ _idle_cleanup_authorized() {
 
 _idle_restore_authorized() {
     local reply
-    _idle_providerless_foreground && [ "$(_display_power_state)" = on ] || return 1
+    _idle_providerless_foreground && [ "$(_locked_display_mode)" = on ] || return 1
     reply="$(_idle_time_ms 0.3)" && [ "$reply" -lt "$threshold" ] && _idle_snapshot_current
 }
 
@@ -5202,7 +5488,7 @@ idle_poll_loop() {
     log "idle polling enabled: idle-delay=${idle_delay}s threshold=${threshold}ms"
     local idle_fd="" attempts=0 cooldown=0 idle_write_ss="" idle_restored=0
     local blank_failures=0 blank_cooldown=0 discard_failures=0
-    local was_idle=0 idle_saved="" idle_epoch="" idle_gen="" idle_pin="$STATE_FILE.idle-$BASHPID"
+    local was_idle=0 idle_saved="" idle_epoch="" idle_gen=""
     while true; do
         local idletime
         # Probe failure is not evidence of user activity.
@@ -5250,7 +5536,6 @@ idle_poll_loop() {
                     continue
                 fi
                 if [ "$blank_failures" = 0 ]; then log "idle threshold reached (${idletime}ms) -> off"; fi
-                rm -f -- "$idle_pin" || return 1
                 if handle_blank idle; then
                     was_idle=1
                     blank_failures=0
@@ -5260,9 +5545,6 @@ idle_poll_loop() {
                     if [ "$blank_failures" -lt 3 ]; then blank_failures=$((blank_failures + 1)); fi
                     if [ "$blank_failures" = 3 ]; then blank_cooldown=5; fi
                 fi
-                # Retain only the fd across a deferred fallback: an earlier
-                # backend may have reached the LED before losing authorization.
-                rm -f -- "$idle_pin" || return 1
                 attempts=0
                 cooldown=0
             fi
@@ -5493,6 +5775,7 @@ main() {
     # capture a token.  Failure is not fatal to the service, but leaves every
     # brightness writer fail closed until a later restart proves writability.
     _ensure_retry_epoch || true
+    _init_mutter_witness || log_warn_once "mutter-witness-init" "locked display: cannot initialize Mutter witness; unknown modes will defer"
 
     log "starting; SYSFS=$SYSFS_BRIGHTNESS STATE=$STATE_FILE IdleMonitor=$C640_KBD_ENABLE_IDLEMONITOR IdleDim=$C640_KBD_ENABLE_IDLE_DIM Legacy=$C640_KBD_FORCE_LEGACY"
 

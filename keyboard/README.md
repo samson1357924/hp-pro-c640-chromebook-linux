@@ -429,7 +429,11 @@ zeros with an empty gsd pct are NOT promoted to `manual0`. Its
 sidecar `LAST_USER_META_FILE` (`c640-kbd-backlight.last-user.meta`) records
 `source=nonzero|manual0` + `ts` + `restore=<generation>`; the generation stamp lets the
 unblank guard tell a post-restore user change from a stale pre-blank cache. A daemon
-restart re-seeds the cache from the current reading (`cur=0` → `manual0`). With no
+restart normally re-seeds the cache from the current reading (`cur=0` → `manual0`).
+When Mutter reports the display is off, both startup and periodic sampling ignore
+zero readings and reset the consecutive-zero count, even in an unlocked session.
+If display power is unknown, the original rules still apply. A `manual0` record
+therefore indicates inferred intent and cannot prove a key press. With no
 state file nothing is written, so manual adjustments are preserved.
 
 `save_state()` is atomic and **first-wins only for a valid copy**: while holding
@@ -770,18 +774,26 @@ If Mutter has already reported a valid mode, a failed query defers correction
 until a fresh reading. Sessions without display power support retain the
 ScreenSaver policy.
 
-Mutter support and failed-publication markers are tied to the daemon PID, so a
-restart starts a new tracking period. If the display query is unknown and
-neither marker can be persisted, the daemon can fall back to legacy `unknown`
-behavior when the state directory is writable. Otherwise it defers correction.
-If both support-marker publications fail, such as on `ENOSPC`, the daemon may
-lose this distinction and use legacy `unknown` behavior. This is a known limit.
-ScreenSaver blank handling rechecks that the lock is still active before
-claiming the snapshot under `STATE_LOCK`. Each provider call in that check is
-capped at 150 ms. This rejects a queued stale `active` event after unlock.
-If the only lock provider times out and no other provider can confirm the
-lock, the event is skipped. That poll may leave the keyboard backlight on.
-Slow backend D-Bus checks run under `WRITE_LOCK` and can extend its hold time.
+The daemon and its workers share an anonymous file that records whether Mutter
+has ever returned a valid mode. This survives failure to write both on-disk
+markers. Restarting the daemon resets the record. If the anonymous file cannot
+be created, a valid mode still works, but an unknown mode defers correction.
+
+A ScreenSaver blank event requires an active lock. Each provider has 300 ms to
+reply at entry and before writing, and 150 ms under `STATE_LOCK` and during
+the final lock check after the display query. Backend checks can extend the
+time spent holding `WRITE_LOCK`. An inactive reply discards the event. On an
+unknown reply the daemon releases the locks and snapshot descriptor, waits
+200 ms and tries once more with fresh authorization and sampling. A second
+unknown reply can leave the keyboard lit for the rest of the lock period.
+An existing snapshot is retained for restoration.
+
+IdleMonitor can blank without an active screen lock. It needs its own open
+snapshot descriptor. The inode, value, generation and retry epoch must still
+match at the time of writing. The locked display controller waits for adoption
+of a committed sleep handoff. If only the pre-suspend record is present and
+its brightness is zero, the controller will not relight the keyboard before
+adoption or unlock.
 
 If `.locked` or `.locked-next` appears malformed, do not delete or edit it
 while the screen is locked, or while state, pending restore, or resume records

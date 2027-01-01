@@ -373,7 +373,9 @@ gsd 查詢失敗/空值代表「無法確認」，不是 0，此時以當下非�
 `LAST_USER_META_FILE`（`c640-kbd-backlight.last-user.meta`）記錄
 `source=nonzero|manual0` + `ts` + `restore=<generation>`；generation 戳記讓 unblank guard
 能分辨「還原後的使用者變更」與「熄屏前的過期快取」。daemon 重啟時會以當下讀數重新
-seed（`cur=0` → `manual0`）。沒有 state 檔時完全不寫入，因此使用者手動調整會被保留。
+seed（通常 `cur=0` → `manual0`）。若 Mutter 明確回報螢幕已關閉，即使未鎖屏，
+啟動與定期取樣都會忽略零亮度並重設連續零值計數。螢幕電源狀態未知時沿用原規則，
+因此 `manual0` 只代表推斷的使用者意圖，無法證實使用者曾按鍵。沒有 state 檔時完全不寫入，因此使用者手動調整會被保留。
 
 `save_state()` 是原子且**first-wins 只保護有效副本**：持鎖（`STATE_LOCK`）時會檢查已存值是
 單行、無 NUL 的純非負十進位整數。已有有效副本時原則上保留。唯一例外是在解除調暗期間
@@ -645,13 +647,20 @@ daemon 會警告、維持熄燈、保留 exit 記錄，暫不取樣為手動關�
 Mutter 曾回報有效模式後，查詢失敗時會等下一次有效讀值。未支援此功能的工作階段
 沿用 ScreenSaver 策略。
 
-Mutter 支援與發佈失敗標記會綁定 daemon PID，服務重啟後會重新開始追蹤。螢幕查詢為
-`unknown` 且兩種標記都無法持久化時，若 state 目錄可寫，daemon 可退回 legacy `unknown`
-行為，否則延後校正。ScreenSaver 熄屏流程會在 `STATE_LOCK` 內重新確認鎖定仍為 active，
-此檢查中的每次 provider 呼叫上限為 150 毫秒，因此遲到的舊 `active` 事件不會在解鎖後取得快照。
-若唯一鎖屏 provider 當下逾時，且沒有其他 provider 能確認鎖定，該事件會略過，本輪可能不會關閉鍵盤背光。
-兩種支援標記都無法發佈（例如磁碟空間不足 `ENOSPC`）時，daemon 可能失去此區別並採用 legacy `unknown` 行為，這是已知限制。
-慢速 backend D-Bus 檢查會在持有 `WRITE_LOCK` 時執行，可能延長該鎖的持有時間。
+daemon 與子程序共用匿名檔案，記錄 Mutter 是否曾回報有效模式。
+即使兩種標記都寫入失敗，這項紀錄仍會保留到服務重啟。若無法建立匿名檔案，
+有效的模式仍可使用，模式不明時則延後校正。
+
+ScreenSaver 熄屏事件須確認畫面已鎖定。進入處理流程和寫入前，每個服務的查詢上限為
+300 毫秒。在 `STATE_LOCK` 內和查詢螢幕模式後最後一次確認鎖定時，上限為 150 毫秒。
+後端檢查可能延長持有 `WRITE_LOCK` 的時間。`inactive` 會立即略過事件。
+若回覆為 `unknown`，daemon 會釋放鎖和快照檔案描述符，等待 200 毫秒後重新確認授權並取樣一次。
+若仍無法確認，整段鎖屏期間背光可能維持亮起。已儲存的快照會保留供還原使用。
+
+IdleMonitor 可在畫面未鎖定時熄燈。它必須持有自己的快照檔案描述符，
+並在寫入時確認 inode、亮度、世代和重試識別碼仍相符。
+鎖屏亮度控制會等待 daemon 採納已提交的休眠交接資料。
+若只有休眠前的紀錄且亮度為零，採納交接資料或解鎖前不會重新亮燈。
 
 若 `.locked` 或 `.locked-next` 看起來格式異常，螢幕仍鎖定或存在 state、pending restore、resume 記錄時，不要刪除或編輯它。
 路徑的擁有者或權限不明時也不要處理。只有確認工作階段已解鎖、沒有 pending/state/resume 記錄且服務已停止後，才將可疑標記移至備份名稱。
