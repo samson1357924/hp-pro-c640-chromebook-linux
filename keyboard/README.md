@@ -793,11 +793,14 @@ snapshot descriptor. The inode, value, generation and retry epoch must still
 match at the time of writing. The locked display controller waits for adoption
 of a committed sleep handoff. If a pre-only record says zero and a thaw
 snapshot exists, that snapshot is not relit before adoption or unlock. Without
-a thaw snapshot, a later independent lock can use the normal display path only
-after a blank event reads a positive live LED level. A zero or failed read
-cannot authorize relighting from an old cached value.
+a valid thaw snapshot, a later lock must capture a positive live reading and
+successfully save its own snapshot. The daemon checks the cycle, inode and
+saved level before relighting. A cancelled lock cannot authorize another
+lock, and a zero or failed read cannot turn an old cache entry into an
+unlock restore.
 
-Before each locked-display write, the daemon rechecks the handoff phase. If a
+After checking the local snapshot and generation, the daemon rechecks the
+handoff phase before each locked-display write. If a
 same-cycle resume flag is visible at the final authorization check, the
 write is deferred until the committed handoff is adopted. This check does not
 make the external write atomic with flag publication. If a pre-only handoff

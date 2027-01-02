@@ -162,9 +162,10 @@ for layout in pointer legacy; do
             restore_from_local_state
         fi
         [[ ! -e "${STATE_FILE}" && -f "${HANDOFF_SUSPEND_PATH}" ]]
-        echo 70 > "${STATE_FILE}"
-        _mark_locked_snapshot
         answer=active
+        seed_led 70
+        handle_blank
+        [[ "$(< "${STATE_FILE}")" == 70 ]]
         seed_led 0
         : > "${tmp}/writes"
         _locked_display_reconcile
@@ -271,6 +272,50 @@ resume "${RC_DEFER}"
 answer=inactive
 resume "${RC_DONE}"
 [[ "$(< "${tmp}/led")" == 0 ]]
+
+# Post can also arrive during the backend gate's local generation read,
+# after the first handoff check. A stale relight would defeat manual0
+# confirmation when the committed level disagrees with the pre copy.
+eval "$(declare -f current_restore_gen | sed '1s/current_restore_gen/_cycle_original_restore_gen/')"
+current_restore_gen() {
+    if [[ "${display_write_kind:-}" == reconcile && "${FUNCNAME[1]}" == _display_commit_valid && ! -e "${late_flag}" ]]; then
+        printf '%s 1763800001 suspend %s\n' "${token}" "${late_level}" > "${late_flag}"
+    fi
+    _cycle_original_restore_gen
+}
+for layout in pointer legacy; do
+    for late_level in 80 0; do
+        answer=active power=on
+        _C640_DISPLAY_RETRY=0
+        echo 50 > "${STATE_FILE}"
+        seed_led 0
+        write_last_user 0 manual0
+        handoff 80
+        rm "${tmp}/${token}.resume"
+        if [[ "${layout}" == legacy ]]; then
+            rm "${HANDOFF_POINTER_FILE}"
+            mv "${tmp}/${token}.suspend" "${HANDOFF_SUSPEND_FILE}"
+        fi
+        _resolve_handoff_paths
+        late_flag="${HANDOFF_RESUME_PATH}"
+        monitor_login1
+        : > "${tmp}/writes"
+        _locked_display_reconcile
+        [[ -f "${late_flag}" && ! -s "${tmp}/writes" ]]
+        [[ "$(< "${STATE_FILE}")" == 50 && "$(< "${tmp}/led")" == 0 ]]
+        if [[ "${late_level}" == 0 ]]; then
+            resume "${RC_DEFER}"
+            [[ "$(< "${STATE_FILE}")" == 0 && "$(< "${tmp}/led")" == 0 && ! -s "${tmp}/writes" ]]
+            answer=inactive
+            resume "${RC_DONE}"
+            [[ "$(< "${tmp}/led")" == 0 ]]
+        fi
+        rm -f "${late_flag}" "${HANDOFF_SUSPEND_PATH}"
+    done
+done
+unset -f current_restore_gen
+eval "$(declare -f _cycle_original_restore_gen | sed '1s/_cycle_original_restore_gen/current_restore_gen/')"
+unset -f _cycle_original_restore_gen
 
 # Switch A to B immediately before the second phase reads local-cycle
 # at the backend gate. Both payloads exist and B has the same value.
@@ -650,5 +695,95 @@ done
     power=on
     _locked_display_reconcile
     [[ ! -s "${tmp}/writes" && "$(< "${tmp}/led")" == 0 ]]
+    # R85-11: stale cache must not authorize pre-only zero relight, while a
+    # positive snapshot captured during a marker failure must remain usable.
+    for scenario in stale invalid invalid-pending zero read-failure valid-thaw marker-failure idle-first; do
+        rm -rf "${tmp:?}/"*
+        _ensure_retry_epoch
+        answer=active power=off awake=yes
+        seed_led 0
+        write_last_user 50 nonzero
+        handoff 0
+        rm "${tmp}/${token}.resume"
+        : > "${tmp}/writes"
+        case "${scenario}" in
+            stale)
+                # Revoke the first lock after its positive physical read.
+                seed_led 40
+                _dim_physical_brightness() {
+                    : > "${tmp}/sampled"
+                    get_brightness
+                }
+                screensaver_tristate() {
+                    if [[ -e "${tmp}/sampled" && ! -e "${tmp}/second-lock" ]]; then
+                        echo inactive
+                    else
+                        echo "${answer}"
+                    fi
+                }
+                handle_blank
+                : > "${tmp}/second-lock"
+                seed_led 0
+                _dim_physical_brightness() { get_brightness; }
+                ;;
+            invalid) echo garbage > "${STATE_FILE}" ;;
+            invalid-pending) echo garbage > "${RESTORE_PENDING_FILE}" ;;
+            read-failure) _dim_physical_brightness() { return 1; } ;;
+            valid-thaw)
+                echo 50 > "${STATE_FILE}"
+                handle_blank
+                [[ "$(< "${tmp}/led")" == 0 ]]
+                : > "${tmp}/writes"
+                power=on
+                _locked_display_reconcile
+                [[ ! -s "${tmp}/writes" && "$(< "${tmp}/led")" == 0 ]]
+                answer=inactive
+                handle_unblank
+                [[ "$(< "${tmp}/led")" == 50 ]]
+                continue
+                ;;
+            marker-failure)
+                seed_led 40
+                mkdir "${STATE_FILE}.local-cycle"
+                handle_blank
+                [[ ! -s "${tmp}/writes" && "$(< "${tmp}/led")" == 40 ]]
+                rmdir "${STATE_FILE}.local-cycle"
+                seed_led 0
+                power=on
+                sample_brightness_once
+                _locked_display_reconcile
+                [[ "$(< "${tmp}/led")" == 40 ]]
+                answer=inactive
+                handle_unblank
+                [[ "$(< "${tmp}/led")" == 40 ]]
+                continue
+                ;;
+            idle-first)
+                answer=inactive
+                seed_led 40
+                threshold=1
+                _idle_time_ms() { echo 100; }
+                handle_blank idle
+                [[ "$(< "${STATE_FILE}")" == 40 && "$(< "${tmp}/led")" == 0 ]]
+                answer=active
+                handle_blank
+                power=on
+                _locked_display_reconcile
+                [[ "$(< "${tmp}/led")" == 40 ]]
+                continue
+                ;;
+            zero) : ;;
+            *) exit 1 ;;
+        esac
+        handle_blank
+        power=on
+        _locked_display_reconcile
+        [[ ! -s "${tmp}/writes" && "$(< "${tmp}/led")" == 0 ]]
+        answer=inactive
+        handle_unblank
+        [[ ! -s "${tmp}/writes" && "$(< "${tmp}/led")" == 0 ]]
+        screensaver_tristate() { echo "${answer}"; }
+        _dim_physical_brightness() { get_brightness; }
+    done
 )
 echo 'PASS: locked snapshot across consecutive suspend cycles'

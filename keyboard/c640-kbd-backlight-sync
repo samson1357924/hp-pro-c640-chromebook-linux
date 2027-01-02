@@ -1743,6 +1743,10 @@ _pre_only_handoff() {
         && _pair_validity_class && [ "$_PAIR_CLASS" = no-flag ]
 }
 
+_pre_only_zero() {
+    _pre_only_handoff && [ "$((10#$_PAIR_VALUE))" -eq 0 ]
+}
+
 # A restart can miss PrepareForSleep(false). Require positive evidence
 # from both managers: login1 alone can miss a direct systemd sleep job.
 _local_cycle_awake() {
@@ -1757,12 +1761,36 @@ _local_cycle_recorded() {
     local file="$STATE_FILE.local-cycle" marker
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
     marker="$(< "$file")" || return 1
-    [ "$marker" != "done:$_PAIR_TOKEN" ] || return 0
-    [ "$marker" = "$_PAIR_TOKEN" ] || return 1
-    # A lost pin cannot distinguish the thaw snapshot from a later lock.
-    # Rebuild conservatively, keeping any current snapshot protected.
-    [ "$((10#$_PAIR_VALUE))" -ne 0 ] \
-        || { [ -f "$STATE_FILE.local-snapshot" ] && [ ! -L "$STATE_FILE.local-snapshot" ]; }
+    [ "$marker" = "$_PAIR_TOKEN" ]
+}
+
+_local_level_valid() {
+    [[ "$1" =~ ^[0-9]{1,10}$ ]] && [ "$((10#$1))" -le "$(get_max)" ]
+}
+
+_local_snapshot_valid() {
+    [ -f "$1" ] && [ ! -L "$1" ] && _local_level_valid "$(< "$1")"
+}
+
+# Awake and permission to relight are separate. The latter follows only
+# the exact inode saved from a live positive reading for this pre-only
+# zero. A marker retry must never promote an arbitrary thaw snapshot.
+_local_lit_matches() {
+    local pin="$STATE_FILE.local-snapshot" meta="$STATE_FILE.local-lit-cycle"
+    [ -f "$pin" ] && [ ! -L "$pin" ] && [ "$STATE_FILE" -ef "$pin" ] \
+        && [ -f "$meta" ] && [ ! -L "$meta" ] \
+        && [ "$(< "$meta")" = "$_PAIR_TOKEN:$1" ] && [ "$(< "$pin")" = "$1" ]
+}
+
+# STATE_LOCK held after pinning the blank fd. An idle save can become
+# the next lock's first-wins snapshot. Record its origin now, but still
+# require the matching .locked inode at relight. Publish metadata last.
+_pin_local_lit() {
+    local pin="$STATE_FILE.local-snapshot" meta="$STATE_FILE.local-lit-cycle"
+    _same_local_cycle "$blank_owner" "$blank_token" "$blank_pre" || return 0
+    [ "$blank_saved" = "$1" ] && [ "$STATE_FILE" -ef "/proc/self/fd/$blank_fd" ] \
+        && rm -f -- "$meta" && ln -fT -- "$STATE_FILE" "$pin" \
+        && _atomic_publish_text "$blank_token:$blank_saved" "$meta"
 }
 
 # Fixed legacy paths need a payload check as well as a pointer check.
@@ -1786,16 +1814,10 @@ _record_local_cycle() (
         if [ ! -e "$snapshot" ] && [ ! -L "$snapshot" ]; then
             snapshot="$RESTORE_PENDING_FILE"
         fi
-        if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
-            [ -f "$snapshot" ] && [ ! -L "$snapshot" ] || exit 1
-            [ ! -L "$pin" ] || exit 1
+        if _local_snapshot_valid "$snapshot" && ! _local_lit_matches "$(< "$snapshot")"; then
+            # Reusing the pin for thaw must revoke any old positive proof.
+            [ ! -L "$pin" ] && rm -f -- "$STATE_FILE.local-lit-cycle" || exit 1
             [ "$snapshot" -ef "$pin" ] || ln -fT -- "$snapshot" "$pin" || exit 1
-        else
-            # No inode to pin yet. A blank-side zero can still save a
-            # stale cache next; only a live positive lock sample permits
-            # relighting without first protecting the thaw snapshot.
-            [ "$4" = lit ] || exit 0
-            marker="done:$_PAIR_TOKEN"
         fi
     fi
     _same_local_cycle "$@" || exit 0
@@ -1807,25 +1829,13 @@ _record_local_cycle() (
 _recover_local_cycle() {
     _pre_only_handoff || return 0
     _local_cycle_recorded && return 0
-    local owner="$HANDOFF_TOKEN" cycle_token="$_PAIR_TOKEN" value="$_PAIR_VALUE" attempt evidence
+    local owner="$HANDOFF_TOKEN" cycle_token="$_PAIR_TOKEN" value="$_PAIR_VALUE" attempt
     for attempt in 1 2; do
         if ! _local_cycle_awake; then
             log_warn_once local-awake "pre-only handoff: cannot confirm awake; display writes deferred"
             return 0
         fi
-        evidence=""
-        if [ "${1:-}" = blank ] && [ "$((10#$value))" -eq 0 ] \
-            && [ ! -e "$STATE_FILE" ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
-            # Share the first sample with the caller, including across
-            # marker retries. GNOME may blank the LED immediately after it.
-            if [ "$attempt" = 1 ]; then
-                blank_live="$(_dim_physical_brightness)" || blank_live=""
-            fi
-            if _is_brightness_value "$blank_live" && [ "$((10#$blank_live))" -gt 0 ]; then
-                evidence=lit
-            fi
-        fi
-        _record_local_cycle "$owner" "$cycle_token" "$value" "$evidence" && return 0
+        _record_local_cycle "$owner" "$cycle_token" "$value" && return 0
         log_warn_once local-cycle "pre-only handoff: local-cycle marker publication failed (attempt $attempt); display writes deferred"
     done
     return 0
@@ -1881,16 +1891,10 @@ _display_handoff_phase() {
         _pre_only_handoff || return 1
         [ -f "$STATE_FILE.local-cycle" ] && [ ! -L "$STATE_FILE.local-cycle" ] || return 1
         payload="$_PAIR_VALUE"
-        local pin="$STATE_FILE.local-snapshot"
         marker="$(< "$STATE_FILE.local-cycle")" || return 1
-        if [ "$marker" != "done:$_PAIR_TOKEN" ]; then
-            [ "$marker" = "$_PAIR_TOKEN" ] || return 1
-            # A late post can still confirm manual off for the thaw
-            # snapshot. Only a new locked snapshot may relight.
-            if [ "$target" != 0 ] && [ "$((10#$_PAIR_VALUE))" -eq 0 ]; then
-                [ -f "$pin" ] && [ ! -L "$pin" ] && [ ! "$STATE_FILE" -ef "$pin" ] \
-                    && [ "$STATE_FILE" -ef "$STATE_FILE.locked" ] || return 1
-            fi
+        [ "$marker" = "$_PAIR_TOKEN" ] || return 1
+        if [ "$target" != 0 ] && [ "$((10#$_PAIR_VALUE))" -eq 0 ]; then
+            _local_lit_matches "$target" && [ "$STATE_FILE" -ef "$STATE_FILE.locked" ] || return 1
         fi
         phase="local:$_PAIR_TOKEN"
     fi
@@ -1950,7 +1954,32 @@ _display_commit_valid() {
         && [ "$(cat "$STATE_FILE" 2> /dev/null || true)" = "$display_write_saved" ] \
         && { [ "$display_write_kind" = reconcile ] \
             || { [ "$display_write_kind" = guard ] && [ "${require_state:-}" != require-state ]; } \
-            || { [ -n "${blank_fd:-}" ] && [ "$STATE_FILE" -ef "/proc/self/fd/$blank_fd" ]; }; }
+            || { [ -n "${blank_fd:-}" ] && [ "$STATE_FILE" -ef "/proc/self/fd/$blank_fd" ]; }; } || return 1
+
+    # Post can publish a same-token flag during any local check above.
+    # Recheck the pointer and final witness field (raw flag, empty for
+    # no flag) with builtins only, without another round of slow probes.
+    local pointer="" flag="$HANDOFF_RESUME_FILE" raw=""
+    if [ -e "$HANDOFF_POINTER_FILE" ] || [ -L "$HANDOFF_POINTER_FILE" ]; then
+        [ -f "$HANDOFF_POINTER_FILE" ] && [ ! -L "$HANDOFF_POINTER_FILE" ] || return 1
+        pointer="$(< "$HANDOFF_POINTER_FILE")" || return 1
+        [[ "$pointer" =~ $C640_CYCLE_TOKEN_RE ]] || pointer=""
+    fi
+    if [ -n "$pointer" ]; then
+        [[ "$display_write_handoff" == "pointer:$pointer:"* ]] || return 1
+        flag="${HANDOFF_SUSPEND_FILE%/*}/$pointer.resume"
+    else
+        [[ "$display_write_handoff" == legacy::* ]] || return 1
+    fi
+    if [ -e "$flag" ] || [ -L "$flag" ]; then
+        [ -f "$flag" ] && [ ! -L "$flag" ] || return 1
+        raw="$(< "$flag")" || return 1
+        if ! [[ "$raw" =~ $C640_RESUME_FLAG_RE ]]; then
+            [ -z "$pointer" ] && [ ! -e "$HANDOFF_SUSPEND_FILE" ] && [ ! -L "$HANDOFF_SUSPEND_FILE" ] || return 1
+            raw=notification
+        fi
+    fi
+    [ "${display_write_handoff##*:}" = "$raw" ]
 }
 
 _display_write() {
@@ -2641,10 +2670,11 @@ compute_save_brightness() {
                 fi
             fi
         fi
-        if [ -z "$curr" ] && [ -n "$cache" ] && [ -z "$src" ]; then
+        if [ -z "$curr" ] && [ -n "$cache" ] && [ -z "$src" ] && [ -z "${blank_token:-}" ]; then
             # A cache without metadata has no provenance (older daemon or a
             # direct file write, e.g. a blank simulated mid-restore): retain
-            # the historical cache-wins behaviour for it.
+            # the historical cache-wins behaviour except when a pre-only
+            # zero requires a live capture.
             curr="$cache"
         fi
         if [ -z "$curr" ]; then
@@ -2820,7 +2850,22 @@ _save_state_locked() {
     # First-wins applies ONLY to a VALID existing copy.  An empty,
     # non-numeric or corrupt file is not a copy: self-heal it with the
     # value sampled before the LED was switched off (finding #1).
-    if _state_file_valid; then
+    local valid_state=0
+    if [ -n "${blank_token:-}" ]; then
+        _same_local_cycle "$blank_owner" "$blank_token" "$blank_pre" || return "$RC_STALE_BLANK"
+        if _local_snapshot_valid "$STATE_FILE"; then
+            valid_state=1
+        else
+            # A zero or failed read cannot manufacture an unlock restore
+            # from the cache. Leave an in-flight restore alone as well.
+            [ ! -L "$STATE_FILE" ] && ! _local_snapshot_valid "$RESTORE_PENDING_FILE" \
+                && _local_level_valid "$blank_live" && [ "$blank_live" -gt 0 ] || return "$RC_STALE_BLANK"
+            _local_level_valid "$val" || return "$RC_STALE_BLANK"
+        fi
+    elif _state_file_valid; then
+        valid_state=1
+    fi
+    if [ "$valid_state" = 1 ]; then
         # A new blank may supersede only the exact file whose previous
         # restore was deferred. A replacement inode (even of the same
         # value), a new generation or an in-flight writer wins as usual.
@@ -2874,6 +2919,16 @@ _save_state_locked() {
                 rm -f -- "$STATE_FILE" || log_warn "idle: failed to retire unpinned snapshot"
             fi
             return 2
+        fi
+        if [ -n "${blank_token:-}" ] && [ "$published" = 1 ] \
+            && _local_level_valid "$blank_live" && [ "$blank_live" -gt 0 ] && [ "$val" -gt 0 ]; then
+            if ! _pin_local_lit "$val"; then
+                exec {blank_fd}<&-
+                if [ "$blank_source" = idle ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
+                    rm -f -- "$STATE_FILE" || log_warn "idle: failed to retire unpinned snapshot"
+                fi
+                return "$RC_BLANK_PIN_FAILED"
+            fi
         fi
         if [ "$blank_source" = idle ] && [ "$published" = 1 ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
             # Only a new snapshot transfers ownership. A partial Set
@@ -3758,7 +3813,7 @@ restore_state() {
 
     local saved
     saved="$(cat "$STATE_FILE" 2> /dev/null || echo "")"
-    if ! _is_brightness_value "$saved"; then
+    if ! _is_brightness_value "$saved" || { _pre_only_zero && ! _local_snapshot_valid "$STATE_FILE"; }; then
         log_warn "discarding invalid saved brightness '$saved'"
         rm -f "$STATE_FILE" "$RESTORE_PENDING_FILE" 2> /dev/null || true
         flock -u 201
@@ -4934,7 +4989,12 @@ _handle_blank_once() {
     fi
     _resolve_handoff_paths
     _blank_source_current || return $?
-    _recover_local_cycle blank
+    local blank_owner="" blank_token="" blank_pre=""
+    if _pre_only_zero; then
+        blank_owner="$HANDOFF_TOKEN" blank_token="$_PAIR_TOKEN" blank_pre="$_PAIR_VALUE"
+        blank_live="$(_dim_physical_brightness)" || blank_live=""
+    fi
+    _recover_local_cycle
     # Sample BEFORE writing 0: the write changes the live reading, so a
     # recomputation afterwards could capture the (meaningless) blank-side 0
     # or nothing at all.  Only storage retries reuse this sample.
@@ -5066,7 +5126,8 @@ handle_unblank() {
         return "$rrc"
     fi
     local saved=""
-    if [ -f "$STATE_FILE" ]; then
+    # A rejected snapshot returns DONE too. Do not arm its delayed guard.
+    if [ -f "$STATE_FILE" ] && { ! _pre_only_zero || _local_snapshot_valid "$STATE_FILE"; }; then
         saved="$(cat "$STATE_FILE" 2> /dev/null || echo "")"
     fi
     local rc=0
