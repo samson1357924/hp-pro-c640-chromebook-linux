@@ -791,9 +791,20 @@ An existing snapshot is retained for restoration.
 IdleMonitor can blank without an active screen lock. It needs its own open
 snapshot descriptor. The inode, value, generation and retry epoch must still
 match at the time of writing. The locked display controller waits for adoption
-of a committed sleep handoff. If only the pre-suspend record is present and
-its brightness is zero, the controller will not relight the keyboard before
-adoption or unlock.
+of a committed sleep handoff. If a pre-only record says zero and a thaw
+snapshot exists, that snapshot is not relit before adoption or unlock. Without
+a thaw snapshot, a later independent lock can use the normal display path only
+after a blank event reads a positive live LED level. A zero or failed read
+cannot authorize relighting from an old cached value.
+
+Before each locked-display write, the daemon rechecks the handoff phase. If a
+same-cycle resume flag is visible at the final authorization check, the
+write is deferred until the committed handoff is adopted. This check does not
+make the external write atomic with flag publication. If a pre-only handoff
+has no local-cycle marker, the daemon may rebuild that local marker only after
+both logind and systemd confirm the machine is awake. It does not adopt the
+hook's value. An unknown awake state or failed marker publication defers
+display writes, with at most two publication attempts per recovery call.
 
 If `.locked` or `.locked-next` appears malformed, do not delete or edit it
 while the screen is locked, or while state, pending restore, or resume records

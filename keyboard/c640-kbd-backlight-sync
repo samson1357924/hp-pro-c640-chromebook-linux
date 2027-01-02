@@ -1735,7 +1735,7 @@ _locked_display_mode() {
 }
 
 # Pre publishes the suspend payload and pointer before post can add
-# the flag. Only login1(false) can confirm the no-flag local fallback.
+# the flag. A no-flag fallback needs fresh evidence of wakefulness.
 # This marker never authorises a flagged cycle or replaces adopted-cycle.
 _pre_only_handoff() {
     [ -f "$HANDOFF_SUSPEND_PATH" ] && [ ! -L "$HANDOFF_SUSPEND_PATH" ] \
@@ -1743,24 +1743,92 @@ _pre_only_handoff() {
         && _pair_validity_class && [ "$_PAIR_CLASS" = no-flag ]
 }
 
-# Pin the local snapshot across staging and rollback. A later lock gets
-# a new inode even when it saves the same brightness. Publish the token
-# last so a reader cannot use a previous cycle's pin for this thaw.
-_record_local_cycle() {
-    local pin="$STATE_FILE.local-snapshot" snapshot="$STATE_FILE" marker="$_PAIR_TOKEN"
-    (
-        flock -w 1 200 || exit 1
-        if [ "$((10#$_PAIR_VALUE))" -eq 0 ]; then
-            [ -e "$snapshot" ] || snapshot="$RESTORE_PENDING_FILE"
-            if [ -e "$snapshot" ]; then
-                [ -f "$snapshot" ] && [ ! -L "$snapshot" ] || exit 1
-                [ "$snapshot" -ef "$pin" ] || ln -fT -- "$snapshot" "$pin" || exit 1
-            else
-                marker="done:$_PAIR_TOKEN"
+# A restart can miss PrepareForSleep(false). Require positive evidence
+# from both managers: login1 alone can miss a direct systemd sleep job.
+_local_cycle_awake() {
+    local out
+    out="$(timeout 0.3 busctl --system get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep 2> /dev/null)" \
+        && [ "$out" = "b false" ] || return 1
+    out="$(timeout 0.3 systemctl --system show sleep.target -p ActiveState --value 2> /dev/null)" \
+        && [ "$out" = inactive ]
+}
+
+_local_cycle_recorded() {
+    local file="$STATE_FILE.local-cycle" marker
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    marker="$(< "$file")" || return 1
+    [ "$marker" != "done:$_PAIR_TOKEN" ] || return 0
+    [ "$marker" = "$_PAIR_TOKEN" ] || return 1
+    # A lost pin cannot distinguish the thaw snapshot from a later lock.
+    # Rebuild conservatively, keeping any current snapshot protected.
+    [ "$((10#$_PAIR_VALUE))" -ne 0 ] \
+        || { [ -f "$STATE_FILE.local-snapshot" ] && [ ! -L "$STATE_FILE.local-snapshot" ]; }
+}
+
+# Fixed legacy paths need a payload check as well as a pointer check.
+_same_local_cycle() {
+    _generation_still_current "$1" && _pre_only_handoff \
+        && [ "$_PAIR_TOKEN" = "$2" ] && [ "$_PAIR_VALUE" = "$3" ]
+}
+
+# Pin the thaw snapshot once, before a new lock saves its own inode.
+# No adoption or hook cleanup here. Post can still win at any point;
+# _display_handoff_witness checks that independently before every Set.
+_record_local_cycle() (
+    local pin="$STATE_FILE.local-snapshot" snapshot="$STATE_FILE" marker="$2"
+    exec 206> "$RESUME_LOCK" || exit 1
+    flock -w 0.2 206 || exit 1
+    exec 200> "$STATE_LOCK" || exit 1
+    flock -w 0.2 200 || exit 1
+    _same_local_cycle "$@" || exit 0
+    _local_cycle_recorded && exit 0
+    if [ "$((10#$_PAIR_VALUE))" -eq 0 ]; then
+        if [ ! -e "$snapshot" ] && [ ! -L "$snapshot" ]; then
+            snapshot="$RESTORE_PENDING_FILE"
+        fi
+        if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
+            [ -f "$snapshot" ] && [ ! -L "$snapshot" ] || exit 1
+            [ ! -L "$pin" ] || exit 1
+            [ "$snapshot" -ef "$pin" ] || ln -fT -- "$snapshot" "$pin" || exit 1
+        else
+            # No inode to pin yet. A blank-side zero can still save a
+            # stale cache next; only a live positive lock sample permits
+            # relighting without first protecting the thaw snapshot.
+            [ "$4" = lit ] || exit 0
+            marker="done:$_PAIR_TOKEN"
+        fi
+    fi
+    _same_local_cycle "$@" || exit 0
+    _atomic_publish_text "$marker" "$STATE_FILE.local-cycle"
+)
+
+# Caller has resolved the paths. Probe only for an unrecorded pre-only
+# handoff, outside all locks. A failed attempt releases both locks.
+_recover_local_cycle() {
+    _pre_only_handoff || return 0
+    _local_cycle_recorded && return 0
+    local owner="$HANDOFF_TOKEN" cycle_token="$_PAIR_TOKEN" value="$_PAIR_VALUE" attempt evidence
+    for attempt in 1 2; do
+        if ! _local_cycle_awake; then
+            log_warn_once local-awake "pre-only handoff: cannot confirm awake; display writes deferred"
+            return 0
+        fi
+        evidence=""
+        if [ "${1:-}" = blank ] && [ "$((10#$value))" -eq 0 ] \
+            && [ ! -e "$STATE_FILE" ] && [ ! -e "$RESTORE_PENDING_FILE" ]; then
+            # Share the first sample with the caller, including across
+            # marker retries. GNOME may blank the LED immediately after it.
+            if [ "$attempt" = 1 ]; then
+                blank_live="$(_dim_physical_brightness)" || blank_live=""
+            fi
+            if _is_brightness_value "$blank_live" && [ "$((10#$blank_live))" -gt 0 ]; then
+                evidence=lit
             fi
         fi
-        _atomic_publish_text "$marker" "$STATE_FILE.local-cycle"
-    ) 200> "$STATE_LOCK"
+        _record_local_cycle "$owner" "$cycle_token" "$value" "$evidence" && return 0
+        log_warn_once local-cycle "pre-only handoff: local-cycle marker publication failed (attempt $attempt); display writes deferred"
+    done
+    return 0
 }
 
 # A resume flag commits the hook's choice. Until the matching adoption
@@ -1769,24 +1837,40 @@ _record_local_cycle() {
 # flag stays live until unlock. Resolve in a subshell so checking the
 # current cycle never redirects a resume handler's paths or takes its locks.
 _display_handoff_witness() {
-    local phase=local raw target="${1:-0}"
+    local display_phase first
     _resolve_handoff_paths
+    _display_handoff_phase "${1:-0}" || return 1
+    first="$display_phase"
+    # Post publishes the flag independently of the generation pointer.
+    # Revalidate adoption / local thaw on the freshly resolved paths, even
+    # for fixed legacy names. Neither pass takes a lock under WRITE_LOCK.
+    _generation_still_current "$HANDOFF_TOKEN" || return 1
+    _display_handoff_phase "${1:-0}" || return 1
+    [ "$first" = "$display_phase" ] || return 1
+    printf '%s:%s:%s' "$HANDOFF_MODE" "$HANDOFF_TOKEN" "$display_phase"
+}
+
+_display_handoff_phase() {
+    local phase=local raw="" target="$1" marker="" payload="" flagged=0 pointer=""
     if [ -L "$HANDOFF_POINTER_FILE" ] || { [ -e "$HANDOFF_POINTER_FILE" ] && [ ! -f "$HANDOFF_POINTER_FILE" ]; }; then
         return 1
     fi
     if [ -e "$HANDOFF_RESUME_PATH" ] || [ -L "$HANDOFF_RESUME_PATH" ]; then
         [ -f "$HANDOFF_RESUME_PATH" ] && [ ! -L "$HANDOFF_RESUME_PATH" ] || return 1
-        raw="$(cat "$HANDOFF_RESUME_PATH" 2> /dev/null)" || return 1
+        flagged=1
+        raw="$(< "$HANDOFF_RESUME_PATH")" || return 1
         if [[ "$raw" =~ $C640_RESUME_FLAG_RE ]]; then
             phase="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
             [ "$HANDOFF_MODE" != pointer ] || [ "$HANDOFF_TOKEN" = "$phase" ] || return 1
             # A previous legacy flag cannot authorise a new suspend payload.
             if [ -e "$HANDOFF_SUSPEND_PATH" ] || [ -L "$HANDOFF_SUSPEND_PATH" ]; then
                 [ -f "$HANDOFF_SUSPEND_PATH" ] && [ ! -L "$HANDOFF_SUSPEND_PATH" ] \
-                    && _pair_validity_class && [ "$_PAIR_TOKEN" = "$phase" ] || return 1
+                    && _pair_validity_class && [ "$_PAIR_TOKEN" = "$phase" ] \
+                    && [ "$_PAIR_CLASS" != no-flag ] || return 1
+                payload="$_PAIR_VALUE"
             fi
             [ -f "$ADOPTED_CYCLE_FILE" ] && [ ! -L "$ADOPTED_CYCLE_FILE" ] || return 1
-            [ "$(cat "$ADOPTED_CYCLE_FILE" 2> /dev/null)" = "$phase" ] || return 1
+            [ "$(< "$ADOPTED_CYCLE_FILE")" = "$phase" ] || return 1
         else
             # A standalone legacy notification without any suspend
             # payload or cycle identity cannot commit a new brightness.
@@ -1796,8 +1880,9 @@ _display_handoff_witness() {
     elif [ -e "$HANDOFF_SUSPEND_PATH" ] || [ -L "$HANDOFF_SUSPEND_PATH" ]; then
         _pre_only_handoff || return 1
         [ -f "$STATE_FILE.local-cycle" ] && [ ! -L "$STATE_FILE.local-cycle" ] || return 1
-        local marker pin="$STATE_FILE.local-snapshot"
-        marker="$(cat "$STATE_FILE.local-cycle" 2> /dev/null)" || return 1
+        payload="$_PAIR_VALUE"
+        local pin="$STATE_FILE.local-snapshot"
+        marker="$(< "$STATE_FILE.local-cycle")" || return 1
         if [ "$marker" != "done:$_PAIR_TOKEN" ]; then
             [ "$marker" = "$_PAIR_TOKEN" ] || return 1
             # A late post can still confirm manual off for the thaw
@@ -1809,8 +1894,27 @@ _display_handoff_witness() {
         fi
         phase="local:$_PAIR_TOKEN"
     fi
-    _generation_still_current "$HANDOFF_TOKEN" || return 1
-    printf '%s:%s:%s' "$HANDOFF_MODE" "$HANDOFF_TOKEN" "$phase"
+    # The marker and snapshot checks above can span a late commit.
+    # Recheck pointer ownership without spawning cat, then check the flag
+    # last. A malformed regular pointer still selects legacy paths.
+    if [ -e "$HANDOFF_POINTER_FILE" ] || [ -L "$HANDOFF_POINTER_FILE" ]; then
+        [ -f "$HANDOFF_POINTER_FILE" ] && [ ! -L "$HANDOFF_POINTER_FILE" ] || return 1
+        pointer="$(< "$HANDOFF_POINTER_FILE")" || return 1
+        [[ "$pointer" =~ $C640_CYCLE_TOKEN_RE ]] || pointer=""
+    fi
+    [ "$pointer" = "$HANDOFF_TOKEN" ] || return 1
+    if [ -z "$payload" ]; then
+        [ ! -e "$HANDOFF_SUSPEND_PATH" ] && [ ! -L "$HANDOFF_SUSPEND_PATH" ] || return 1
+    fi
+    if [ "$flagged" = 1 ]; then
+        [ -f "$HANDOFF_RESUME_PATH" ] && [ ! -L "$HANDOFF_RESUME_PATH" ] \
+            && [ "$(< "$HANDOFF_RESUME_PATH")" = "$raw" ] || return 1
+        # Never export opaque standalone legacy notification contents.
+        [ "$phase" != local ] || raw=notification
+    else
+        [ ! -e "$HANDOFF_RESUME_PATH" ] && [ ! -L "$HANDOFF_RESUME_PATH" ] || return 1
+    fi
+    display_phase="$phase:$payload:$marker:$raw"
 }
 
 # Dynamically scoped witnesses belong to one set_brightness chain. Never
@@ -2016,6 +2120,8 @@ sample_brightness_once() {
         # A DEFER (rc=2) keeps the flag for the next sampler tick; it is not a
         # sampler failure.  `|| true` is required under set -e.
         handle_resume || true
+    else
+        _recover_local_cycle
     fi
     # Blank enforcement and session ownership also apply with idle dim off.
     _locked_display_reconcile
@@ -2489,7 +2595,7 @@ compute_save_brightness() {
         record="$(_read_idle_dim_record)"
         pre_dim="${record%% *}"
         if _is_brightness_value "$pre_dim"; then
-            if live="$(get_brightness)" && _capture_user_choice "${record##* }" "$pre_dim" "$live"; then
+            if live="${1:-$(get_brightness)}" && _capture_user_choice "${record##* }" "$pre_dim" "$live"; then
                 printf '%s\n' "$live"
                 return 0
             fi
@@ -2507,7 +2613,7 @@ compute_save_brightness() {
     # its backend probe would not be visible here.  Probe once in this shell
     # so HAVE_GSD_KBD is accurate for the gsd pct check below.
     ensure_backends
-    live="$(get_brightness 2> /dev/null || echo "")"
+    live="${1:-$(get_brightness 2> /dev/null || echo "")}"
     if [ "$C640_KBD_ENABLE_IDLE_DIM" = 1 ] && pre_dim="$(_uncertain_entry_pre "$live")"; then
         printf '%s\n' "$pre_dim"
         return 0
@@ -4413,6 +4519,7 @@ restore_from_local_state() {
 startup_resume_handoff() {
     _resolve_handoff_paths
     if [ ! -f "$HANDOFF_RESUME_PATH" ]; then
+        _recover_local_cycle
         return 0
     fi
     log "startup: resume handoff found; adopting after thaw"
@@ -4818,18 +4925,20 @@ handle_blank() {
 _handle_blank_once() {
     _session_foreground || return 0
     local captured="" src=0 attempt blank_source="${1:-screensaver}"
-    local blank_fd="" blank_saved blank_gen blank_epoch
+    local blank_fd="" blank_saved blank_gen blank_epoch blank_live=""
     # Only the poller carries its recovery pin across handle_blank calls.
     local keep_idle_pin=1
     if [ "$blank_source" = idle ] && [ -z "${idle_fd+x}" ]; then
         local idle_fd="" idle_saved="" idle_gen="" idle_epoch="" idle_write_ss=""
         keep_idle_pin=0
     fi
+    _resolve_handoff_paths
     _blank_source_current || return $?
+    _recover_local_cycle blank
     # Sample BEFORE writing 0: the write changes the live reading, so a
     # recomputation afterwards could capture the (meaningless) blank-side 0
     # or nothing at all.  Only storage retries reuse this sample.
-    captured="$(compute_save_brightness 2> /dev/null || true)"
+    captured="$(compute_save_brightness "$blank_live" 2> /dev/null || true)"
     # Save the pre-blank snapshot on the FIRST attempt.  Calling an
     # un-parameterised save_state here would sample a second time: if
     # GNOME/firmware drops the LED to 0 between the two reads, the second
@@ -5365,9 +5474,7 @@ monitor_login1() {
                     # Finding #4: no committed cycle does NOT mean "no work".
                     # Restore the daemon's own state; never adopt a handoff.
                     log "login1: no resume flag; falling back to local daemon state"
-                    if _pre_only_handoff; then
-                        _record_local_cycle || true
-                    fi
+                    _recover_local_cycle
                     restore_from_local_state || rrc=$?
                 else
                     # The thawed daemon owns the single restore path now.
