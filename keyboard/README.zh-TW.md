@@ -331,7 +331,7 @@ sudo ./keyboard/install-keyboard.sh --with-keyd --backspace-delete=alt # alt
 
 ### 選項 3：鍵盤背光與螢幕熄滅/鎖定同步
 
-螢幕熄滅/鎖定時自動關閉鍵盤背光，螢幕點亮時自動恢復。支援 GNOME Wayland
+螢幕熄滅時關閉鍵盤背光，鎖定的 GNOME 螢幕點亮或解鎖時還原保存亮度。支援 GNOME Wayland
 閒置（`org.gnome.ScreenSaver` + `org.freedesktop.login1 PrepareForSleep` 對應 S3 盒蓋）與 ChromeOS EC
 `cros_kbd_led_backlight`（`/sys/class/leds/chromeos::kbd_backlight`）。
 
@@ -358,7 +358,7 @@ UPower 讀值，有任一不符就判定失敗。兩者皆無法讀取時，daem
 
 * `61-chromeos-kbd-backlight.rules` → `/etc/udev/rules.d/`（`TAG+="uaccess"`，並以
   `RUN+=chgrp plugdev` / `RUN+=chmod 0660` 調整 brightness 屬性權限）
-* `c640-kbd-backlight-sync` → `/usr/local/bin/`（bash daemon，`gdbus`/`dbus-monitor` 事件驅動，預設無輪詢）
+* `c640-kbd-backlight-sync` → `/usr/local/bin/`（bash daemon，`gdbus`/`dbus-monitor` 事件驅動並定期取樣亮度）
 * `c640-kbd-backlight-sync.service` → `/etc/systemd/user/`（全域啟用，`WantedBy=graphical-session.target`；
   `StandardError=journal` 讓所有 daemon 日誌出現在 `journalctl`）
 * `c640-kbd-backlight-sleep.sh` → `/usr/lib/systemd/system-sleep/`（在 frozen
@@ -373,7 +373,9 @@ gsd 查詢失敗/空值代表「無法確認」，不是 0，此時以當下非�
 `LAST_USER_META_FILE`（`c640-kbd-backlight.last-user.meta`）記錄
 `source=nonzero|manual0` + `ts` + `restore=<generation>`；generation 戳記讓 unblank guard
 能分辨「還原後的使用者變更」與「熄屏前的過期快取」。daemon 重啟時會以當下讀數重新
-seed（`cur=0` → `manual0`）。沒有 state 檔時完全不寫入，因此使用者手動調整會被保留。
+seed（通常 `cur=0` → `manual0`）。若 Mutter 明確回報螢幕已關閉，即使未鎖屏，
+啟動與定期取樣都會忽略零亮度並重設連續零值計數。螢幕電源狀態未知時沿用原規則，
+因此 `manual0` 只代表推斷的使用者意圖，無法證實使用者曾按鍵。沒有 state 檔時完全不寫入，因此使用者手動調整會被保留。
 
 `save_state()` 是原子且**first-wins 只保護有效副本**：持鎖（`STATE_LOCK`）時會檢查已存值是
 單行、無 NUL 的純非負十進位整數。已有有效副本時原則上保留。唯一例外是在解除調暗期間
@@ -401,10 +403,10 @@ seed（`cur=0` → `manual0`）。沒有 state 檔時完全不寫入，因此使
 +0.5s/+1.5s/+3s 重試。暫存與 finalize 之間當機的值會在下次 daemon 啟動時復原。
 
 **ScreenSaver 是三態（fail-closed）**：`screensaver_tristate()` 回傳 `active`、
-`inactive` 或 `unknown`；只有明確的 `inactive` 允許還原寫入，`active`/`unknown` 都會
-**延後**並保留 state 給下次點亮。布林 wrapper `screensaver_is_active()` 供 sampler、
-重啟 seed 與 `guard_blank` 使用：前兩者遇到 unknown 只是不取樣，而 `guard_blank`
-在明確 `true` 時**會寫入 0**（最佳的額外強制熄火）。只有還原路徑使用 fail-closed 的三態。
+`inactive` 或 `unknown`；一般還原路徑只有明確的 `inactive` 才允許寫入，
+`active`/`unknown` 會延後並保留 state。鎖屏路徑僅在前景工作階段明確為 `active` 且 Mutter 回報螢幕亮起時
+可寫入保存亮度，但不消耗 state。延遲熄燈前會確認 ScreenSaver 仍為 active，並重查螢幕電源。
+若 daemon 從未讀到有效的螢幕模式，則沿用原本的 ScreenSaver 策略。
 
 **sleep hook 只做 handoff**：真實 S3 週期中，systemd 會在 `post` 階段前凍結
 `user.slice`，因此 hook 絕不查詢使用者/session D-Bus、絕不寫 LED、絕不刪 state。
@@ -455,9 +457,11 @@ bus（未被凍結）上的 `PrepareForSleep(false)`、sampler 擷到的 resume 
 查詢時間算進去；它不是硬中斷：最壞持有 `RESUME_LOCK` 約為 `probe_max` + 一次三態
 查詢（兩個後端各 `timeout 3`，約 6 秒）。逾時即以 `unknown` 收斂。`inactive` →
 經 gsd-power→UPower→legacy 還原；`active` → 延後並
-重試；`unknown` → 只有目前亮度已等於已存值時才不寫入地收斂，否則延後。
-`C640_KBD_RESUME_ALLOW_UNKNOWN=1` 可選擇在答案仍為 unknown 時還原——這等於接受
-點亮仍鎖定螢幕的風險，預設關閉。只要有 resume flag，`handle_unblank()` 就會路由到
+重試。若為 `unknown`，前景工作階段的亮度經驗證等於保存值，且該快照未曾用於鎖屏，
+才能免寫入完成還原。顯示解鎖畫面也會使亮度相符，因此鎖屏快照與 resume 旗標會
+保留到確認解鎖。
+對其他快照，可用 `C640_KBD_RESUME_ALLOW_UNKNOWN=1` 在答案仍為 unknown 時還原。
+這可能在鎖定期間點亮背光，預設關閉。只要有 resume flag，`handle_unblank()` 就會路由到
 `handle_resume()`，避免雙重寫入。
 
 **cycle-aware login1 清理（第十九次 re-review）**：延後的 `PrepareForSleep(true)` 可能在
@@ -630,7 +634,50 @@ daemon 會警告、維持熄燈、保留 exit 記錄，暫不取樣為手動關�
 若仍在調暗階段、目標換算為零且沒有近期手動關燈記錄，
 零值也能復原。
 
-**螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active 且已有有效還原值時，
+**鎖屏顯示電源**依前景 GNOME 工作階段的 Mutter `PowerSaveMode` 調整。顯示解鎖畫面時
+還原保存亮度（包含 `0`），螢幕熄滅時關閉鍵盤背光。同次鎖定可反覆亮滅，快照保留至
+正常解鎖還原完成。
+同一次鎖定期間連續休眠也會保留快照。若背景服務已讀取並移除休眠交接檔，延後還原時會
+核對已接收的週期、喚醒記錄及使用中的週期指標。確認同一週期後，重試時才會略過缺檔警告。
+重複解鎖時若快照已移除，服務會直接結束該次還原。若快照仍在但內容為空，仍會記錄警告。
+
+有快照時約每秒檢查一次。螢幕模式查詢上限為 300 毫秒，工作階段與寫入後端仍使用原本的
+逾時設定。每個後端在寫入前都會重查鎖定狀態、螢幕與快照。螢幕切換模式時可立即校正。
+若同一目標持續需要校正，即使寫入成功後被其他程式改回，也會降低重試頻率。
+Mutter 曾回報有效模式後，查詢失敗時會等下一次有效讀值。未支援此功能的工作階段
+沿用 ScreenSaver 策略。
+
+daemon 與子程序共用匿名檔案，記錄 Mutter 是否曾回報有效模式。
+即使兩種標記都寫入失敗，這項紀錄仍會保留到服務重啟。若無法建立匿名檔案，
+有效的模式仍可使用，模式不明時則延後校正。
+
+ScreenSaver 熄屏事件須確認畫面已鎖定。進入處理流程和寫入前，每個服務的查詢上限為
+300 毫秒。在 `STATE_LOCK` 內和查詢螢幕模式後最後一次確認鎖定時，上限為 150 毫秒。
+後端檢查可能延長持有 `WRITE_LOCK` 的時間。`inactive` 會立即略過事件。
+若回覆為 `unknown`，daemon 會釋放鎖和快照檔案描述符，等待 200 毫秒後重新確認授權並取樣一次。
+若仍無法確認，整段鎖屏期間背光可能維持亮起。已儲存的快照會保留供還原使用。
+
+IdleMonitor 可在畫面未鎖定時熄燈。它必須持有自己的快照檔案描述符，
+並在寫入時確認 inode、亮度、世代和重試識別碼仍相符。
+鎖屏亮度控制會等待 daemon 採納已提交的休眠交接資料。
+若 pre-only 紀錄的亮度為零且存在喚醒快照，在採納交接資料或解鎖前不會重新點亮該快照。
+沒有有效的喚醒快照時，後續鎖屏必須讀到大於零的即時亮度，並成功保存這次鎖屏的快照。
+重新亮燈前，服務會核對休眠週期、快照 inode 和保存的亮度。已取消的鎖屏不能授權下次亮燈。
+讀值為零或讀取失敗時，解鎖也不會還原舊快取中的亮度。
+
+每次寫入鎖屏背光前，服務會先核對本機快照和世代，再確認交接階段。若休眠後提交旗標在
+最後授權檢查時已可見，該次寫入會延後，直到已提交的交接資料完成採納。
+這項檢查無法讓外部寫入與旗標發布成為原子操作。
+若 pre-only 交接缺少 local-cycle 標記，只有在 logind 與 systemd 都確認系統已喚醒後，
+daemon 才會重建本機標記。重建時不會採納 hook 的亮度值。喚醒狀態不明或標記發布失敗時，
+顯示寫入會延後，每次復原最多嘗試發布兩次。
+
+若 `.locked` 或 `.locked-next` 看起來格式異常，螢幕仍鎖定或存在 state、pending restore、resume 記錄時，不要刪除或編輯它。
+路徑的擁有者或權限不明時也不要處理。只有確認工作階段已解鎖、沒有 pending/state/resume 記錄且服務已停止後，才將可疑標記移至備份名稱。
+重新啟動服務並檢查 journal 與 state，再評估是否需要其他清理。
+
+**螢幕熄滅連動**在停用 idle-dim 時仍有效。ScreenSaver 為 active、已有有效還原值，且
+Mutter 回報螢幕熄滅或從未回報有效模式時，
 若 LED 仍亮，會在 0.25 秒與 1 秒後重新確認前景工作階段、螢幕與還原狀態再寫入零。
 持續亮燈時每六輪最多安排一組重試。偵測到 LED 已熄滅或螢幕恢復時重設等待輪數。
 
@@ -649,7 +696,17 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 **組合矩陣：**只開 idle-dim 涵蓋 GNOME Wayland 的 dim → blank 路徑（gsd 在 `idle-delay/2`
 變暗，之後正常 blank 觸發仍會熄滅，且 `compute_save_brightness` 在存新 STATE 時選
 `pre_dim` 而非已 dim 的即時值；已確認的使用者變更可以取代同一筆延後還原值）；
-只開 IdleMonitor 是無 ScreenSaver 環境的備援（Mutter IdleMonitor 可用時）；
+只開 IdleMonitor 時，即使螢幕亮著且 ScreenSaver 為 inactive 或無法查詢，到達閒置門檻
+仍可關閉背光。每次因閒置而寫入零之前，包含改用備援後端時，都會重新確認閒置時間仍達門檻。
+亮屏例外只適用於明確鎖定的畫面。使用者恢復活動後通常經由 ScreenSaver
+還原。若確認兩個 ScreenSaver 服務名稱都沒有擁有者，輪詢程序只可還原自己新建的
+閒置快照，並須再次確認前景工作階段、亮屏及使用者活動。單次查詢逾時不會授權寫入。
+鎖屏或休眠喚醒時由對應的還原流程接手。
+
+閒置輪詢在熄屏寫入連續失敗三次後，會跳過五輪仍處於閒置的輪詢（約 25 秒）再試，
+偵測到活動會立即重設等待。還原遭拒連續三次後會跳過五輪活動輪詢。快照清理失敗仍每五秒重試，連續三輪失敗後記錄一次警告。
+每次重試都會重新確認即時擁有權與使用者活動。
+
 兩者同時開啟時，仲裁仍依既有規則——`compute_save_brightness` 在調暗期間要存
 新 STATE 時選 `pre_dim`，除上述例外以外保留原有的有效 STATE。idle-dim exit
 corrective writes 要求 ScreenSaver 明確 `inactive`（既有 opt-in
@@ -658,7 +715,7 @@ corrective）、且 dim/exit 期間 sampler 凍結，兩條路徑都不會把已
 意圖取樣。
 
 **Wayland/X11 相容性：** 主要路徑為 `org.gnome.ScreenSaver`（GNOME Wayland
-原生，事件驅動，無輪詢）。`IdleMonitor` 為選用。idle-dim following 為第三個觸發路徑（自階段 5b 起預設啟用）：
+原生，事件驅動）。`IdleMonitor` 為選用。idle-dim following 為第三個觸發路徑（自階段 5b 起預設啟用）：
 在 GNOME/gsettings/Mutter 可用時輪詢 gsd dim 輸入（見上），不可用或無法解析時降級為
 `unknown` 且不經 idle-dim 路徑寫 LED；在無此介面的環境（如 X11／非 GNOME）則完全不起作用，改走
 ScreenSaver／IdleMonitor 路徑。S3 盒蓋喚醒時 `system-sleep` hook

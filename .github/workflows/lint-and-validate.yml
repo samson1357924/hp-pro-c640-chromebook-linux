@@ -221,6 +221,10 @@ jobs:
           # Pure userspace: stub gdbus/sudo/ectool/flock + temp sysfs/state.
           # No sudo, no real D-Bus and no brightness write.
           bash keyboard/tests/kbd-backlight-daemon-test.sh
+          bash keyboard/tests/kbd-backlight-restore-absent-test.sh
+          bash keyboard/tests/kbd-handoff-missing-test.sh
+          bash keyboard/tests/kbd-backlight-sampler-test.sh
+          bash keyboard/tests/kbd-backlight-cycle-test.sh
           bash keyboard/tests/kbd-backlight-sleep-hook-test.sh
 
       - name: Validate keyd Configuration

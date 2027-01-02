@@ -378,8 +378,8 @@ alt is deployed).
 
 ### Option 3: Keyboard Backlight Sync with Screen Blank
 
-Automatically turns off the keyboard backlight when the screen blanks/locks
-and restores it when the screen lights up. Handles both GNOME Wayland idle
+Turns off the keyboard backlight when the display blanks and restores the saved
+brightness when a locked GNOME display lights up or the session is unlocked. Handles both GNOME Wayland idle
 (`org.gnome.ScreenSaver` + `org.freedesktop.login1 PrepareForSleep` for S3 lid)
 and the ChromeOS EC `cros_kbd_led_backlight` (`/sys/class/leds/chromeos::kbd_backlight`).
 
@@ -429,7 +429,11 @@ zeros with an empty gsd pct are NOT promoted to `manual0`. Its
 sidecar `LAST_USER_META_FILE` (`c640-kbd-backlight.last-user.meta`) records
 `source=nonzero|manual0` + `ts` + `restore=<generation>`; the generation stamp lets the
 unblank guard tell a post-restore user change from a stale pre-blank cache. A daemon
-restart re-seeds the cache from the current reading (`cur=0` → `manual0`). With no
+restart normally re-seeds the cache from the current reading (`cur=0` → `manual0`).
+When Mutter reports the display is off, both startup and periodic sampling ignore
+zero readings and reset the consecutive-zero count, even in an unlocked session.
+If display power is unknown, the original rules still apply. A `manual0` record
+therefore indicates inferred intent and cannot prove a key press. With no
 state file nothing is written, so manual adjustments are preserved.
 
 `save_state()` is atomic and **first-wins only for a valid copy**: while holding
@@ -467,13 +471,13 @@ write verifies, otherwise it is rolled back (rc 1) and retried at +0.5s/+1.5s/+3
 crash between staging and finalize is recovered at the next daemon startup.
 
 **ScreenSaver is a tristate (fail-closed):** `screensaver_tristate()` returns `active`,
-`inactive` or `unknown`; only an explicit `inactive` permits a restore write, while
-`active`/`unknown` defer and keep the state for a later unblank. The boolean
-`screensaver_is_active()` wrapper is used by the sampler, the restart seed and
-`guard_blank`: the first two only skip a sample on an unknown answer, while
-`guard_blank` **can write 0** when the answer is an explicit `true` (a
-best-effort secondary forced-off). Only restore paths use the fail-closed
-tristate.
+`inactive` or `unknown`; the normal restore path requires explicit `inactive`, while
+`active`/`unknown` defer and keep the state. With explicit `active` in the foreground
+session and the display on according to Mutter, the locked-display path can
+apply the saved brightness without consuming the snapshot. A delayed blank guard
+requires an active ScreenSaver and checks display power again before writing.
+If this daemon has never received a valid power mode, it uses the legacy
+ScreenSaver policy.
 
 **Sleep hook = pure handoff:** on a real S3 cycle systemd freezes `user.slice` before
 the `post` phase, so the hook never queries a user/session D-Bus, never writes the LED
@@ -538,10 +542,13 @@ query time; it is not a hard interrupt: worst-case `RESUME_LOCK` hold time is
 ~`probe_max` + one tristate query (two backends × `timeout 3` ≈ 6s). On expiry the
 answer converges as `unknown`. `inactive` → restore through
 gsd-power→UPower→legacy;
-`active` → defer with retries; `unknown` → converge without a write only when the
-current brightness already equals the saved value, otherwise defer.
-`C640_KBD_RESUME_ALLOW_UNKNOWN=1` opts in to restoring while the answer is still unknown
-— this accepts the risk of lighting a still-locked screen and is off by default.
+`active` → defer with retries. For `unknown`, verified brightness matching the
+saved value can complete a foreground restore without writing only if the
+snapshot has no lock-screen history. A visible unlock prompt can also make
+brightness match, so the daemon keeps a locked snapshot and its resume flag
+until unlock is confirmed.
+For other snapshots, `C640_KBD_RESUME_ALLOW_UNKNOWN=1` allows a restore while
+the answer is unknown. It can light a still-locked screen and is off by default.
 `handle_unblank()` routes through `handle_resume()` whenever a resume flag is present,
 avoiding a double write.
 
@@ -748,9 +755,72 @@ state and hook reading also confirm a nonzero choice away from the target. A zer
 the recorded phase is dim, the target rounds to zero and no fresh manual-off
 observation takes priority.
 
+**Locked display power** follows Mutter `PowerSaveMode` in the foreground GNOME
+session. A visible unlock screen restores the saved brightness, including
+`0`. A dark screen turns the keyboard off. The daemon keeps the snapshot
+through repeated wake and blank cycles until normal unlock restore completes.
+This also covers successive suspends without unlocking. After the daemon
+consumes a suspend handoff, a deferred restore can retry without that file.
+The daemon checks the adopted cycle against the resume record and any active
+pointer before suppressing the missing-file warning. A duplicate unlock with
+no remaining snapshot is harmless. An empty snapshot still triggers a warning.
+
+With a snapshot present, the sampler checks roughly once per second. The
+300 ms display query limit leaves the session and backend timeouts unchanged.
+Each backend rechecks the lock, display and snapshot before writing. A change
+of display mode allows immediate correction. Repeated corrections for the
+same target slow down even if a successful write is immediately reversed.
+If Mutter has already reported a valid mode, a failed query defers correction
+until a fresh reading. Sessions without display power support retain the
+ScreenSaver policy.
+
+The daemon and its workers share an anonymous file that records whether Mutter
+has ever returned a valid mode. This survives failure to write both on-disk
+markers. Restarting the daemon resets the record. If the anonymous file cannot
+be created, a valid mode still works, but an unknown mode defers correction.
+
+A ScreenSaver blank event requires an active lock. Each provider has 300 ms to
+reply at entry and before writing, and 150 ms under `STATE_LOCK` and during
+the final lock check after the display query. Backend checks can extend the
+time spent holding `WRITE_LOCK`. An inactive reply discards the event. On an
+unknown reply the daemon releases the locks and snapshot descriptor, waits
+200 ms and tries once more with fresh authorization and sampling. A second
+unknown reply can leave the keyboard lit for the rest of the lock period.
+An existing snapshot is retained for restoration.
+
+IdleMonitor can blank without an active screen lock. It needs its own open
+snapshot descriptor. The inode, value, generation and retry epoch must still
+match at the time of writing. The locked display controller waits for adoption
+of a committed sleep handoff. If a pre-only record says zero and a thaw
+snapshot exists, that snapshot is not relit before adoption or unlock. Without
+a valid thaw snapshot, a later lock must capture a positive live reading and
+successfully save its own snapshot. The daemon checks the cycle, inode and
+saved level before relighting. A cancelled lock cannot authorize another
+lock, and a zero or failed read cannot turn an old cache entry into an
+unlock restore.
+
+After checking the local snapshot and generation, the daemon rechecks the
+handoff phase before each locked-display write. If a
+same-cycle resume flag is visible at the final authorization check, the
+write is deferred until the committed handoff is adopted. This check does not
+make the external write atomic with flag publication. If a pre-only handoff
+has no local-cycle marker, the daemon may rebuild that local marker only after
+both logind and systemd confirm the machine is awake. It does not adopt the
+hook's value. An unknown awake state or failed marker publication defers
+display writes, with at most two publication attempts per recovery call.
+
+If `.locked` or `.locked-next` appears malformed, do not delete or edit it
+while the screen is locked, or while state, pending restore, or resume records
+exist. Do not touch paths whose ownership or permissions are unclear. Only
+after confirming the session is unlocked, no pending/state/resume record
+exists, and the service is stopped, move the suspect marker to a backup name.
+Restart the service and inspect the journal and state before considering any
+further cleanup.
+
 **Blank enforcement** operates even with idle dim disabled. When ScreenSaver
 is active and a saved restore value exists, a lit LED arms guards after 0.25
-and 1 second. They recheck session, screen and restore ownership before
+and 1 second if Mutter reports the display off or has never returned a valid mode.
+They recheck session, screen and restore ownership before
 writing zero. Persistent relighting triggers at most one new guard pair per
 six ticks. A dark LED or unblank resets the cooldown.
 
@@ -770,15 +840,31 @@ systemctl --user restart c640-kbd-backlight-sync.service 2> /dev/null || true
 when gsd dims at `idle-delay/2`. At the blank event,
 `compute_save_brightness` selects `pre_dim` over the dimmed live value when saving
 a new STATE. A confirmed choice on wake can supersede the pinned deferred restore.
-IdleMonitor alone is the fallback for environments without a ScreenSaver service,
-where Mutter IdleMonitor is available. With both enabled, a valid existing STATE
+With IdleMonitor alone, reaching the idle threshold can turn the keyboard off
+even if the display remains on and ScreenSaver is inactive or unavailable.
+In those two cases, each idle-triggered write to turn the keyboard off, including a fallback,
+requires a fresh idle-time reading at or above the threshold.
+The lit-display exception applies only to an active lock screen. User activity
+normally requests a restore through ScreenSaver. If both ScreenSaver names are
+confirmed unowned, the poller may restore only its own newly saved idle snapshot.
+It must still confirm foreground ownership, a lit display and current activity.
+A timeout alone grants no permission. A lock or resume supersedes this fallback.
+
+Idle polling backs off persistent write failures after three failed blank
+attempts by skipping five idle polls (about 25 seconds). Any activity resets
+that delay. A denied restore skips five active polls after three attempts.
+Snapshot cleanup failures are retried every five seconds, with one warning
+after three failed polls.
+Each retry repeats the live ownership and activity checks.
+
+With both enabled, a valid existing STATE
 still wins outside the deferred-restore exception. Idle-dim exit writes require
 an explicit ScreenSaver `inactive` (the separate pre-existing `C640_KBD_RESUME_ALLOW_UNKNOWN=1` opt-in
 remains the exception to the general restore tristate gate), and the sampler
 freeze spans dim/exit so neither path samples the dimmed LED as user intent.
 
 **Wayland/X11 compatibility:** primary path is `org.gnome.ScreenSaver` (GNOME Wayland
-native, event-driven, no polling). `IdleMonitor` is optional. Idle-dim following is a
+native, event-driven). `IdleMonitor` is optional. Idle-dim following is a
 third trigger path (enabled by default since stage 5b): where GNOME/gsettings/Mutter are available it polls the
 gsd dim inputs (see above) and degrades to `unknown` — making no idle-dim
 corrective LED write — when they are unavailable or unparsable; without them
